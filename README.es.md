@@ -64,20 +64,6 @@ Das una instrucción desde **cualquier** dispositivo. OpenPanda analiza la tarea
 
 ---
 
-## 🔧 Novedades de v0.1.5
-
-Publicado en v0.1.5. Un solo hilo: ninguna superficie afirma más de lo que la máquina hizo: ni el enlace, ni el veredicto, ni la respuesta.
-
-- **El alcance del nodo es un solo interruptor** — `network.exposure_mode` (`loopback` · `lan` · `public`; las configuraciones anteriores a 0.1.5 se leen como `legacy`) reescribe `listen_addr`, `panel_addr`, `udp_listen` y `discovery_*` al cargar, así que `panda doctor`, la tarjeta de capacidades y los sockets reales no pueden contradecirse. Una instalación nueva solo escucha en loopback, y `public` se niega a cargar sin un `shared_secret` y un `panel_token` estables.
-- **El trabajo sin comprobar lo dice** — una ejecución de agente sin supervisor ni contrato lleva `verification: unverified` en vez de un `done` a secas; una que no dejó salida ni archivos cambiados pasa a revisión, y un resultado delegado cuyas comprobaciones quedaron en el origen se marca igual.
-- **Las peticiones pequeñas se ejecutan en local** — «abre la consola web», «inicia el servicio web» o «mira el estado» encajan en una tabla cerrada de mensaje completo y ejecutan este binario directamente: 45 s de tope, sin shell, argv solo desde la tabla. Las preguntas y las peticiones compuestas siguen por la ruta de tareas, y un fallo local también vuelve a ella.
-
-- **Un sitio de producto de nueve páginas** — resumen, capacidades, documentos, descarga, historial, estado, seguridad, comunidad y FAQ, con capturas reales de la consola y una grabación de 81 s en lugar de un dibujo.
-- **La ejecución de agentes se configura en caliente** — `routing.agent_models`, `routing.subagent_models`, `routing.agent_concurrency` y los límites de delegación se validan, se editan en Ajustes → Ejecución y llegan al motor en marcha sin reiniciar; [`docs/agent-execution.md`](docs/agent-execution.md) está en cinco idiomas.
-- **Los bucles de herramientas largos caben en la ventana de contexto** — un resultado se limita a 12.000 runes y la conversación completa a 12.000–64.000, con recuperación específica para el desbordamiento y contención de panics. Las rondas de ask se persisten (esquema v67), la entrega de resúmenes se reintenta y el transporte stdio de MCP está acotado y redactado.
-- **Sandbox y emparejamiento tienen entradas claras** — `sandbox.mode` se escribe desde Ajustes, `/sandbox` y `panda config sandbox get|set` actualizando a la vez la configuración, la configuración viva y la política de proceso; las solicitudes de emparejamiento aparecen en la consola, la TUI y `panda status`, y el descubrimiento LAN explica por qué la lista de pares está vacía.
-- **Editar memoria es seguro** — diarios, aislamiento de la búsqueda, versiones con bloqueo optimista y procedencia del grafo se reforzaron en una sola pasada.
-
 ## 🔧 Novedades de v0.1.7
 
 Los objetivos se reanudan entre rondas y los planes requieren confirmación antes de ejecutarse. TaskSync incorpora autorización de dispositivos y entregas firmadas. La base de datos se actualiza automáticamente al esquema 77.
@@ -91,6 +77,20 @@ Publicado en v0.1.6. Un solo hilo: una ejecución es honesta sobre lo que termin
 - **Relés de Claude Code, ejecuciones de solo lectura y evidencia** — el descubrimiento lee en modo solo lectura la lista de proveedores de CC Switch mientras el despacho conserva el endpoint nativo del nodo; una tarea declara si puede escribir y las preguntas sobre el repositorio exigen evidencia del código.
 - **Un pin de dispositivo sigue siendo un pin** — `--nodes`, el selector de la consola y `task_submit.node` fijan el nodo de forma dura; `--preferred` sigue siendo una pista blanda que retrocede dejando `route_fallback`, y un handshake fallido indica si discrepó el secreto, el reloj o la identidad.
 - **Una sola superficie de consola y Go 1.26.11** — conversaciones laterales, resumen y notificaciones comparten una superficie; el mínimo de toolchain sube para evitar GO-2026-6859. Configuración, datos almacenados y protocolo no cambian, y el esquema sigue en v67 — sin migración y sin tramas nuevas.
+
+## 🔧 Novedades de v0.1.5
+
+Publicado en v0.1.5. Un solo hilo: ninguna superficie afirma más de lo que la máquina hizo: ni el enlace, ni el veredicto, ni la respuesta.
+
+- **El alcance del nodo es un solo interruptor** — `network.exposure_mode` (`loopback` · `lan` · `public`; las configuraciones anteriores a 0.1.5 se leen como `legacy`) reescribe `listen_addr`, `panel_addr`, `udp_listen` y `discovery_*` al cargar, así que `panda doctor`, la tarjeta de capacidades y los sockets reales no pueden contradecirse. Una instalación nueva solo escucha en loopback, y `public` se niega a cargar sin un `shared_secret` y un `panel_token` estables.
+- **El trabajo sin comprobar lo dice** — una ejecución de agente sin supervisor ni contrato lleva `verification: unverified` en vez de un `done` a secas; una que no dejó salida ni archivos cambiados pasa a revisión, y un resultado delegado cuyas comprobaciones quedaron en el origen se marca igual.
+- **Las peticiones pequeñas se ejecutan en local** — «abre la consola web», «inicia el servicio web» o «mira el estado» encajan en una tabla cerrada de mensaje completo y ejecutan este binario directamente: 45 s de tope, sin shell, argv solo desde la tabla. Las preguntas y las peticiones compuestas siguen por la ruta de tareas, y un fallo local también vuelve a ella.
+
+- **Un sitio de producto de nueve páginas** — resumen, capacidades, documentos, descarga, historial, estado, seguridad, comunidad y FAQ, con capturas reales de la consola y una grabación de 81 s en lugar de un dibujo.
+- **La ejecución de agentes se configura en caliente** — `routing.agent_models`, `routing.subagent_models`, `routing.agent_concurrency` y los límites de delegación se validan, se editan en Ajustes → Ejecución y llegan al motor en marcha sin reiniciar; [`docs/agent-execution.md`](docs/agent-execution.md) está en cinco idiomas.
+- **Los bucles de herramientas largos caben en la ventana de contexto** — un resultado se limita a 12.000 runes y la conversación completa a 12.000–64.000, con recuperación específica para el desbordamiento y contención de panics. Las rondas de ask se persisten (esquema v67), la entrega de resúmenes se reintenta y el transporte stdio de MCP está acotado y redactado.
+- **Sandbox y emparejamiento tienen entradas claras** — `sandbox.mode` se escribe desde Ajustes, `/sandbox` y `panda config sandbox get|set` actualizando a la vez la configuración, la configuración viva y la política de proceso; las solicitudes de emparejamiento aparecen en la consola, la TUI y `panda status`, y el descubrimiento LAN explica por qué la lista de pares está vacía.
+- **Editar memoria es seguro** — diarios, aislamiento de la búsqueda, versiones con bloqueo optimista y procedencia del grafo se reforzaron en una sola pasada.
 
 ## 📊 Estado del proyecto
 
@@ -283,7 +283,7 @@ Hoy OpenPanda se centra en los equipos y agentes que ya administra el desarrolla
 
 ## 📚 Documentación
 
-La documentación vive en [`docs/`](docs/README.md): [estado del proyecto](docs/status.md) (qué está verificado y qué solo compilado), la [guía de instalación](docs/install.md), el [FAQ](docs/faq.md), la referencia del [protocolo del bus](docs/protocol.md) y la [guía de ejecución de agentes](docs/agent-execution.md) (selección de modelos, concurrencia y recarga en caliente). Instalación, FAQ, estado y protocolo tienen edición en inglés; la guía de ejecución está en los cinco idiomas. El repositorio incluye además los textos de políticas y legales, la nota de licencias, las notas de trabajo para agentes de IA (`CLAUDE.md` / `AGENTS.md`) y el plan de crecimiento vigente (`GROWTH-PLAN.md`); los borradores de diseño históricos y los registros de pruebas se mantienen fuera.
+La documentación vive en [`docs/`](docs/README.md): [estado del proyecto](docs/status.md) (qué está verificado y qué solo compilado), la [guía de instalación](docs/install.md), el [FAQ](docs/faq.md), la referencia del [protocolo del bus](docs/protocol.md) y la [guía de ejecución de agentes](docs/agent-execution.md) (selección de modelos, concurrencia y recarga en caliente). Instalación, FAQ, estado y protocolo tienen edición en inglés; la guía de ejecución está en los cinco idiomas. El repositorio incluye además los textos de políticas y legales, la nota de licencias, las notas de trabajo para agentes de IA (`CLAUDE.md` / `AGENTS.md`); los borradores de diseño históricos y los registros de pruebas se mantienen fuera.
 
 ---
 
