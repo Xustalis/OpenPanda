@@ -517,7 +517,7 @@ export const EN = {
   'docs.s5.l7': 'Agent models, concurrency and hot reload (five languages) ↗',
   'docs.s5.product': 'v0.1.x product direction (Chinese / English) ↗',
   'docs.s5.t': 'Further reading',
-  'hub.cl.d': 'Every change in the five 0.1.x releases, plus the compatibility promise.',
+  'hub.cl.d': 'Every change in the 8 releases of 0.1.x, plus the compatibility promise.',
   'hub.cl.t': 'Release notes',
   'hub.dl.d': 'Six release targets, the lite variant, SHA-256 and Ed25519 signature checks.',
   'hub.dl.t': 'Download & verify',
@@ -1075,7 +1075,7 @@ export const EN = {
   'hub.cm.t': 'Community',
   'hub.cm.d': 'Toolchain, engineering gates, code conventions and the pull request flow.',
   'hub.fq.t': 'FAQ',
-  'hub.fq.d': 'Twenty-nine common questions and answers, grouped by use case.',
+  'hub.fq.d': 'Thirty common questions and answers, grouped by use case.',
   // ── CJK-labelled table cells need dictionary entries too ──────────
   'dx.s1.r1.c1': 'node',
   'dx.s1.r2.c1': 'capability card',

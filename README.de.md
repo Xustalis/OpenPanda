@@ -64,20 +64,6 @@ Du gibst eine Anweisung von **irgendeinem** Gerät aus. OpenPanda analysiert die
 
 ---
 
-## 🔧 Neu in v0.1.5
-
-In v0.1.5 enthalten. Ein roter Faden: keine Oberfläche behauptet mehr, als die Maschine getan hat — weder Bindung noch Urteil noch Antwort.
-
-- **Die Reichweite des Knotens ist ein Schalter** — `network.exposure_mode` (`loopback` · `lan` · `public`, Konfigurationen vor 0.1.5 werden als `legacy` gelesen) schreibt beim Laden `listen_addr`, `panel_addr`, `udp_listen` und `discovery_*` um, sodass `panda doctor`, die Fähigkeitskarte und die tatsächlichen Sockets nicht auseinanderlaufen können. Eine Neuinstallation lauscht nur auf Loopback, und `public` lädt ohne stabiles `shared_secret` und `panel_token` gar nicht erst.
-- **Ungeprüfte Arbeit sagt es** — ein Agent-Lauf ohne Supervisor und ohne Abnahmevertrag trägt `verification: unverified` statt eines schlichten `done`; ein Lauf ohne Ausgabe und ohne geänderte Datei geht in die Prüfung, und ein delegiertes Ergebnis, dessen Prüfungen am Ursprung blieben, wird genauso gekennzeichnet.
-- **Kleine Anweisungen laufen lokal** — „öffne die Web-Konsole“, „starte den Web-Dienst“ oder „zeig den Status“ treffen eine geschlossene Tabelle ganzer Sätze und führen dieses Binary direkt aus: 45 s Obergrenze, keine Shell, argv nur aus der Tabelle. Fragen und zusammengesetzte Anweisungen bleiben auf dem Task-Pfad, ein lokaler Fehler fällt ebenfalls dorthin zurück.
-
-- **Eine Produktwebsite mit neun Seiten** — Überblick, Funktionen, Dokumentation, Download, Änderungen, Status, Sicherheit, Community und FAQ, mit echten Konsolenbildern und einer 81-sekündigen Aufnahme statt einer gezeichneten Attrappe.
-- **Agent-Ausführung lässt sich live konfigurieren** — `routing.agent_models`, `routing.subagent_models`, `routing.agent_concurrency` und die Delegationsgrenzen werden geprüft, unter Einstellungen → Ausführung geändert und ohne Neustart auf die laufende Engine angewandt; [`docs/agent-execution.md`](docs/agent-execution.md) liegt in fünf Sprachen vor.
-- **Lange Werkzeugschleifen bleiben im Kontextfenster** — ein Ergebnis ist auf 12.000 Runen begrenzt, der gesamte Verlauf auf 12.000–64.000, mit gezielter Erholung bei Überlauf und Eindämmung von Panics. Ask-Runden werden persistiert (Schema v67), die Zusammenfassungszustellung wiederholt und der MCP-stdio-Transport begrenzt und redigiert.
-- **Sandbox und Pairing haben klare Einstiege** — `sandbox.mode` wird über Einstellungen, `/sandbox` und `panda config sandbox get|set` gemeinsam in Konfiguration, laufende Konfiguration und prozessweite Richtlinie geschrieben; eingehende Pairing-Anfragen erscheinen in Konsole, TUI und `panda status`, und LAN-Discovery nennt den Grund für eine leere Peer-Liste.
-- **Speichereditionen sind sicher** — Tagesprotokolle, Suchisolation, Versionsprüfung und Graph-Provenienz wurden in einem Durchgang gehärtet.
-
 ## 🔧 Neu in v0.1.7
 
 Gesprächsziele lassen sich über mehrere Runden fortsetzen. Pläne werden nach Bestätigung ausgeführt. TaskSync unterstützt Geräteautorisierung und signierte Übergaben. Bestehende Datenbanken werden automatisch auf Schema 77 aktualisiert.
@@ -91,6 +77,20 @@ In v0.1.6 enthalten. Ein roter Faden: eine Ausführung ist ehrlich darüber, was
 - **Claude-Code-Relays, Read-only-Läufe und Belege** — die Modellerkennung liest die Anbieterliste von CC Switch schreibgeschützt, während der Dispatch den nativen Relay-Endpunkt des Knotens behält; eine Aufgabe erklärt, ob sie schreiben darf, und Fragen zum Repository verlangen Quellbelege.
 - **Ein Geräte-Pin bleibt von einer Präferenz getrennt** — `--nodes`, die Geräteauswahl der Konsole und `task_submit.node` pinnen den Knoten hart; `--preferred` bleibt ein weicher Hinweis, der mit `route_fallback` zurückfallen darf, und ein fehlgeschlagener Handshake nennt, ob Secret, Uhr oder Identität nicht übereinstimmten.
 - **Eine Konsolenfläche und Go 1.26.11** — Seitenunterhaltungen, Übersicht und Benachrichtigungen teilen eine Fläche; die Toolchain-Untergrenze steigt, um GO-2026-6859 zu umgehen. Konfiguration, gespeicherte Daten und Wire-Format bleiben unverändert, das Schema bleibt bei v67 — keine Migration und kein neues Frame.
+
+## 🔧 Neu in v0.1.5
+
+In v0.1.5 enthalten. Ein roter Faden: keine Oberfläche behauptet mehr, als die Maschine getan hat — weder Bindung noch Urteil noch Antwort.
+
+- **Die Reichweite des Knotens ist ein Schalter** — `network.exposure_mode` (`loopback` · `lan` · `public`, Konfigurationen vor 0.1.5 werden als `legacy` gelesen) schreibt beim Laden `listen_addr`, `panel_addr`, `udp_listen` und `discovery_*` um, sodass `panda doctor`, die Fähigkeitskarte und die tatsächlichen Sockets nicht auseinanderlaufen können. Eine Neuinstallation lauscht nur auf Loopback, und `public` lädt ohne stabiles `shared_secret` und `panel_token` gar nicht erst.
+- **Ungeprüfte Arbeit sagt es** — ein Agent-Lauf ohne Supervisor und ohne Abnahmevertrag trägt `verification: unverified` statt eines schlichten `done`; ein Lauf ohne Ausgabe und ohne geänderte Datei geht in die Prüfung, und ein delegiertes Ergebnis, dessen Prüfungen am Ursprung blieben, wird genauso gekennzeichnet.
+- **Kleine Anweisungen laufen lokal** — „öffne die Web-Konsole“, „starte den Web-Dienst“ oder „zeig den Status“ treffen eine geschlossene Tabelle ganzer Sätze und führen dieses Binary direkt aus: 45 s Obergrenze, keine Shell, argv nur aus der Tabelle. Fragen und zusammengesetzte Anweisungen bleiben auf dem Task-Pfad, ein lokaler Fehler fällt ebenfalls dorthin zurück.
+
+- **Eine Produktwebsite mit neun Seiten** — Überblick, Funktionen, Dokumentation, Download, Änderungen, Status, Sicherheit, Community und FAQ, mit echten Konsolenbildern und einer 81-sekündigen Aufnahme statt einer gezeichneten Attrappe.
+- **Agent-Ausführung lässt sich live konfigurieren** — `routing.agent_models`, `routing.subagent_models`, `routing.agent_concurrency` und die Delegationsgrenzen werden geprüft, unter Einstellungen → Ausführung geändert und ohne Neustart auf die laufende Engine angewandt; [`docs/agent-execution.md`](docs/agent-execution.md) liegt in fünf Sprachen vor.
+- **Lange Werkzeugschleifen bleiben im Kontextfenster** — ein Ergebnis ist auf 12.000 Runen begrenzt, der gesamte Verlauf auf 12.000–64.000, mit gezielter Erholung bei Überlauf und Eindämmung von Panics. Ask-Runden werden persistiert (Schema v67), die Zusammenfassungszustellung wiederholt und der MCP-stdio-Transport begrenzt und redigiert.
+- **Sandbox und Pairing haben klare Einstiege** — `sandbox.mode` wird über Einstellungen, `/sandbox` und `panda config sandbox get|set` gemeinsam in Konfiguration, laufende Konfiguration und prozessweite Richtlinie geschrieben; eingehende Pairing-Anfragen erscheinen in Konsole, TUI und `panda status`, und LAN-Discovery nennt den Grund für eine leere Peer-Liste.
+- **Speichereditionen sind sicher** — Tagesprotokolle, Suchisolation, Versionsprüfung und Graph-Provenienz wurden in einem Durchgang gehärtet.
 
 ## 📊 Projektstatus
 
@@ -283,7 +283,7 @@ Heute konzentriert sich OpenPanda auf Geräte und Agenten, die Entwickler selbst
 
 ## 📚 Dokumentation
 
-Die Dokumentation liegt unter [`docs/`](docs/README.md): [Projektstatus](docs/status.md) (was verifiziert vs. nur gebaut ist), die [Installationsanleitung](docs/install.md), das [FAQ](docs/faq.md), die [Bus-Protokoll](docs/protocol.md)-Referenz und der [Leitfaden zur Agent-Ausführung](docs/agent-execution.md) (Modellwahl, Nebenläufigkeit, Hot Reload). Installation, FAQ, Status und Protokoll haben eine englische Fassung, der Ausführungsleitfaden alle fünf. Das Repository enthält außerdem die Policy- und Rechtstexte, den Lizenzvermerk, die Arbeitsnotizen für KI-Agenten (`CLAUDE.md` / `AGENTS.md`) und den aktuellen Wachstumsplan (`GROWTH-PLAN.md`); historische Designentwürfe und Testprotokolle liegen außerhalb.
+Die Dokumentation liegt unter [`docs/`](docs/README.md): [Projektstatus](docs/status.md) (was verifiziert vs. nur gebaut ist), die [Installationsanleitung](docs/install.md), das [FAQ](docs/faq.md), die [Bus-Protokoll](docs/protocol.md)-Referenz und der [Leitfaden zur Agent-Ausführung](docs/agent-execution.md) (Modellwahl, Nebenläufigkeit, Hot Reload). Installation, FAQ, Status und Protokoll haben eine englische Fassung, der Ausführungsleitfaden alle fünf. Das Repository enthält außerdem die Policy- und Rechtstexte, den Lizenzvermerk, die Arbeitsnotizen für KI-Agenten (`CLAUDE.md` / `AGENTS.md`); historische Designentwürfe und Testprotokolle liegen außerhalb.
 
 ---
 

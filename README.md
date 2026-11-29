@@ -103,20 +103,6 @@ Capability-by-capability detail — what is verified, what is only built, and th
 
 ---
 
-## 🔧 What's new in v0.1.5
-
-Shipped in v0.1.5. One through-line: no surface reports more than the machine actually did — not a bind, not a verdict, not an answer.
-
-- **The node's reach is one switch** — `network.exposure_mode` (`loopback` · `lan` · `public`, with pre-0.1.5 configs read as `legacy`) rewrites `listen_addr`, `panel_addr`, `udp_listen` and `discovery_*` at load, so `panda doctor`, the capability card and the sockets cannot disagree. A fresh install is loopback-only, and `public` refuses to load without a stable `shared_secret` and `panel_token`.
-- **Unchecked work says so** — an agent run with no supervisor and no contract carries `verification: unverified` instead of a plain `done`, a run that left no output and no changed file parks for review, and a delegated result whose checks stayed on the origin is labelled the same way.
-- **Small asks run locally** — `启动 web 服务` / `run doctor` / `看看状态` match a closed, whole-message table and execute this binary directly: 45 s cap, no shell, argv only from the table. Questions and compound requests stay on the task path, and a local failure falls through to it.
-
-- **A nine-page product site** — overview, capabilities, docs, download, changelog, status, security, community and FAQ, with real console captures and an 81-second recording instead of a drawn mock.
-- **Agent execution is configurable live** — `routing.agent_models`, `routing.subagent_models`, `routing.agent_concurrency` and the delegation limits are validated, editable in Settings → Execution and applied to the running engine without a restart; [`docs/agent-execution.md`](docs/agent-execution.md) ships in five languages.
-- **Long tool loops stay inside the context window** — one result caps at 12,000 runes and the whole transcript at 12,000–64,000 runes, with a targeted recovery for overflow and containment for tool panics. Ask rounds are persisted (schema v67), summary delivery retries, and the MCP stdio transport is bounded and redacted.
-- **Sandbox and pairing have real entry points** — `sandbox.mode` is written through Settings, `/sandbox` and `panda config sandbox get|set` to the config, the live config and the process-wide policy together; inbound pairing requests surface in the console, TUI and `panda status`, and LAN discovery reports why the peer list is empty.
-- **Memory edits are safe to make** — daily logs, retrieval isolation, optimistic-lock versions and graph provenance were hardened in one pass.
-
 ## 🔧 What's new in v0.1.7
 
 Goals resume across conversation rounds. Plans require confirmation before execution. TaskSync adds device authorization and signed delivery. Existing databases upgrade automatically to schema 77.
@@ -130,6 +116,20 @@ Shipped in v0.1.6. One through-line: an execution is honest about what it actual
 - **Claude Code relays, read-only runs and evidence** — model discovery reads CC Switch's provider list read-only while dispatch keeps the node's native relay endpoint; a task declares whether it may write, and repository questions require source evidence.
 - **A device pin stays a pin** — `--nodes`, the console selector and `task_submit.node` hard-pin a node; `--preferred` remains a soft hint that falls back with `route_fallback` recorded, and a failed handshake names the secret, clock or identity mismatch.
 - **One console surface, and Go 1.26.11** — side conversations, overview and notifications share one surface; the toolchain floor rises to clear GO-2026-6859. Configuration, stored data and the wire format are unchanged, and the schema stays at v67 — no migration, no new frame.
+
+## 🔧 What's new in v0.1.5
+
+Shipped in v0.1.5. One through-line: no surface reports more than the machine actually did — not a bind, not a verdict, not an answer.
+
+- **The node's reach is one switch** — `network.exposure_mode` (`loopback` · `lan` · `public`, with pre-0.1.5 configs read as `legacy`) rewrites `listen_addr`, `panel_addr`, `udp_listen` and `discovery_*` at load, so `panda doctor`, the capability card and the sockets cannot disagree. A fresh install is loopback-only, and `public` refuses to load without a stable `shared_secret` and `panel_token`.
+- **Unchecked work says so** — an agent run with no supervisor and no contract carries `verification: unverified` instead of a plain `done`, a run that left no output and no changed file parks for review, and a delegated result whose checks stayed on the origin is labelled the same way.
+- **Small asks run locally** — `启动 web 服务` / `run doctor` / `看看状态` match a closed, whole-message table and execute this binary directly: 45 s cap, no shell, argv only from the table. Questions and compound requests stay on the task path, and a local failure falls through to it.
+
+- **A nine-page product site** — overview, capabilities, docs, download, changelog, status, security, community and FAQ, with real console captures and an 81-second recording instead of a drawn mock.
+- **Agent execution is configurable live** — `routing.agent_models`, `routing.subagent_models`, `routing.agent_concurrency` and the delegation limits are validated, editable in Settings → Execution and applied to the running engine without a restart; [`docs/agent-execution.md`](docs/agent-execution.md) ships in five languages.
+- **Long tool loops stay inside the context window** — one result caps at 12,000 runes and the whole transcript at 12,000–64,000 runes, with a targeted recovery for overflow and containment for tool panics. Ask rounds are persisted (schema v67), summary delivery retries, and the MCP stdio transport is bounded and redacted.
+- **Sandbox and pairing have real entry points** — `sandbox.mode` is written through Settings, `/sandbox` and `panda config sandbox get|set` to the config, the live config and the process-wide policy together; inbound pairing requests surface in the console, TUI and `panda status`, and LAN discovery reports why the peer list is empty.
+- **Memory edits are safe to make** — daily logs, retrieval isolation, optimistic-lock versions and graph provenance were hardened in one pass.
 
 ## ✨ Features
 
@@ -302,7 +302,7 @@ Today, OpenPanda focuses on the devices and agents developers already manage. De
 
 ## 📚 Documentation
 
-The doc set lives under [`docs/`](docs/README.md): [project status](docs/status.md) (what is verified vs. only built), the [install guide](docs/install.md), the [FAQ](docs/faq.md), the [bus protocol](docs/protocol.md) reference, and the [agent execution guide](docs/agent-execution.md) (model selection, concurrency and hot reload). Install, FAQ, status and protocol each have an English edition; the execution guide has all five. The repository also tracks the policy and legal texts, the licensing note, the AI-agent working notes (`CLAUDE.md` / `AGENTS.md`) and the current growth plan (`GROWTH-PLAN.md`); historical design drafts and test runbooks are maintained outside it.
+The doc set lives under [`docs/`](docs/README.md): [project status](docs/status.md) (what is verified vs. only built), the [install guide](docs/install.md), the [FAQ](docs/faq.md), the [bus protocol](docs/protocol.md) reference, and the [agent execution guide](docs/agent-execution.md) (model selection, concurrency and hot reload). Install, FAQ, status and protocol each have an English edition; the execution guide has all five. The repository also tracks the policy and legal texts, the licensing note, the AI-agent working notes (`CLAUDE.md` / `AGENTS.md`); historical design drafts and test runbooks are maintained outside it.
 
 ---
 

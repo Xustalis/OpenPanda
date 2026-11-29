@@ -347,6 +347,16 @@ check('security.html states all five deployment red lines', redlines == 5,
       f'found {redlines}')
 faq_items = len(re.findall(r'<details class="pg-faq">', pages['faq.html']))
 check('faq.html carries all 30 questions', faq_items == 30, f'found {faq_items}')
+# The landing page's site-map cards restate two counts that actually live on
+# other pages: the 0.1.x release list and the FAQ. Editing only the target
+# page leaves the hub card claiming a stale number, which no other check sees
+# (the release card read "five" while changelog.html listed eight). Pin the
+# restatements to the facts derived above.
+hub = pages['index.html']
+check('the hub release card restates the real 0.1.x release count',
+      f'0.1.x {len(md_releases)} 个版本' in hub, f'releases={len(md_releases)}')
+check('the hub FAQ card restates the real FAQ count',
+      f'{faq_items} 个高频问题' in hub, f'faq={faq_items}')
 adapter_rows = re.findall(r'<code>([a-z_]+\.py)</code>', pages['docs.html'])
 # A prepared release must not strand first-time users on a stale tag URL.
 check('download entry follows the published stable channel',

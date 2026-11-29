@@ -61,20 +61,6 @@ OpenPanda 将你机器上已有的终端 AI 编程助手——内置十个专用
 
 ***
 
-## 🔧 v0.1.5 新增
-
-`v0.1.5` 的内容，一条主线：任何界面都不再声称机器没做过的事——绑定、判定、答案都是。
-
-- **节点的可达范围只剩一个开关** —— `network.exposure_mode`（`loopback` · `lan` · `public`，0.1.5 之前的配置解析为 `legacy`）在加载时改写 `listen_addr`、`panel_addr`、`udp_listen` 与 `discovery_*`，`panda doctor`、能力卡与实际监听三方不会再各说各话。新装只监听回环，`public` 缺稳定 `shared_secret`/`panel_token` 直接拒绝加载。
-- **没被检查的运行会说出来** —— 既无 supervisor 又无验收契约的 agent 运行带 `verification: unverified`，不再是普通 `done`；既没输出也没改文件的运行转入 review；委派结果的验收检查留在源端时同样标记。
-- **小请求就地跑** —— 「打开 web 控制台」「启动 web 服务」「看下状态」这类整句命中一张封闭表，直接执行本二进制：45 秒上限、不经 shell、参数只来自表。疑问句与复合请求仍走任务路径，本地失败也回落到任务路径。
-
-- **官网扩成九页** —— 概览、能力、文档、下载、更新日志、现状、安全、社区、FAQ，并用实机控制台截图与 81 秒录屏替掉手绘示意图。
-- **agent 执行配置可以热改** —— `routing.agent_models`、`routing.subagent_models`、`routing.agent_concurrency` 与委派上限都有校验，可在设置 → 执行里改，直接作用于运行中的引擎，不用重启；[`docs/agent-execution.md`](docs/agent-execution.md) 有五语说明。
-- **长工具循环不再撑爆上下文** —— 单条结果上限 12,000 runes、全对话 12,000–64,000 runes，溢出有定向恢复，工具 panic 被兜住；ask 轮次落库（schema v67）、摘要投递可重试，MCP stdio 传输加了上限与脱敏。
-- **沙箱与配对都有明确入口** —— `sandbox.mode` 在设置页、`/sandbox` 与 `panda config sandbox get|set` 三处写入同一套配置与进程级策略；配对请求会在控制台、TUI 与 `panda status` 主动出现，LAN 发现能说清列表为什么是空的。
-- **记忆编辑更稳** —— 日志、检索隔离、乐观锁版本与图谱来源在同一轮里加固。
-
 ## 🔧 v0.1.7 新增
 
 会话目标可以跨轮次恢复，计划经确认后执行。TaskSync 支持设备授权和签名交付。已有数据库自动升级至 schema 77。
@@ -88,6 +74,20 @@ OpenPanda 将你机器上已有的终端 AI 编程助手——内置十个专用
 - **Claude Code 中转、只读执行与证据** —— 模型发现只读读取 CC Switch 的服务商列表，调度保留节点原生的中转端点；任务声明自己是否可写，关于仓库的问题必须有源码证据。
 - **硬绑定与软偏好各归其位** —— `--nodes`、控制台设备选择器与 `task_submit.node` 是硬 pin，`--preferred` 允许回退并留下 `route_fallback`，握手失败会指出是共享密钥、时钟还是节点身份对不上。
 - **一个控制台界面，工具链下限 Go 1.26.11** —— 侧边会话、概览与通知收进同一个界面；工具链下限抬高以避开 GO-2026-6859。配置、存储数据与线协议不变，schema 仍是 v67：无迁移、无新帧。
+
+## 🔧 v0.1.5 新增
+
+`v0.1.5` 的内容，一条主线：任何界面都不再声称机器没做过的事——绑定、判定、答案都是。
+
+- **节点的可达范围只剩一个开关** —— `network.exposure_mode`（`loopback` · `lan` · `public`，0.1.5 之前的配置解析为 `legacy`）在加载时改写 `listen_addr`、`panel_addr`、`udp_listen` 与 `discovery_*`，`panda doctor`、能力卡与实际监听三方不会再各说各话。新装只监听回环，`public` 缺稳定 `shared_secret`/`panel_token` 直接拒绝加载。
+- **没被检查的运行会说出来** —— 既无 supervisor 又无验收契约的 agent 运行带 `verification: unverified`，不再是普通 `done`；既没输出也没改文件的运行转入 review；委派结果的验收检查留在源端时同样标记。
+- **小请求就地跑** —— 「打开 web 控制台」「启动 web 服务」「看下状态」这类整句命中一张封闭表，直接执行本二进制：45 秒上限、不经 shell、参数只来自表。疑问句与复合请求仍走任务路径，本地失败也回落到任务路径。
+
+- **官网扩成九页** —— 概览、能力、文档、下载、更新日志、现状、安全、社区、FAQ，并用实机控制台截图与 81 秒录屏替掉手绘示意图。
+- **agent 执行配置可以热改** —— `routing.agent_models`、`routing.subagent_models`、`routing.agent_concurrency` 与委派上限都有校验，可在设置 → 执行里改，直接作用于运行中的引擎，不用重启；[`docs/agent-execution.md`](docs/agent-execution.md) 有五语说明。
+- **长工具循环不再撑爆上下文** —— 单条结果上限 12,000 runes、全对话 12,000–64,000 runes，溢出有定向恢复，工具 panic 被兜住；ask 轮次落库（schema v67）、摘要投递可重试，MCP stdio 传输加了上限与脱敏。
+- **沙箱与配对都有明确入口** —— `sandbox.mode` 在设置页、`/sandbox` 与 `panda config sandbox get|set` 三处写入同一套配置与进程级策略；配对请求会在控制台、TUI 与 `panda status` 主动出现，LAN 发现能说清列表为什么是空的。
+- **记忆编辑更稳** —— 日志、检索隔离、乐观锁版本与图谱来源在同一轮里加固。
 
 ## 📊 项目状态
 
@@ -326,7 +326,7 @@ panda web  # 或打开本地网页控制台
 
 ## 📚 文档
 
-完整文档集在 [`docs/`](docs/README.md) 下：[项目现状](docs/status.md)（哪些已验证、哪些仅构建通过）、[安装指南](docs/install.md)、[FAQ](docs/faq.md)、[总线协议](docs/protocol.md) 参考，以及 [agent 执行配置指南](docs/agent-execution.md)（模型选择、并发与热重载）。安装、FAQ、现状与协议都有英文版，执行配置指南有五语版；仓库里另外收着政策与法律文本、许可说明、AI agent 协作笔记（`CLAUDE.md` / `AGENTS.md`）和当前增长计划（`GROWTH-PLAN.md`）；历史设计稿与测试记录放在仓库外。
+完整文档集在 [`docs/`](docs/README.md) 下：[项目现状](docs/status.md)（哪些已验证、哪些仅构建通过）、[安装指南](docs/install.md)、[FAQ](docs/faq.md)、[总线协议](docs/protocol.md) 参考，以及 [agent 执行配置指南](docs/agent-execution.md)（模型选择、并发与热重载）。安装、FAQ、现状与协议都有英文版，执行配置指南有五语版；仓库里另外收着政策与法律文本、许可说明、AI agent 协作笔记（`CLAUDE.md` / `AGENTS.md`）；历史设计稿与测试记录放在仓库外。
 
 ***
 

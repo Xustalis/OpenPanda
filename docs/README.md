@@ -26,8 +26,7 @@ OpenPanda project docs that are intentionally part of the public source tree.
 The repository root also carries the public policy and legal texts (SECURITY,
 CLA, TERMS, COMMERCIAL, CONTRIBUTING, CODE_OF_CONDUCT), the licensing note
 [`LICENSING.md`](../LICENSING.md), the AI-agent working notes
-([`CLAUDE.md`](../CLAUDE.md) / [`AGENTS.md`](../AGENTS.md)) and the current
-growth plan ([`GROWTH-PLAN.md`](../GROWTH-PLAN.md)). The maintainer's historical
+([`CLAUDE.md`](../CLAUDE.md) / [`AGENTS.md`](../AGENTS.md)). The maintainer's historical
 design drafts, test runbooks and point-in-time reports live outside the
 repository under a local `author/docs/` tree; they are not tracked by git and
 are not part of the public source tree.
