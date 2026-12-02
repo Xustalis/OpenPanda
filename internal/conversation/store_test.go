@@ -44,6 +44,156 @@ func TestGoalAndInteractiveRoundClaimsExcludeEachOther(t *testing.T) {
 	}
 }
 
+func TestClarificationReservationFencesExpiredOwner(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "clarification.db")
+	first := &Store{DB: testdb.OpenFile(t, path)}
+	otherDB, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherDB.Close()
+	second := &Store{DB: otherDB}
+	const sid = "question-thread"
+	goal, err := first.Create(ctx, sid, "Collect the fixture directory", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal.RoundID, err = first.Claim(ctx, goal, "goal-controller", "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = first.PublishGoalQuestion(ctx, goal, nil); err != nil {
+		t.Fatal(err)
+	}
+	old, err := first.ReserveInput(ctx, sid, goal.RoundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = second.ReserveInput(ctx, sid, goal.RoundID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("independent client shared a live reservation: %v", err)
+	}
+	if _, err = first.DB.Exec("UPDATE conversation_input_replies SET lease_until=0 WHERE round_id=?", goal.RoundID); err != nil {
+		t.Fatal(err)
+	}
+	now, err := second.ReserveInput(ctx, sid, goal.RoundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = first.ResolveInput(ctx, sid, old); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expired reply resolved the new owner's question: %v", err)
+	}
+	if err = first.ReleaseInput(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if err = second.ResolveInput(ctx, sid, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = first.ReserveInput(ctx, sid, goal.RoundID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("resolved question accepted another answer: %v", err)
+	}
+}
+
+func TestGoalCanPublishQuestionAfterLateUsageReachesBudget(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{DB: testdb.Open(t)}
+	tasks := core.NewTaskStore(s.DB, nil)
+	const sid = "budgeted-questions"
+	budget := int64(10)
+	goal, err := s.Create(ctx, sid, "Verify all fixtures", &budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal.RoundID, err = s.Claim(ctx, goal, "goal-controller", "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := tasks.Create(core.WithAskRound(ctx, goal.RoundID), "", "", "Check one fixture", "fixture", []string{"fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tasks.ForceFail(ctx, task.TaskID, "The fixture needs user input"); err != nil {
+		t.Fatal(err)
+	}
+	if err = tasks.CloseAskRound(ctx, goal.RoundID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Settle(ctx, goal, 0); err != nil {
+		t.Fatal(err)
+	}
+	goal.RoundID, err = s.Claim(ctx, goal, "goal-controller", "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tasks.RecordDelegationMetric(ctx, task.TaskID, "origin", "fixture", nil, false, 10, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PublishGoalQuestion(ctx, goal, nil); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := s.ReserveInput(ctx, sid, goal.RoundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ResolveInput(ctx, sid, reply); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Settle(ctx, goal, 0); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Get(ctx, sid)
+	if err != nil || state.Goal.Status != "budget_limited" || state.Goal.Tokens != budget || state.Goal.RoundID != "" {
+		t.Fatalf("reply changed the exhausted budget or left the round open: %+v err=%v", state.Goal, err)
+	}
+}
+
+func TestDeleteSessionErasesRemovedTaskEvidence(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{DB: testdb.Open(t)}
+	tasks := core.NewTaskStore(s.DB, nil)
+	const sid = "deleted-goal-thread"
+	goal, err := s.Create(ctx, sid, "Verify the fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal.RoundID, err = s.Claim(ctx, goal, "goal-controller", "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishTask := func(title string) string {
+		t.Helper()
+		task, err := tasks.Create(core.WithAskRound(ctx, goal.RoundID), "", "", title, "fixture", []string{"fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.DB.Exec(`UPDATE tasks SET state='done', result_json='{"stdout":"Fixture result."}' WHERE task_id=?`, task.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		return task.TaskID
+	}
+	before, after := finishTask("first fixture"), finishTask("second fixture")
+	if _, err = tasks.Delete(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	var captured string
+	if err = s.DB.QueryRow("SELECT title FROM ask_round_removed_tasks WHERE task_id=?", before).Scan(&captured); err != nil || captured != "first fixture" {
+		t.Fatalf("missing evidence before session deletion: %q %v", captured, err)
+	}
+	if err = s.DeleteSession(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tasks.Delete(ctx, after); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{before, after} {
+		var state, title, result string
+		err = s.DB.QueryRow("SELECT state,title,result_json FROM ask_round_removed_tasks WHERE task_id=?", id).Scan(&state, &title, &result)
+		if err != nil || state != "done" || title != "" || result != "{}" {
+			t.Fatalf("session deletion left task evidence or removed its verdict: state=%s title=%q result=%s err=%v", state, title, result, err)
+		}
+	}
+}
+
 func TestGoalClaimAcrossProcesses(t *testing.T) {
 	ctx := context.Background()
 	if path := os.Getenv("PANDA_GOAL_CLAIM_FIXTURE"); path != "" {
@@ -151,6 +301,167 @@ func TestPlanningRejectsStaleProposalProducer(t *testing.T) {
 	var old string
 	if err := s.DB.QueryRow("SELECT proposal FROM conversation_proposals WHERE session_id='session' AND version=1").Scan(&old); err != nil || old != "newer result" {
 		t.Fatalf("immutable proposal lost: %q %v", old, err)
+	}
+}
+
+// A revision names the proposal it was written against. An old tab submitting
+// feedback must not retire the newer proposal it never saw: the request is
+// refused and the text stays confirmable.
+func TestStalePlanRevisionCannotRetireNewerProposal(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{DB: testdb.Open(t)}
+	if err := s.SetPlanning(ctx, "session", true); err != nil {
+		t.Fatal(err)
+	}
+	one, err := s.SaveProposal(ctx, "session", "version one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := s.SaveProposal(ctx, "session", "version two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.BeginPlanningRequest(ctx, "session", one); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale revision accepted: %v", err)
+	}
+	state, err := s.Get(ctx, "session")
+	if err != nil || state.Proposal != "version two" || state.ProposalVersion != two {
+		t.Fatalf("newer proposal retired: %+v, %v", state, err)
+	}
+	if version, _, err := s.BeginPlanningRequest(ctx, "session", two); err != nil || version != two {
+		t.Fatalf("current revision refused: version=%d err=%v", version, err)
+	}
+	state, _ = s.Get(ctx, "session")
+	if state.Proposal != "" {
+		t.Fatalf("current proposal not retired: %q", state.Proposal)
+	}
+}
+
+// Confirming does not bump the proposal version, so "the version still
+// matches" is not "the proposal is still revisable". After the user confirmed
+// v1 a revision naming v1 was accepted, and the engine re-entered planning for
+// a plan that was already being implemented.
+func TestConfirmedProposalCannotBeRevised(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{DB: testdb.Open(t)}
+	if err := s.SetPlanning(ctx, "session", true); err != nil {
+		t.Fatal(err)
+	}
+	one, err := s.SaveProposal(ctx, "session", "version one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Confirm(ctx, "session", one); err != nil {
+		t.Fatal(err)
+	}
+	// The engine re-enters plan mode before it names the version it is
+	// revising, which retires the text but leaves proposal_version alone —
+	// exactly the state in which a version-only check passes.
+	if err := s.SetPlanning(ctx, "session", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.BeginPlanningRequest(ctx, "session", one); !errors.Is(err, ErrConflict) {
+		t.Fatalf("revision of a confirmed proposal accepted: %v", err)
+	}
+	state, err := s.Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.ConfirmedVersion != one || state.ProposalVersion != one {
+		t.Fatalf("a refused revision moved the versions: %+v", state)
+	}
+	// A fresh planning turn (one that names no version) still works: the
+	// refusal is about revising, not about planning again after a confirm.
+	if _, _, err := s.BeginPlanningRequest(ctx, "session"); err != nil {
+		t.Fatalf("new planning turn after a confirmation: %v", err)
+	}
+}
+
+// Retiring the text ends that revision: a second request naming the same
+// version has nothing left to revise. It used to pass — the version still
+// matched and nothing had been confirmed — and bumped the generation again.
+func TestRetiredProposalCannotBeRevisedTwice(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{DB: testdb.Open(t)}
+	if err := s.SetPlanning(ctx, "session", true); err != nil {
+		t.Fatal(err)
+	}
+	one, err := s.SaveProposal(ctx, "session", "version one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.BeginPlanningRequest(ctx, "session", one); err != nil {
+		t.Fatalf("first revision: %v", err)
+	}
+	if _, _, err := s.BeginPlanningRequest(ctx, "session", one); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second revision of retired text accepted: %v", err)
+	}
+	if _, _, err := s.BeginRevision(ctx, "session", one); !errors.Is(err, ErrConflict) {
+		t.Fatalf("re-entering for retired text accepted: %v", err)
+	}
+}
+
+// A revision that arrives while the lens is off enters planning and retires
+// the named proposal in one transaction. Split in two, a confirmation landing
+// between them left the session in planning mode with the proposal blanked
+// even though the revision was refused.
+func TestBeginRevisionEntersPlanningAtomically(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{DB: testdb.Open(t)}
+	if err := s.SetPlanning(ctx, "session", true); err != nil {
+		t.Fatal(err)
+	}
+	one, err := s.SaveProposal(ctx, "session", "version one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPlanning(ctx, "session", false); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, generation, err := s.BeginRevision(ctx, "session", one)
+	if err != nil {
+		t.Fatalf("revision from outside plan mode: %v", err)
+	}
+	if version != one {
+		t.Fatalf("revision version = %d, want %d", version, one)
+	}
+	state, err := s.Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Planning || state.Proposal != "" || state.ModeGeneration <= before.ModeGeneration || generation != state.ModeGeneration {
+		t.Fatalf("revision did not enter planning and retire the text: %+v (generation %d)", state, generation)
+	}
+
+	// The refusal path must leave everything as it was: this is the race the
+	// fused statement exists for.
+	if err := s.SetPlanning(ctx, "session", true); err != nil {
+		t.Fatal(err)
+	}
+	two, err := s.SaveProposal(ctx, "session", "version two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Confirm(ctx, "session", two); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.BeginRevision(ctx, "session", two); !errors.Is(err, ErrConflict) {
+		t.Fatalf("revision of a confirmed proposal accepted: %v", err)
+	}
+	var planning bool
+	var raw string
+	if err := s.DB.QueryRow("SELECT planning,proposal FROM conversation_controls WHERE session_id='session'").Scan(&planning, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if planning {
+		t.Fatal("a refused revision switched the session back into planning")
+	}
+	if strings.TrimSpace(raw) == "" {
+		t.Fatal("a refused revision blanked the confirmed proposal")
 	}
 }
 

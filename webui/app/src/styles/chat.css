@@ -110,6 +110,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.thread-group-head > svg:first-child {
+  color: var(--text-secondary);
+}
 /* The conversation history, living inside the sidebar under 对话. It reuses
    the rail's row classes; what changes is the wrapper: full sidebar width, no
    border, and the list grows the nav (which scrolls) instead of owning a pane
@@ -322,7 +325,7 @@
   flex: none;
   width: 14px;
   height: 14px;
-  accent-color: var(--accent);
+  accent-color: var(--text-secondary);
 }
 /* The checkbox is the row's leading cell in batch mode; the title column
    keeps the flex:1 it already had. */
@@ -334,13 +337,6 @@
    directories keep the normal hover. */
 .thread-group.editing .thread-item:hover .thread-meta {
   opacity: 1;
-}
-.thread-item.selected {
-  background: var(--accent-soft);
-  color: var(--text);
-}
-.thread-item.selected .thread-title {
-  color: var(--text);
 }
 .thread-item {
   display: flex;
@@ -356,7 +352,7 @@
      gap to the title, so a title starts where the directory name starts (see
      .thread-mark). */
   padding: 6px 6px 6px 20px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   text-align: left;
   color: var(--text-secondary);
   font-size: var(--text-lg);
@@ -366,13 +362,12 @@
   background: var(--surface-alpha-sm);
   color: var(--text);
 }
-.thread-item.active {
+.thread-item.selected {
   background: var(--surface-alpha-md);
   color: var(--text);
-  /* A simple rounded bar is the whole selection — no leading accent edge, no
-     second mark in a column that is all text. */
-  border-radius: var(--radius-md);
-  box-shadow: inset 0 0 0 1px var(--hairline-xs);
+}
+.thread-item.selected .thread-title {
+  font-weight: 600;
 }
 .thread-item-main {
   flex: 1;
@@ -472,7 +467,7 @@
    is an outcome you cannot check. */
 .thread-mark {
   position: absolute;
-  left: 2px;
+  inset-inline-start: 4px;
   top: 50%;
   transform: translateY(-50%);
   width: 13px;
@@ -2230,7 +2225,12 @@
   position: relative;
   display: flex;
   align-items: flex-end;
-  gap: 2px;
+  /* No gap, and the pet's own right padding is gone below (see
+     `.composer-panda`): the faces are worn on the flank, so the only air
+     between a face and the pet's ink is the sprite's own transparent margin —
+     about 7px. A 2px gap on top of a 6px padding read as "a face standing next
+     to the pet" rather than on it. */
+  gap: 0;
   pointer-events: auto;
 }
 .composer-goal {
@@ -2342,11 +2342,14 @@
   /* 44px of sprite on a 44px square leaves no hover padding; the +6 below
      gives the pointer a little slack around the ink so a missed press lands
      on the pet rather than on the box behind it.
+     The right side gets none: that 6px was air between the pet and the roster
+     faces, which are worn on its flank (see `.composer-pet`). The ink stops
+     7.2px inside the 44px frame anyway, so the pointer still has slack there.
      No hover styling on purpose: the pet is decoration standing on the
      composer, and dimming it every time the pointer crossed the corner made
      the panda look like a disabled control. The press still works; it just
      does not advertise itself in colour. */
-  padding: 6px;
+  padding: 6px 0 6px 6px;
   margin-bottom: -6px;
   margin-left: -6px;
 }
@@ -2590,35 +2593,24 @@
   background: var(--bg-hover);
   color: var(--text);
 }
-/* A pinned node is not the default any more, and the glyph is the only place
-   left that can say so — the header has no room for the node's name. */
-.node-pick-btn.pinned:not(.open) {
-  color: var(--accent);
-}
-/* Static, not relative: the popover form anchors to the chat head, so it hangs
-   under the bar's bottom edge rather than under this button. In the side dock
-   the same markup gets `.is-inline` and becomes a static page (dock.css). */
+/* The chip on the new-chat setup strip opens a card, not a menu: the same
+   right-edge sheet with its own scrim, its own head and the same row rhythm
+   (`.node-dialog`, below) as the roster and the directory pick — the three
+   picks stand in one row, so the three cards must not disagree about what a
+   pick looks like. It used to be a popover hanging under the header bar,
+   which made this one the only pick that behaved like a menu. In the side
+   dock the same markup gets `.is-inline` and becomes a static page (dock.css). */
 .node-picker {
   display: flex;
 }
+/* The body: head, list, hint. The sheet around it — position, size, scrim,
+   animation — belongs to `.node-dialog`; this is only the column. */
 .node-panel {
-  position: absolute;
-  top: calc(100% + 8px);
-  /* The same right edge as the orchestration card: the two share one slot on
-     the bar, so switching between them must not slide the popover sideways. */
-  right: var(--sp-5);
-  z-index: 20;
-  /* 360px, the orchestration card's width, so the two are interchangeable
-     without the popover changing size. The `min()` is for a phone: below
-     ~400px of pane the card gives up its width rather than hanging off the
-     left edge. */
-  width: min(360px, calc(100% - 40px));
-  padding: 6px;
-  background: var(--bg-raised);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-pop);
-  animation: node-panel-in var(--dur-fast) var(--ease-enter);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px;
+  color: var(--text);
 }
 @keyframes node-panel-in {
   from {
@@ -3359,8 +3351,14 @@
   /* The top gap separates the writing area from the tools without drawing a
      divider. The composer's own bottom padding keeps the row off the border.
      12, not 16: with the field at two rows the box was still 134px tall for a
-     single line of placeholder — the tools floated in the middle of it. */
-  padding: 12px 10px 0;
+     single line of placeholder — the tools floated in the middle of it.
+     Left is 0: the box already insets this row by 14px, and the + carries
+     5px of its own (30px target around a 20px glyph), so a third inset here
+     put the first control ~29px off the edge — it read as floating rather
+     than as the row's start. Zero lands the glyph at 19px, level with where
+     Codex puts the same control. The right keeps its 10px: Send is a filled
+     pill and needs the air. */
+  padding: 12px 10px 0 0;
 }
 /* Send stays quiet while the field is empty, then becomes the one solid action
    once there is something to submit. The state change carries the hierarchy. */
@@ -3509,55 +3507,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The cross takes the glyph's slot rather than standing beside the name: the
-   chip is one line of small print and a second control on its right would
-   push a long folder name into the clamp. It is a sibling of the open button
-   pinned over the glyph — same 8px inset as the chip's padding-left, so the
-   two never move and the swap is a dissolve, not a jump. */
-.workdir-btn .workdir-clear {
-  position: absolute;
-  left: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 13px;
-  height: 13px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--text);
-  cursor: pointer;
-  /* Hidden, not removed: a target that appears under the pointer must not
-     change the chip's box, or the pointer would fall off the control it is
-     aiming at. */
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--dur-fast) var(--ease);
-}
-.workdir-btn.can-clear:hover .workdir-glyph,
-.workdir-btn.can-clear:focus-within .workdir-glyph {
-  opacity: 0;
-}
-.workdir-btn.can-clear:hover .workdir-clear,
-.workdir-btn.can-clear:focus-within .workdir-clear {
-  opacity: 1;
-  pointer-events: auto;
-}
-/* No hover to borrow the swap from: a finger never gets the preview, so the
-   cross has to be on the chip from the start. The glyph keeps its space (only
-   its ink goes) — the name must not slide under the cross it is next to. */
-@media (hover: none) {
-  .workdir-btn.has-value .workdir-glyph {
-    opacity: 0;
-  }
-  .workdir-btn.has-value .workdir-clear {
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
 /* The bubble carries the path the label no longer does, and it opens to the
    RIGHT of the button rather than above it. Up is where the composer still
    lives — the attach menu and the authorize toggle sit exactly where a tip
@@ -3566,14 +3515,11 @@
    the box is ever touched, and the tip grows along the empty half of a row
    that only holds a keyboard legend. Left-anchored (not centred) because the
    pick is the leftmost thing in the column, so the bubble can only run
-   rightwards without leaving the pane.
-
-   A path on its own is a readout; the second line says the chip can be
-   undone, because the cross is the one control in the footer that is
-   invisible until the pointer is already on it. */
+   rightwards without leaving the pane. One line now: the second said the
+   chip could be undone, and the cross it described is gone. */
 .workdir-btn[data-tip]:hover::after,
 .workdir-btn[data-tip]:focus-visible::after {
-  content: attr(data-tip) '\A' attr(data-tip-hint);
+  content: attr(data-tip);
   white-space: pre-line;
   left: calc(100% + 10px);
   /* Bottom-anchored at the button's midline, then pulled down by half its own
@@ -3620,23 +3566,16 @@
   flex: none;
   opacity: 0.55;
 }
+/* The card's body. The sheet around it — position, size, scrim, animation —
+   belongs to `.wd-dialog` (below); this is only the column: head, search,
+   list, hint, footer. It used to be the popover itself, which is why the
+   rules for that shape are gone rather than overridden. */
 .wd-panel {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
-  /* Above the model switch's card: both hang off this footer and the one on
-     top is the one that was just opened. */
-  z-index: 30;
   display: flex;
   flex-direction: column;
-  width: min(340px, calc(100vw - 48px));
-  max-height: min(46vh, 420px);
-  padding: 6px;
-  background: var(--bg-raised);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-pop);
-  animation: wd-panel-in var(--dur-fast) var(--ease-enter);
+  min-height: 0;
+  padding: 12px;
+  color: var(--text);
 }
 @keyframes wd-panel-in {
   from {
@@ -3667,6 +3606,34 @@
   height: 34px;
   padding-left: 30px;
 }
+/* The card's head is the roster's head: the name in card-title type, the
+   list's size beside it, and the one way out in the corner. It used to be an
+   uppercase micro-label over a bare search field, which read as a menu — the
+   card is a place you browse, and it now says so the same way the roster
+   does. */
+.wd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 0 4px 10px;
+}
+.wd-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+.wd-count {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
 .wd-list {
   display: flex;
   flex-direction: column;
@@ -3676,6 +3643,7 @@
   overscroll-behavior: contain;
 }
 .wd-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -3692,6 +3660,27 @@
 }
 .wd-row:hover {
   background: var(--bg-hover);
+}
+/* The card's three bands. A head is a label, not a row: it takes no hover, no
+   click and no keyboard stop — the arrows walk the folders only. */
+.wd-group-head {
+  flex: none;
+  margin: 0;
+  padding: 7px 8px 2px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+.wd-list > .wd-group-head:first-child { padding-top: 2px; }
+/* The keyboard's row. Arrows and the pointer say the same thing, so they paint
+   the same; a chosen row keeps its wash and its tick, one step deeper while
+   the cursor is on it. */
+.wd-row.active {
+  background: var(--bg-hover);
+}
+.wd-dialog .wd-row.sel.active {
+  background: color-mix(in srgb, var(--task-blue) 16%, var(--bg-raised));
 }
 /* The current directory is marked, not tinted: the tick is the answer, and a
    filled row in a column of grey ones would read as the hovered one — which is
@@ -3724,6 +3713,142 @@
 .wd-row-path {
   font-size: var(--text-xs);
   color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Name and stamp on one line: when the directory was last used is a property
+   of the row, not a third paragraph. */
+.wd-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.wd-row-top .wd-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* The tick centres on the headline it marks, not on the row's own box. */
+.wd-row-top .wd-row-check {
+  align-self: center;
+}
+.wd-row-when {
+  flex: none;
+  /* 21px is the name's line box: the stamp starts at the row's top edge with
+     the name, so the two baselines land together without being in the same
+     flex line. */
+  line-height: 21px;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+/* The right column: stamp over star, both against the same edge, so the star
+   sits directly under the time. Top-aligned with the name rather than centred
+   in the row — a three-line row would otherwise push the stamp down to the
+   path. */
+.wd-row-side {
+  position: relative;
+  flex: none;
+  align-self: flex-start;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 22px;
+}
+.wd-row-side:not(:has(.wd-row-when)) {
+  flex-direction: row-reverse;
+}
+.wd-row-acts {
+  display: flex;
+  gap: 1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+/* Only a stamped row has a slot above the star for the hover actions. */
+.wd-row-when ~ .wd-row-acts {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+.wd-row:hover .wd-row-acts,
+.wd-row:focus-within .wd-row-acts {
+  opacity: 1;
+  pointer-events: auto;
+}
+.wd-row:hover .wd-row-when,
+.wd-row:focus-within .wd-row-when {
+  opacity: 0;
+}
+.wd-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.wd-act:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+/* The star is a state, not a hover affordance: it is always in the row, faint
+   until you look at the row or until it is on. A filled glyph in ink, the same
+   way the tick says "chosen" — this console keeps colour for meaning, not for
+   decoration. */
+.wd-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-tertiary);
+  opacity: 0.35;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.wd-row:hover .wd-star,
+.wd-star:focus-visible {
+  opacity: 1;
+}
+.wd-star:hover {
+  color: var(--text);
+}
+.wd-star.on {
+  opacity: 1;
+  color: var(--text);
+}
+.wd-star.on svg {
+  fill: currentColor;
+}
+/* "This folder does not exist yet": a row that makes it, marked as an action
+   rather than a place by the plus and the dashed edge. */
+.wd-row.create .wd-row-name {
+  color: var(--text-secondary);
+}
+.wd-row.create .wd-row-icon {
+  color: var(--text-tertiary);
+}
+/* What the project says about itself, when it says anything. One line, cut:
+   the row already carries two, and a paragraph here would turn a list you
+   scan into one you read. */
+.wd-row-desc {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4863,12 +4988,18 @@
   position: relative;
   flex: none;
 }
+/* A drawn plus, not a typed one: the character's weight and width came from
+   whatever font the system picked, and at 24px it read as a footnote glyph
+   next to the permission chip. 30px box, 20px stroke icon — the size Codex
+   gives the same control, and the first thing the eye lands on in the row. */
 .attach-btn {
-  width: 24px;
-  height: 24px;
-  font-size: 17px;
-  line-height: 1;
+  width: 30px;
+  height: 30px;
   color: var(--text-tertiary);
+}
+.attach-btn svg {
+  width: 20px;
+  height: 20px;
 }
 .attach-btn:hover {
   color: var(--text);
@@ -5144,14 +5275,16 @@
   height: 24px;
   /* Same lanes as the log and the composer: 52px of prompt rail on the left,
      plus the header card's lane on the right while one is open, so the bubbles
-     slide with the column instead of hanging off it. */
+     slide with the column instead of hanging off it. Inside a session pane the
+     inset and the measure come from that pane (see `.session-chat-pane`), the
+     same two numbers the box under the trail uses. */
   padding: 0 calc(var(--sp-6) + var(--panel-lane)) 0 var(--chat-leading-gutter);
   /* Where the trail starts, measured from the composer's content box. The pet
-     is 18px in and 44px wide, so 54 puts the first bubble just past the head's
-     right edge and lets the trail climb away from it — the thought is the
-     pet's, not the roster's. The roster faces hang lower on the flank (their
-     top is 24px above the box, the trail's bottom 39), so the two never meet
-     and this lane needs no face count. */
+     is 18px in and 44px wide (its ink 7.2px narrower on each side), so 54 puts
+     the first bubble just past the head's right edge and lets the trail climb
+     away from it — the thought is the pet's, not the roster's. The roster faces
+     hang lower on the flank (their top is 24px above the box, the trail's
+     bottom 39), so the two never meet and this lane needs no face count. */
   --pet-lane: 54px;
   transition: padding-right var(--dur-med) var(--ease-standard);
 }
@@ -5159,8 +5292,10 @@
    a real element and not padding on the strip: measured from the strip, the
    lane lands at the *pane's* edge, which in a wide window is ~150px left of the
    centred composer — the bubbles ended up on top of the panda, which is the bug
-   this rail removes. `.composer > *` caps at the same 900px, so the two edges
-   stay in step at every width. */
+   this rail removes. The measure is the box's own (see
+   `.session-chat-pane .note-rail`), so the two edges stay in step at every
+   width — with a plain 900px here the rail and an 820px box drifted apart by
+   up to ±26px and the trail sat off the pet's head. */
 .note-rail {
   max-width: 900px;
   margin: 0 auto;
@@ -5201,9 +5336,13 @@
   /* Bottom-aligned so the trail grows upward from one baseline, and the
      tallest bubble still fits the button's own height — a bubble that poked
      out of its button would have a dead strip where the pointer cannot reach
-     it. */
+     it. 5px, not 6: with the sizes growing 10 → 13 → 16, the *centres* are
+     what the eye follows, and a 6px edge gap spread them 17.5 then 20.5 while
+     the climb stayed 5.5 each — the trail visibly flattened at the third
+     bubble. 5px puts the centres 16.5 and 19 apart, which is as even as
+     integer sizes allow. */
   align-items: flex-end;
-  gap: 6px;
+  gap: 5px;
   height: 24px;
   padding: 0;
   border: 0;
@@ -5242,10 +5381,14 @@
   height: 13px;
   transform: translateY(-4px);
 }
+/* 8.5, not 8: with the 5px gap the third centre is 19px along, so its climb
+   has to be 6 rather than 5.5 for the three centres to stay on one line — the
+   trail's whole point is that it reads as a single rising thought, and a
+   half-pixel is invisible where a bent line is not. */
 .note-dots .note-dot:nth-child(3) {
   width: 16px;
   height: 16px;
-  transform: translateY(-8px);
+  transform: translateY(-8.5px);
 }
 .note-dots:hover .note-dot,
 .note-dots[aria-expanded='true'] .note-dot {
@@ -5580,12 +5723,6 @@
   flex: none;
   color: var(--accent);
   align-self: center;
-}
-.perm-foot {
-  margin: 3px 6px 1px;
-  font-size: var(--text-xs);
-  line-height: 1.45;
-  color: var(--text-tertiary);
 }
 
 /* ---- Session overview ----------------------------------------------------
@@ -6405,13 +6542,26 @@
      one axis. */
   --composer-measure: 820px;
 }
-.session-chat-pane :is(.chat-log, .composer, .scroll-bottom-slot, .session-note-list) {
+/* The pending-note strip rides the same lanes as the box it hangs over. It
+   used to keep its own (`--chat-leading-gutter` on the left, `--sp-6` +
+   `--panel-lane` on the right) and its rail its own 900px measure, while the
+   composer under it is inset by `--session-inset` and capped at
+   `--composer-measure` (820). Two centrings of different widths meant the
+   trail drifted off the pet's head by up to ±26px depending on the window —
+   left of it on a wide pane, right of it on a mid one — and the bubbles read
+   as a random cluster rather than as the panda thinking. */
+.session-chat-pane :is(.chat-log, .composer, .scroll-bottom-slot, .session-note-list, .note-strip) {
   padding-inline: var(--session-inset);
 }
 .session-chat-pane :is(.chat-log > *, .scroll-bottom-inner) {
   max-width: min(100%, max(var(--session-measure), 86%));
   min-width: 0;
   margin-inline: auto;
+}
+/* The rail is the composer's column, so `--pet-lane` (54px, set on
+   `.note-strip`) is measured from the same left edge the pet stands on. */
+.session-chat-pane .note-rail {
+  max-width: min(100%, var(--composer-measure));
 }
 .session-chat-pane .composer > * {
   max-width: min(100%, var(--composer-measure));
@@ -6430,30 +6580,161 @@
 }
 .new-chat-pane .chat-log { display: none; }
 .new-chat-pane .composer {
+  /* Centred, then lifted. Dead centre was right when the page was one short
+     greeting and a box; with the wordmark above it the block is tall enough
+     that centre puts the composer low on a laptop window. The auto margins
+     split what is left over, so the lift is doubled into the bottom padding —
+     `--hero-lift` is the number to turn. */
+  --hero-lift: 92px;
   margin-block: auto;
-  padding-block: 24px;
+  padding-block: 24px calc(24px + var(--hero-lift) * 2);
 }
+/* The hero: the wordmark, with the panda's head standing where the "O" was
+   (see `HeroLockup` — the head is drawn into the lettering, so there is no
+   second element to place or align). It replaces the greeting line and the
+   plate the pet used to stand on: the page's top half had nothing in it once
+   the prompts left, and the lockup is the one thing here that can be large
+   without repeating what the composer says. */
 .new-chat-intro {
   display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-bottom: 24px;
-}
-.new-chat-intro .composer-panda {
-  align-items: center;
   justify-content: center;
-  margin: 0;
-  padding: 3px;
-  border-radius: 12px;
-  background: var(--bg-chrome);
-  box-shadow: inset 0 0 0 1px var(--border-soft);
+  /* Move the wordmark down within the existing space above the setup strip. */
+  padding-top: 24px;
+  margin-bottom: 152px;
 }
-.new-chat-heading {
-  margin: 0;
-  font-size: clamp(24px, 2.6vw, 35px);
-  font-weight: 600;
-  letter-spacing: -.045em;
-  line-height: 1.2;
+/* The cut is ink on transparent. On night the ink has to become the page's
+   light, which is exactly what inverting does to a black-on-transparent
+   bitmap — no second asset to keep in step. */
+[data-theme='dark'] .panda-lockup .hero-wordmark { filter: invert(1); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .panda-lockup .hero-wordmark { filter: invert(1); }
+}
+/* ---- The setup strip ------------------------------------------------------
+   The three picks a first message settles — directory, people, machine — on
+   one line directly above the box, which is Codex's shape: the picks are the
+   composer's header, not a toolbar floating in the page. The strip rides the
+   composer's own column (`.composer > *` caps it at `--composer-measure`), so
+   its left and right edges line up with the box below and the two read as one
+   control.
+
+   No border, no raised fill: Codex's strip is a faint grey band on the page,
+   and a second bordered card under a bordered box read as two boxes with only
+   the lower one for typing in. The band is the page's own ink at 3.5%
+   (`--surface-alpha-sm`) — one shade off white in the day, one shade up from
+   the near-black at night — and the chips inside carry the type weight.
+
+   The three picks arrive as three different markups (the directory brings its
+   own pill, the roster and node bring buttons), so the strip is where they
+   lose their chrome and share one height, one radius and one type size. The
+   directory pick's name is the folder's last segment, the roster's is the
+   hired names, the node's is the machine or 自动 — each says what is picked,
+   which is the thing a glyph in the page head could not do. */
+.composer-setup,
+.session-chat-pane .composer > .composer-setup {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  /* Inset by the box's own corner radius (20px each side), so the strip's
+     vertical edges land exactly where the box's top corners finish. Codex's
+     band does the same: narrower than the field, and the two edges line up
+     with the curve instead of floating somewhere inside it. `.composer > *`
+     caps children at `min(100%, var(--composer-measure))` with `(0, 2, 0)`
+     specificity, so overriding `max-width` here keeps the 20px inset on
+     wide viewports instead of clamping the strip back to the box's width. */
+  width: calc(100% - 40px);
+  max-width: calc(var(--composer-measure, 760px) - 40px);
+  margin-inline: auto;
+  /* Square bottom corners, flush against the box: the strip is a tab rising
+     out of the field, not a separate pill hovering above it. Rounded bottom
+     corners were what made the last pass read as "a bar with two little
+     feet" — with them squared, the box's own top edge is what the strip grows
+     out of. */
+  margin-bottom: 0;
+  /* 3 + 28 + 3 = 34px: the strip is a lip on the field's top edge, not a
+     second toolbar. At 44px it read as a bar of its own; the picks are
+     short labels, so the band only needs to hold the chip's own height. */
+  padding: 3px 6px;
+  border-radius: 14px 14px 0 0;
+  background: var(--surface-alpha-sm);
+}
+.composer-setup .workdir-btn,
+.composer-setup .setup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  height: 28px;
+  min-width: 0;
+  max-width: min(280px, 100%);
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  /* 78% of the page's ink, not `--text-secondary`: Codex's picks read as
+     near-black labels on the band, and the secondary grey at this size made
+     the row look disabled. A picked value still steps up to full ink. */
+  color: color-mix(in srgb, var(--text) 78%, transparent);
+  font: inherit;
+  font-size: var(--text-md);
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+/* The directory pick's inner button is the chip's real target (see
+   `.workdir-btn`); inside the strip it fills the chip's height so the glyph,
+   the name and the caret sit on one baseline with the other two picks. */
+.composer-setup .workdir-btn .workdir-open {
+  height: 100%;
+  gap: 8px;
+}
+/* One glyph size across the three picks: the directory's mark is drawn at the
+   footer chip's 13px (it is a caption down there), and the roster and node
+   marks are 14px — on one row those two sizes read as two weights. 16px is
+   Codex's size for this row. */
+.composer-setup .workdir-glyph,
+.composer-setup .setup-chip > svg:first-child {
+  width: 16px;
+  height: 16px;
+}
+/* The band is grey, so hover cannot reuse `--bg-hover` (it is the band's own
+   value in the day theme and would vanish). A wash of the page's ink works in
+   both themes: 7% darkens the light band, lightens the night one. */
+.composer-setup .workdir-btn:hover:not(.is-disabled),
+.composer-setup .setup-chip:hover,
+.composer-setup .setup-chip[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+/* A pick is a fact, not a placeholder: the name sits at full ink while the
+   empty pick's "选择…" stays a step quieter. */
+.composer-setup .workdir-btn.has-value,
+.composer-setup .setup-chip.has-value {
+  color: var(--text);
+}
+.composer-setup .setup-chip-label,
+.composer-setup .workdir-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* No caret on this row: Codex's picks have none, and a chevron on a chip that
+   sits on a band reads as a dropdown menu rather than a place to pick. The
+   directory chip keeps its caret in the composer's footer (a thread's
+   read-only pick), where the arrow still says "this opens something". */
+.composer-setup .setup-chip-caret,
+.composer-setup .workdir-caret {
+  display: none;
+}
+/* The directory chip's bubble opens downward from the strip, not sideways:
+   sideways was the footer's answer (the footer's right half was empty), and
+   here it would paint the full path across the roster and node picks. */
+.composer-setup .workdir-btn[data-tip]:hover::after,
+.composer-setup .workdir-btn[data-tip]:focus-visible::after {
+  left: 0;
+  right: auto;
+  bottom: auto;
+  top: calc(100% + 6px);
+  transform: none;
 }
 .new-chat-pane .composer-box {
   padding-top: 12px;
@@ -6466,54 +6747,63 @@
   border-color: color-mix(in srgb, var(--task-blue) 58%, var(--border));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--task-blue) 12%, transparent);
 }
-.new-chat-pane .composer-head {
-  position: static;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 8px 8px;
-  pointer-events: auto;
+/* The directory pick and the roster used to be header glyphs, and the box's
+   top row went with them; the field took that 44px back (36px control + its
+   8px gap) so the new-chat composer kept the height it had. The picks live on
+   the setup strip now, and the field still owns that height — the strip is a
+   sibling above the box, not a row inside it. */
+.new-chat-pane .composer-input { min-height: 96px; }
+/* The card hangs off a button that lives at the tools row's right end now, so
+   it opens upward (that row is the box's last line) and to the left — anchored
+   left it would walk off the pane on a narrow window. */
+.composer-actions .wd-panel {
+  left: auto;
+  right: 0;
+  width: min(360px, calc(100vw - 48px));
 }
-.new-chat-pane .workdir-pick { max-width: 56%; }
-.new-chat-pane .workdir-btn, .roster-trigger {
-  border: 0;
-  border-radius: 8px;
-  background: var(--surface-alpha-sm);
-  color: var(--text-secondary);
-  font-size: var(--text-sm);
+/* The directory card is the roster's twin: the same right-edge sheet, the
+   same head, the same row rhythm, the same scrim. Both picks stand in the
+   header, one beside the other, so opening either should feel like the same
+   gesture — the popover shape the directory had only made sense while its
+   trigger sat in the composer's footer.
+   It is a column, not a postcard: narrower than the roster, and tall enough
+   to hold a list that grows — two directories today, a dozen later, with the
+   footer staying at the bottom where the hand expects it. */
+.wd-dialog {
+  /* The three header picks hang under the bar they were opened from, not in
+     the middle of the window: the gesture starts at a glyph up there, and a
+     sheet that lands at the vertical centre reads as a dialog from nowhere.
+     64px = the bar's 56 plus 8 of air; all three share this edge. */
+  inset: 64px 12px auto auto;
+  margin: 0;
+  width: min(300px, calc(100vw - 24px));
+  height: min(66dvh, 560px);
+  padding: 0;
+  max-height: calc(100dvh - 76px);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--bg-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
 }
-.new-chat-pane .workdir-open { min-height: 28px; }
-.roster-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 3px 9px;
+.wd-dialog::backdrop { background: rgb(0 0 0 / 14%); }
+/* The panel fills the sheet; the list takes whatever the head, the search,
+   the hint and the footer leave, so the empty half of a short list is space
+   the list will use rather than a gap under it. */
+.wd-dialog .wd-panel {
+  height: 100%;
+  max-height: none;
 }
-.roster-count {
-  display: inline-grid;
-  place-items: center;
-  min-width: 16px;
-  height: 16px;
-  padding-inline: 3px;
-  border-radius: 5px;
-  background: var(--text);
-  color: var(--bg);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-.new-chat-pane .wd-panel {
-  top: calc(100% + 6px);
-  bottom: auto;
-  width: min(340px, calc(100vw - 88px));
-  max-height: min(38dvh, 360px);
+.wd-dialog .wd-list {
+  flex: 1 1 auto;
 }
 .roster-dialog {
-  inset: 0 12px 0 auto;
-  margin: auto 0;
+  /* Same top edge as the other two header picks (see `.wd-dialog`). */
+  inset: 64px 12px auto auto;
+  margin: 0;
   width: min(336px, calc(100vw - 24px));
   padding: 0;
-  max-height: calc(100dvh - 24px);
+  max-height: calc(100dvh - 76px);
   border: 1px solid var(--border);
   border-radius: 18px;
   background: var(--bg-raised);
@@ -6524,7 +6814,7 @@
 .roster-dialog .team-panel {
   position: static;
   width: 100%;
-  max-height: min(580px, calc(100dvh - 28px));
+  max-height: min(580px, calc(100dvh - 78px));
   padding: 12px;
   box-shadow: none;
   border: 0;
@@ -6538,12 +6828,77 @@
 
 .roster-dialog .team-duty-dot { background: var(--text-secondary); }
 .roster-dialog .team-hint, .roster-dialog .team-foot { flex: none; }
-@media (min-width: 1100px) {
-  .new-chat-pane:has(.roster-dialog[open]) .composer { margin-right: 348px; }
+/* The node sheet is the roster's twin: the same top and right edges, the same
+   width band, the same head and the same 42px rows with a blue tick. The three
+   glyphs — folder, people, node — stand in one row in the header, so opening
+   any of them must feel like the same gesture. Auto height rather than the
+   directory's fixed column: the list is as long as the fleet, and a sheet
+   padded down to 560px would be mostly air. */
+.node-dialog {
+  inset: 64px 12px auto auto;
+  margin: 0;
+  width: min(336px, calc(100vw - 24px));
+  padding: 0;
+  max-height: calc(100dvh - 76px);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--bg-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
 }
-@media (max-width: 1099px) {
-  .roster-dialog { inset: 0; margin: auto; }
+.node-dialog::backdrop { background: rgb(0 0 0 / 14%); }
+.node-dialog .node-panel {
+  max-height: min(580px, calc(100dvh - 78px));
 }
+.node-dialog .node-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 0 4px 10px;
+}
+.node-dialog .node-panel-title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+.node-dialog .node-panel-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.node-dialog .node-row {
+  min-height: 42px;
+  flex-shrink: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+}
+.node-dialog .node-row.on { background: color-mix(in srgb, var(--task-blue) 10%, var(--bg-raised)); }
+.node-dialog .node-row.on .node-row-ico { color: var(--task-blue); }
+.node-dialog .node-row-check { color: var(--task-blue); }
+/* The hint is the roster's small print, not a footer bar: the card has no
+   action below it, so a hairline over the last line would read as a cut-off
+   footer rather than as the end of the list. */
+.node-dialog .node-panel-hint {
+  margin: 6px 4px 2px;
+  padding: 0;
+  border-top: 0;
+  line-height: 1.45;
+}
+/* The card is a modal with its own backdrop, so it paints over the page
+   rather than squeezing it. The composer used to slide left by the card's
+   width while it was up (`margin-right`), which moved the greeting and the
+   box you were reading away from under the pointer for a card that closes on
+   one click. It stays put now; the card simply sits on top of the right
+   edge. */
+/* No centred stop on the way down: above the phone breakpoint the sheet hangs
+   from the header's corner — top edge pinned under the bar, right edge pinned
+   to the window — and only ≤600 turns it into a bottom sheet. Centring it
+   between 1100 and 600 made the same card jump to the middle of the window on
+   a laptop — which is exactly the size this console runs at — and it read as a
+   dialog that had lost its anchor rather than as the same drawer, narrower. */
 @media (max-width: 600px) {
   .roster-dialog {
     inset: auto 0 0;
@@ -6556,7 +6911,36 @@
     max-height: min(72dvh, 580px);
     padding-bottom: max(12px, env(safe-area-inset-bottom));
   }
+  .wd-dialog {
+    inset: auto 0 0;
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    height: min(72dvh, 560px);
+    border-radius: 20px 20px 0 0;
+  }
+  .wd-dialog .wd-panel {
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .node-dialog {
+    inset: auto 0 0;
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    border-radius: 20px 20px 0 0;
+  }
+  .node-dialog .node-panel {
+    max-height: min(72dvh, 580px);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
 }
+/* Selected rows say the same thing in both cards: a wash of the task blue
+   and a blue tick. The directory list used to answer in ink alone, but the
+   two sheets now open from the same corner and must not disagree about what
+   "chosen" looks like. */
+.wd-dialog .wd-row { min-height: 42px; flex-shrink: 0; }
+.wd-dialog .wd-row.sel { background: color-mix(in srgb, var(--task-blue) 10%, var(--bg-raised)); }
+.wd-dialog .wd-row-check { color: var(--task-blue); }
 .wd-hint {
   margin: 4px 8px;
   font-size: var(--text-xs);
@@ -6581,52 +6965,7 @@
   font-weight: 450;
   color: var(--text-secondary);
 }
-.new-chat-suggestions { padding-top: 12px; min-height: 64px; }
 .chat-starter .starter-icon { display: none; }
-.new-chat-suggestions .chat-starters {
-  margin: 0;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-.new-chat-suggestions .chat-starter {
-  --task-tint: var(--task-blue);
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  text-align: start;
-  background: color-mix(in srgb, var(--task-tint) 3%, var(--bg-raised));
-  border-color: color-mix(in srgb, var(--task-tint) 14%, var(--border-soft));
-  box-shadow: inset 0 1px var(--composer-highlight);
-}
-.new-chat-suggestions .starter-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--task-tint) 14%, var(--bg-raised));
-  color: var(--task-tint);
-}
-.new-chat-suggestions .chat-starter:nth-child(2) { --task-tint: var(--task-violet); }
-.new-chat-suggestions .chat-starter:nth-child(3) { --task-tint: var(--task-amber); }
-@media (hover: hover) {
-  .new-chat-suggestions .chat-starter:hover {
-    background: color-mix(in srgb, var(--task-tint) 8%, var(--bg-raised));
-    border-color: color-mix(in srgb, var(--task-tint) 36%, var(--border));
-  }
-}
-.new-chat-suggestions .starter-icon svg { color: inherit; }
-.new-chat-suggestions .chat-starter > svg { margin-inline-start: auto; flex: none; }
-@media (max-width: 600px) {
-  .new-chat-suggestions .chat-starters { grid-template-columns: 1fr; gap: 4px; }
-  .new-chat-suggestions .chat-starter { padding: 6px 10px; }
-}
-.new-chat-suggestions[inert] {
-  visibility: hidden;
-  opacity: 0;
-}
 @media (prefers-reduced-motion: no-preference) {
   .roster-dialog {
     --roster-offset: translateX(14px);
@@ -6650,16 +6989,58 @@
     .roster-dialog[open]::backdrop { opacity: 0; }
   }
   .roster-dialog .team-check, .roster-count { animation: roster-select 145ms ease-out; }
-  .new-chat-pane .composer { transition: margin-right 220ms cubic-bezier(.2,.7,.2,1); }
-  .new-chat-suggestions { transition: opacity 140ms ease-out, visibility 140ms; }
-  .roster-trigger > svg:last-child { transition: rotate 160ms ease-out; }
-  .roster-trigger[aria-expanded="true"] > svg:last-child { rotate: 180deg; }
-}
-@media (max-width: 1099px) and (prefers-reduced-motion: no-preference) {
-  .roster-dialog { --roster-offset: translateY(8px); }
+  /* Same entrance as the roster, because they are the same sheet. */
+  .wd-dialog {
+    --wd-offset: translateX(14px);
+    opacity: 0;
+    transform: var(--wd-offset);
+    transition: opacity 140ms ease-in, transform 160ms ease-in,
+      overlay 160ms allow-discrete, display 160ms allow-discrete;
+  }
+  .wd-dialog[open] {
+    opacity: 1;
+    transform: none;
+    transition: opacity 160ms ease-out, transform 220ms cubic-bezier(.2,.7,.2,1);
+  }
+  .wd-dialog::backdrop {
+    opacity: 0;
+    transition: opacity 160ms ease, display 160ms allow-discrete, overlay 160ms allow-discrete;
+  }
+  .wd-dialog[open]::backdrop { opacity: 1; }
+  @starting-style {
+    .wd-dialog[open] { opacity: 0; transform: var(--wd-offset); }
+    .wd-dialog[open]::backdrop { opacity: 0; }
+  }
+  .wd-dialog .wd-row-check { animation: roster-select 145ms ease-out; }
+  /* The third sheet, the third entrance: the header's three picks open in one
+     motion so they read as one row of controls, not three widgets. */
+  .node-dialog {
+    --node-offset: translateX(14px);
+    opacity: 0;
+    transform: var(--node-offset);
+    transition: opacity 140ms ease-in, transform 160ms ease-in,
+      overlay 160ms allow-discrete, display 160ms allow-discrete;
+  }
+  .node-dialog[open] {
+    opacity: 1;
+    transform: none;
+    transition: opacity 160ms ease-out, transform 220ms cubic-bezier(.2,.7,.2,1);
+  }
+  .node-dialog::backdrop {
+    opacity: 0;
+    transition: opacity 160ms ease, display 160ms allow-discrete, overlay 160ms allow-discrete;
+  }
+  .node-dialog[open]::backdrop { opacity: 1; }
+  @starting-style {
+    .node-dialog[open] { opacity: 0; transform: var(--node-offset); }
+    .node-dialog[open]::backdrop { opacity: 0; }
+  }
+  .node-dialog .node-row-check { animation: roster-select 145ms ease-out; }
 }
 @media (max-width: 600px) and (prefers-reduced-motion: no-preference) {
   .roster-dialog { --roster-offset: translateY(20px); }
+  .wd-dialog { --wd-offset: translateY(20px); }
+  .node-dialog { --node-offset: translateY(20px); }
 }
 @keyframes roster-select {
   from { opacity: 0; transform: scale(.88); }
@@ -6778,15 +7159,32 @@
 .session-round-fold[open] > summary .session-round-chevron { transform: rotate(90deg); }
 .session-round-parallel { font-size: var(--text-xs); font-weight: 600; color: var(--accent-2); }
 .session-round-body { width: 100%; min-width: 0; padding-block: 8px 12px; }
-.session-round-fold.is-message[open] > summary .session-round-row { border-radius: 8px 8px 0 0; }
+/* An opened task is one card, not a pill with a page hung under it. The row
+   and the body used to disagree about width: the summary hugged its title
+   (~270px) while the body took `width: 100%` of the transcript column, so four
+   short lines sat in a 900px grey slab with two thirds of it empty.
+   Open, the fold takes the reply measure — the same 620px a bubble stops at
+   (see `.msg-bubble`), so the card lines up with the answers above and below
+   it instead of floating as a narrow box in the middle of the column; the
+   summary stretches to the card rather than the card to the summary. Closed,
+   it stays the compact pill: a task that is just a line of text should not
+   wear a 620px bar. */
+.session-round-fold.is-message[open] { width: min(100%, var(--msg-measure, 620px)); }
+.session-round-fold.is-message[open] > summary .session-round-row { width: 100%; border-radius: 8px 8px 0 0; }
 .session-round-fold.is-message > .session-round-body {
   box-sizing: border-box;
+  width: 100%;
   background: color-mix(in srgb, var(--text) 2%, var(--bg));
   border: 1px solid var(--border-soft);
   border-top: 0;
   border-radius: 0 0 8px 8px;
   padding: 12px;
 }
+/* Inside the card the log is one more row, not a section of its own: the
+   waiting line and the attribution sat 30px apart, which read as a hole in the
+   content rather than as rhythm. */
+.session-round-body .task-turn-log { padding-block: 4px 0; }
+.session-round-body .task-turn-log > :is(.task-run-empty, .task-execution-meta) { margin-block: 0; }
 .session-round-job .task-approval { margin-block: 4px 12px; }
 .session-round-warning { color: var(--text-secondary); margin: 4px 8px 8px; }
 .session-round-document {
@@ -6828,6 +7226,24 @@
 .session-round-report-head .msg-copy { margin-inline-start: auto; opacity: 1; }
 .session-round-copy { float: right; margin-inline-start: 6px; }
 .session-round-report-links { margin-block: 4px 8px; }
+/* The control row of a task that is still running: 查看任务 →, 发消息到任务 and
+   取消任务. It is its own row rather than the report's link strip, because the
+   send composer that opens under it is a block, not a link: sharing the strip
+   meant the composer's `flex-basis: 100%` pushed cancel onto a third line and
+   left the three controls reading as unrelated fragments. Cancel keeps the far
+   end (order 2) away from the two the reader reaches for, and the composer
+   drops below them (order 3) without reordering the DOM the keyboard follows. */
+.session-round-job-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin-block: 2px 8px;
+  font-size: var(--text-xs);
+}
+.session-round-job-acts .chain-toggle { min-height: 26px; font-size: inherit; }
+.session-round-job-acts .task-send { order: 3; margin-block: 8px 4px; }
+.session-round-job-acts .task-cancel { order: 2; margin-inline-start: auto; }
 .session-round-files { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 10px; }
 .session-round-files li { max-width: 100%; min-width: 0; }
 .session-round-files button { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 32px; overflow-wrap: anywhere; text-align: start; color: var(--accent-2); }
@@ -6897,5 +7313,4 @@
 .history-count { font-size: var(--text-xs); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .thread-group-head .history-caret { flex: none; opacity: .65; transition: transform var(--dur-fast); }
 .thread-group-head[aria-expanded=true] .history-caret { transform: rotate(90deg); }
-.thread-item.active .thread-title { font-weight: 600; }
 .bubble-slot-row.slot-status .status-line { padding: 4px 9px; border-radius: 8px; background: color-mix(in srgb,var(--task-blue) 7%,var(--bg-raised)); color: var(--text-secondary); }

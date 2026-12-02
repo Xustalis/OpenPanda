@@ -8,6 +8,16 @@
 import { t } from '../i18n/index.ts'
 import { splitReportHead, type ReportHead } from './report-head.ts'
 
+/** The bytes behind an image the console shows: a path, plus the thread that
+ *  means it. A workspace path is the thread's own — relative to its worktree —
+ *  so /api/fs/image anchors it there and admits that worktree as a readable
+ *  root only when the session is named. Without one, "shot.png" resolves
+ *  against the node's work path and misses. */
+export function imageBytesUrl(path: string, session?: string | null): string {
+  const q = `path=${encodeURIComponent(path)}`
+  return `/api/fs/image?${q}${session ? `&session=${encodeURIComponent(session)}` : ''}`
+}
+
 /** The `@path` token under the caret: [start, caret) covers `@token`, where
  *  token may be a partial path the /api/fs/files endpoint filters on. */
 export function atQuery(
@@ -46,8 +56,11 @@ export interface FsReadResult {
  *  manager can arrive with an empty type. */
 export function isImageFile(file: { type?: string; name?: string }): boolean {
   const type = (file.type ?? '').toLowerCase()
-  if (type) return type.startsWith('image/')
-  return /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/.test((file.name ?? '').toLowerCase())
+  if (type) return type.startsWith('image/') && type !== 'image/svg+xml'
+  // SVG is markup, and /api/fs/image refuses it (a script-bearing document
+  // must not come back under the file's own content type). Counting it here
+  // gave the pill a magnifier that silently did nothing.
+  return /\.(png|jpe?g|gif|webp|bmp|avif)$/.test((file.name ?? '').toLowerCase())
 }
 
 /** Extensions whose bytes must never be inlined into a prompt. A ref to one of
@@ -93,7 +106,9 @@ export function fileLabel(path: string): string {
 export function withAttachments(text: string, mentions: string[]): string {
   const uniq = [...new Set(mentions.filter(Boolean))]
   if (uniq.length === 0) return text
-  const block = ['', '', 'Attached files (read them from the workspace):', ...uniq.map((m) => `- @${m}`)].join('\n')
+  // Quote paths that the bare-token parser would split or trim.
+  const refs = uniq.map((path) => /[\s"]|[.,;:!?)]$/.test(path) ? JSON.stringify(path) : path)
+  const block = ['', '', 'Attached files (read them from the workspace):', ...refs.map((ref) => `- @${ref}`)].join('\n')
   const body = text.trim()
   return body ? body + block : block.trimStart()
 }
@@ -111,11 +126,11 @@ export async function expandFileRefs(
   const blocks: string[] = []
   const attached: string[] = []
   const seen = new Set<string>()
-  for (const field of text.split(/\s+/)) {
-    if (!field.startsWith('@')) continue
-    const raw = field.slice(1).replace(/[.,;:!?)]+$/, '')
-    if (!raw || seen.has(raw) || skip?.(raw)) continue
+  for (const [, token] of text.matchAll(/(?:^|\s)@("(?:[^"\\]|\\.)*"|[^\s"]\S*)/g)) {
+    if (!token) continue
     try {
+      const raw = token.startsWith('"') ? JSON.parse(token) as string : token.replace(/[.,;:!?)]+$/, '')
+      if (!raw || seen.has(raw) || skip?.(raw)) continue
       const f = await read(raw)
       seen.add(raw)
       attached.push(raw)
