@@ -200,32 +200,16 @@ func (h *handler) currentEngine() *askengine.Engine {
 	return h.engine
 }
 
-// mutateCfg applies fn to the shared config under whichever lock owns it:
+// mutateCfgErr applies fn to the shared config under whichever lock owns it:
 // the live engine's write lock when one exists (so its ask/tool goroutines
 // see a consistent view), else the holder's reloadMu (keeping Reload's reads
 // serialized), else this handler's cfgMu. h.cfg aliases the engine config —
 // Deps.Cfg is the same pointer engines are built from — so a direct write
 // here would race every reader.
-func (h *handler) mutateCfg(fn func(*config.Config)) {
-	if h.engines != nil {
-		h.engines.MutateConfig(fn)
-		return
-	}
-	if eng := h.currentEngine(); eng != nil {
-		eng.MutateConfig(fn)
-		return
-	}
-	h.cfgMu.Lock()
-	defer h.cfgMu.Unlock()
-	if h.cfg != nil {
-		fn(h.cfg)
-	}
-}
-
-// mutateCfgErr is mutateCfg for fallible mutations. Config-file persists
-// belong inside fn: holding the lock across file+memory writes serializes
-// them with every other surface touching the shared cfg (concurrent HTTP
-// requests, an embedded REPL's mutateConfig).
+//
+// It is the only write path: the MCP command save used to take a lock-free
+// shortcut through the handler, and every caller that mutated the shared cfg
+// now needs the error back (a config-file persist can fail).
 func (h *handler) mutateCfgErr(fn func(*config.Config) error) error {
 	if h.engines != nil {
 		return h.engines.MutateConfigErr(fn)
@@ -241,7 +225,7 @@ func (h *handler) mutateCfgErr(fn func(*config.Config) error) error {
 	return fn(h.cfg)
 }
 
-// readCfg is the read half of mutateCfg: same routing, read locks.
+// readCfg is the read half of mutateCfgErr: same routing, read locks.
 func (h *handler) readCfg(fn func(*config.Config)) {
 	if h.engines != nil {
 		h.engines.ReadConfig(fn)
