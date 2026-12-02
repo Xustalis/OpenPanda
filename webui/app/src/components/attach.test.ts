@@ -9,6 +9,7 @@ import {
   expandFileRefs,
   exportMarkdown,
   exportFilename,
+  imageBytesUrl,
   isBinaryRef,
   isImageFile,
   splitFileRef,
@@ -34,6 +35,17 @@ test('fenceLang maps extensions, unknown → empty', () => {
   assert.equal(fenceLang('x.TSX'), 'typescript')
   assert.equal(fenceLang('notes.md'), 'markdown')
   assert.equal(fenceLang('noext'), '')
+})
+
+test('an image URL names the thread that means the path', () => {
+  // A workspace reference is relative to the thread's worktree, so the
+  // endpoint needs the session to resolve it and to admit the worktree.
+  assert.equal(
+    imageBytesUrl('shots/a b.png', 's1'),
+    '/api/fs/image?path=shots%2Fa%20b.png&session=s1',
+  )
+  assert.equal(imageBytesUrl('D:/x/a.png'), '/api/fs/image?path=D%3A%2Fx%2Fa.png')
+  assert.equal(imageBytesUrl('a.png', null), '/api/fs/image?path=a.png')
 })
 
 const reader =
@@ -141,6 +153,24 @@ test('withAttachments output is recognised by expandFileRefs', async () => {
   })
   assert.deepEqual(seen, ['up/1-notes.md'])
   assert.deepEqual(attached, ['up/1-notes.md'])
+})
+
+test('upload mentions with spaces expand the exact path once', async () => {
+  const upload = String.raw`D:\Team workspace\.openpanda\uploads\1-session notes.md`
+  const cited = 'docs/release notes.txt,'
+  const binary = 'shots/a screenshot.png'
+  const seen: string[] = []
+  const body = withAttachments('Review @README.md, and @missing.', [upload, cited, binary, upload])
+  const { prompt, attached } = await expandFileRefs(body, async (path) => {
+    seen.push(path)
+    if (path === 'missing') throw new Error('not a file')
+    return { content: path === binary ? 'image bytes' : `body for ${path}` }
+  })
+  assert.deepEqual(seen, ['README.md', 'missing', upload, cited, binary])
+  assert.deepEqual(attached, ['README.md', upload, cited, binary])
+  assert.ok(prompt.includes(`body for ${upload}`))
+  assert.ok(prompt.includes(`body for ${cited}`))
+  assert.ok(!prompt.includes('image bytes'))
 })
 
 test('exportMarkdown renders roles and thought details', async () => {

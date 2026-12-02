@@ -13,7 +13,11 @@
 //                  in code.
 
 /** The symbol: orbit ring, polar star and two nodes. Square, so it drops into
- *  any fixed-size gutter without wrapping its own aspect. */
+ *  any fixed-size gutter without wrapping its own aspect. Both tones come
+ *  from --brand / --brand-star and the stroke is a presentation attribute,
+ *  so a scope can retune colour and weight without forking the geometry —
+ *  the sidebar tail does exactly that (see `.sidebar-brand-mark .panda-mark`
+ *  in styles/shell.css). */
 export function PandaMark({ size = 28 }: { size?: number }) {
   return (
     <svg
@@ -68,6 +72,7 @@ export function PandaLockup({ width = 240 }: { width?: number }) {
   return (
     <span class="panda-lockup" style={{ width: `${width}px` }}>
       <img
+        draggable={false}
         class="panda-lockup-paper"
         src="/logo/lockup-horizontal-paper.svg"
         width={width}
@@ -75,8 +80,38 @@ export function PandaLockup({ width = 240 }: { width?: number }) {
         alt="OpenPanda"
       />
       <img
+        draggable={false}
         class="panda-lockup-night"
         src="/logo/lockup-horizontal-night.svg"
+        width={width}
+        height={height}
+        alt="OpenPanda"
+      />
+    </span>
+  )
+}
+
+/* The `?v=` on these three files is a cache key, not decoration: /logo is not
+   content-hashed like everything under /assets/, and the service worker serves
+   static assets cache-first, so a browser that fetched an earlier cut keeps it
+   forever — the first deploy of this hero showed the old star over the new
+   panda for exactly that reason. Bump the number whenever the artwork changes;
+   it is the only way to retire a cached copy. */
+
+/** The same wordmark with the panda's head standing where the "O" was — the
+ *  new-chat page's hero. One bitmap, not a lockup with a portrait laid over
+ *  the gap: the head is drawn into the lettering, so there is nothing to
+ *  align and no seam to hide. It is ink on transparent, which is what lets
+ *  night be the same file inverted (see chat.css) instead of a second cut to
+ *  keep in step. */
+export function HeroLockup({ width = 520 }: { width?: number }) {
+  const height = Math.round((width * 153) / 863)
+  return (
+    <span class="panda-lockup" style={{ width: `${width}px` }}>
+      <img
+        draggable={false}
+        class="hero-wordmark"
+        src="/logo/wordmark-hero.png?v=4"
         width={width}
         height={height}
         alt="OpenPanda"
