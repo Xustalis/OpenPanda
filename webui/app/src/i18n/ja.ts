@@ -2598,6 +2598,18 @@ const ja: Messages = {
   "sessions.goal.restore": "キャッシュ目標を復元",
   "sessions.goal.legacy": "旧目標があります。明示的に復元するとバックグラウンド実行が始まります。",
 
+
+  'perm.foot': '会話ごとに保存され、別の端末でも同じスレッドは同じモードで開く。',
+
+  'sessions.clearDir': 'フォルダを解除',
+
+  'sessions.clearDirHint': '× をクリックして解除',
+
+  'sessions.resetDir': '既定のプロジェクトに戻す',
+
+  'sessions.threads': '会話一覧',
+
+  'sessions.workdirNone': 'ワークスペースを使わない',
 }
 
 export default ja

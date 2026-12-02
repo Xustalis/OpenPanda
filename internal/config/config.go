@@ -1393,10 +1393,20 @@ type ModelConfig struct {
 	// the console uses it to name a connection after the tool it was imported
 	// from instead of painting a relay as "custom base_url" plus a loopback
 	// port. Empty means hand-written.
-	Source  string `yaml:"source,omitempty"`
-	APIType string `yaml:"api_type"` // "anthropic" | "openai" | "responses" | "google" (default anthropic)
-	BaseURL string `yaml:"base_url"` // e.g. https://api.deepseek.com/anthropic
-	APIKey  string `yaml:"api_key"`  // secret; prefer env OPENPANDA_MODEL_API_KEY
+	Source string `yaml:"source,omitempty"`
+	// ConnName is the console's name for the connection this row belongs to.
+	// A connection has no record of its own — it is the rows that share a
+	// provider, an endpoint, a dialect and a key — so the name is repeated on
+	// each of them the way BaseURL already is, and the console paints the
+	// first one it sees. It exists because the derived heading cannot tell two
+	// relays apart: both are "custom base_url" on a loopback port, and a page
+	// of identical cards is a page nobody can pick from. Empty means "name it
+	// from the vendor", which is what every row written before this field
+	// existed says. Display only: nothing in the request path reads it.
+	ConnName string `yaml:"conn_name,omitempty"`
+	APIType  string `yaml:"api_type"` // "anthropic" | "openai" | "responses" | "google" (default anthropic)
+	BaseURL  string `yaml:"base_url"` // e.g. https://api.deepseek.com/anthropic
+	APIKey   string `yaml:"api_key"`  // secret; prefer env OPENPANDA_MODEL_API_KEY
 	// KeyEnv names an environment variable to read this row's key from at call
 	// time instead of storing it here. It exists because a registry row is a
 	// copy: importing a model from another tool's config would otherwise copy
@@ -2400,6 +2410,16 @@ func ClearModelSection(path string) error {
 }
 
 func updateModelSection(path string, mc ModelConfig, allowClear bool) error {
+	return updateModelSections(path, &mc, nil, allowClear)
+}
+
+// UpdateModelAndModelsSections persists an edit to the active model and its
+// registry row in one file replacement.
+func UpdateModelAndModelsSections(path string, mc ModelConfig, models []ModelConfig) error {
+	return updateModelSections(path, &mc, &models, false)
+}
+
+func updateModelSections(path string, mc *ModelConfig, models *[]ModelConfig, allowClear bool) error {
 	var root yaml.Node
 	data, err := os.ReadFile(path)
 	switch {
@@ -2412,12 +2432,17 @@ func updateModelSection(path string, mc ModelConfig, allowClear bool) error {
 		}
 	case os.IsNotExist(err):
 		doc := Default()
-		doc.Model = mc
+		if mc != nil {
+			doc.Model = *mc
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				return err
+			}
+		}
+		if models != nil {
+			doc.Models = *models
+		}
 		out, err := yaml.Marshal(doc)
 		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
 		return writeConfigFile(path, out)
@@ -2425,44 +2450,14 @@ func updateModelSection(path string, mc ModelConfig, allowClear bool) error {
 		return fmt.Errorf("read config %s: %w", path, err)
 	}
 	top := root.Content[0]
-
-	// Locate or create the model mapping.
-	model := mappingValue(top, "model")
-	if model == nil {
-		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "model"}
-		model = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		top.Content = append(top.Content, keyNode, model)
+	if mc != nil {
+		if err := setModelSection(top, path, *mc); err != nil {
+			return err
+		}
 	}
-	if model.Kind != yaml.MappingNode {
-		return fmt.Errorf("config %s: model is not a mapping", path)
+	if models != nil {
+		setModelsSection(top, *models)
 	}
-
-	fields := []struct {
-		name  string
-		value string
-	}{
-		{"name", mc.Name},
-		{"provider", mc.Provider},
-		{"api_type", mc.NormalizedAPIType()},
-		{"base_url", mc.BaseURL},
-		{"api_key", mc.APIKey},
-		{"auth", mc.Auth},
-		{"model", mc.Model},
-	}
-	for _, f := range fields {
-		setMapField(model, f.name, f.value)
-	}
-	setMapFieldInt(model, "max_tokens", mc.MaxTokens)
-	setMapFieldInt(model, "context_window", mc.ContextWindow)
-	setMapField(model, "thinking", mc.Thinking)
-	setMapFieldInt(model, "thinking_budget", mc.ThinkingBudget)
-	// max_retries is the one signed knob: a negative value disables retries,
-	// so the positive-only writer would silently drop it and reload as the
-	// default budget.
-	setMapFieldIntSigned(model, "max_retries", mc.MaxRetries)
-	setMapFieldAnyMap(model, "params", mc.Params)
-	setMapFieldStringMap(model, "headers", mc.Headers)
-
 	out, err := marshalYAML(&root)
 	if err != nil {
 		return err
@@ -2479,6 +2474,65 @@ func updateModelSection(path string, mc ModelConfig, allowClear bool) error {
 	return nil
 }
 
+func setModelSection(top *yaml.Node, path string, mc ModelConfig) error {
+	// Locate or create the model mapping.
+	model := mappingValue(top, "model")
+	if model == nil {
+		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "model"}
+		model = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		top.Content = append(top.Content, keyNode, model)
+	}
+	if model.Kind != yaml.MappingNode {
+		return fmt.Errorf("config %s: model is not a mapping", path)
+	}
+
+	fields := []struct {
+		name  string
+		value string
+	}{
+		{"name", mc.Name},
+		// The console's name for the connection this row belongs to. It is
+		// display metadata — nothing on the request path reads it — but the
+		// live section is rewritten field by field here, so a name that is not
+		// in this list is lost on the next restart.
+		{"conn_name", mc.ConnName},
+		{"provider", mc.Provider},
+		{"source", mc.Source},
+		{"api_type", mc.NormalizedAPIType()},
+		{"base_url", mc.BaseURL},
+		{"api_key", mc.APIKey},
+		// The credential's other forms travel with it. A row can read its key
+		// from an environment variable or another app's store, and the header
+		// it travels in is part of the credential: writing only api_key left a
+		// stale key_env/key_ref behind on a switch (the live section then
+		// still named the account that was just left) and dropped key_scheme
+		// (a Bearer token came back on the dialect default and 401'd).
+		{"key_env", mc.KeyEnv},
+		{"key_ref", mc.KeyRef},
+		{"key_scheme", mc.KeyScheme},
+		{"auth", mc.Auth},
+		{"model", mc.Model},
+	}
+	for _, f := range fields {
+		setMapField(model, f.name, f.value)
+	}
+	setMapFieldInt(model, "max_tokens", mc.MaxTokens)
+	setMapFieldInt(model, "context_window", mc.ContextWindow)
+	setMapField(model, "thinking", mc.Thinking)
+	setMapFieldInt(model, "thinking_budget", mc.ThinkingBudget)
+	// max_retries is the one signed knob: a negative value disables retries,
+	// so the positive-only writer would silently drop it and reload as the
+	// default budget.
+	setMapFieldIntSigned(model, "max_retries", mc.MaxRetries)
+	setMapFieldBool(model, "no_auth", mc.NoAuth)
+	setMapFieldBool(model, "allow_plaintext", mc.AllowPlaintext)
+	setMapFieldBoolPtr(model, "offline_wait", mc.OfflineWait)
+	setMapFieldAnyMap(model, "params", mc.Params)
+	setMapFieldStringMap(model, "headers", mc.Headers)
+
+	return nil
+}
+
 // UpdateModelsSection persists the multi-model registry (the models: list)
 // into the YAML file at path, creating the file from defaults when missing.
 // It round-trips the document as a yaml.Node so every other section and its
@@ -2489,30 +2543,10 @@ func updateModelSection(path string, mc ModelConfig, allowClear bool) error {
 // callers switch it with UpdateModelSection, keeping the two concerns
 // separate so an add/remove never silently re-selects a model.
 func UpdateModelsSection(path string, models []ModelConfig) error {
-	var root yaml.Node
-	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		if err := yaml.Unmarshal(data, &root); err != nil {
-			return fmt.Errorf("parse config %s: %w", path, err)
-		}
-		if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-			return fmt.Errorf("config %s: not a YAML mapping", path)
-		}
-	case os.IsNotExist(err):
-		doc := Default()
-		doc.Models = models
-		out, err := yaml.Marshal(doc)
-		if err != nil {
-			return err
-		}
-		return writeConfigFile(path, out)
-	default:
-		return fmt.Errorf("read config %s: %w", path, err)
-	}
-	top := root.Content[0]
+	return updateModelSections(path, nil, &models, false)
+}
 
-	replaced := false
+func setModelsSection(top *yaml.Node, models []ModelConfig) {
 	for i := 0; i+1 < len(top.Content); i += 2 {
 		if top.Content[i].Value != "models" {
 			continue
@@ -2522,25 +2556,14 @@ func UpdateModelsSection(path string, models []ModelConfig) error {
 		} else {
 			top.Content[i+1] = modelsSeqNode(models)
 		}
-		replaced = true
-		break
+		return
 	}
-	if !replaced && len(models) > 0 {
+	if len(models) > 0 {
 		top.Content = append(top.Content,
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "models"},
 			modelsSeqNode(models),
 		)
 	}
-
-	out, err := marshalYAML(&root)
-	if err != nil {
-		return err
-	}
-	if err := writeConfigFile(path, out); err != nil {
-		return err
-	}
-	hardenSecretPerms(path, out)
-	return nil
 }
 
 // modelsSeqNode builds a block-style sequence of model mappings, one per
@@ -2854,6 +2877,59 @@ func setMapFieldInt(m *yaml.Node, key string, value int) {
 	m.Content = append(m.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(value)},
+	)
+}
+
+// setMapFieldBool upserts key: true in mapping node m; false removes the key,
+// matching the field's omitempty reload semantics (false is the default).
+func setMapFieldBool(m *yaml.Node, key string, value bool) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			if !value {
+				m.Content = append(m.Content[:i], m.Content[i+2:]...)
+				return
+			}
+			m.Content[i+1].Value = "true"
+			m.Content[i+1].Tag = "!!bool"
+			return
+		}
+	}
+	if !value {
+		return
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"},
+	)
+}
+
+// setMapFieldBoolPtr is setMapFieldBool for a tri-state field: nil removes the
+// key (the documented default), a pointer writes the value it names — an
+// explicit false is a setting, not an omission.
+func setMapFieldBoolPtr(m *yaml.Node, key string, value *bool) {
+	if value == nil {
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == key {
+				m.Content = append(m.Content[:i], m.Content[i+2:]...)
+				return
+			}
+		}
+		return
+	}
+	text := "false"
+	if *value {
+		text = "true"
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1].Value = text
+			m.Content[i+1].Tag = "!!bool"
+			return
+		}
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: text},
 	)
 }
 

@@ -2620,6 +2620,18 @@ const en: Messages = {
   "sessions.goal.restore": "Restore cached goal",
   "sessions.goal.legacy": "A cached goal is available. Restore it explicitly to start background work.",
 
+
+  'perm.foot': 'Saved with the conversation, so the same thread keeps it on another device.',
+
+  'sessions.clearDir': 'Remove folder',
+
+  'sessions.clearDirHint': 'Click × to remove the folder',
+
+  'sessions.resetDir': 'Use default project',
+
+  'sessions.threads': 'Conversations',
+
+  'sessions.workdirNone': 'No workspace',
 }
 
 export default en

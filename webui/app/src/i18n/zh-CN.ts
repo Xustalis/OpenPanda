@@ -2598,6 +2598,18 @@ const zhCN: Messages = {
   "sessions.goal.restore": "恢复缓存目标",
   "sessions.goal.legacy": "发现旧版目标缓存。明确选择恢复后才会启动后台任务。",
 
+
+  'perm.foot': '模式随对话保存，换设备打开同一线程仍是它。',
+
+  'sessions.clearDir': '移除目录',
+
+  'sessions.clearDirHint': '点击 × 移除目录',
+
+  'sessions.resetDir': '恢复默认项目',
+
+  'sessions.threads': '会话列表',
+
+  'sessions.workdirNone': '不使用工作空间',
 }
 
 export default zhCN

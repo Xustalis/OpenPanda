@@ -2615,6 +2615,18 @@ const es: Messages = {
   "sessions.goal.restore": "Restaurar objetivo guardado",
   "sessions.goal.legacy": "Hay un objetivo anterior. Restáuralo explícitamente para iniciar el trabajo en segundo plano.",
 
+
+  'perm.foot': 'Se guarda con la conversación, así que el mismo hilo lo conserva en otro dispositivo.',
+
+  'sessions.clearDir': 'Quitar carpeta',
+
+  'sessions.clearDirHint': 'Haz clic en × para quitar la carpeta',
+
+  'sessions.resetDir': 'Usar el proyecto predeterminado',
+
+  'sessions.threads': 'Conversaciones',
+
+  'sessions.workdirNone': 'Sin espacio de trabajo',
 }
 
 export default es

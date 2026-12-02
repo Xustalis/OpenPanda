@@ -2617,6 +2617,18 @@ const de: Messages = {
   "sessions.goal.restore": "Gespeichertes Ziel wiederherstellen",
   "sessions.goal.legacy": "Ein früheres Ziel ist verfügbar. Hintergrundarbeit beginnt erst nach ausdrücklicher Wiederherstellung.",
 
+
+  'perm.foot': 'Wird mit dem Gespräch gespeichert und gilt auf jedem Gerät für denselben Thread.',
+
+  'sessions.clearDir': 'Ordner entfernen',
+
+  'sessions.clearDirHint': 'Zum Entfernen auf × klicken',
+
+  'sessions.resetDir': 'Standardprojekt verwenden',
+
+  'sessions.threads': 'Unterhaltungen',
+
+  'sessions.workdirNone': 'Ohne Arbeitsbereich',
 }
 
 export default de
