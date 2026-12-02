@@ -996,8 +996,11 @@ dialog.confirm-modal::backdrop {
 .toast-close:hover { color: var(--text); }
 
 /* ---- Banners ----------------------------------------------------------------------
-   The.banner family lives in views.css (docs/design/routing-and-scheduling.md) — the rules that used to sit
-   here were the pre-redesign set and were fully shadowed by that layer. */
+   The update notice is no longer a bar across the top of a view: it is the
+   rail's update chip (.rail-update, views/shell-chrome.css §4.2). The banner
+   family that used to live here was the pre-redesign set, shadowed by the
+   rules in views.css (docs/design/routing-and-scheduling.md), and had no
+   other consumer. */
 
 /* ---- Shared error / empty state ------------------------------------------------------ */
 
