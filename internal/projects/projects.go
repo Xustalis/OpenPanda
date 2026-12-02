@@ -275,10 +275,13 @@ func withinTree(path, root string) bool {
 // systemSubTrees are the OS-managed trees whose contents are never a project.
 // Kept apart from systemTrees because these are refused by containment, not by
 // name: a work dir may live under C:\Users or /var/www, but never under
-// C:\Windows or /etc.
+// C:\Windows or /etc. /var is deliberately absent — on macOS it resolves to
+// /private/var, and that tree holds /var/folders (the temp root every test and
+// every scratch checkout lives in) as well as /var/www. Naming /var itself is
+// still refused by the exact-match list above.
 var systemSubTrees = []string{
 	"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot",
-	"/dev", "/proc", "/sys", "/System", "/Library", "/private/etc", "/private/var",
+	"/dev", "/proc", "/sys", "/System", "/Library", "/private/etc",
 	`C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`,
 }
 

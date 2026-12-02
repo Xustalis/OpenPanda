@@ -5,6 +5,7 @@ package projects
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -35,12 +36,19 @@ func TestFavoritesRoundTrip(t *testing.T) {
 	}
 
 	// Same folder, different spelling: Windows does not have two of these, so
-	// starring it again must move it to the front rather than add a row.
-	got, err = s.SetFavorite(`d:\x\PROJECT\`, true)
-	if err != nil {
-		t.Fatalf("restar with different case: %v", err)
+	// starring it again must move it to the front rather than add a row. A
+	// POSIX path is case-sensitive — there `D:\X\project` and `d:\x\PROJECT`
+	// really are two folders — so the same statement is a redundant path
+	// element instead of a different case.
+	restar := `d:\x\PROJECT\`
+	if runtime.GOOS != "windows" {
+		restar = `D:\X\.\project`
 	}
-	want = []string{`d:\x\PROJECT\`, `D:\X\other`}
+	got, err = s.SetFavorite(restar, true)
+	if err != nil {
+		t.Fatalf("restar with different spelling: %v", err)
+	}
+	want = []string{restar, `D:\X\other`}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("after restar = %v, want %v", got, want)
 	}
@@ -49,14 +57,14 @@ func TestFavoritesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unstar: %v", err)
 	}
-	want = []string{`d:\x\PROJECT\`}
+	want = []string{restar}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("after unstar = %v, want %v", got, want)
 	}
 
 	// The list survives a reload of the store, which is the whole point of
 	// keeping it on disk.
-	if _, err := s.SetFavorite(`d:\x\PROJECT\`, false); err != nil {
+	if _, err := s.SetFavorite(restar, false); err != nil {
 		t.Fatalf("clear last: %v", err)
 	}
 	got, err = s.Favorites()
