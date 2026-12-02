@@ -117,7 +117,7 @@
 .orbit-action-btn:active {
   box-shadow: none;
 }
-/* — §4.2 The rail's update chip (update status).
+/* — The rail's update chip (update status).
      Painted by <UpdateNotice/> in the sidebar tail when the updater has
      backed off to idle (403 / rate-limit / network offline), or when a new
      release is available. It is a card, not a bar: it stacks directly above

@@ -997,7 +997,8 @@ dialog.confirm-modal::backdrop {
 
 /* ---- Banners ----------------------------------------------------------------------
    The update notice is no longer a bar across the top of a view: it is the
-   rail's update chip (.rail-update, views/shell-chrome.css §4.2). The banner
+   rail's update chip (.rail-update, views/shell-chrome.css, "The rail's update
+   chip"). The banner
    family that used to live here was the pre-redesign set, shadowed by the
    rules in views.css (docs/design/routing-and-scheduling.md), and had no
    other consumer. */

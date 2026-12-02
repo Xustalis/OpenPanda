@@ -28,6 +28,23 @@ type testUploadPart struct {
 	data []byte
 }
 
+// sameUploadPath reports whether two spellings name the same file. A mention is
+// built from the resolved path (uploadMention calls EvalSymlinks), while the
+// upload's own Path keeps the work dir as the session spelled it: macOS
+// resolves /var to /private/var, and Windows keeps the short 8.3 form
+// (RUNNER~1) in the temp root while the resolved path uses the long one.
+func sameUploadPath(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(fa, fb)
+}
+
 func sessionUploadRequest(t *testing.T, id string, parts ...testUploadPart) *http.Request {
 	t.Helper()
 	var body bytes.Buffer
@@ -109,7 +126,7 @@ func TestSessionUploadMentionsResolveFromSession(t *testing.T) {
 			case "separate working directory":
 				wantMention = file.Path
 			}
-			if filepath.Clean(file.Mention) != filepath.Clean(wantMention) {
+			if filepath.Clean(file.Mention) != filepath.Clean(wantMention) && !sameUploadPath(file.Mention, wantMention) {
 				t.Errorf("upload mention = %q, want %q", file.Mention, wantMention)
 			}
 			for _, ref := range []string{file.Mention, filepath.ToSlash(legacy), file.Path} {
