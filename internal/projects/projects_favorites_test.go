@@ -38,11 +38,13 @@ func TestFavoritesRoundTrip(t *testing.T) {
 	// Same folder, different spelling: Windows does not have two of these, so
 	// starring it again must move it to the front rather than add a row. A
 	// POSIX path is case-sensitive — there `D:\X\project` and `d:\x\PROJECT`
-	// really are two folders — so the same statement is a redundant path
-	// element instead of a different case.
+	// really are two folders — so the same statement is a trailing separator
+	// instead of a different case. (Clean strips the separator on both
+	// platforms; a `.` element would not, because a backslash is not a
+	// separator on POSIX.)
 	restar := `d:\x\PROJECT\`
 	if runtime.GOOS != "windows" {
-		restar = `D:\X\.\project`
+		restar = `D:\X\project/`
 	}
 	got, err = s.SetFavorite(restar, true)
 	if err != nil {
