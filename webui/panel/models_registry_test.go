@@ -8,7 +8,10 @@ package panel
 // same vendor is refused instead of persisted.
 
 import (
+	"database/sql"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/localmodels"
 	"gopkg.in/yaml.v3"
 )
 
@@ -110,6 +114,74 @@ func TestAddModelKeepsASecondAccountSideBySide(t *testing.T) {
 	keys := cfg.Models[0].APIKey + " " + cfg.Models[1].APIKey
 	if !strings.Contains(keys, "sk-first") || !strings.Contains(keys, "sk-second") {
 		t.Fatalf("one account overwrote the other: keys = %q", keys)
+	}
+}
+
+func TestModelNoAuthClearsCredentialsAndAllowsKnownProviderRelay(t *testing.T) {
+	for _, storage := range []string{"env", "ref", "subscription", "inline"} {
+		t.Run(storage, func(t *testing.T) {
+			t.Setenv("PANDA_PANEL_TEST_KEY", "synthetic-key")
+			h, path := newModelPanel(t, func(c *config.Config) {
+				m := config.ModelConfig{Name: "relay", Provider: "custom", BaseURL: "http://127.0.0.1:18701/v1", Model: "demo", APIType: config.APITypeOpenAI}
+				switch storage {
+				case "env":
+					m.KeyEnv = "PANDA_PANEL_TEST_KEY"
+				case "ref":
+					m.KeyRef = "ccswitch:claude:fixture"
+					m.KeyScheme = "bearer"
+				case "subscription":
+					m.Auth = "openai-codex"
+				case "inline":
+					m.APIKey = "synthetic-key"
+				}
+				c.Model = m
+				c.Models = []config.ModelConfig{m}
+			})
+			code, out := doJSON(t, h, jsonReq(http.MethodPut, "/api/models/relay",
+				`{"model":"demo","no_auth":true}`))
+			if code != http.StatusOK || out["no_auth"] != true {
+				t.Fatalf("no-auth update = %d %v", code, out)
+			}
+			cfg := readConfig(t, path)
+			for _, m := range append(cfg.Models, cfg.Model) {
+				if !m.NoAuth || m.APIKey != "" || m.KeyEnv != "" || m.KeyRef != "" || m.KeyScheme != "" || m.Auth != "" {
+					t.Fatalf("credential survived no-auth save for %s", storage)
+				}
+			}
+		})
+	}
+	h, path := newModelPanel(t, nil)
+	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models",
+		`{"provider":"deepseek","model":"deepseek-chat","base_url":"http://127.0.0.1:18701/v1","no_auth":true}`))
+	if code != http.StatusOK || out["no_auth"] != true {
+		t.Fatalf("known provider relay = %d %v", code, out)
+	}
+	if cfg := readConfig(t, path); len(cfg.Models) != 1 || !cfg.Models[0].NoAuth || !cfg.Model.NoAuth {
+		t.Fatal("new no-auth relay is missing from the registry or active model")
+	}
+}
+
+func TestImportModelsSkipsLegacyActiveIdentity(t *testing.T) {
+	for _, registered := range []bool{false, true} {
+		h, path := newModelPanel(t, func(c *config.Config) {
+			c.Model = config.ModelConfig{Name: "legacy", Provider: "custom", BaseURL: "https://example.invalid/v1", Model: "demo", APIType: config.APITypeOpenAI, NoAuth: true}
+			if registered {
+				c.Models = []config.ModelConfig{c.Model}
+			}
+		})
+		code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models/import",
+			`{"items":[{"provider":"custom","model":"demo","base_url":"https://example.invalid/v1","api_type":"openai","no_auth":true}]}`))
+		if code != http.StatusOK || out["added"] != 0.0 {
+			t.Fatalf("import existing identity = %d %v", code, out)
+		}
+		cfg := readConfig(t, path)
+		want := 0
+		if registered {
+			want = 1
+		}
+		if len(cfg.Models) != want || cfg.Model.Name != "legacy" {
+			t.Fatalf("import changed existing configuration: registry size %d, active alias %q", len(cfg.Models), cfg.Model.Name)
+		}
 	}
 }
 
@@ -381,6 +453,317 @@ func TestUpdateModelRewritesOneRowInPlace(t *testing.T) {
 	// The stored key survives an edit that did not re-type it.
 	if cfg.Model.APIKey != "k1" {
 		t.Fatalf("key lost on edit: %q", cfg.Model.APIKey)
+	}
+}
+
+func TestUpdateModelLeavesRegistryUnchangedWhenConfigWriteFails(t *testing.T) {
+	for _, scenario := range []string{"inactive row", "active row"} {
+		t.Run(scenario, func(t *testing.T) {
+			const oldContext = 8192
+			row := config.ModelConfig{Name: "original", Provider: "custom", APIType: config.APITypeOpenAI,
+				BaseURL: "https://custom.example/v1", Model: "example", APIKey: "fixture-key", ContextWindow: oldContext}
+			active := scenario == "active row"
+			h, path := newModelPanel(t, func(c *config.Config) {
+				c.Models = []config.ModelConfig{row}
+				if active {
+					c.Model = row
+				}
+			})
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			invalid := "models: ["
+			if active {
+				// A valid document with an invalid active mapping used to allow
+				// the registry persist, then fail during the active model persist.
+				invalid = "model: invalid\n"
+			}
+			if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			save := func() (int, map[string]any) {
+				return doJSON(t, h, jsonReq(http.MethodPut, entryURL(row.Name, row.Model, row.BaseURL),
+					`{"alias":"renamed","context_window":16384}`))
+			}
+			if code, out := save(); code != http.StatusInternalServerError {
+				t.Fatalf("failed save: %d %v", code, out)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != invalid {
+				t.Errorf("failed save changed the file: %v", err)
+			}
+			_, out := doJSON(t, h, authedReq(http.MethodGet, "/api/models", nil))
+			models := out["models"].([]any)
+			if len(models) != 1 {
+				t.Fatalf("live registry after failed save: %v", models)
+			}
+			listed := models[0].(map[string]any)
+			if listed["alias"] != row.Name || listed["context_window"] != float64(oldContext) {
+				t.Errorf("failed save changed the live registry: %v", models)
+			}
+			if active && out["active"].(map[string]any)["alias"] != row.Name {
+				t.Errorf("failed save changed the active model: %v", out["active"])
+			}
+			if err := os.WriteFile(path, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if code, out := save(); code != http.StatusOK {
+				t.Fatalf("retry: %d %v", code, out)
+			}
+			cfg := readConfig(t, path)
+			if len(cfg.Models) != 1 || cfg.Models[0].Alias() != "renamed" || cfg.Models[0].ContextWindow != 16384 ||
+				(active && (cfg.Model.Alias() != "renamed" || cfg.Model.ContextWindow != 16384)) {
+				t.Fatalf("retry did not persist updated models: %+v, active=%+v", cfg.Models, cfg.Model)
+			}
+		})
+	}
+}
+
+// The edit form paints the model, not the row's provenance or the shape of its
+// credential. Editing a connection rewrites every kept row, so a field the form
+// cannot echo must survive that rewrite: an isolated edit that only fixed the
+// context window came back with `source` and `key_scheme` cleared, and a row
+// whose token rides `Authorization: Bearer` then 401'd on every later call.
+func TestUpdateModelKeepsFieldsTheFormNeverShows(t *testing.T) {
+	noWait := false
+	row := config.ModelConfig{
+		Name: "claude", Provider: "custom", Source: "claude",
+		APIType: config.APITypeOpenAI, BaseURL: "https://relay.example/v1",
+		Model: "claude-sonnet", APIKey: "sk-x", KeyScheme: "bearer",
+		ContextWindow: 200000, OfflineWait: &noWait,
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = row
+		c.Models = []config.ModelConfig{row}
+	})
+
+	code, out := doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("claude", "claude-sonnet", "https://relay.example/v1"),
+		`{"context_window":123456}`))
+	if code != http.StatusOK {
+		t.Fatalf("update = %d %v", code, out)
+	}
+	cfg := readConfig(t, path)
+	if len(cfg.Models) != 1 {
+		t.Fatalf("registry after edit = %+v", cfg.Models)
+	}
+	got := cfg.Models[0]
+	if got.Source != "claude" {
+		t.Fatalf("source lost on edit: %q", got.Source)
+	}
+	if got.KeyScheme != "bearer" {
+		t.Fatalf("key_scheme lost on edit: %q", got.KeyScheme)
+	}
+	// The console only restates api_type when the user changed it, so an edit
+	// that keeps the model must keep the dialect: rebuilding without it sent
+	// an Anthropic body to an OpenAI-compatible relay.
+	if got.APIType != config.APITypeOpenAI {
+		t.Fatalf("api_type flipped on edit: %q", got.APIType)
+	}
+	if got.OfflineWait == nil || *got.OfflineWait {
+		t.Fatalf("offline_wait lost on edit: %v", got.OfflineWait)
+	}
+	if got.ContextWindow != 123456 {
+		t.Fatalf("edited limit did not land: %d", got.ContextWindow)
+	}
+}
+
+// A connection has no record of its own — it is the rows sharing a provider,
+// an endpoint, a dialect and a key — so the name the console paints on the card
+// rides on every one of them. Three ways it has to move: out through the list,
+// through an edit that never mentions it, and back to empty on purpose. Without
+// the middle one a rename would survive only until the next unrelated save.
+func TestConnectionNameRidesTheRows(t *testing.T) {
+	row := config.ModelConfig{
+		Name: "relay", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-1", APIKey: "sk-x",
+		ConnName: "公司中转",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = row
+		c.Models = []config.ModelConfig{row}
+	})
+
+	code, out := doJSON(t, h, authedReq(http.MethodGet, "/api/models", nil))
+	if code != http.StatusOK {
+		t.Fatalf("list = %d", code)
+	}
+	models, _ := out["models"].([]any)
+	if len(models) != 1 {
+		t.Fatalf("models = %v", out["models"])
+	}
+	first, _ := models[0].(map[string]any)
+	if first["conn_name"] != "公司中转" {
+		t.Fatalf("conn_name on the wire = %v", first["conn_name"])
+	}
+
+	code, out = doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("relay", "m-1", "https://relay.example/v1"), `{"max_tokens":4096}`))
+	if code != http.StatusOK {
+		t.Fatalf("update = %d %v", code, out)
+	}
+	if got := readConfig(t, path).Models[0].ConnName; got != "公司中转" {
+		t.Fatalf("conn_name lost on an edit that did not mention it: %q", got)
+	}
+
+	// "" is the deliberate "name the card after the vendor again", which is a
+	// different instruction from the omitted field above.
+	code, out = doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("relay", "m-1", "https://relay.example/v1"), `{"conn_name":""}`))
+	if code != http.StatusOK {
+		t.Fatalf("clear = %d %v", code, out)
+	}
+	if got := readConfig(t, path).Models[0].ConnName; got != "" {
+		t.Fatalf("conn_name not cleared: %q", got)
+	}
+
+	// A duplicate shares the source's endpoint and key, so it joins the same
+	// card and inherits the name instead of arriving nameless.
+	code, out = doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("relay", "m-1", "https://relay.example/v1"), `{"conn_name":"公司中转"}`))
+	if code != http.StatusOK {
+		t.Fatalf("rename = %d %v", code, out)
+	}
+	code, out = doJSON(t, h, jsonReq(http.MethodPost, "/api/models",
+		`{"provider":"custom","model":"m-1","base_url":"https://relay.example/v1","api_type":"openai","alias":"relay-copy","copy_from":"relay"}`))
+	if code != http.StatusOK {
+		t.Fatalf("copy = %d %v", code, out)
+	}
+	if out["conn_name"] != "公司中转" {
+		t.Fatalf("a copy of a named connection arrived nameless: %v", out["conn_name"])
+	}
+}
+
+// A row whose credential another application owns (an env reference or a
+// subscription login) carries no api_key, so the rebuilt entry would come back
+// keyless unless the reference rides the edit. A typed key replaces it.
+func TestUpdateModelKeepsACredentialReference(t *testing.T) {
+	row := config.ModelConfig{
+		Name: "work", Provider: "custom", APIType: config.APITypeAnthropic,
+		BaseURL: "https://relay.example/v1", Model: "claude-sonnet",
+		KeyRef: "ccswitch:claude:work", Auth: "anthropic",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = row
+		c.Models = []config.ModelConfig{row}
+	})
+
+	code, out := doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("work", "claude-sonnet", "https://relay.example/v1"),
+		`{"max_tokens":4096}`))
+	if code != http.StatusOK {
+		t.Fatalf("update = %d %v", code, out)
+	}
+	cfg := readConfig(t, path)
+	if got := cfg.Models[0]; got.KeyRef != "ccswitch:claude:work" || got.Auth != "anthropic" {
+		t.Fatalf("credential reference lost on edit: %+v", got)
+	}
+	if cfg.Models[0].NoAuth {
+		t.Fatal("a row with a credential reference must not read as no-auth")
+	}
+
+	// A key typed into the form is the row's credential from then on.
+	code, out = doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("work", "claude-sonnet", "https://relay.example/v1"),
+		`{"api_key":"sk-new"}`))
+	if code != http.StatusOK {
+		t.Fatalf("update with a key = %d %v", code, out)
+	}
+	cfg = readConfig(t, path)
+	if got := cfg.Models[0]; got.KeyRef != "" || got.Auth != "" || got.APIKey != "sk-new" {
+		t.Fatalf("typed key did not replace the reference: %+v", got)
+	}
+}
+
+// A row whose credential is a reference — an env var, another app's store, a
+// subscription login — has no api_key to echo. An edit that types none must
+// keep the reference: the required-key check used to answer 400, and when a
+// second account of the same vendor existed it borrowed that account's static
+// key instead, which then outranked the reference the row was configured with.
+func TestUpdateModelKeepsAReferenceCredential(t *testing.T) {
+	row := config.ModelConfig{
+		Name: "work", Provider: "deepseek", APIType: config.APITypeAnthropic,
+		BaseURL: "https://api.deepseek.com/anthropic", Model: "deepseek-flash",
+		KeyEnv: "OPENPANDA_TEST_DEEPSEEK_KEY", ContextWindow: 64000,
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = row
+		c.Models = []config.ModelConfig{row}
+	})
+
+	code, out := doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("work", "deepseek-flash", "https://api.deepseek.com/anthropic"),
+		`{"max_tokens":4096}`))
+	if code != http.StatusOK {
+		t.Fatalf("update = %d %v", code, out)
+	}
+	got := readConfig(t, path).Models[0]
+	if got.KeyEnv != "OPENPANDA_TEST_DEEPSEEK_KEY" {
+		t.Fatalf("key_env lost on edit: %q", got.KeyEnv)
+	}
+	if got.APIKey != "" {
+		t.Fatalf("a reference row picked up a literal key: %q", got.APIKey)
+	}
+	if got.MaxTokens != 4096 {
+		t.Fatalf("edited limit did not land: %d", got.MaxTokens)
+	}
+}
+
+// The provider-wide lookup must not hand a reference row the key of a second
+// account under the same vendor: that key would be written into the row and
+// sent instead of the credential it was configured with.
+func TestUpdateModelDoesNotBorrowAnotherAccountsKeyForAReferenceRow(t *testing.T) {
+	ref := config.ModelConfig{
+		Name: "ref", Provider: "deepseek", APIType: config.APITypeAnthropic,
+		BaseURL: "https://api.deepseek.com/anthropic", Model: "deepseek-flash",
+		KeyRef: "ccswitch:claude:work",
+	}
+	other := config.ModelConfig{
+		Name: "other", Provider: "deepseek", APIType: config.APITypeAnthropic,
+		BaseURL: "https://api.deepseek.com/anthropic", Model: "deepseek-pro",
+		APIKey: "sk-other-account",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = ref
+		c.Models = []config.ModelConfig{ref, other}
+	})
+
+	code, out := doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("ref", "deepseek-flash", "https://api.deepseek.com/anthropic"),
+		`{"max_tokens":2048}`))
+	if code != http.StatusOK {
+		t.Fatalf("update = %d %v", code, out)
+	}
+	got := readConfig(t, path).Models[0]
+	if got.KeyRef != "ccswitch:claude:work" || got.APIKey != "" {
+		t.Fatalf("reference row borrowed another account: key_ref=%q api_key=%q", got.KeyRef, got.APIKey)
+	}
+}
+
+// A custom relay keeps the dialect it was configured with even when the model
+// id changes: the id is the vendor's, the wire shape is the endpoint's, and
+// the console never restates api_type for an untouched switch.
+func TestUpdateModelKeepsTheDialectWhenOnlyTheModelChanges(t *testing.T) {
+	row := config.ModelConfig{
+		Name: "relay", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "gpt-4o", APIKey: "sk-x",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = row
+		c.Models = []config.ModelConfig{row}
+	})
+
+	code, out := doJSON(t, h, jsonReq(http.MethodPut,
+		entryURL("relay", "gpt-4o", "https://relay.example/v1"), `{"model":"gpt-5"}`))
+	if code != http.StatusOK {
+		t.Fatalf("update = %d %v", code, out)
+	}
+	got := readConfig(t, path).Models[0]
+	if got.Model != "gpt-5" {
+		t.Fatalf("model id did not change: %q", got.Model)
+	}
+	if got.APIType != config.APITypeOpenAI {
+		t.Fatalf("dialect flipped with the model id: %q", got.APIType)
 	}
 }
 
@@ -1024,5 +1407,506 @@ func TestModelEntryCarriesTheImportSource(t *testing.T) {
 	}, config.ModelConfig{})
 	if handWritten.Source != "" {
 		t.Fatalf("hand-written row got source %q", handWritten.Source)
+	}
+}
+
+// TestRemoveModelRetryDoesNotFallBackToTheSiblingAccount: a delete retried
+// after its response was lost carries a key digest that no longer matches
+// anything — the row it named is gone. The alias alone must not pick the
+// surviving account of the same vendor; the second click used to remove the
+// sibling the request was never pointed at.
+func TestRemoveModelRetryDoesNotFallBackToTheSiblingAccount(t *testing.T) {
+	accountA := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-a", APIKey: "ka",
+	}
+	accountB := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-b", APIKey: "kb",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = accountA
+		c.Models = []config.ModelConfig{accountA, accountB}
+	})
+
+	q := url.Values{}
+	q.Set("model", "m-b")
+	q.Set("base_url", "https://relay.example/v1")
+	q.Set("key", keyFingerprint("kb"))
+	target := "/api/models/shared?" + q.Encode()
+
+	code, out := doJSON(t, h, authedReq(http.MethodDelete, target, nil))
+	if code != http.StatusOK {
+		t.Fatalf("first delete = %d %v", code, out)
+	}
+	// The retry is the same request: B is already gone, so its digest matches
+	// nothing. A is the only row left under the alias and must survive.
+	code, out = doJSON(t, h, authedReq(http.MethodDelete, target, nil))
+	if code != http.StatusNotFound {
+		t.Fatalf("retry with a stale digest = %d %v, want 404", code, out)
+	}
+	cfg := readConfig(t, path)
+	if len(cfg.Models) != 1 || cfg.Models[0].APIKey != "ka" {
+		t.Fatalf("registry after the retry = %+v, want the other account untouched", cfg.Models)
+	}
+}
+
+// TestAddModelBorrowsTheKeyOfTheAccountItNames: two rows of one vendor share
+// the alias, so "extend this connection" has to say which account it means.
+// An alias-only lookup handed the new row the first row's credential — the
+// other account's — and the replacement then failed to authenticate.
+func TestAddModelBorrowsTheKeyOfTheAccountItNames(t *testing.T) {
+	accountA := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-a", APIKey: "ka",
+	}
+	accountB := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-b", APIKey: "kb",
+		KeyScheme: "bearer",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = accountA
+		c.Models = []config.ModelConfig{accountA, accountB}
+	})
+
+	body := `{"provider":"custom","base_url":"https://relay.example/v1","api_type":"openai",` +
+		`"model":"m-new","alias":"shared","reuse_from":"shared","reuse_from_key":"` + keyFingerprint("kb") + `"}`
+	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models", body))
+	if code != http.StatusOK {
+		t.Fatalf("add borrowing B's key = %d %v", code, out)
+	}
+	var added config.ModelConfig
+	for _, m := range readConfig(t, path).Models {
+		if m.Model == "m-new" {
+			added = m
+		}
+	}
+	if added.APIKey != "kb" {
+		t.Fatalf("new row key = %q, want B's key", added.APIKey)
+	}
+	if added.KeyScheme != "bearer" {
+		t.Fatalf("new row key_scheme = %q, want B's bearer", added.KeyScheme)
+	}
+
+	// A digest that names no row must refuse rather than fall through to
+	// "whatever key this provider has" — that is how A's credential was
+	// silently bound to a replacement for B.
+	body = `{"provider":"custom","base_url":"https://relay.example/v1","api_type":"openai",` +
+		`"model":"m-lost","alias":"shared","reuse_from":"shared","reuse_from_key":"deadbeef"}`
+	code, out = doJSON(t, h, jsonReq(http.MethodPost, "/api/models", body))
+	if code != http.StatusBadRequest {
+		t.Fatalf("add naming a vanished account = %d %v, want 400", code, out)
+	}
+	if n := len(readConfig(t, path).Models); n != 3 {
+		t.Fatalf("a refused add wrote a row: %d rows", n)
+	}
+}
+
+// TestKeyReferenceFingerprintsAddressTheirRows: the list signs whatever the
+// row's credential is — a literal key, a CC Switch reference, or an env var
+// name — but the addressing paths digested APIKey alone. Every valid
+// fingerprint from a key_ref/key_env row therefore matched nothing: a PUT
+// answered 404 and a borrow answered 400.
+func TestKeyReferenceFingerprintsAddressTheirRows(t *testing.T) {
+	ref := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-ref", KeyRef: "ccswitch:claude:p-1",
+	}
+	env := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-env", KeyEnv: "OPENPANDA_TEST_KEY",
+	}
+	t.Setenv("OPENPANDA_TEST_KEY", "sk-from-env")
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = ref
+		c.Models = []config.ModelConfig{ref, env}
+	})
+
+	// A PUT addressed by the reference's own digest rewrites that row.
+	q := url.Values{}
+	q.Set("model", "m-ref")
+	q.Set("base_url", "https://relay.example/v1")
+	q.Set("key", keyFingerprint(fingerprintSource(ref)))
+	body := `{"provider":"custom","base_url":"https://relay.example/v1","api_type":"openai",` +
+		`"model":"m-ref","alias":"shared","context_window":64000}`
+	code, out := doJSON(t, h, jsonReq(http.MethodPut, "/api/models/shared?"+q.Encode(), body))
+	if code != http.StatusOK {
+		t.Fatalf("update a key_ref row by its fingerprint = %d %v", code, out)
+	}
+	cfg := readConfig(t, path)
+	var gotRef config.ModelConfig
+	for _, m := range cfg.Models {
+		if m.Model == "m-ref" {
+			gotRef = m
+		}
+	}
+	if gotRef.KeyRef != ref.KeyRef {
+		t.Fatalf("key_ref after update = %q, want %q", gotRef.KeyRef, ref.KeyRef)
+	}
+	if gotRef.ContextWindow != 64000 {
+		t.Fatalf("the update did not land: context_window = %d", gotRef.ContextWindow)
+	}
+
+	// The same address works for a key_env row.
+	q.Set("model", "m-env")
+	q.Set("key", keyFingerprint(fingerprintSource(env)))
+	body = `{"provider":"custom","base_url":"https://relay.example/v1","api_type":"openai",` +
+		`"model":"m-env","alias":"shared","context_window":32000}`
+	code, out = doJSON(t, h, jsonReq(http.MethodPut, "/api/models/shared?"+q.Encode(), body))
+	if code != http.StatusOK {
+		t.Fatalf("update a key_env row by its fingerprint = %d %v", code, out)
+	}
+	cfg = readConfig(t, path)
+	var gotEnv config.ModelConfig
+	for _, m := range cfg.Models {
+		if m.Model == "m-env" {
+			gotEnv = m
+		}
+	}
+	if gotEnv.KeyEnv != env.KeyEnv {
+		t.Fatalf("key_env after update = %q, want %q", gotEnv.KeyEnv, env.KeyEnv)
+	}
+
+	// The same digest addresses a delete: the row carrying the reference goes,
+	// its sibling stays.
+	code, out = doJSON(t, h, authedReq(http.MethodDelete, "/api/models/shared?"+q.Encode(), nil))
+	if code != http.StatusOK {
+		t.Fatalf("delete a key_env row by its fingerprint = %d %v", code, out)
+	}
+	cfg = readConfig(t, path)
+	if len(cfg.Models) != 1 || cfg.Models[0].Model != "m-ref" {
+		t.Fatalf("registry after the delete = %+v, want only the key_ref row", cfg.Models)
+	}
+}
+
+// TestAddModelBorrowsAReferenceCredential: "extend this connection" on a row
+// that stores no secret has to carry the reference. The provider-wide lookup
+// must not stand in for it — with two accounts under one alias, that is how a
+// replacement row was saved with the other account's literal key.
+func TestAddModelBorrowsAReferenceCredential(t *testing.T) {
+	inline := config.ModelConfig{
+		Name: "shared", Provider: "deepseek", APIType: config.APITypeOpenAI,
+		BaseURL: "https://api.deepseek.com", Model: "deepseek-chat", APIKey: "sk-a",
+	}
+	ref := config.ModelConfig{
+		Name: "shared", Provider: "deepseek", APIType: config.APITypeOpenAI,
+		BaseURL: "https://api.deepseek.com", Model: "deepseek-reasoner",
+		KeyRef: "ccswitch:claude:p-1", KeyScheme: "bearer",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = inline
+		c.Models = []config.ModelConfig{inline, ref}
+	})
+
+	body := `{"provider":"deepseek","model":"deepseek-chat","alias":"shared",` +
+		`"reuse_from":"shared","reuse_from_key":"` + keyFingerprint(fingerprintSource(ref)) + `"}`
+	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models", body))
+	if code != http.StatusOK {
+		t.Fatalf("add borrowing a key_ref credential = %d %v", code, out)
+	}
+	var added config.ModelConfig
+	for _, m := range readConfig(t, path).Models {
+		if m.Model == "deepseek-chat" && m.Name != inline.Name {
+			added = m
+		}
+	}
+	if added.KeyRef != ref.KeyRef {
+		t.Fatalf("new row key_ref = %q, want %q", added.KeyRef, ref.KeyRef)
+	}
+	if added.APIKey != "" {
+		t.Fatalf("new row borrowed the other account's literal key %q", added.APIKey)
+	}
+	if added.KeyScheme != "bearer" {
+		t.Fatalf("new row key_scheme = %q, want the lender's bearer", added.KeyScheme)
+	}
+}
+
+// TestCopyModelCarriesAReferenceCredential: a copy is the same rule — the
+// panel never sees the secret, so the reference is what travels.
+func TestCopyModelCarriesAReferenceCredential(t *testing.T) {
+	src := config.ModelConfig{
+		Name: "ref", Provider: "custom", APIType: config.APITypeOpenAI,
+		BaseURL: "https://relay.example/v1", Model: "m-1", KeyRef: "ccswitch:claude:p-1",
+		KeyScheme: "bearer",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = src
+		c.Models = []config.ModelConfig{src}
+	})
+
+	body := `{"provider":"custom","base_url":"https://relay.example/v1","api_type":"openai",` +
+		`"model":"m-1","alias":"ref-copy","copy_from":"ref","copy_from_key":"` +
+		keyFingerprint(fingerprintSource(src)) + `"}`
+	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models", body))
+	if code != http.StatusOK {
+		t.Fatalf("copy a key_ref row = %d %v", code, out)
+	}
+	var copied config.ModelConfig
+	for _, m := range readConfig(t, path).Models {
+		if m.Alias() == "ref-copy" {
+			copied = m
+		}
+	}
+	if copied.KeyRef != src.KeyRef || copied.APIKey != "" {
+		t.Fatalf("copy credential = ref %q key %q, want ref %q and no literal key", copied.KeyRef, copied.APIKey, src.KeyRef)
+	}
+	if copied.KeyScheme != "bearer" {
+		t.Fatalf("copy key_scheme = %q, want the source's bearer", copied.KeyScheme)
+	}
+}
+
+// TestUseModelWritesTheCredentialForm: switching the live account rewrites the
+// whole credential, not just api_key. Writing only the literal key left A's
+// key_env in `model:` after switching to B — the interface said B, the file
+// still named A — and dropped B's key_scheme, so a Bearer token came back on
+// the dialect's default header.
+func TestUseModelWritesTheCredentialForm(t *testing.T) {
+	t.Setenv("A_KEY", "sk-a")
+	a := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeAnthropic,
+		BaseURL: "https://relay.example/v1", Model: "m-a", KeyEnv: "A_KEY",
+	}
+	b := config.ModelConfig{
+		Name: "shared", Provider: "custom", APIType: config.APITypeAnthropic,
+		BaseURL: "https://relay.example/v1", Model: "m-b",
+		KeyRef: "ccswitch:claude:p-1", KeyScheme: "bearer",
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = a
+		c.Models = []config.ModelConfig{a, b}
+	})
+
+	q := url.Values{}
+	q.Set("model", "m-b")
+	q.Set("base_url", "https://relay.example/v1")
+	q.Set("key", keyFingerprint(fingerprintSource(b)))
+	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models/shared/use?"+q.Encode(), ""))
+	if code != http.StatusOK {
+		t.Fatalf("switch to the key_ref account = %d %v", code, out)
+	}
+	cfg := readConfig(t, path)
+	if cfg.Model.KeyEnv != "" {
+		t.Fatalf("model.key_env = %q, want it cleared", cfg.Model.KeyEnv)
+	}
+	if cfg.Model.KeyRef != b.KeyRef {
+		t.Fatalf("model.key_ref = %q, want %q", cfg.Model.KeyRef, b.KeyRef)
+	}
+	if cfg.Model.KeyScheme != "bearer" {
+		t.Fatalf("model.key_scheme = %q, want bearer", cfg.Model.KeyScheme)
+	}
+}
+
+func TestCCSwitchRegistrationMatchesProtocol(t *testing.T) {
+	const base = "https://relay.invalid/v1"
+	const model = "shared-model"
+	dbPath := filepath.Join(t.TempDir(), "cc-switch.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, is_current BOOLEAN, sort_index INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	documents := map[string]map[string]any{
+		"claude": {"env": map[string]string{"ANTHROPIC_BASE_URL": base, "ANTHROPIC_MODEL": model, "ANTHROPIC_API_KEY": "fixture"}},
+		"codex": {
+			"auth":   map[string]string{"OPENAI_API_KEY": "fixture"},
+			"config": "model_provider = \"fixture\"\nmodel = \"shared-model\"\n[model_providers.fixture]\nbase_url = \"https://relay.invalid/v1\"\nwire_api = \"chat\"\n",
+		},
+	}
+	for app, doc := range documents {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO providers VALUES (?,?,?,?,1,1)", app, app, app, string(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A second Codex entry uses the same URL and model via Responses.
+	responses := documents["codex"]
+	responses["config"] = strings.Replace(responses["config"].(string), "\"chat\"", "\"responses\"", 1)
+	raw, err := json.Marshal(responses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO providers VALUES (?,?,?,?,0,2)", "codex-responses", "codex", "Responses", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CC_SWITCH_DB", dbPath)
+	h, _ := newModelPanel(t, func(c *config.Config) {
+		c.Models = []config.ModelConfig{{BaseURL: base, Model: model, APIType: "openai"}}
+	})
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, authedReq(http.MethodGet, "/api/models/ccswitch", nil))
+	var payload struct {
+		Groups []localmodels.Source `json:"groups"`
+	}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &payload) != nil {
+		t.Fatalf("discover CC Switch: HTTP %d, %s", rr.Code, rr.Body.String())
+	}
+	rows := make(map[string]localmodels.Candidate)
+	for _, group := range payload.Groups {
+		for _, row := range group.Candidates {
+			rows[row.APIType] = row
+		}
+	}
+	if !rows["openai"].Existing || !rows["anthropic"].Importable || rows["anthropic"].Existing ||
+		!rows["responses"].Importable || rows["responses"].Existing {
+		t.Fatalf("expected only the registered OpenAI row to be marked existing: %+v", rows)
+	}
+	if rows["openai"].ID == rows["responses"].ID || rows["openai"].Group == rows["responses"].Group {
+		t.Fatal("CC Switch merged the two Codex protocols into one selectable row or group")
+	}
+}
+
+func TestCCSwitchDiscoveredCandidatesImportToDisk(t *testing.T) {
+	isolateUserDirs(t)
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", home)
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	t.Setenv("PATH", home)
+	t.Setenv("NO_PROXY", "*")
+	t.Setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "")
+	const base = "https://relay.invalid/v1"
+	const model = "shared-model"
+	dbPath := filepath.Join(home, "cc-switch.db")
+	t.Setenv("CC_SWITCH_DB", dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, is_current BOOLEAN, sort_index INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	claude := `{"env":{"ANTHROPIC_BASE_URL":"https://relay.invalid/v1","ANTHROPIC_MODEL":"shared-model[1M]","ANTHROPIC_AUTH_TOKEN":"synthetic-claude"}}`
+	codex := `{"auth":{"OPENAI_API_KEY":"synthetic-codex"},"config":"model_provider = \"fixture\"\nmodel = \"shared-model\"\n[model_providers.fixture]\nbase_url = \"https://relay.invalid/v1\"\nwire_api = \"responses\"\n"}`
+	gemini := `{"env":{"GOOGLE_GEMINI_BASE_URL":"https://relay.invalid/v1","GEMINI_MODEL":"models/shared-model","GEMINI_API_KEY":"synthetic-gemini"}}`
+	for app, settings := range map[string]string{"claude": claude, "codex": codex, "gemini": gemini} {
+		if _, err := db.Exec("INSERT INTO providers VALUES (?,?,?,?,1,1)", app, app, app, settings); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec("ALTER TABLE providers ADD COLUMN meta TEXT"); err != nil {
+		t.Fatal(err)
+	}
+	desktop := `{"env":{"ANTHROPIC_BASE_URL":"https://relay.invalid/desktop","ANTHROPIC_MODEL":"shared-model","ANTHROPIC_API_KEY":"synthetic-desktop"}}`
+	if _, err := db.Exec("INSERT INTO providers VALUES (?,?,?,?,1,1,?)", "desktop", "claude-desktop", "Desktop", desktop,
+		`{"apiFormat":"openai_chat"}`); err != nil {
+		t.Fatal(err)
+	}
+	h, path := newModelPanel(t, func(c *config.Config) {
+		c.Model = config.ModelConfig{BaseURL: base, APIType: "openai", Model: model}
+		c.Models = []config.ModelConfig{c.Model}
+	})
+	list := func() []localmodels.Candidate {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, authedReq(http.MethodGet, "/api/models/ccswitch", nil))
+		var payload struct{ Groups []localmodels.Source }
+		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &payload) != nil {
+			t.Fatalf("discover CC Switch: HTTP %d, %s", rr.Code, rr.Body.String())
+		}
+		var candidates []localmodels.Candidate
+		for _, group := range payload.Groups {
+			candidates = append(candidates, group.Candidates...)
+		}
+		return candidates
+	}
+	var items []modelImportItem
+	for _, c := range list() {
+		if c.Existing || !c.Importable || c.Model != model || c.KeyRef == "" {
+			t.Fatalf("expected separate selectable row: %+v", c)
+		}
+		items = append(items, modelImportItem{CandidateID: c.ID, Provider: c.Provider, Model: c.Model, BaseURL: c.BaseURL,
+			APIType: c.APIType, KeyRef: c.KeyRef, NoAuth: c.NoAuth, Auth: c.Auth, ContextWindow: c.ContextWindow})
+	}
+	if len(items) != 4 {
+		t.Fatalf("discovered %d candidates, want 4", len(items))
+	}
+	submitItems := func(selected []modelImportItem) (int, map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"items": selected})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doJSON(t, h, jsonReq(http.MethodPost, "/api/models/import", string(raw)))
+	}
+	importItems := func(selected []modelImportItem) map[string]any {
+		t.Helper()
+		code, result := submitItems(selected)
+		if code != http.StatusOK {
+			t.Fatalf("import: HTTP %d %v", code, result)
+		}
+		return result
+	}
+	validConfig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("models: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := submitItems(items); code != http.StatusInternalServerError {
+		t.Fatalf("malformed config should prevent import, got HTTP %d", code)
+	}
+	for _, candidate := range list() {
+		if candidate.Existing {
+			t.Fatalf("failed import changed the registry in memory: %s", candidate.APIType)
+		}
+	}
+	if err := os.WriteFile(path, validConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if result := importItems(items); result["added"] != float64(4) {
+		t.Fatalf("expected four imported model rows, got %v", result)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := make(map[string]config.ModelConfig)
+	for _, row := range cfg.Models {
+		rows[row.APIType] = row
+	}
+	if len(cfg.Models) != 5 || rows["anthropic"].KeyRef != "ccswitch:claude:claude" ||
+		rows["anthropic"].KeyScheme != "bearer" || rows["anthropic"].ContextWindow != 1_000_000 ||
+		rows["responses"].KeyRef != "ccswitch:codex:codex" || rows["google"].KeyRef != "ccswitch:gemini:gemini" ||
+		rows["openai"].KeyRef != "ccswitch:claude-desktop:desktop" || rows["openai"].ConnName != "Desktop" {
+		t.Fatalf("persisted protocols and credential metadata differ: api types found=%d", len(rows))
+	}
+	persisted, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(persisted), "synthetic-") {
+		t.Fatal("import wrote a credential value instead of its reference")
+	}
+	for _, c := range list() {
+		if !c.Existing {
+			t.Fatalf("imported protocol %s is still selectable", c.APIType)
+		}
+	}
+
+	// A row selected before CC Switch changes its endpoint is stale. A later
+	// import must still match the provider currently stored in CC Switch.
+	moved := strings.ReplaceAll(claude, "relay.invalid", "other.invalid")
+	if _, err := db.Exec("UPDATE providers SET settings_config=? WHERE app_type='claude'", moved); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.APIType == "anthropic" {
+			result := importItems([]modelImportItem{item})
+			skipped, _ := result["skipped"].([]any)
+			if result["added"] != float64(0) || len(skipped) != 1 ||
+				!strings.Contains(skipped[0].(string), "no longer matches") {
+				t.Fatalf("stale CC Switch candidate was not rejected: %v", result)
+			}
+		}
 	}
 }
