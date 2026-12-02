@@ -5,17 +5,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"strings"
-	"testing"
-
 	agentreg "github.com/Xustalis/OpenPanda/internal/agents"
-	"github.com/Xustalis/OpenPanda/internal/askengine"
 	"github.com/Xustalis/OpenPanda/internal/commander"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
@@ -29,53 +19,15 @@ import (
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
 	"gopkg.in/yaml.v3"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
 )
-
-// ---- shared helpers ----
-
-// newEnginePanel builds a panel wired to a real ask engine (bogus model
-// endpoint, temp storage) plus a seeded config file, so the settings
-// write-paths (PUT /api/settings/*) run against real persistence.
-func newEnginePanel(t *testing.T) (http.Handler, *config.Config, string) {
-	t.Helper()
-	tmp := t.TempDir()
-	cfg := isolatedConfig(t)
-	// A endpoint nothing listens on: construction must succeed without dialing.
-	cfg.Model.BaseURL = "http://127.0.0.1:9"
-	cfg.Model.Model = "test-model"
-	cfg.Model.APIKey = ""
-	eng, err := askengine.New(context.Background(), cfg, askengine.Options{})
-	if err != nil {
-		t.Fatalf("askengine.New: %v", err)
-	}
-	t.Cleanup(eng.Close)
-
-	configPath := filepath.Join(tmp, "config.yaml")
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	h := New(Deps{
-		Store:      newTestStore(t),
-		Engine:     eng,
-		Cfg:        cfg,
-		ConfigPath: configPath,
-		StaticDir:  t.TempDir(),
-		Token:      testToken,
-	})
-	return h, cfg, configPath
-}
-
-// jsonReq builds an authorized JSON request.
-func jsonReq(method, target, body string) *http.Request {
-	req := authedReq(method, target, strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	return req
-}
 
 // ---- sessions ----
 
@@ -516,6 +468,107 @@ func TestSessionWorktreeRevert(t *testing.T) {
 	}
 }
 
+func TestSessionWorktreeRevertConflictLeavesCheckoutClean(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	for _, scenario := range []string{"conflict", "manual revert", "independent later commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo := newPanelGitRepo(t)
+			git := func(args ...string) (string, error) {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+				out, err := cmd.CombinedOutput()
+				return strings.TrimSpace(string(out)), err
+			}
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := git(args...)
+				if err != nil {
+					t.Fatalf("git %v: %v %s", args, err, out)
+				}
+				return out
+			}
+			put := func(dir, name, body string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const file = "same.txt"
+			put(repo, file, "base")
+			run("add", file)
+			run("commit", "-m", "base")
+			wt, err := sessions.OpenWorktrees(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := New(Deps{Store: newTestStore(t), Sessions: sessions.NewStore(t.TempDir()), Worktrees: wt,
+				StaticDir: t.TempDir(), Token: testToken})
+			code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/sessions", `{"title":"document edit"}`))
+			id, _ := out["id"].(string)
+			worktree, _ := out["worktree"].(string)
+			if code != http.StatusOK || id == "" || worktree == "" {
+				t.Fatalf("create: %d %v", code, out)
+			}
+			put(worktree, file, "session edit")
+			path := "/api/sessions/" + id
+			if code, out := doJSON(t, h, jsonReq(http.MethodPost, path+"/merge", "{}")); code != http.StatusOK {
+				t.Fatalf("merge: %d %v", code, out)
+			}
+			merged := run("rev-parse", "HEAD")
+			laterFile := file
+			if scenario == "independent later commit" {
+				laterFile = "other.txt"
+			}
+			put(repo, laterFile, "later edit")
+			run("add", laterFile)
+			run("commit", "-m", "later edit")
+			head := run("rev-parse", "HEAD")
+			if scenario == "manual revert" {
+				if msg, err := git("revert", "--no-edit", "-m", "1", merged); err == nil || !strings.Contains(msg, "CONFLICT") {
+					t.Fatalf("manual revert: %v %s", err, msg)
+				}
+				put(repo, file, "later edit")
+				run("add", file)
+				if run("rev-parse", "--verify", "REVERT_HEAD") != merged {
+					t.Fatal("manual revert is no longer active")
+				}
+			}
+			if status := run("status", "--porcelain"); status != "" {
+				t.Fatalf("expected a clean index and worktree before request: %q", status)
+			}
+			code, out = doJSON(t, h, jsonReq(http.MethodPost, path+"/revert", "{}"))
+			revertHead, revertErr := git("rev-parse", "--verify", "REVERT_HEAD")
+			if status := run("status", "--porcelain"); status != "" {
+				t.Errorf("revert left a dirty worktree: %q", status)
+			}
+			if data, err := os.ReadFile(filepath.Join(repo, laterFile)); err != nil || strings.TrimSpace(string(data)) != "later edit" {
+				t.Errorf("later edit changed: %q, %v", data, err)
+			}
+			if scenario == "independent later commit" {
+				if code != http.StatusOK || out["reverted"] != true || revertErr == nil || run("rev-parse", "HEAD^") != head {
+					t.Fatalf("independent revert: %d %v, REVERT_HEAD=%q %v", code, out, revertHead, revertErr)
+				}
+				return
+			}
+			if code != http.StatusConflict || run("rev-parse", "HEAD") != head ||
+				run("rev-parse", "--verify", "refs/openpanda/merged/"+id) != merged {
+				t.Errorf("conflict response or rollback ref: %d %v", code, out)
+			}
+			if scenario == "manual revert" {
+				if revertErr != nil || revertHead != merged {
+					t.Errorf("existing manual revert lost: %q %v", revertHead, revertErr)
+				}
+			} else if revertErr == nil {
+				t.Errorf("new failed revert left REVERT_HEAD=%q", revertHead)
+			}
+		})
+	}
+}
+
 // TestTaskRevertEndpoint exercises POST /api/tasks/{id}/revert: the run's git
 // baseline rolls back tracked edits and post-baseline files, and a second
 // revert answers 404 once the baseline ref is consumed.
@@ -562,312 +615,6 @@ func TestTaskRevertEndpoint(t *testing.T) {
 	}
 	if code, _ := doJSON(t, h, jsonReq(http.MethodPost, "/api/tasks/"+task.TaskID+"/revert", `{}`)); code != http.StatusNotFound {
 		t.Fatalf("re-revert status = %d, want 404", code)
-	}
-}
-
-// ---- model & MCP settings ----
-
-func TestModelSettingsGetMasksKey(t *testing.T) {
-	cfg := config.Default()
-	cfg.Model.APIKey = "sk-super-secret-1234"
-	h := New(Deps{Store: newTestStore(t), Cfg: cfg, StaticDir: t.TempDir(), Token: testToken})
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, authedReq(http.MethodGet, "/api/settings/model", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d", rr.Code)
-	}
-	body := rr.Body.String()
-	if strings.Contains(body, "sk-super-secret-1234") {
-		t.Fatalf("GET leaked the raw API key: %s", body)
-	}
-	var got modelSettingsJSON
-	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
-	// Head and tail: the tail alone cannot separate two accounts of one vendor.
-	if !got.APIKeySet || got.APIKeyHint != "sk-s…1234" {
-		t.Fatalf("key hint wrong: %+v", got)
-	}
-}
-
-func TestModelSettingsPutRoundTrip(t *testing.T) {
-	h, _, configPath := newEnginePanel(t)
-
-	// An engine-less panel rejects an empty base_url; with a holder wired a
-	// full save hot-loads the engine instead (TestModelSettingsHotLoadEngine).
-	// The bare config must clear Default()'s model endpoint: an empty request
-	// base_url means "keep the current one", and the default is non-empty.
-	bareCfg := config.Default()
-	bareCfg.Model.BaseURL = ""
-	bare := New(Deps{Store: newTestStore(t), Cfg: bareCfg, StaticDir: t.TempDir(), Token: testToken})
-	if code, _ := doJSON(t, bare, jsonReq(http.MethodPut, "/api/settings/model", `{}`)); code != http.StatusBadRequest {
-		t.Fatalf("put with empty base_url status = %d, want 400", code)
-	}
-
-	body := `{"api_type":"openai","base_url":"http://127.0.0.1:1/v1","model":"gpt-test","max_tokens":128}`
-	code, out := doJSON(t, h, jsonReq(http.MethodPut, "/api/settings/model", body))
-	if code != http.StatusOK {
-		t.Fatalf("put status = %d, out = %v", code, out)
-	}
-	if out["model"] != "gpt-test" || out["api_type"] != "openai" {
-		t.Fatalf("put echo wrong: %v", out)
-	}
-
-	// GET reflects the hot-swapped engine config.
-	code, out = doJSON(t, h, authedReq(http.MethodGet, "/api/settings/model", nil))
-	if code != http.StatusOK || out["model"] != "gpt-test" || out["base_url"] != "http://127.0.0.1:1/v1" {
-		t.Fatalf("get after put = %v", out)
-	}
-
-	// The config file on disk carries the new model.
-	data, err := os.ReadFile(configPath)
-	if err != nil || !strings.Contains(string(data), "gpt-test") {
-		t.Fatalf("config file not updated: %q err %v", data, err)
-	}
-}
-
-func TestModelSettingsTestEndpoint(t *testing.T) {
-	h, _, _ := newEnginePanel(t)
-
-	// A dead endpoint reports ok:false with the transport error, not a 5xx.
-	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/settings/model/test", `{"base_url":"http://127.0.0.1:9","model":"m"}`))
-	if code != http.StatusOK {
-		t.Fatalf("status = %d, out = %v", code, out)
-	}
-	if out["ok"] != false || out["error"] == "" {
-		t.Fatalf("dead endpoint must report ok:false with error: %v", out)
-	}
-
-	// Without an engine the connectivity test still works — the onboarding
-	// form verifies a candidate provider before the first save hot-loads
-	// the engine. A dead endpoint reports ok:false, not a 5xx.
-	bare := New(Deps{Store: newTestStore(t), StaticDir: t.TempDir(), Token: testToken})
-	code, out = doJSON(t, bare, jsonReq(http.MethodPost, "/api/settings/model/test", `{"base_url":"http://127.0.0.1:9","model":"m"}`))
-	if code != http.StatusOK || out["ok"] != false {
-		t.Fatalf("test without engine = %d %v, want 200 ok:false", code, out)
-	}
-}
-
-func TestModelSettingsToConfigMerge(t *testing.T) {
-	offlineOff := false
-	cur := config.ModelConfig{
-		Provider:       "minimax",
-		Name:           "mm",
-		APIType:        "anthropic",
-		BaseURL:        "https://api.minimax.cn/anthropic",
-		APIKey:         "sk-secret",
-		Model:          "MiniMax-M3",
-		MaxTokens:      131072,
-		ContextWindow:  1000000,
-		Thinking:       "on",
-		ThinkingBudget: 8192,
-		MaxRetries:     3,
-		OfflineWait:    &offlineOff,
-		NoAuth:         true,
-		Auth:           "bearer",
-		Params:         map[string]any{"temperature": 0.5},
-		Headers:        map[string]string{"X-Tenant": "blue"},
-	}
-
-	// A sparse request (form save) must keep every field the form does not
-	// carry — secrets, auth override, params, headers, thinking state.
-	got := modelSettingsToConfig(modelSettingsJSON{BaseURL: cur.BaseURL, Model: cur.Model, APIType: "openai"}, cur)
-	if got.APIKey != "sk-secret" || got.Auth != "bearer" || got.Headers["X-Tenant"] != "blue" || got.Params["temperature"] != 0.5 {
-		t.Fatalf("sparse save wiped escape-hatch fields: %+v", got)
-	}
-	if got.Thinking != "on" || got.ThinkingBudget != 8192 || got.ContextWindow != 1000000 || got.MaxRetries != 3 || !got.NoAuth {
-		t.Fatalf("sparse save wiped tuning fields: %+v", got)
-	}
-	// The gateway has no form control: a save must not re-arm what the YAML
-	// turned off.
-	if got.OfflineWait == nil || *got.OfflineWait {
-		t.Fatalf("sparse save re-armed the offline gate: %+v", got.OfflineWait)
-	}
-	if got.APIType != "openai" {
-		t.Fatalf("api_type not applied: %+v", got)
-	}
-
-	// Explicit values win; "auto" resets thinking to the provider default;
-	// a null-vs-absent no_auth keeps the stored flag.
-	noAuth := false
-	got = modelSettingsToConfig(modelSettingsJSON{
-		BaseURL:        cur.BaseURL,
-		Model:          "MiniMax-M2.7",
-		ContextWindow:  intPtr(204800),
-		Thinking:       "auto",
-		ThinkingBudget: intPtr(4096),
-		NoAuth:         &noAuth,
-		MaxRetries:     intPtr(9),
-	}, cur)
-	if got.Thinking != "" || got.ThinkingBudget != 4096 || got.ContextWindow != 204800 || got.NoAuth || got.MaxRetries != 9 {
-		t.Fatalf("explicit overrides not applied: %+v", got)
-	}
-	// An explicit zero resets the knob — the form's empty box means "use the
-	// provider/entry default", not "keep whatever was there".
-	got = modelSettingsToConfig(modelSettingsJSON{
-		BaseURL:        cur.BaseURL,
-		Model:          cur.Model,
-		MaxTokens:      intPtr(0),
-		ContextWindow:  intPtr(0),
-		ThinkingBudget: intPtr(0),
-		MaxRetries:     intPtr(0),
-	}, cur)
-	if got.MaxTokens != 0 || got.ContextWindow != 0 || got.ThinkingBudget != 0 || got.MaxRetries != 0 {
-		t.Fatalf("explicit zeros did not reset: %+v", got)
-	}
-	// A negative retry budget is the documented way to disable retries.
-	got = modelSettingsToConfig(modelSettingsJSON{MaxRetries: intPtr(-1)}, cur)
-	if got.MaxRetries != -1 {
-		t.Fatalf("negative retry budget not applied: %+v", got)
-	}
-	got = modelSettingsToConfig(modelSettingsJSON{BaseURL: cur.BaseURL, Model: cur.Model, Thinking: "off"}, cur)
-	if got.Thinking != "off" {
-		t.Fatalf("thinking off not applied: %+v", got)
-	}
-}
-
-func TestModelSettingsPutAdvancedRoundTrip(t *testing.T) {
-	h, _, _ := newEnginePanel(t)
-
-	body := `{"api_type":"anthropic","base_url":"https://api.minimax.cn/anthropic","model":"MiniMax-M3","max_tokens":131072,"context_window":1000000,"thinking":"on","thinking_budget":8192,"max_retries":3,"no_auth":false}`
-	code, out := doJSON(t, h, jsonReq(http.MethodPut, "/api/settings/model", body))
-	if code != http.StatusOK {
-		t.Fatalf("put status = %d, out = %v", code, out)
-	}
-	for k, want := range map[string]any{"context_window": 1000000.0, "thinking": "on", "thinking_budget": 8192.0, "no_auth": false} {
-		if out[k] != want {
-			t.Fatalf("put echo %s = %v, want %v (out=%v)", k, out[k], want, out)
-		}
-	}
-	code, out = doJSON(t, h, authedReq(http.MethodGet, "/api/settings/model", nil))
-	if code != http.StatusOK || out["thinking"] != "on" || out["context_window"] != 1000000.0 || out["thinking_budget"] != 8192.0 {
-		t.Fatalf("get after put = %v", out)
-	}
-}
-
-func TestAddModelAdvancedFields(t *testing.T) {
-	h, _, _ := newEnginePanel(t)
-
-	// Custom endpoint on a known vendor URL inherits catalogue tuning and
-	// keeps every explicit field the caller supplied.
-	body := `{"provider":"custom","base_url":"https://api.minimax.cn/anthropic","model":"MiniMax-M3","api_key":"sk-x","alias":"mmx","thinking":"on","thinking_budget":8192,"max_retries":3,"params":{"temperature":0.5},"headers":{"X-Tenant":"blue"}}`
-	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models", body))
-	if code != http.StatusOK {
-		t.Fatalf("add status = %d, out = %v", code, out)
-	}
-	if out["context_window"] != 1000000.0 || out["max_tokens"] != 131072.0 {
-		t.Fatalf("custom detect did not resolve catalogue tuning: %v", out)
-	}
-	if out["thinking"] != "on" || out["thinking_budget"] != 8192.0 || out["max_retries"] != 3.0 {
-		t.Fatalf("explicit tuning not persisted: %v", out)
-	}
-
-	// Keyless custom endpoint defaults to no-auth (same rule as the CLI).
-	code, out = doJSON(t, h, jsonReq(http.MethodPost, "/api/models", `{"provider":"custom","api_type":"openai","base_url":"http://127.0.0.1:9/v1","model":"local-m","alias":"loc"}`))
-	if code != http.StatusOK || out["no_auth"] != true {
-		t.Fatalf("keyless custom should be no_auth: %d %v", code, out)
-	}
-
-	// GET /api/models lists the new rows with the resolved fields.
-	code, out = doJSON(t, h, authedReq(http.MethodGet, "/api/models", nil))
-	if code != http.StatusOK {
-		t.Fatalf("list status = %d", code)
-	}
-	rows, _ := out["models"].([]any)
-	var mmx map[string]any
-	for _, r := range rows {
-		if m, _ := r.(map[string]any); m["alias"] == "mmx" {
-			mmx = m
-		}
-	}
-	if mmx == nil || mmx["thinking"] != "on" || mmx["context_window"] != 1000000.0 {
-		t.Fatalf("listed row missing advanced fields: %v", mmx)
-	}
-}
-
-// TestAddModelKeepsCustomKeyOnEdit pins the upsert contract the registry's
-// edit action leans on: re-submitting an existing alias without a key keeps
-// the credential on file, so fixing a model id cannot silently turn a keyed
-// relay into a keyless one. An explicit 免密钥 is a decision and still wins.
-func TestAddModelKeepsCustomKeyOnEdit(t *testing.T) {
-	h, _, _ := newEnginePanel(t)
-	base := `{"provider":"custom","api_type":"openai","base_url":"http://127.0.0.1:9/v1"`
-
-	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models",
-		base+`,"model":"relay-a","api_key":"sk-keep","alias":"relay"}`))
-	if code != http.StatusOK || out["key_set"] != true {
-		t.Fatalf("add = %d %v", code, out)
-	}
-
-	// Same alias, new model id, key left blank: the key survives. Editing is
-	// PUT now — POST always appends another account, so a repeated alias is a
-	// second row, not an update of the first.
-	code, out = doJSON(t, h, jsonReq(http.MethodPut, "/api/models/relay",
-		base+`,"model":"relay-b","alias":"relay"}`))
-	if code != http.StatusOK {
-		t.Fatalf("edit = %d %v", code, out)
-	}
-	if out["model"] != "relay-b" || out["key_set"] != true || out["no_auth"] != nil {
-		t.Fatalf("edit dropped the stored key: %v", out)
-	}
-
-	// Ticking 免密钥 clears it instead of inheriting.
-	code, out = doJSON(t, h, jsonReq(http.MethodPut, "/api/models/relay",
-		base+`,"model":"relay-b","alias":"relay","no_auth":true}`))
-	if code != http.StatusOK || out["no_auth"] != true || out["key_set"] == true {
-		t.Fatalf("explicit no_auth ignored: %d %v", code, out)
-	}
-}
-
-// TestAddModelPlaintextEndpoint covers the escape hatch for a relay that only
-// speaks http: the network guard refuses a non-loopback plaintext endpoint
-// unless the request says so, and the consent is what persists — the endpoint
-// has to keep working after a restart, not just in the request that added it.
-func TestAddModelPlaintextEndpoint(t *testing.T) {
-	h, _, configPath := newEnginePanel(t)
-	const relay = `{"provider":"custom","api_type":"openai","base_url":"http://106.53.40.245:8080","model":"relay-m","api_key":"sk-x","alias":"relay"}`
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, jsonReq(http.MethodPost, "/api/models", relay))
-	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "allow_plaintext") {
-		t.Fatalf("plaintext endpoint without consent = %d %q", rr.Code, rr.Body.String())
-	}
-
-	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/models",
-		strings.Replace(relay, `"alias":"relay"`, `"alias":"relay","allow_plaintext":true`, 1)))
-	if code != http.StatusOK {
-		t.Fatalf("add with consent = %d %v", code, out)
-	}
-	saved, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatalf("read config: %v", err)
-	}
-	if !strings.Contains(string(saved), "allow_plaintext: true") {
-		t.Fatalf("consent not persisted:\n%s", saved)
-	}
-}
-
-func TestMCPSettings(t *testing.T) {
-	h, _, _ := newEnginePanel(t)
-
-	// GET: engine present, command disabled by default.
-	code, out := doJSON(t, h, authedReq(http.MethodGet, "/api/settings/mcp", nil))
-	if code != http.StatusOK || out["command"] != "" {
-		t.Fatalf("get mcp = %v", out)
-	}
-
-	// PUT with a binary that cannot exist: the spawn fails, 400, no swap.
-	if code, _ := doJSON(t, h, jsonReq(http.MethodPut, "/api/settings/mcp", `{"command":"definitely-not-a-real-binary-xyz --flag"}`)); code != http.StatusBadRequest {
-		t.Fatalf("bad command status = %d, want 400", code)
-	}
-
-	// PUT with an empty command disables MCP cleanly.
-	if code, out := doJSON(t, h, jsonReq(http.MethodPut, "/api/settings/mcp", `{"command":""}`)); code != http.StatusOK {
-		t.Fatalf("disable status = %d, out = %v", code, out)
-	}
-	if code, out := doJSON(t, h, authedReq(http.MethodGet, "/api/settings/mcp", nil)); code != http.StatusOK || out["command"] != "" {
-		t.Fatalf("get after disable = %v", out)
 	}
 }
 
@@ -1485,5 +1232,289 @@ func TestRemoveNode(t *testing.T) {
 	// Unknown id: 404.
 	if code, _ := doJSON(t, h, authedReq(http.MethodDelete, "/api/nodes/ghost", nil)); code != http.StatusNotFound {
 		t.Fatalf("unknown remove = %d, want 404", code)
+	}
+}
+
+func TestMCPSettingsPersistenceFailureKeepsLiveServer(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if runtime.GOOS == "windows" {
+		python, err = exec.LookPath("python.exe")
+	}
+	if err != nil {
+		t.Skip("Python is needed for the local MCP test server")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fixture.py")
+	if err := os.WriteFile(script, []byte(`import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}
+    else:
+        result = {"tools":[]}
+    print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}), flush=True)
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, cfg, path := newEnginePanel(t)
+	command := `"` + filepath.ToSlash(python) + `" "` + filepath.ToSlash(script) + `"`
+	save := func(command string) int {
+		t.Helper()
+		raw, err := json.Marshal(mcpSettingsJSON{Command: command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, out := doJSON(t, h, jsonReq(http.MethodPut, "/api/settings/mcp", string(raw)))
+		if code == 400 {
+			t.Logf("MCP validation: %v", out)
+		}
+		return code
+	}
+	if code := save(command); code != 200 {
+		t.Fatalf("configure fixture: HTTP %d", code)
+	}
+	valid, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("mcp: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := save(""); code != 500 {
+		t.Fatalf("expected persistence error, got HTTP %d", code)
+	}
+	_, result := doJSON(t, h, authedReq(http.MethodGet, "/api/settings/mcp", nil))
+	if result["command"] != command || cfg.MCP.Command != command {
+		t.Fatalf("failed save changed the live or loaded command: %v", result)
+	}
+	if err := os.WriteFile(path, valid, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := save(""); code != 200 {
+		t.Fatalf("retry after restoring config: HTTP %d", code)
+	}
+	_, result = doJSON(t, h, authedReq(http.MethodGet, "/api/settings/mcp", nil))
+	if result["command"] != "" || cfg.MCP.Command != "" {
+		t.Fatalf("successful save did not disable the live command: %v", result)
+	}
+}
+
+func TestSessionMergePreservesAlreadyPendingManualMerge(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	for _, scenario := range []string{"session conflict", "existing manual conflict", "rerere conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			manual := scenario == "existing manual conflict"
+			rerere := scenario == "rerere conflict"
+			repo := newPanelGitRepo(t)
+			git := func(args ...string) (string, error) {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := git(args...)
+				if err != nil {
+					t.Fatalf("git %v: %v, %s", args, err, out)
+				}
+				return out
+			}
+			put := func(path, body string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(path, "conflict.txt"), []byte(body+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			commit := func(label string) {
+				t.Helper()
+				run("add", "conflict.txt")
+				run("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-m", label)
+			}
+
+			put(repo, "base")
+			commit("base")
+			if manual || rerere {
+				run("switch", "-c", "incoming")
+				put(repo, "session change")
+				commit("incoming")
+				run("switch", "main")
+			}
+			worktrees, err := sessions.OpenWorktrees(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := New(Deps{Store: newTestStore(t), Sessions: sessions.NewStore(t.TempDir()),
+				Worktrees: worktrees, StaticDir: t.TempDir(), Token: testToken})
+			code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/sessions", `{"title":"isolated merge"}`))
+			id, _ := out["id"].(string)
+			worktree, _ := out["worktree"].(string)
+			if code != http.StatusOK || id == "" || worktree == "" {
+				t.Fatalf("create session: %d %v", code, out)
+			}
+
+			put(worktree, "session change")
+			put(repo, "main")
+			commit("main")
+			if rerere {
+				run("config", "rerere.enabled", "true")
+				run("config", "rerere.autoupdate", "true")
+			}
+			if manual || rerere {
+				result, err := git("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "merge", "incoming")
+				if err == nil || !strings.Contains(result, "CONFLICT") {
+					t.Fatalf("expected manual conflict: %v %s", err, result)
+				}
+				put(repo, "prepared resolution")
+				run("add", "conflict.txt")
+				if rerere {
+					run("rerere")
+					run("merge", "--abort")
+				}
+			}
+
+			head := run("rev-parse", "HEAD")
+			staged := run("diff", "--cached", "--", "conflict.txt")
+			code, out = doJSON(t, h, jsonReq(http.MethodPost, "/api/sessions/"+id+"/merge", "{}"))
+			if code != http.StatusConflict {
+				t.Errorf("merge response: %d %v", code, out)
+			}
+			if run("rev-parse", "HEAD") != head {
+				t.Error("failed merge moved HEAD")
+			}
+			_, pendingErr := git("rev-parse", "-q", "--verify", "MERGE_HEAD")
+			file, err := os.ReadFile(filepath.Join(repo, "conflict.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "main"
+			if manual {
+				want = "prepared resolution"
+			}
+			if (pendingErr == nil) != manual || run("diff", "--cached", "--", "conflict.txt") != staged ||
+				strings.TrimSpace(string(file)) != want {
+				t.Fatalf("merge pending=%v, file=%q, want pending=%v and %q", pendingErr == nil, file, manual, want)
+			}
+			if rerere {
+				result, err := git("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "merge", "incoming")
+				if err == nil || run("ls-files", "--unmerged") != "" ||
+					strings.TrimSpace(run("show", ":conflict.txt")) != "prepared resolution" {
+					t.Fatalf("manual merge did not reuse and stage the recorded resolution: %v %s", err, result)
+				}
+				run("merge", "--abort")
+			}
+		})
+	}
+}
+
+func TestSessionMergePreservesPausedGitOperations(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	for _, target := range []string{"checkout", "session"} {
+		for _, operation := range []string{"revert", "cherry-pick", "rebase"} {
+			t.Run(target+"/"+operation, func(t *testing.T) {
+				repo := newPanelGitRepo(t)
+				git := func(dir string, args ...string) (string, error) {
+					t.Helper()
+					cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+					out, err := cmd.CombinedOutput()
+					return strings.TrimSpace(string(out)), err
+				}
+				run := func(dir string, args ...string) string {
+					t.Helper()
+					out, err := git(dir, args...)
+					if err != nil {
+						t.Fatalf("git %v: %v %s", args, err, out)
+					}
+					return out
+				}
+				put := func(dir, file, body string) {
+					t.Helper()
+					if err := os.WriteFile(filepath.Join(dir, file), []byte(body+"\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				commit := func(dir, body string) string {
+					t.Helper()
+					put(dir, "conflict.txt", body)
+					run(dir, "add", "conflict.txt")
+					run(dir, "commit", "-m", body)
+					return run(dir, "rev-parse", "HEAD")
+				}
+				base := commit(repo, "base")
+				run(repo, "switch", "-c", "incoming")
+				incoming := commit(repo, "incoming")
+				run(repo, "switch", "main")
+				worktrees, err := sessions.OpenWorktrees(repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := New(Deps{Store: newTestStore(t), Sessions: sessions.NewStore(t.TempDir()),
+					Worktrees: worktrees, StaticDir: t.TempDir(), Token: testToken})
+				code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/sessions", `{"title":"paused operation"}`))
+				id, _ := out["id"].(string)
+				worktree, _ := out["worktree"].(string)
+				if code != http.StatusOK || id == "" || worktree == "" {
+					t.Fatalf("create session: %d %v", code, out)
+				}
+				dir := repo
+				if target == "session" {
+					dir = worktree
+				}
+				commit(dir, "current")
+				args := []string{operation, incoming}
+				marker := strings.ToUpper(strings.ReplaceAll(operation, "-", "_")) + "_HEAD"
+				if operation == "rebase" {
+					args = []string{"-c", "rebase.backend=merge", "rebase", "--onto", incoming, base}
+					marker = "rebase-merge"
+				}
+				if msg, err := git(dir, args...); err == nil || !strings.Contains(msg, "CONFLICT") {
+					t.Fatalf("expected %s to pause: %v %s", operation, err, msg)
+				}
+				// Resolve back to the current HEAD so the manually paused
+				// operation is the only reason to refuse the app merge.
+				put(dir, "conflict.txt", run(dir, "show", "HEAD:conflict.txt"))
+				run(dir, "add", "conflict.txt")
+				if status := run(dir, "status", "--porcelain"); status != "" {
+					t.Fatalf("paused operation has a dirty index or files: %q", status)
+				}
+				put(worktree, "session.txt", "session change")
+				gitDir := run(dir, "rev-parse", "--absolute-git-dir")
+				markerPath := filepath.Join(gitDir, marker)
+				if _, err := os.Stat(markerPath); err != nil {
+					t.Fatal(err)
+				}
+				checkoutHead, worktreeHead := run(repo, "rev-parse", "HEAD"), run(worktree, "rev-parse", "HEAD")
+				path := "/api/sessions/" + id + "/merge"
+				code, out = doJSON(t, h, jsonReq(http.MethodPost, path, "{}"))
+				if code != http.StatusConflict {
+					t.Errorf("merge during %s: %d %v", operation, code, out)
+				}
+				if _, err := os.Stat(markerPath); err != nil {
+					t.Errorf("paused operation no longer exists: %v", err)
+				}
+				if run(repo, "rev-parse", "HEAD") != checkoutHead || run(worktree, "rev-parse", "HEAD") != worktreeHead ||
+					run(worktree, "status", "--porcelain") != "?? session.txt" {
+					t.Fatalf("failed merge modified the checkout or the session")
+				}
+				run(dir, operation, "--abort")
+				if code, out := doJSON(t, h, jsonReq(http.MethodPost, path, "{}")); code != http.StatusOK {
+					t.Fatalf("merge after abort: %d %v", code, out)
+				}
+				if data, err := os.ReadFile(filepath.Join(repo, "session.txt")); err != nil || strings.TrimSpace(string(data)) != "session change" {
+					t.Fatalf("merged file: %q %v", data, err)
+				}
+			})
+		}
 	}
 }
