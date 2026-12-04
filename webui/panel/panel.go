@@ -317,6 +317,7 @@ func New(d Deps) http.Handler {
 	// 待办: the user's own board, beside the task queue. /start is the one
 	// crossing into the task plane — it enqueues a task and links the rows.
 	if d.DB != nil {
+		mux.HandleFunc("GET /api/work/overview", h.workOverview)
 		mux.HandleFunc("GET /api/work/tasks", h.listWork)
 		mux.HandleFunc("POST /api/work/tasks", h.createWork)
 		mux.HandleFunc("GET /api/work/tasks/{key}", h.getWork)
@@ -339,6 +340,7 @@ func New(d Deps) http.Handler {
 		mux.HandleFunc("POST /api/work/deliveries/{id}/decisions", h.workDeliveryDecision)
 		mux.HandleFunc("GET /api/work/connections/{id}/spaces/{space}/policy", h.workPolicy)
 		mux.HandleFunc("PUT /api/work/connections/{id}/spaces/{space}/policy", h.workPolicy)
+		mux.HandleFunc("POST /api/work/connections/{id}/spaces/{space}/policy-preset", h.applyWorkPolicyPreset)
 		mux.HandleFunc("GET /api/work/connections", h.listConnections)
 		mux.HandleFunc("POST /api/work/connections", h.connectTasks)
 		mux.HandleFunc("GET /api/work/connections/{id}", h.getConnection)

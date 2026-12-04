@@ -93,10 +93,33 @@ export interface RemoteWorkInput {
 }
 export interface WorkPolicy {
   research: boolean; execute: boolean; finalAction: boolean
-  mode: 'before_submit' | 'after_execution' | ''
+  mode: 'before_submit' | 'after_execution' | 'auto' | ''
   expiresAt: number; maxConcurrent: number; dailyTokens: number; preparationTokens: number
   taskIds: string[] | null; projectId: string; capabilities: string[] | null
   publication?: { directory: string; directoryIdentity?: string; filename: string; fullGoal: boolean }
+}
+export interface WorkOverviewCounts {
+  needsAttention: number; inProgress: number; todo: number; completed: number; syncIssues: number; pendingReviews: number
+}
+export interface WorkAttentionItem {
+  kind: 'delivery_acceptance' | 'submit_approval' | 'run_failed' | 'sync_error' | 'policy_expiring' | string
+  connectionId?: string; spaceId?: string; taskKey?: string; requestId?: string; title: string; detail?: string; updatedAt?: number
+}
+export interface WorkTaskSignal {
+  bucket: 'attention' | 'in_progress' | 'todo' | 'done' | string
+  runState?: string; requestId?: string; hasDraft?: boolean; hasResearch?: boolean; needsDecision?: boolean; syncPending?: boolean
+  eligibilityReason?: string; error?: string; updatedAt?: number
+}
+export interface WorkSpaceStatus {
+  connectionId: string; workspaceId: string; spaceId: string; spaceName: string
+  configured: boolean; research: boolean; execute: boolean; finalAction: boolean
+  expired: boolean; expiringSoon: boolean; expiresAt?: number; canAssist: boolean
+}
+export interface WorkOverview {
+  counts: WorkOverviewCounts
+  attention: WorkAttentionItem[]
+  signals: Record<string, WorkTaskSignal>
+  spaces: WorkSpaceStatus[]
 }
 export interface WorkRunSummary {
   requestId: string; connectionId: string; taskKey: string; title: string
@@ -1304,6 +1327,12 @@ export const api = {
   },
   setWorkPolicy(id: string, space: string, policy: WorkPolicy): Promise<WorkPolicy> {
     return request('PUT', `/api/work/connections/${encodeURIComponent(id)}/spaces/${encodeURIComponent(space)}/policy`, policy)
+  },
+  applyWorkPolicyPreset(id: string, space: string, preset: 'assist' | 'research_only' | 'off'): Promise<WorkPolicy> {
+    return request('POST', `/api/work/connections/${encodeURIComponent(id)}/spaces/${encodeURIComponent(space)}/policy-preset`, { preset })
+  },
+  workOverview(): Promise<WorkOverview> {
+    return request('GET', '/api/work/overview')
   },
   workRuns(connection = '', key = ''): Promise<WorkRunSummary[]> {
     return request('GET', `/api/work/runs?${new URLSearchParams({ connection, key })}`)

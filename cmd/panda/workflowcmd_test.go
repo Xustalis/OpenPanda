@@ -88,3 +88,28 @@ func TestWorkflowCLIAndREPLShareResultDiscovery(t *testing.T) {
 		t.Fatalf("REPL=%q", out.String())
 	}
 }
+
+func TestWorkflowCLIInboxAndPolicyPreset(t *testing.T) {
+	db := testdb.Open(t)
+	if _, err := db.Exec(`INSERT INTO task_connections(connection_id,provider,account_id,instance_id,auth_epoch,state,spaces_json,scopes_json,updated_at) VALUES('c','tsync','a','i','auth','connected','[{"spaceId":"s","workspaceId":"w","name":"Core","scopes":["tasks:read","execution:read","execution:claim","execution:report","delivery:write"]}]','["tasks:read","execution:read","execution:claim","execution:report","delivery:write"]',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO task_snapshots(connection_id,account_id,task_key,snapshot_json,auth_epoch,updated_at) VALUES('c','a','i/w/s/t','{"title":"Ship Tsync","spaceName":"Core","status":"todo","priority":3,"assigneeAccountIds":["a"],"permissions":{"read":true,"execute":true,"authEpoch":"auth"},"key":{"instanceId":"i","workspaceId":"w","spaceId":"s","taskId":"t"}}','auth',1)`); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	env := todoEnv{out: &out, errW: io.Discard, loc: i18n.English}
+	if err := workflowMain(context.Background(), taskflow.New(db, ""), env, "policy", []string{"--connection", "c", "--space", "s", "--preset", "assist"}); err != nil {
+		t.Fatalf("policy preset: %v", err)
+	}
+	if !strings.Contains(out.String(), `"execute": true`) || !strings.Contains(out.String(), `"mode": "auto"`) {
+		t.Fatalf("unexpected preset output: %s", out.String())
+	}
+	out.Reset()
+	if err := workflowMain(context.Background(), taskflow.New(db, ""), env, "inbox", nil); err != nil {
+		t.Fatalf("inbox: %v", err)
+	}
+	if !strings.Contains(out.String(), "Unfinished: 1") || !strings.Contains(out.String(), "Ship Tsync") {
+		t.Fatalf("unexpected inbox output: %s", out.String())
+	}
+}

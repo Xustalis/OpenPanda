@@ -6,7 +6,7 @@ import { t } from '../i18n'
 
 export const basicScopes = ['tasks:read', 'members:read']
 const hostedTSync = 'https://xustalis.site/tsync/'
-const executionScopes = [...basicScopes, 'execution:read', 'execution:claim', 'execution:report', 'delivery:write', 'delivery:report-decision']
+export const assistScopes = [...basicScopes, 'tasks:write', 'execution:read', 'execution:claim', 'execution:report', 'delivery:write', 'delivery:report-decision']
 const moreScopes = ['tasks:write', 'execution:read', 'execution:claim', 'execution:report', 'delivery:write', 'delivery:report-decision']
 
 export function SpaceConnectForm({ scopes, setScopes, busy, connect, existingRoot }: {
@@ -22,7 +22,7 @@ export function SpaceConnectForm({ scopes, setScopes, busy, connect, existingRoo
   return <form class="space-connect" aria-label={t(existingRoot ? 'work.manageAccess' : 'work.bindAccount')} onSubmit={e => { e.preventDefault(); if (destination && scopes.length) connect(destination) }}>
     <header class="space-intro"><span class="space-symbol"><Icon name="users" size={24} /></span><div><h2>{t(existingRoot ? 'work.manageAccess' : 'work.bindAccount')}</h2><p>{t('work.bindIntro')}</p></div></header>
     <fieldset class="space-modes"><legend>{t('work.connectionMode')}</legend>
-      {([['read', basicScopes], ['execute', executionScopes]] as const).map(([mode, preset]) => <label class="space-mode" key={mode}>
+      {([['execute', assistScopes], ['read', basicScopes]] as const).map(([mode, preset]) => <label class="space-mode" key={mode}>
         <input type="radio" name="access-mode" disabled={busy} checked={scopes.length === preset.length && preset.every(scope => scopes.includes(scope))} onChange={() => setScopes([...preset])} />
         <span><strong>{t(`work.mode.${mode}`)}</strong><small>{t(`work.mode.${mode}Hint`)}</small></span>
       </label>)}

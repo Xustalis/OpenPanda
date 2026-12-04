@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, ApiError, workTaskKey, type WorkAuthorization, type WorkConnection, type WorkInput, type WorkTask } from '../api/client'
+import { api, ApiError, workTaskKey, type WorkAuthorization, type WorkConnection, type WorkInput, type WorkOverview, type WorkSpaceStatus, type WorkTask } from '../api/client'
 import { useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
 import { navigate } from '../nav'
 import { t } from '../i18n'
 import { toast } from '../components/toast'
 import { Icon } from '../components/icons'
-import { basicScopes, SpaceConnectForm } from './space-connect-form'
+import { assistScopes, basicScopes, SpaceConnectForm } from './space-connect-form'
 import { PrivateResearch, SpacePolicy, WorkResults, WorkRunList, RemoteTaskForm } from './workflow'
 import { TaskBoard, TaskFacts, spaceKey, type Directory, type Member } from './work-board'
 import { workRequestId } from '../api/request-id'
@@ -23,9 +23,11 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
   const signal = useChangeSignal()
   useVisibleInterval(reload, 15_000)
   const list = useWorkRead(() => api.workTasks(), [], tick + signal)
+  const overview = useWorkRead(() => api.workOverview().catch(() => null), [], tick + signal)
   const detail = useWorkRead(() => taskKey ? api.workTask(taskKey, connection) : Promise.resolve(null), [taskKey, connection], tick + signal)
   const history = useWorkRead(() => taskKey ? api.workHistory(taskKey, connection) : Promise.resolve([]), [taskKey, connection], tick + signal)
   const grants = useWorkRead(() => api.workConnections(), [], tick + signal)
+  const [bucketFilter, setBucketFilter] = useState('')
   const readable = (grants.data || []).filter(c => c.state === 'connected' && c.scopes?.includes('members:read'))
     .flatMap(c => (c.spaces || []).filter(s => s.scopes?.includes('members:read')).map(s => ({ id: c.connectionId, account: c.accountId, epoch: c.authEpoch, synced: c.syncedAt, space: s.spaceId, workspace: s.workspaceId })))
   const directories = useWorkRead(async () => {
@@ -86,13 +88,37 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
   const mine = tasks.filter(task => task.connectionId === 'local' || (task.snapshot.assigneeAccountIds || []).includes(task.accountId))
   const open = (task: WorkTask) => navigate({ view: 'work', key: workTaskKey(task), connection: task.connectionId })
   const failure = error || list.error || detail.error || history.error || grants.error
+  const ov = overview.data
+  const unfinishedCount = ov ? ov.counts.needsAttention + ov.counts.inProgress + ov.counts.todo : 0
+  const reviewBadge = ov ? ov.counts.needsAttention + ov.counts.pendingReviews : 0
   return <section class="tm-page work-page" aria-busy={busy}>
     <header class="tm-head work-head">
       <div><div class="team-feature-heading"><Icon name="users" class="work-head-icon" /><h1 class="page-title">{current?.snapshot.title || t('nav.team')}</h1><span class="badge yellow experimental-badge">{t('team.experimental')}</span></div><p class="page-sub">{t('team.subtitle')}</p></div>
       <button class="btn" type="button" onClick={reload} disabled={busy}><Icon name="refresh" size={15} />{t('common.refresh')}</button>
     </header>
+    {!taskKey && ov && <div class="work-overview-bar" role="region" aria-label={t('work.overview')}>
+      <button type="button" class="work-ov-chip" data-tone="attention" aria-pressed={tab === 'mine' && bucketFilter === 'attention'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'attention' ? '' : 'attention') }}>
+        <strong>{ov.counts.needsAttention + ov.counts.pendingReviews}</strong><span>{t('work.ov.attention')}</span>
+      </button>
+      <button type="button" class="work-ov-chip" data-tone="progress" aria-pressed={tab === 'mine' && bucketFilter === 'in_progress'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'in_progress' ? '' : 'in_progress') }}>
+        <strong>{ov.counts.inProgress}</strong><span>{t('work.ov.inProgress')}</span>
+      </button>
+      <button type="button" class="work-ov-chip" data-tone="todo" aria-pressed={tab === 'mine' && bucketFilter === 'todo'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'todo' ? '' : 'todo') }}>
+        <strong>{ov.counts.todo}</strong><span>{t('work.ov.todo')}</span>
+      </button>
+      {ov.counts.syncIssues > 0 && <button type="button" class="work-ov-chip" data-tone="warn" onClick={() => navigate({ view: 'team', tab: 'spaces' })}>
+        <strong>{ov.counts.syncIssues}</strong><span>{t('work.ov.syncIssues')}</span>
+      </button>}
+    </div>}
     <nav class="work-tabs" aria-label={t('nav.team')}>
-      {(['mine', 'spaces', 'review'] as const).map(k => <button key={k} disabled={busy} onClick={() => navigate({ view: 'team', tab: k })} aria-current={!taskKey && tab === k ? 'page' : undefined}><Icon name={k === 'mine' ? 'list-checks' : k === 'spaces' ? 'users' : 'shield'} size={16} />{t(`work.${k}`)}</button>)}
+      {(['mine', 'spaces', 'review'] as const).map(k => {
+        const badge = k === 'mine' ? unfinishedCount : k === 'review' ? reviewBadge : 0
+        return <button key={k} disabled={busy} onClick={() => { setBucketFilter(''); navigate({ view: 'team', tab: k }) }} aria-current={!taskKey && tab === k ? 'page' : undefined}>
+          <Icon name={k === 'mine' ? 'list-checks' : k === 'spaces' ? 'users' : 'shield'} size={16} />
+          <span>{t(`work.${k}`)}</span>
+          {badge > 0 && <span class="work-tab-badge" data-tone={k === 'review' ? 'attention' : 'neutral'}>{badge}</span>}
+        </button>
+      })}
     </nav>
     {failure && <p class="work-error" role="alert">{failure}</p>}
     {taskKey ? <>
@@ -135,19 +161,32 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
       <div class="work-toolbar"><button class="btn primary" onClick={() => setEditing(!editing)} disabled={busy}>{editing ? t('common.cancel') : t('work.add')}</button></div>
       {editing && <WorkForm busy={busy} onSave={body => mutate(JSON.stringify(body), async key => { const task = await api.createWork(body, key); open(task) })} />}
       {!list.data && !list.error && <p>{t('common.loading')}</p>}
-      <TaskBoard tasks={mine} directory={directories.data} open={open} ready={!!list.data} />
+      <TaskBoard tasks={mine} directory={directories.data} open={open} ready={!!list.data} signals={ov?.signals} bucketFilter={bucketFilter} onClearBucket={() => setBucketFilter('')} />
     </> : tab === 'spaces' ? <>
-      <ConnectionManager connections={grants.data} directory={directories.data} tasks={tasks} ready={!!list.data} open={open} tick={tick + signal} reload={reload} />
-    </> : <ReviewInbox tick={tick + signal} reload={reload} />}
+      <ConnectionManager connections={grants.data} directory={directories.data} tasks={tasks} ready={!!list.data} open={open} tick={tick + signal} reload={reload} overview={ov} />
+    </> : <ReviewInbox tick={tick + signal} reload={reload} overview={ov} />}
   </section>
 }
 
-function ReviewInbox({ tick, reload }: { tick: number; reload(): void }) {
+function ReviewInbox({ tick, reload, overview }: { tick: number; reload(): void; overview?: WorkOverview | null }) {
   const runs = useWorkRead(() => api.workRuns(), [], tick)
   const reviews = useWorkRead(() => api.tasks({ state: 'review', brief: true }), [], tick)
-  const empty = runs.data?.length === 0 && reviews.data?.length === 0
+  const attention = overview?.attention || []
+  const empty = runs.data?.length === 0 && reviews.data?.length === 0 && attention.length === 0
   const next = reviews.data?.[0]
   return <section class="review-inbox">
+    {attention.length > 0 && <div class="work-attention-list">
+      <h2>{t('work.ov.attention')} <span class="space-count">{attention.length}</span></h2>
+      <ul>{attention.map((item, idx) => <li key={`${item.kind}:${item.requestId || item.taskKey || item.connectionId}:${idx}`} class="card work-attention-item">
+        <div>
+          <span class="work-signal-badge" data-tone="attention">{t(`work.attention.${item.kind}`, item.kind)}</span>
+          <strong>{item.title}</strong>
+          {item.detail && <small class="hint">{item.detail}</small>}
+        </div>
+        {item.taskKey && item.connectionId && <a class="btn small" href={`#/work/tasks/${encodeURIComponent(item.taskKey)}?connection=${encodeURIComponent(item.connectionId)}`}>{t('work.openRequest')}<Icon name="arrow-right" size={14} /></a>}
+        {!item.taskKey && item.connectionId && <a class="btn small" href="#/team?tab=spaces">{t('work.spaces')}<Icon name="arrow-right" size={14} /></a>}
+      </li>)}</ul>
+    </div>}
     {next && <div class="review-clear review-pending">
       <div class="review-art" aria-hidden="true"><span><Icon name="shield" size={38} /></span></div>
       <div><h2>{t('work.authorizationWaiting')}</h2><p>{next.title || next.id}</p>
@@ -172,12 +211,12 @@ function ReviewInbox({ tick, reload }: { tick: number; reload(): void }) {
   </section>
 }
 
-function ConnectionManager({ connections, directory, tasks, ready, open, tick, reload }: {
-  connections: WorkConnection[] | null; directory: Directory | null; tasks: WorkTask[]; ready: boolean; open(task: WorkTask): void; tick: number; reload(): void
+function ConnectionManager({ connections, directory, tasks, ready, open, tick, reload, overview }: {
+  connections: WorkConnection[] | null; directory: Directory | null; tasks: WorkTask[]; ready: boolean; open(task: WorkTask): void; tick: number; reload(): void; overview?: WorkOverview | null
 }) {
   const [editor, setEditor] = useState<WorkConnection | 'new' | null>(null)
   const [selected, setSelected] = useState('')
-  const [scopes, setScopes] = useState(basicScopes)
+  const [scopes, setScopes] = useState(assistScopes)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [grant, setGrant] = useState<{ id: string; auth: WorkAuthorization } | null>(null)
@@ -210,7 +249,7 @@ function ConnectionManager({ connections, directory, tasks, ready, open, tick, r
   const active = spaces.find(s => s.key === selected) || spaces[0]
   const showForm = !grant && connections !== null && (connections.length === 0 || editor !== null)
   const edit = (c: WorkConnection | 'new') => {
-    setScopes(c === 'new' || !c.scopes?.length ? basicScopes : [...c.scopes])
+    setScopes(c === 'new' || !c.scopes?.length ? assistScopes : [...c.scopes])
     setEditor(c)
   }
   return <div class="work-connections">
@@ -236,20 +275,43 @@ function ConnectionManager({ connections, directory, tasks, ready, open, tick, r
         {c.state !== 'disconnected' && <button class="btn" disabled={busy} onClick={() => void perform(() => api.disconnectWork(c.connectionId))}>{t('work.disconnect')}</button>}
       </div></div></details>)}
     {active && <div class="space-layout"><nav class="space-switcher" aria-label={t('work.spaces')}><h2>{t('work.spaces')} <span class="space-count">{spaces.length}</span></h2>{spaces.map(s => <button key={s.key} aria-pressed={s.key === active.key} onClick={() => setSelected(s.key)}><Icon name="folder" size={16} />{s.space.name}</button>)}</nav>
-      <SpaceView key={active.key + active.connection.authEpoch} connection={active.connection} space={active.space} members={directory?.get(active.key)} tasks={tasks.filter(v => v.connectionId === active.connection.connectionId && v.snapshot.key.workspaceId === active.space.workspaceId && v.snapshot.key.spaceId === active.space.spaceId)} directory={directory} ready={ready} open={open} tick={tick} reload={reload} />
+      <SpaceView key={active.key + active.connection.authEpoch} connection={active.connection} space={active.space} members={directory?.get(active.key)} tasks={tasks.filter(v => v.connectionId === active.connection.connectionId && v.snapshot.key.workspaceId === active.space.workspaceId && v.snapshot.key.spaceId === active.space.spaceId)} directory={directory} ready={ready} open={open} tick={tick} reload={reload} overview={overview} />
     </div>}
   </div>
 }
 
-function SpaceView({ connection, space, members, tasks, directory, ready, open, tick, reload }: {
-  connection: WorkConnection; space: WorkConnection['spaces'][number]; members?: Member[] | null; directory: Directory | null; tasks: WorkTask[]; ready: boolean; open(task: WorkTask): void; tick: number; reload(): void
+function SpaceView({ connection, space, members, tasks, directory, ready, open, tick, reload, overview }: {
+  connection: WorkConnection; space: WorkConnection['spaces'][number]; members?: Member[] | null; directory: Directory | null; tasks: WorkTask[]; ready: boolean; open(task: WorkTask): void; tick: number; reload(): void; overview?: WorkOverview | null
 }) {
   const [creating, setCreating] = useState(false)
+  const [presetBusy, setPresetBusy] = useState(false)
   const canCreate = connection.capabilities?.capabilities?.includes('taskWrite') && connection.scopes?.includes('tasks:write') && space.scopes?.includes('tasks:write')
+  const spaceStatus: WorkSpaceStatus | undefined = overview?.spaces?.find(s => s.connectionId === connection.connectionId && s.spaceId === space.spaceId)
+  const needsAssistPrompt = !!spaceStatus && spaceStatus.canAssist && (!spaceStatus.configured || spaceStatus.expired || (!spaceStatus.research && !spaceStatus.execute))
+  const applyPreset = async (preset: 'assist' | 'research_only') => {
+    if (presetBusy) return
+    setPresetBusy(true)
+    try {
+      await api.applyWorkPolicyPreset(connection.connectionId, space.spaceId, preset)
+      toast(t('work.policySaved'))
+      reload()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e))
+    } finally {
+      setPresetBusy(false)
+    }
+  }
   return <section class="space-content"><div class="board-head space-heading"><h2><Icon name="folder-open" size={20} />{space.name}</h2>
     {canCreate && <button class="btn primary" onClick={() => setCreating(!creating)}>{t(creating ? 'common.cancel' : 'work.addRemote')}</button>}</div>
+    {needsAssistPrompt && <div class="card work-assist-banner" role="region">
+      <div><strong>{t('work.assistBannerTitle')}</strong><p class="hint">{t('work.assistBannerHint')}</p></div>
+      <div class="work-actions">
+        <button type="button" class="btn primary" disabled={presetBusy} onClick={() => void applyPreset('assist')}>{t('work.preset.assist')}</button>
+        <button type="button" class="btn" disabled={presetBusy} onClick={() => void applyPreset('research_only')}>{t('work.preset.researchOnly')}</button>
+      </div>
+    </div>}
     {creating && canCreate && <RemoteTaskForm connection={connection.connectionId} space={space.spaceId} onSaved={() => { setCreating(false); reload() }} />}
-    <TaskBoard tasks={tasks} directory={directory} open={open} ready={ready} />
+    <TaskBoard tasks={tasks} directory={directory} open={open} ready={ready} signals={overview?.signals} />
     <div class="space-settings">
       {connection.scopes?.includes('members:read') && space.scopes?.includes('members:read') && <details><summary>{t('work.members')} {members && <span class="space-count">{members.length}</span>}</summary>
         {members ? <ul class="board-members">{members.map(m => <li key={m.accountId}><Icon name="user" size={15} /><strong>{m.name || t('work.unknownMember')}</strong><small>{t('work.role.' + m.role, m.role)}</small></li>)}</ul> : <p class="hint">{t(members === null ? 'work.membersUnavailable' : 'common.loading')}</p>}</details>}
