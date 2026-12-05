@@ -61,10 +61,10 @@ export const EN = {
 
   /* ── hero ──────────────────────────────────────────────────────────── */
   'hero.kicker': 'LOCAL-FIRST ORCHESTRATION KERNEL',
-  'hero.title': 'Make heterogeneous agents and devices<br>work as one.',
-  'hero.en': '让异构的智能体与设备，像一个整体一样工作。',
+  'hero.title': 'Not another AI —<br>the one that runs them all.',
+  'hero.en': '不是又一个 AI，是替你管住所有 AI 的那个。',
   'hero.sub':
-    'You say one sentence. Understanding, decomposition, dispatch, supervision, acceptance — it handles all of it. The hands doing the work are the Claude Code and Codex you already installed, on the machines already on your desk.',
+    'You say one sentence. Criteria, cross-device dispatch, human approval, independent verification — it handles the loop. The hands doing the work are the Claude Code and Codex you already installed, on the machines already on your desk.',
   'hero.learn': 'Read the map',
   'hero.copy': 'Copy install command',
   'hero.idx.why': 'Four Walls',
@@ -130,20 +130,20 @@ export const EN = {
     'OpenPanda is not an agent itself. It reads intent, decomposes the work, routes by capability card to the best node, supervises execution and accepts the result; the hands are the Claude Code, Codex and machines you already have.',
   's3.tabs.aria': 'Product views',
   's3.tab.console': 'Console',
-  's3.tab.term': 'Terminal',
+  's3.tab.term': '50s Demo',
   's3.rec.console': 'OpenPanda — Console · real screenshot',
   's3.rec.badge': 'RECORDED',
-  's3.rec.term': 'panda — recorded session · zsh',
-  's3.rec.tag': 'REC · 81s',
+  's3.rec.term': 'OpenPanda — Multi-device workflow · 50s',
+  's3.rec.tag': 'REC · 50s',
   's3.shot.console':
     'OpenPanda console task detail: task 01a1b154 is done, showing the real uptime output and the model conclusion',
   's3.shot.term':
-    'OpenPanda terminal recording: panda version, panda doctor, panda queue, a panda ask task running to completion, then panda queue again',
+    'OpenPanda 50-second multi-device workflow demo: from manual window juggling to one-entry parallel dispatch across online devices, human approval on risky actions, and independent verification',
   's3.demo.fallback':
     'This browser cannot play inline video. Download openpanda-demo.mp4 from the same directory.',
-  's3.demo.link': 'Full recording · MP4 626 KB',
+  's3.demo.link': 'Full video · MP4 6.5 MB',
   's3.caption':
-    'Recorded 2026-11-06 on a source build of v0.1.4. panda ask had the model run uptime locally; task 01a1b154 finished through the opencode adapter in 43 s. The console screenshot and the terminal video come from that same run.',
+    '50-second multi-device workflow demo: moving from manual window juggling to a single OpenPanda entry point that decomposes work across online devices in parallel, pauses risky actions for human approval, and separates execution output from independent verification before closing.',
   's3.flow1.t': 'Read the intent',
   's3.flow1.d':
     'First decide whether this is chat, a lookup, or real work. Only the third goes further.',
@@ -153,9 +153,9 @@ export const EN = {
   's3.flow3.t': 'Route by capability card',
   's3.flow3.d':
     'Who owns that machine, who can run that tool — it is on the card. Match conditions, do not rotate a queue.',
-  's3.flow4.t': 'Supervise, accept, deliver',
+  's3.flow4.t': 'Approve, verify, deliver',
   's3.flow4.d':
-    'Every step is judged, and a failure is re-dispatched with its cause. Irreversible actions stop and wait for your nod.',
+    'Done does not mean verified: irreversible actions pause for your nod, independent checks run before closing, and failures re-dispatch with their cause.',
 
   /* ── 04 · thin constitution ────────────────────────────────────────── */
   's4.label': 'THE THIN CONSTITUTION',

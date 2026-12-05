@@ -2,7 +2,9 @@
 
 [简体中文](product.md)
 
-**Tell Panda what you need done. It finds a device and agent that can do the work and brings back the result.**
+**Not another AI — the one that runs them all.**
+
+Tell Panda what needs to get done. It routes the work across your existing devices and agents, separates returning output from passing verification, and brings back a verifiable result.
 
 ## When to add Panda
 
@@ -10,13 +12,13 @@ If your current agent or harness handles the whole job, keep it. Panda is for pe
 
 Panda's choice is to **bring back cross-device work as one job, using agents you already have on machines you manage**. Where work runs can change. Its goal, permissions and artifacts need clear ownership. Scheduling and node relays do not require a Panda-hosted service. External model APIs and agent services still handle data according to their own policies.
 
-## What v0.1.x prioritizes
+## What v0.1.x prioritizes (Define → Execute → Verify)
 
 1. **Define what done means.** Let users state the outcome and acceptance criteria. Respect an explicit device constraint. Otherwise, prefer the simplest eligible route rather than distributing work for its own sake.
-2. **Dispatch and recover.** Select executors by tools, environment and authorization. Resume or retry only when safe. When a permission or capability is missing, or a step cannot safely replay, explain the blocker and identify the decision a person needs to make.
-3. **Bring back the work.** Show actual execution location, steps, artifacts, verification and remaining work at the origin. For independent pass criteria, use `panda task add --accept` to supply checks the executor actually runs. Keep not run, not verified and failed verification distinct. Refreshes, reconnects and retries must not mix evidence from different attempts.
+2. **Dispatch, gate and recover.** Select executors by tools, environment and authorization; pause irreversible actions for explicit human approval. Resume or retry only when safe. When a permission or capability is missing, or a step cannot safely replay, explain the blocker and identify the decision a person needs to make.
+3. **Verify and deliver.** Returning an output is not the same as passing verification. Show actual execution location, steps, artifacts, verification and remaining work at the origin. For independent pass criteria, use `panda task add --accept` to supply checks the executor actually runs. Keep not run, not verified and failed verification distinct. Refreshes, reconnects and retries must not mix evidence from different attempts.
 
-Desktop and mesh improvements are prioritized by how much they help that path. Satellites and larger heterogeneous networks are long-term directions, not v0.1.x deployment commitments.
+Desktop and mesh improvements are prioritized by how much they help that path. In the long run, we believe distributed intelligence emerges from collaboration across the nodes people actually own rather than a single cloud data center; satellites and larger intermittent-link networks represent the engineering limit of that same problem and remain long-term directions, not v0.1.x deployment commitments.
 
 ## A task to judge the experience by
 

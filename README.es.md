@@ -1,6 +1,8 @@
 # 🐼 OpenPanda
 
-**Dile a Panda qué necesitas. Encontrará un equipo y un agente capaces de hacerlo y te devolverá el resultado.**
+**No es otra IA: es la que coordina a todas tus IA.**
+
+Dile a Panda qué necesitas. Reparte el trabajo entre tus equipos y agentes existentes, exige aprobación y verificación independiente, y te devuelve el resultado.
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
@@ -14,17 +16,17 @@
 
 ## Cuándo usar Panda
 
-Si tu agente o harness actual resuelve todo el trabajo, sigue usándolo. Añade Panda cuando tengas que repartir una tarea entre los equipos y agentes que administras y quieras recuperar el resultado, la verificación y los bloqueos en la conversación original. Conservas tus herramientas y no necesitas un planificador ni un relé alojados por Panda.
+Los agentes de IA ya saben ejecutar trabajo real, pero las personas siguen atrapadas copiando errores entre ventanas, vigilando varias máquinas y comprobando si un «hecho» pasó realmente las pruebas. Si tu agente o harness actual resuelve todo el trabajo, sigue usándolo. Añade Panda cuando la tarea cruce equipos y herramientas que administras y quieras mantener **criterios claros → ejecución multidispositivo → verificación independiente** dentro de un mismo encargo.
 
-La [prioridad de v0.1.x](docs/product.en.md) abarca el recorrido completo, desde el encargo y la asignación hasta la recuperación y la entrega. Terminar la ejecución no equivale a superar las comprobaciones.
+OpenPanda separa *devolver una salida* de *superar la verificación*: las acciones irreversibles esperan aprobación humana, las ejecuciones sin pruebas no se cierran en silencio y los cortes de red se amortiguan y reanudan sin perder el estado. La [prioridad de v0.1.x](docs/product.en.md) es hacer fiable ese ciclo completo sin ningún relé ni planificador alojado por el proveedor.
 
-## Demostración en un solo equipo
+## ▶ Demo multidispositivo de 50 segundos
 
-![Sesión de terminal de OpenPanda grabada en una compilación local desde el código fuente](site/media/openpanda-demo.gif)
+![Vista previa de 50 segundos del flujo multidispositivo de OpenPanda](site/media/openpanda-demo.gif)
 
-[Grabación completa de 81 segundos (MP4, 626 KB)](site/media/openpanda-demo.mp4) · [Captura de la consola](site/media/console-task.webp) · [Fotograma de la terminal](site/media/terminal-ask.webp)
+[Vídeo completo de 50 segundos (MP4, 6.5 MB)](site/media/openpanda-demo.mp4) · [Captura de la consola](site/media/console-task.webp) · [Fotograma de la terminal](site/media/terminal-ask.webp)
 
-Grabado el 2026-11-06 en una sola máquina macOS arm64 con la v0.1.4 compilada desde el código fuente. El vídeo ejecuta `panda version`, `panda doctor`, `panda queue`, después `panda ask -authorize` con una petición de ejecutar `uptime` e informar de la carga, y termina con la tarea finalizada en `panda queue`. La tarea `01a1b154-c86c-7600-a83d-f7d11ffbb26e` se ejecutó mediante el adaptador opencode y se completó en 43 s. Las cifras de `uptime` en pantalla proceden de una llamada real al shell de esa máquina.
+Tres actos en 50 segundos: (1) el cuello de botella diario de coordinar varias ventanas de IA y máquinas a mano; (2) entregar una tarea compuesta a OpenPanda desde una sola entrada para descomponerla y despacharla en paralelo a varios nodos en línea; (3) cerrar el ciclo con aprobación humana en acciones de alto riesgo y evidencia de verificación independiente antes de dar la tarea por terminada.
 
 ---
 
@@ -277,7 +279,7 @@ Hacia dónde va el proyecto. La línea `v0.0.x` del kernel ya está completa y s
 
 ## 🔭 Visión
 
-Hoy OpenPanda se centra en los equipos y agentes que ya administra el desarrollador. Los satélites de espacio profundo ilustran el mismo problema en su extremo: nodos con capacidades distintas y enlaces intermitentes. Es una visión a largo plazo, no un despliegue compatible ni una prueba en órbita.
+Creemos que la AGI no vivirá únicamente como un cerebro monolítico en un centro de datos en la nube, sino en la colaboración entre los nodos y dispositivos que pertenecen a cada persona. Hoy OpenPanda se centra en hacer fiable ese ciclo local de ejecución y verificación en las máquinas que ya administran los desarrolladores. Las redes intermitentes y de espacio profundo (DTN) ilustran el mismo problema en su extremo: nodos heterogéneos con enlaces que van y vienen. Es una visión a largo plazo, no un despliegue compatible ni una prueba en órbita.
 
 ---
 
