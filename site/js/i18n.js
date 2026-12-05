@@ -136,12 +136,11 @@ export const EN = {
   's3.rec.term': 'OpenPanda — Multi-device workflow · 50s',
   's3.rec.tag': 'REC · 50s',
   's3.shot.console':
-    'OpenPanda console task detail: task 01a1b154 is done, showing the real uptime output and the model conclusion',
+    'OpenPanda web console execution center: cross-device tasks, approval gates, and independent verification status in one view',
   's3.shot.term':
     'OpenPanda 50-second multi-device workflow demo: from manual window juggling to one-entry parallel dispatch across online devices, human approval on risky actions, and independent verification',
   's3.demo.fallback':
-    'This browser cannot play inline video. Download openpanda-demo.mp4 from the same directory.',
-  's3.demo.link': 'Full video · MP4 6.5 MB',
+    'This browser cannot play inline video.',
   's3.caption':
     '50-second multi-device workflow demo: moving from manual window juggling to a single OpenPanda entry point that decomposes work across online devices in parallel, pauses risky actions for human approval, and separates execution output from independent verification before closing.',
   's3.flow1.t': 'Read the intent',
