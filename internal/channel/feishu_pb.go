@@ -46,7 +46,7 @@ func (f *feishuPBFrame) HeaderValue(key string) string {
 }
 
 func appendVarintField(dst []byte, fieldNum int, v uint64) []byte {
-	dst = binary.AppendUvarint(dst, uint64(fieldNum<<3)|0)
+	dst = binary.AppendUvarint(dst, uint64(fieldNum<<3))
 	return binary.AppendUvarint(dst, v)
 }
 

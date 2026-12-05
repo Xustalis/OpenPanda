@@ -55,6 +55,7 @@ var helpPage = []HelpSection{
 		{"nodes disconnect <a>", "cli.help.d.nodes_disconnect"},
 		{"pair --secret S --peer <host:port>", ""},
 		{"", "cli.help.d.pair"},
+		{"channel status|login|pair|unbind", "cli.help.d.channel"},
 		{"join <uri>", "cli.help.d.join"},
 		{"ask <text>", "cli.help.d.ask"},
 		{"repl", "cli.help.d.repl"},

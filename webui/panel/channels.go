@@ -399,7 +399,7 @@ func (h *handler) startChannelQR(w http.ResponseWriter, r *http.Request) {
 		})
 
 	default:
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("QR login is supported for weixin and feishu (got %q)", plat))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("qr login is supported for weixin and feishu (got %q)", plat))
 	}
 }
 
@@ -557,7 +557,7 @@ func (h *handler) connectTelegramQuick(w http.ResponseWriter, r *http.Request) {
 	drv := channel.NewTelegramDriver(config.TelegramConfig{Enabled: true, BotToken: tok})
 	info, err := drv.GetMe(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("Telegram Token 校验失败：%w", err))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("telegram token 校验失败：%w", err))
 		return
 	}
 

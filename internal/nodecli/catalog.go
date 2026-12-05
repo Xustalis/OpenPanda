@@ -139,7 +139,7 @@ var catalog = []Command{
 		Usage:   "panda pair --secret S --peer <host:port> | confirm|reject [id]",
 		HelpKey: "cli.help.d.pair", Group: GroupRuntime},
 	{Names: []string{"channel"},
-		Usage:   "panda channel status | pair [--platform NAME] | unbind <binding-id>",
+		Usage:   "panda channel status | login <weixin|feishu> | pair [--platform NAME] | unbind <binding-id>",
 		HelpKey: "cli.help.d.channel", Group: GroupRuntime},
 	{Names: []string{"join"},
 		Usage:   "panda join <uri> [--trust mesh|guarded|open]",
