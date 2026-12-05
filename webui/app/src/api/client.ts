@@ -93,10 +93,33 @@ export interface RemoteWorkInput {
 }
 export interface WorkPolicy {
   research: boolean; execute: boolean; finalAction: boolean
-  mode: 'before_submit' | 'after_execution' | ''
+  mode: 'before_submit' | 'after_execution' | 'auto' | ''
   expiresAt: number; maxConcurrent: number; dailyTokens: number; preparationTokens: number
   taskIds: string[] | null; projectId: string; capabilities: string[] | null
   publication?: { directory: string; directoryIdentity?: string; filename: string; fullGoal: boolean }
+}
+export interface WorkOverviewCounts {
+  needsAttention: number; inProgress: number; todo: number; completed: number; syncIssues: number; pendingReviews: number
+}
+export interface WorkAttentionItem {
+  kind: 'delivery_acceptance' | 'submit_approval' | 'run_failed' | 'sync_error' | 'policy_expiring' | string
+  connectionId?: string; spaceId?: string; taskKey?: string; requestId?: string; title: string; detail?: string; updatedAt?: number
+}
+export interface WorkTaskSignal {
+  bucket: 'attention' | 'in_progress' | 'todo' | 'done' | string
+  runState?: string; requestId?: string; hasDraft?: boolean; hasResearch?: boolean; needsDecision?: boolean; syncPending?: boolean
+  eligibilityReason?: string; error?: string; updatedAt?: number
+}
+export interface WorkSpaceStatus {
+  connectionId: string; workspaceId: string; spaceId: string; spaceName: string
+  configured: boolean; research: boolean; execute: boolean; finalAction: boolean
+  expired: boolean; expiringSoon: boolean; expiresAt?: number; canAssist: boolean
+}
+export interface WorkOverview {
+  counts: WorkOverviewCounts
+  attention: WorkAttentionItem[]
+  signals: Record<string, WorkTaskSignal>
+  spaces: WorkSpaceStatus[]
 }
 export interface WorkRunSummary {
   requestId: string; connectionId: string; taskKey: string; title: string
@@ -1305,6 +1328,12 @@ export const api = {
   setWorkPolicy(id: string, space: string, policy: WorkPolicy): Promise<WorkPolicy> {
     return request('PUT', `/api/work/connections/${encodeURIComponent(id)}/spaces/${encodeURIComponent(space)}/policy`, policy)
   },
+  applyWorkPolicyPreset(id: string, space: string, preset: 'assist' | 'research_only' | 'off'): Promise<WorkPolicy> {
+    return request('POST', `/api/work/connections/${encodeURIComponent(id)}/spaces/${encodeURIComponent(space)}/policy-preset`, { preset })
+  },
+  workOverview(): Promise<WorkOverview> {
+    return request('GET', '/api/work/overview')
+  },
   workRuns(connection = '', key = ''): Promise<WorkRunSummary[]> {
     return request('GET', `/api/work/runs?${new URLSearchParams({ connection, key })}`)
   },
@@ -1840,6 +1869,96 @@ export const api = {
 
   putExecutionSettings(s: ExecutionSettings): Promise<ExecutionSettings> {
     return request('PUT', '/api/settings/execution', s)
+  },
+
+  getChannels(): Promise<{
+    enabled: boolean
+    platforms: string[]
+    live?: Array<{ platform: string; connected: boolean; last_error?: string }>
+    bindings: Array<{
+      binding_id: string
+      platform: string
+      external_user_id: string
+      external_chat_id: string
+      display_name: string
+      paired_at: number
+    }>
+    config: {
+      enabled: boolean
+      weixin: { enabled: boolean; bot_id: string; owner_user_id: string; has_token: boolean }
+      feishu: { enabled: boolean; app_id: string; domain: string; has_secret: boolean }
+      wecom: {
+        enabled: boolean
+        corp_id: string
+        agent_id: number
+        callback_listen: string
+        callback_path: string
+        has_secret: boolean
+        has_token: boolean
+        has_encoding_aes_key: boolean
+      }
+      qq: { enabled: boolean; app_id: string; sandbox: boolean; has_secret: boolean }
+      dingtalk: { enabled: boolean; client_id: string; has_secret: boolean }
+      telegram: { enabled: boolean; has_token: boolean }
+    }
+  }> {
+    return request('GET', '/api/channels')
+  },
+
+  startChannelQR(platform: 'weixin' | 'feishu', domain = 'feishu'): Promise<{
+    session_id: string
+    platform: string
+    qr_url: string
+    qr_svg: string
+    interval?: number
+    expires_in: number
+  }> {
+    return request('POST', '/api/channels/qr/start', { platform, domain })
+  },
+
+  pollChannelQR(sessionId: string): Promise<{
+    status: string
+    platform?: string
+    app_id?: string
+    pair_code?: string
+    connected?: boolean
+    error?: string
+  }> {
+    return request('GET', `/api/channels/qr/poll?session=${encodeURIComponent(sessionId)}`)
+  },
+
+  connectTelegramQuick(botToken: string): Promise<{
+    ok: boolean
+    bot_username: string
+    deep_link: string
+    qr_svg: string
+    pair_code: string
+  }> {
+    return request('POST', '/api/channels/telegram/connect', { bot_token: botToken })
+  },
+
+  connectQQQuick(token: string, sandbox = false): Promise<{
+    ok: boolean
+    app_id: string
+    pair_code: string
+  }> {
+    return request('POST', '/api/channels/qq/connect', { token, sandbox })
+  },
+
+  disconnectChannel(platform: string): Promise<{ ok: boolean; platforms: string[] }> {
+    return request('POST', '/api/channels/disconnect', { platform })
+  },
+
+  saveChannelsConfig(payload: Record<string, unknown>): Promise<{ ok: boolean; enabled: boolean; platforms: string[] }> {
+    return request('PUT', '/api/channels/config', payload)
+  },
+
+  createChannelPairCode(platform = ''): Promise<{ code: string; platform_hint?: string; created_at: number; expires_at: number }> {
+    return request('POST', '/api/channels/pair', { platform })
+  },
+
+  revokeChannelBinding(bindingId: string): Promise<{ ok: boolean; binding_id: string }> {
+    return request('DELETE', `/api/channels/bindings/${encodeURIComponent(bindingId)}`)
   },
 
   getAppSettings(): Promise<AppSettings> {

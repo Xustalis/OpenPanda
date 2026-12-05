@@ -39,7 +39,12 @@ func (s *Service) withOwner(ctx context.Context, blocking bool, fn func(context.
 		return err
 	}
 	now := s.now().UnixMilli()
-	result, err := s.db.ExecContext(ctx, `INSERT INTO task_runtime_leases(lease_key,owner_id,expires_at) VALUES('sync',?,?) ON CONFLICT(lease_key) DO UPDATE SET owner_id=excluded.owner_id,expires_at=excluded.expires_at WHERE task_runtime_leases.expires_at<=?`, owner, now+45000, now)
+	// Holding the strict OS file lock above proves no other local process owns
+	// this runtime right now; any unexpired row in task_runtime_leases is an
+	// orphaned lease from a process that exited or was killed before cleanup.
+	// Replacing owner_id immediately both recovers fast restarts and fences any
+	// stale in-flight transaction from the dead owner.
+	result, err := s.db.ExecContext(ctx, `INSERT INTO task_runtime_leases(lease_key,owner_id,expires_at) VALUES('sync',?,?) ON CONFLICT(lease_key) DO UPDATE SET owner_id=excluded.owner_id,expires_at=excluded.expires_at`, owner, now+45000)
 	if err != nil {
 		return err
 	}

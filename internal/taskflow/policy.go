@@ -45,6 +45,51 @@ type FilePublication struct {
 	FullGoal          bool   `json:"fullGoal"`
 }
 
+const (
+	// ApprovalAuto lets a draft-only policy follow each task's declared
+	// approval mode so mixed spaces do not silently skip tasks. Final actions
+	// always require an explicit before_submit or after_execution mode.
+	ApprovalAuto taskproviders.ApprovalMode = "auto"
+
+	PresetAssist       = "assist"
+	PresetResearchOnly = "research_only"
+	PresetOff          = "off"
+)
+
+// PresetPolicy builds a conservative local space policy for common workflows.
+func PresetPolicy(preset string, now time.Time) (Policy, error) {
+	switch preset {
+	case PresetAssist:
+		return Policy{
+			Research:          true,
+			Execute:           true,
+			FinalAction:       false,
+			Mode:              ApprovalAuto,
+			ExpiresAt:         now.Add(14 * 24 * time.Hour).UnixMilli(),
+			MaxConcurrent:     2,
+			DailyTokens:       50000,
+			PreparationTokens: 1024,
+			Capabilities:      []string{"draft"},
+		}, nil
+	case PresetResearchOnly, "research":
+		return Policy{
+			Research:          true,
+			Execute:           false,
+			FinalAction:       false,
+			Mode:              ApprovalAuto,
+			ExpiresAt:         now.Add(14 * 24 * time.Hour).UnixMilli(),
+			MaxConcurrent:     1,
+			DailyTokens:       20000,
+			PreparationTokens: 512,
+			Capabilities:      []string{},
+		}, nil
+	case PresetOff:
+		return Policy{}, nil
+	default:
+		return Policy{}, errors.New("unsupported automation policy preset")
+	}
+}
+
 func (p Policy) validate(now time.Time) error {
 	if !p.Research && !p.Execute && !p.FinalAction {
 		return nil
@@ -55,7 +100,11 @@ func (p Policy) validate(now time.Time) error {
 	if p.MaxConcurrent < 1 || p.MaxConcurrent > 8 || p.DailyTokens < 2300 || p.DailyTokens > 1000000 || p.PreparationTokens < 256 || p.PreparationTokens > 8192 {
 		return errors.New("invalid automation budget or concurrency")
 	}
-	if p.Mode != taskproviders.BeforeSubmit && p.Mode != taskproviders.AfterExecution {
+	if p.FinalAction {
+		if p.Mode != taskproviders.BeforeSubmit && p.Mode != taskproviders.AfterExecution {
+			return errors.New("explicit approval mode required")
+		}
+	} else if p.Mode != taskproviders.BeforeSubmit && p.Mode != taskproviders.AfterExecution && p.Mode != ApprovalAuto {
 		return errors.New("explicit approval mode required")
 	}
 	for _, capability := range p.Capabilities {
@@ -144,6 +193,17 @@ func (s *Service) SetPolicy(ctx context.Context, connection, space string, p Pol
 	}
 	err = tx.Commit()
 	return err
+}
+
+func (s *Service) ApplyPolicyPreset(ctx context.Context, connection, space, preset string) (Policy, error) {
+	p, err := PresetPolicy(preset, s.now())
+	if err != nil {
+		return Policy{}, err
+	}
+	if err := s.SetPolicy(ctx, connection, space, p); err != nil {
+		return Policy{}, err
+	}
+	return p, nil
 }
 
 func (s *Service) Policy(ctx context.Context, connection, space string) (Policy, error) {
@@ -236,7 +296,11 @@ func eligible(c Connection, p Policy, t taskproviders.Snapshot, now time.Time) e
 	if err := json.Unmarshal(t.ProviderData, &wire); err != nil {
 		return errors.New("canonical task data unavailable")
 	}
-	if wire.Key != t.Key || wire.Versions.Input != t.InputRevision || wire.Versions.Assignment != t.AssignmentRevision || wire.ApprovalMode != p.Mode || !wire.BodyAvailable || !wire.Permissions.Claim {
+	modeOK := wire.ApprovalMode == p.Mode
+	if !p.FinalAction && p.Mode == ApprovalAuto && (wire.ApprovalMode == taskproviders.BeforeSubmit || wire.ApprovalMode == taskproviders.AfterExecution) {
+		modeOK = true
+	}
+	if wire.Key != t.Key || wire.Versions.Input != t.InputRevision || wire.Versions.Assignment != t.AssignmentRevision || !modeOK || !wire.BodyAvailable || !wire.Permissions.Claim {
 		return errors.New("task version, mode or input unavailable")
 	}
 	for _, d := range wire.Dependencies {
@@ -245,4 +309,56 @@ func eligible(c Connection, p Policy, t taskproviders.Snapshot, now time.Time) e
 		}
 	}
 	return nil
+}
+
+// ExplainEligibility classifies why a remote task can or cannot be automatically
+// prepared so UIs and CLI can offer a direct remedy instead of a generic failure.
+func ExplainEligibility(c Connection, p Policy, configured bool, t taskproviders.Snapshot, now time.Time) (bool, string) {
+	if t.Status == "done" || t.Status == "cancelled" || t.Status == "archived" {
+		return false, "closed"
+	}
+	if c.State != "connected" {
+		return false, "connection_not_ready"
+	}
+	space, ok := authorizedSpace(c, t.Key.SpaceID)
+	if !ok || space.WorkspaceID != t.Key.WorkspaceID || c.InstanceID != t.Key.InstanceID || c.AuthEpoch != t.Permissions.AuthEpoch {
+		return false, "authorization_changed"
+	}
+	if !t.Permissions.Read || !t.Permissions.Execute {
+		return false, "task_access"
+	}
+	for _, scope := range []string{"tasks:read", "execution:read", "execution:claim", "execution:report", "delivery:write"} {
+		if !hasScope(c.Scopes, scope) || !hasScope(space.Scopes, scope) {
+			return false, "missing_scopes"
+		}
+	}
+	if !c.Capabilities.Supports("executions") || !c.Capabilities.Supports("deliveries") {
+		return false, "unsupported"
+	}
+	if !configured {
+		return false, "policy_not_configured"
+	}
+	if !p.Execute {
+		return false, "policy_disabled"
+	}
+	if p.ExpiresAt <= now.UnixMilli() {
+		return false, "policy_expired"
+	}
+	if len(p.TaskIDs) > 0 && !slices.Contains(p.TaskIDs, t.Key.TaskID) || p.ProjectID != "" && p.ProjectID != t.ProjectID {
+		return false, "policy_scope"
+	}
+	if err := eligible(c, p, t, now); err != nil {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "dependency"):
+			return false, "blocked_dependency"
+		case strings.Contains(msg, "due to start"):
+			return false, "not_due_to_start"
+		case strings.Contains(msg, "timezone"):
+			return false, "schedule_timezone_required"
+		default:
+			return false, "not_ready"
+		}
+	}
+	return true, ""
 }

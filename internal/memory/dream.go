@@ -62,6 +62,10 @@ type Dreamer struct {
 	minScore   float64
 	minRecall  int
 	minQueries int
+	// BlockExternalPromotion, when true, prevents any external-sourced
+	// daily-log candidate from promoting into global MEMORY.md even via the
+	// repeated-emphasis whitelist.
+	BlockExternalPromotion bool
 	// OnPromotion, when set, is invoked for every entry promoted into
 	// the personal store (A4 visibility): the daemon records an audit/event
 	// (core.EvMemoryPromotion) so the console can show what the Dreaming
@@ -276,6 +280,9 @@ func (d *Dreamer) deep(candidates []*Candidate) ([]string, error) {
 			score := scoreCandidate(noveltySignal(c.Text, mem.Entries), frequencySignal(c.Count), queryDiversitySignal(len(c.Days)), recencySignal(last, now), consolidationSignal(first, last), conceptualSignal(c.Text))
 			trusted := Sources(c.Sources).Trusted()
 			if !trusted {
+				if d.BlockExternalPromotion {
+					continue
+				}
 				score *= dailyExternalDiscount
 			}
 			c.Score = score

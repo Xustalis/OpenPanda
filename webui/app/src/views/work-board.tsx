@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useState } from 'preact/hooks'
-import { workTaskKey, type WorkTask } from '../api/client'
+import { workTaskKey, type WorkTask, type WorkTaskSignal } from '../api/client'
 import { t, locale } from '../i18n'
 import { Icon } from '../components/icons'
 
@@ -41,31 +41,112 @@ export function TaskFacts({ task, directory }: { task: WorkTask; directory?: Dir
   </dl>
 }
 
-export function TaskBoard({ tasks, directory, open, ready }: { tasks: WorkTask[]; directory?: Directory | null; open(task: WorkTask): void; ready: boolean }) {
+function taskBucket(task: WorkTask, signal?: WorkTaskSignal): 'attention' | 'in_progress' | 'todo' | 'done' {
+  if (signal?.bucket === 'attention' || signal?.bucket === 'in_progress' || signal?.bucket === 'todo' || signal?.bucket === 'done') {
+    return signal.bucket
+  }
+  const st = task.snapshot.status
+  if (st === 'done' || st === 'cancelled' || st === 'archived') return 'done'
+  if (st === 'blocked' || st === 'waiting' || st === 'review') return 'attention'
+  if (st === 'doing' || st === 'running') return 'in_progress'
+  return 'todo'
+}
+
+function signalBadges(signal?: WorkTaskSignal): { label: string; tone: string }[] {
+  if (!signal) return []
+  const badges: { label: string; tone: string }[] = []
+  if (signal.needsDecision) badges.push({ label: t('work.signal.needsDecision'), tone: 'attention' })
+  else if (signal.error) badges.push({ label: t('work.signal.failed'), tone: 'attention' })
+  if (signal.hasDraft && !signal.needsDecision) badges.push({ label: t('work.signal.hasDraft'), tone: 'progress' })
+  else if (signal.runState && ['claiming', 'leased', 'running', 'queued', 'recovering'].includes(signal.runState)) {
+    badges.push({ label: t('work.signal.preparing'), tone: 'progress' })
+  }
+  if (signal.hasResearch) badges.push({ label: t('work.signal.hasResearch'), tone: 'info' })
+  if (signal.syncPending) badges.push({ label: t('work.signal.syncPending'), tone: 'warn' })
+  return badges
+}
+
+function sortTasksByUrgency(list: WorkTask[]): WorkTask[] {
+  return [...list].sort((a, b) => {
+    const pa = a.snapshot.priority ?? 0
+    const pb = b.snapshot.priority ?? 0
+    if (pa !== pb) return pb - pa
+    const da = a.snapshot.dueAt?.value || '9999-99-99'
+    const db = b.snapshot.dueAt?.value || '9999-99-99'
+    if (da !== db) return da.localeCompare(db)
+    return a.snapshot.title.localeCompare(b.snapshot.title)
+  })
+}
+
+export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter = '', onClearBucket }: {
+  tasks: WorkTask[]; directory?: Directory | null; open(task: WorkTask): void; ready: boolean
+  signals?: Record<string, WorkTaskSignal>; bucketFilter?: string; onClearBucket?(): void
+}) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
   const [owner, setOwner] = useState('')
   const needle = query.trim().toLocaleLowerCase()
-  const visible = tasks.filter(({snapshot: s, accountId, local}) => {
+  const signalFor = (task: WorkTask) => signals?.[task.connectionId + ':' + workTaskKey(task)]
+  const visible = tasks.filter(task => {
+    const { snapshot: s, accountId, local } = task
     if (status && s.status !== status) return false
     const owners = s.assigneeAccountIds || []
     if (owner === 'me' && !local && !owners.includes(accountId)) return false
     if (owner === 'unassigned' && (local || owners.length)) return false
+    if (bucketFilter && taskBucket(task, signalFor(task)) !== bucketFilter) return false
+    if (!needle) return true
     return [s.title, s.description, s.projectName, s.spaceName].some(value => value?.toLocaleLowerCase().includes(needle))
   })
+  const groups: Record<'attention' | 'in_progress' | 'todo' | 'done', WorkTask[]> = {
+    attention: [], in_progress: [], todo: [], done: [],
+  }
+  for (const task of visible) {
+    groups[taskBucket(task, signalFor(task))].push(task)
+  }
+  const activeCount = groups.attention.length + groups.in_progress.length + groups.todo.length
+  const totalActive = tasks.filter(task => taskBucket(task, signalFor(task)) !== 'done').length
+  const hasFilters = !!(query || status || owner || bucketFilter)
+
+  const renderCard = (task: WorkTask) => {
+    const sig = signalFor(task)
+    const badges = signalBadges(sig)
+    return <article class="card board-task" key={task.connectionId + ':' + workTaskKey(task)}>
+      <button class="work-title" onClick={() => open(task)}>
+        <span>{task.snapshot.title}</span>
+        <Icon name="chevron-right" size={16} />
+      </button>
+      {badges.length > 0 && <div class="work-signal-row">{badges.map((b, i) => <span key={i} class="work-signal-badge" data-tone={b.tone}>{b.label}</span>)}</div>}
+      <TaskFacts task={task} directory={directory} />
+    </article>
+  }
+
   return <section class="task-board">
-    <div class="board-head"><h2>{t('work.taskList')}</h2>{tasks.length > 0 && <span class="space-count">{visible.length === tasks.length ? tasks.length : visible.length + ' / ' + tasks.length}</span>}</div>
+    <div class="board-head">
+      <h2>{t('work.taskList')}</h2>
+      {tasks.length > 0 && <span class="space-count">{hasFilters ? `${visible.length} / ${tasks.length}` : `${totalActive} ${t('work.unfinishedShort')}`}</span>}
+    </div>
     {tasks.length > 0 && <div class="board-tools"><label class="board-search"><Icon name="search" size={16} /><input type="search" aria-label={t('work.search')} placeholder={t('work.search')} value={query} onInput={e => setQuery(e.currentTarget.value)} /></label>
       <select aria-label={t('work.status')} value={status} onChange={e => setStatus(e.currentTarget.value)}><option value="">{t('work.allStatuses')}</option>{[...new Set([...tasks.map(v => v.snapshot.status), ...(status ? [status] : [])])].sort().map(s => <option key={s} value={s}>{statusLabel(s)}</option>)}</select>
       <select aria-label={t('work.owner')} value={owner} onChange={e => setOwner(e.currentTarget.value)}><option value="">{t('work.allOwners')}</option><option value="me">{t('work.me')}</option><option value="unassigned">{t('work.unassigned')}</option></select>
+      {hasFilters && <button type="button" class="btn small" onClick={() => { setQuery(''); setStatus(''); setOwner(''); onClearBucket?.() }}>{t('queue.resetFilters')}</button>}
     </div>}
     {!ready && !tasks.length && <p role="status" class="hint">{t('common.loading')}</p>}
     {ready && !visible.length && <div class="board-empty"><Icon name={tasks.length ? 'search' : 'list-checks'} size={24} />
       <strong>{t(tasks.length ? 'work.noMatches' : 'work.emptyList')}</strong>
-      {tasks.length > 0 && <button type="button" class="btn small" onClick={() => { setQuery(''); setStatus(''); setOwner('') }}>{t('queue.resetFilters')}</button>}
+      {hasFilters && <button type="button" class="btn small" onClick={() => { setQuery(''); setStatus(''); setOwner(''); onClearBucket?.() }}>{t('queue.resetFilters')}</button>}
     </div>}
-    <div class="work-grid">{visible.map(task => <article class="card board-task" key={task.connectionId + ':' + workTaskKey(task)}>
-      <button class="work-title" onClick={() => open(task)}>{task.snapshot.title}<Icon name="chevron-right" size={16} /></button><TaskFacts task={task} directory={directory} />
-    </article>)}</div>
+    {ready && visible.length > 0 && activeCount === 0 && !status && !bucketFilter && <div class="board-empty work-all-done"><Icon name="list-checks" size={24} /><strong>{t('work.allCaughtUp')}</strong></div>}
+    {(['attention', 'in_progress', 'todo'] as const).map(bucket => {
+      const items = sortTasksByUrgency(groups[bucket])
+      if (!items.length) return null
+      return <div class="work-bucket-group" data-bucket={bucket} key={bucket}>
+        <h3 class="work-bucket-title"><span>{t(`work.bucket.${bucket}`)}</span><span class="space-count">{items.length}</span></h3>
+        <div class="work-grid">{items.map(renderCard)}</div>
+      </div>
+    })}
+    {groups.done.length > 0 && <details class="work-completed-section" open={status === 'done' || status === 'cancelled' || bucketFilter === 'done'}>
+      <summary>{t('work.bucket.done')} <span class="space-count">{groups.done.length}</span></summary>
+      <div class="work-grid">{groups.done.map(renderCard)}</div>
+    </details>}
   </section>
 }

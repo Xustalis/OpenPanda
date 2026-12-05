@@ -213,9 +213,15 @@ func (s *Service) persistExecutionTx(ctx context.Context, tx *sql.Tx, c Connecti
 	if count >= p.MaxConcurrent {
 		return "", false, ErrConcurrency
 	}
-	claim := tsync.ExecutionRequest{RequestID: id, TriggerKey: trigger, InputRevision: wire.Versions.Input, AssignmentRevision: wire.Versions.Assignment, Generation: wire.Versions.Generation, Purpose: "execute", Scope: tsync.ExecutionScope{FullGoal: true, Objectives: []string{}}, Mode: p.Mode, DeviceID: c.DeviceID}
+	mode := p.Mode
+	if mode == ApprovalAuto && !p.FinalAction {
+		mode = wire.ApprovalMode
+	}
+	runPolicy := p
+	runPolicy.Mode = mode
+	claim := tsync.ExecutionRequest{RequestID: id, TriggerKey: trigger, InputRevision: wire.Versions.Input, AssignmentRevision: wire.Versions.Assignment, Generation: wire.Versions.Generation, Purpose: "execute", Scope: tsync.ExecutionScope{FullGoal: true, Objectives: []string{}}, Mode: mode, DeviceID: c.DeviceID}
 	snap, _ := json.Marshal(t)
-	policy, _ := json.Marshal(p)
+	policy, _ := json.Marshal(runPolicy)
 	body, err := tsync.JSONBytes(claim)
 	if err != nil {
 		return "", false, err

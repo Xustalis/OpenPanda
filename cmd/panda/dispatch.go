@@ -53,6 +53,8 @@ func dispatchSub(sub string, args []string) {
 		}
 	case "pair":
 		runPair(args)
+	case "channel":
+		runChannel(args)
 	case "join":
 		runJoin(args)
 	case "queue":

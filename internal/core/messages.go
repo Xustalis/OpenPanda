@@ -44,6 +44,9 @@ const (
 	// the round loop as the next round's leading directive, not folded as a
 	// board line — the drain skips it so the text never lands twice.
 	MsgGradeSteer = "steer"
+	// MsgGradeSubPlanProposal marks a scout->plan dynamic sub-plan proposal
+	// emitted by a sub-main execution node for owner approval.
+	MsgGradeSubPlanProposal = "subplan_proposal"
 )
 
 const (

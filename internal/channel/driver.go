@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package channel
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+// Platform names used across config, storage, CLI, and WebUI.
+const (
+	PlatformWeixin   = "weixin"
+	PlatformFeishu   = "feishu"
+	PlatformWeCom    = "wecom"
+	PlatformQQ       = "qq"
+	PlatformDingTalk = "dingtalk"
+	PlatformTelegram = "telegram"
+)
+
+// Card severity constants drive platform-specific styling (e.g. Feishu header
+// template color, Telegram/WeCom emoji prefix).
+const (
+	SeverityInfo     = "info"
+	SeverityProgress = "progress"
+	SeverityApproval = "approval"
+	SeverityProposal = "proposal"
+)
+
+// Attachment represents an inbound media/file item from an IM platform.
+type Attachment struct {
+	Kind     string // image | audio | file
+	FileKey  string
+	URL      string
+	Name     string
+	MimeType string
+	Size     int64
+}
+
+// InboundMessage is the platform-agnostic representation of one user message.
+type InboundMessage struct {
+	Platform    string
+	MessageID   string
+	ChatID      string
+	UserID      string
+	UserName    string
+	Text        string
+	Attachments []Attachment
+	Timestamp   time.Time
+}
+
+// CardAction is one interactive button on an OutboundCard.
+type CardAction struct {
+	Label  string
+	Style  string // primary | danger | default
+	TaskID string
+	Action string // approve | reject | proposal_accept | proposal_dismiss
+	Scope  string // once | session | project
+}
+
+// OutboundCard is a structured message/card pushed to a paired user.
+type OutboundCard struct {
+	Title    string
+	BodyMD   string
+	Severity string
+	Actions  []CardAction
+}
+
+// ApprovalCallback is emitted when a paired user clicks a card button.
+type ApprovalCallback struct {
+	Platform  string
+	UserID    string
+	ChatID    string
+	TaskID    string
+	Action    string // approve | reject | proposal_accept | proposal_dismiss
+	Scope     string // once | session | project
+	MessageID string
+}
+
+// DriverStatus summarizes the live connection state of one platform driver.
+type DriverStatus struct {
+	Platform  string    `json:"platform"`
+	Connected bool      `json:"connected"`
+	LastError string    `json:"last_error,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Driver is the minimal platform adapter contract. Each platform driver owns
+// its own transport (WebSocket long-connection, Stream, long-polling, or
+// encrypted callback) and translates frames into InboundMessage /
+// ApprovalCallback.
+type Driver interface {
+	Name() string
+	Start(ctx context.Context, onMsg func(InboundMessage), onAction func(ApprovalCallback)) error
+	SendText(ctx context.Context, chatID, text string) (msgID string, err error)
+	SendCard(ctx context.Context, chatID string, card OutboundCard) (msgID string, err error)
+	UpdateCard(ctx context.Context, chatID, msgID string, card OutboundCard) error
+}
+
+// ApprovalRequest describes a pending tier-2 approval surfaced to mobile.
+type ApprovalRequest struct {
+	TaskID   string
+	Title    string
+	Summary  string
+	NodeName string
+	Tier     string
+}
+
+// AskProgress carries throttled progress updates back to the mobile chat.
+type AskProgress struct {
+	Phase string
+	Note  string
+}
+
+// RuntimeSink decouples Gateway from askengine/core so unit tests and
+// alternative hosts can plug in cleanly without circular imports.
+type RuntimeSink interface {
+	// Ask submits a user turn in sessionID and returns the final reply text.
+	// onProgress may be called zero or more times while the turn is running.
+	Ask(ctx context.Context, sessionID, text string, attachments []string, onProgress func(AskProgress)) (string, error)
+	// ResolveApproval applies an owner's approve/reject decision for taskID.
+	ResolveApproval(ctx context.Context, taskID, action, scope string) (string, error)
+	// StatusSummary returns a compact markdown status summary for /status.
+	StatusSummary(ctx context.Context) (string, error)
+	// NodesSummary returns a compact markdown list of mesh nodes for /nodes.
+	NodesSummary(ctx context.Context) (string, error)
+	// CancelSession cancels any running turn/task in sessionID for /cancel.
+	CancelSession(ctx context.Context, sessionID string) (string, error)
+	// TranscribeAudio optionally converts a downloaded audio file into text.
+	TranscribeAudio(ctx context.Context, audioPath string) (string, error)
+}
+
+// newHTTPClient returns an HTTP client honoring http.ProxyFromEnvironment per
+// OpenPanda's egress contract.
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			MaxIdleConns:        16,
+			IdleConnTimeout:     60 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
+}

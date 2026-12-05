@@ -64,7 +64,25 @@ func connectionMain(ctx context.Context, s *taskflow.Service, env todoEnv, args 
 		if e != nil {
 			return e
 		}
-		return writeTodoJSON(env, v)
+		if env.jsonOut {
+			return writeTodoJSON(env, v)
+		}
+		if len(v) == 0 {
+			env.outf("No task connections configured.\n")
+			return nil
+		}
+		for _, c := range v {
+			synced := "never"
+			if c.SyncedAt > 0 {
+				synced = time.UnixMilli(c.SyncedAt).Format(time.RFC3339)
+			}
+			errText := ""
+			if c.LastError != "" {
+				errText = " error=" + c.LastError
+			}
+			env.outf("%s  state=%s  spaces=%d  synced=%s  root=%s%s\n", c.ID, c.State, len(c.Spaces), synced, c.Root, errText)
+		}
+		return nil
 	case "connect":
 		v, e := s.Connect(ctx, taskflow.ConnectOptions{ID: *id, Root: *root, Name: *name, Scopes: strings.FieldsFunc(*scopes, func(r rune) bool { return r == ',' || r == ' ' })})
 		if e != nil {
@@ -76,7 +94,18 @@ func connectionMain(ctx context.Context, s *taskflow.Service, env todoEnv, args 
 		if e != nil {
 			return e
 		}
-		return writeTodoJSON(env, v)
+		if env.jsonOut {
+			return writeTodoJSON(env, v)
+		}
+		synced := "never"
+		if v.SyncedAt > 0 {
+			synced = time.UnixMilli(v.SyncedAt).Format(time.RFC3339)
+		}
+		env.outf("%s  state=%s  spaces=%d  scopes=%s  synced=%s  root=%s\n", v.ID, v.State, len(v.Spaces), strings.Join(v.Scopes, ","), synced, v.Root)
+		if v.LastError != "" {
+			env.outf("last_error: %s\n", v.LastError)
+		}
+		return nil
 	case "sync":
 		if err := s.RequestSync(ctx, *id); err != nil {
 			return err

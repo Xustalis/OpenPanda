@@ -41,6 +41,9 @@ type Scheduler struct {
 	// OnError, when set, receives sweep failures so the daemon can log them
 	// rather than have them swallowed silently.
 	OnError func(error)
+	// OnDream, when set, runs after a successful Deep consolidation cycle
+	// completes — the clean attachment point for the post-dream Collider.
+	OnDream func(Report)
 }
 
 // NewScheduler builds a scheduler. idle may be nil (treat as always idle);
@@ -127,6 +130,9 @@ func (s *Scheduler) tick(now time.Time) (bool, error) {
 	}
 	if err := s.finishPending(*pending); err != nil {
 		return false, err
+	}
+	if s.OnDream != nil {
+		s.OnDream(pending.Report)
 	}
 	return true, nil
 }

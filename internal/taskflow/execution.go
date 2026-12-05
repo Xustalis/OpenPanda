@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -234,9 +235,17 @@ func (e *executionRuntime) discover(ctx context.Context, owner string) error {
 	if err != nil {
 		return err
 	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		pi, di := taskPriorityRank(tasks[i])
+		pj, dj := taskPriorityRank(tasks[j])
+		if pi != pj {
+			return pi > pj
+		}
+		return di < dj
+	})
 	var failures []error
 	for _, t := range tasks {
-		if t.ConnectionID == "local" {
+		if t.ConnectionID == "local" || len(t.Snapshot.AssigneeAccountIDs) == 0 {
 			continue
 		}
 		c, err := e.service.Get(ctx, t.ConnectionID)

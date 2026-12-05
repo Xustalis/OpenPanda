@@ -279,3 +279,32 @@
 }
 .review-pending { --section-ink: var(--task-violet); --section-wash: color-mix(in srgb, var(--section-ink) 8%, var(--bg-raised)); --section-edge: color-mix(in srgb, var(--section-ink) 23%, var(--border-soft)); }
 .review-pending > div:last-child { min-width: 0; overflow-wrap: anywhere; }
+
+/* Unfinished work overview, action grouping, signal badges, and one-click assist */
+.work-overview-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-block-end: 14px; }
+.work-ov-chip { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg-raised); color: var(--text); font-size: var(--text-sm); cursor: pointer; transition: border-color .15s, background .15s; }
+.work-ov-chip strong { font-size: var(--text-md); font-variant-numeric: tabular-nums; }
+.work-ov-chip[aria-pressed="true"] { border-color: var(--accent, var(--task-blue)); background: color-mix(in srgb, var(--task-blue) 10%, var(--bg-raised)); }
+.work-ov-chip[data-tone="attention"] strong { color: var(--task-violet); }
+.work-ov-chip[data-tone="progress"] strong { color: var(--task-blue); }
+.work-ov-chip[data-tone="warn"] strong { color: var(--warn, #d97706); }
+.work-tab-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--bg-chrome); color: var(--text-secondary); }
+.work-tab-badge[data-tone="attention"] { background: color-mix(in srgb, var(--task-violet) 18%, var(--bg-raised)); color: var(--task-violet); }
+.work-bucket-group { margin-block-start: 16px; }
+.work-bucket-title { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: var(--text-sm); font-weight: 600; color: var(--text-secondary); text-transform: none; }
+.work-bucket-group[data-bucket="attention"] .work-bucket-title { color: var(--task-violet); }
+.work-completed-section { margin-block-start: 20px; border-top: 1px solid var(--border-soft); padding-block-start: 12px; }
+.work-completed-section > summary { cursor: pointer; font-size: var(--text-sm); color: var(--text-secondary); display: flex; align-items: center; gap: 8px; margin-block-end: 12px; }
+.work-signal-row { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 6px 4px; }
+.work-signal-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--bg-chrome); color: var(--text-secondary); }
+.work-signal-badge[data-tone="attention"] { background: color-mix(in srgb, var(--task-violet) 16%, var(--bg-raised)); color: var(--task-violet); }
+.work-signal-badge[data-tone="progress"] { background: color-mix(in srgb, var(--task-blue) 14%, var(--bg-raised)); color: var(--task-blue); }
+.work-signal-badge[data-tone="warn"] { background: color-mix(in srgb, #d97706 16%, var(--bg-raised)); color: #b45309; }
+.work-assist-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-block: 12px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--task-blue) 28%, var(--border-soft)); background: color-mix(in srgb, var(--task-blue) 6%, var(--bg-raised)); }
+.work-assist-banner p { margin: 4px 0 0; }
+.work-preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-block-end: 10px; }
+.work-attention-list { margin-block-end: 16px; }
+.work-attention-list h2 { display: flex; align-items: center; gap: 8px; font-size: var(--text-md); margin: 0 0 10px; }
+.work-attention-list ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.work-attention-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; }
+.work-attention-item > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }

@@ -54,3 +54,20 @@ func TestStartedRuntimeRecoversAfterTransientDatabaseFailure(t *testing.T) {
 	}
 	waitUntil(func() bool { return source.calls.Load() > before })
 }
+
+func TestOrphanedLeaseReclaimedWhenLockFree(t *testing.T) {
+	s, _ := newSyncTest(t)
+	// Simulate a previous process that died without cleaning up its 45s lease.
+	if _, err := s.db.Exec(`INSERT INTO task_runtime_leases(lease_key,owner_id,expires_at) VALUES('sync','dead-process',?)`, time.Now().Add(40*time.Second).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start failed on orphaned lease despite free fslock: %v", err)
+	}
+	cancel()
+	if err := s.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+}

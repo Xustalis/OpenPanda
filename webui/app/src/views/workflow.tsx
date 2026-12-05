@@ -218,12 +218,24 @@ function PolicyForm({ connection, space, initial, reload }: { connection: string
       await api.setWorkPolicy(connection, space, policy); setMessage(t('work.policySaved')); reload()
     } catch (e) { setMessage(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
   }
+  const applyPreset = async (preset: 'assist' | 'research_only' | 'off') => {
+    if (busy) return
+    setBusy(true); setMessage('')
+    try {
+      await api.applyWorkPolicyPreset(connection, space, preset); setMessage(t('work.policySaved')); reload()
+    } catch (e) { setMessage(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
+  }
   return <form class="work-form" onSubmit={e => { e.preventDefault(); void save() }}>
     <p class="hint">{t('work.policyHint')}</p>
+    <div class="work-preset-row">
+      <button type="button" class="btn small primary" disabled={busy} onClick={() => void applyPreset('assist')}>{t('work.preset.assist')}</button>
+      <button type="button" class="btn small" disabled={busy} onClick={() => void applyPreset('research_only')}>{t('work.preset.researchOnly')}</button>
+      <button type="button" class="btn small" disabled={busy} onClick={() => void applyPreset('off')}>{t('work.preset.off')}</button>
+    </div>
     <label class="work-check"><input type="checkbox" checked={p.research} onChange={e => update({ research: e.currentTarget.checked })} />{t('work.enableResearch')}</label>
     <label class="work-check"><input type="checkbox" checked={p.execute} onChange={e => update({ execute: e.currentTarget.checked, finalAction: e.currentTarget.checked && p.finalAction })} />{t('work.enableExecute')}</label>
     <label class="work-check"><input type="checkbox" disabled={!p.execute} checked={p.finalAction} onChange={e => update({ finalAction: e.currentTarget.checked })} />{t('work.enableFinalAction')}</label>
-    <label>{t('work.approvalMode')}<select value={p.mode} onChange={e => update({ mode: e.currentTarget.value as WorkPolicy['mode'] })}><option value="before_submit">{t('work.beforeSubmit')}</option><option value="after_execution">{t('work.afterExecution')}</option></select></label>
+    <label>{t('work.approvalMode')}<select value={p.mode} onChange={e => update({ mode: e.currentTarget.value as WorkPolicy['mode'] })}><option value="auto">{t('work.modeAuto')}</option><option value="before_submit">{t('work.beforeSubmit')}</option><option value="after_execution">{t('work.afterExecution')}</option></select></label>
     <label>{t('work.expires')}<input type="datetime-local" required={p.research || p.execute || p.finalAction} value={expires} onInput={e => setExpires(e.currentTarget.value)} /></label>
     <details class="space-limits"><summary>{t('work.policyLimits')}</summary>
     <div class="work-form-row">

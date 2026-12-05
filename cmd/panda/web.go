@@ -266,8 +266,12 @@ func runWeb(args []string) {
 	// TaskStore handle), because the review transition happens inside the
 	// engine's scheduler core — a callback on any other handle never fires.
 	// It only announces the approval; the decision stays with the user.
+	var notifyChannelReview func(core.Task)
 	engines.SetOnReview(func(t core.Task) {
 		logger.Info("task waiting for user approval", "task", t.TaskID, "title", t.Title)
+		if notifyChannelReview != nil {
+			notifyChannelReview(t)
+		}
 		if pushSvc == nil {
 			return
 		}
@@ -388,9 +392,12 @@ func runWeb(args []string) {
 			Push:       pushSvc,
 			Cfg:        cfg,
 			ConfigPath: resolvedConfigPath(*configPath),
-			CardPath:   *cardPath,
-			Token:      token,
-			Updater:    updateMgr,
+			OnChannelReviewReady: func(fn func(core.Task)) {
+				notifyChannelReview = fn
+			},
+			CardPath: *cardPath,
+			Token:    token,
+			Updater:  updateMgr,
 		}),
 		ErrorLog: stdlog.New(logWriter, "", 0),
 	}

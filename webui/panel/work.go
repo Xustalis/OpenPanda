@@ -109,6 +109,43 @@ func (h *handler) listWork(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, ts)
 }
+func (h *handler) workOverview(w http.ResponseWriter, r *http.Request) {
+	if h.taskFlow == nil {
+		writeErr(w, 503, errors.New("task synchronization is not configured"))
+		return
+	}
+	ov, err := h.taskFlow.Overview(r.Context())
+	if err != nil {
+		writeWorkError(w, err)
+		return
+	}
+	if h.db != nil {
+		var reviews int
+		if err := h.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM tasks WHERE state='review'`).Scan(&reviews); err == nil {
+			ov.Counts.PendingReviews = reviews
+		}
+	}
+	writeJSON(w, ov)
+}
+func (h *handler) applyWorkPolicyPreset(w http.ResponseWriter, r *http.Request) {
+	if h.taskFlow == nil {
+		writeErr(w, 503, errors.New("task synchronization is not configured"))
+		return
+	}
+	var in struct {
+		Preset string `json:"preset"`
+	}
+	if err := decodeWorkJSON(w, r, &in, false); err != nil {
+		writeWorkError(w, err)
+		return
+	}
+	p, err := h.taskFlow.ApplyPolicyPreset(r.Context(), r.PathValue("id"), r.PathValue("space"), in.Preset)
+	if err != nil {
+		writeWorkError(w, err)
+		return
+	}
+	writeJSON(w, p)
+}
 func (h *handler) getWork(w http.ResponseWriter, r *http.Request) {
 	t, err := h.workStore().Get(r.Context(), r.URL.Query().Get("connection"), r.PathValue("key"))
 	if err != nil {

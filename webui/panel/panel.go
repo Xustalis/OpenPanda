@@ -23,6 +23,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/channel"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/devserver"
@@ -83,10 +84,13 @@ type Deps struct {
 	// embedded in an engineless session still serializes with the front end.
 	CfgMu      *sync.RWMutex
 	ConfigPath string // where PUT /api/settings/model persists ("" = memory only)
-	CardPath   string // where the card API reads/edits capabilities.yaml ("" = engine's card)
-	StaticDir  string
-	Token      string
-	Updater    *updater.Manager // nil disables the self-update endpoints
+	// OnChannelReviewReady, when set, receives a callback that forwards
+	// tasks entering review to the panel's live mobile IM channel gateway.
+	OnChannelReviewReady func(func(core.Task))
+	CardPath             string // where the card API reads/edits capabilities.yaml ("" = engine's card)
+	StaticDir            string
+	Token                string
+	Updater              *updater.Manager // nil disables the self-update endpoints
 	// Sidecar marks the standalone panda-webui process. A self-merge
 	// approval swaps os.Executable(), and the sidecar's executable is the
 	// console binary — not the panda install target. The daemon and
@@ -317,6 +321,7 @@ func New(d Deps) http.Handler {
 	// 待办: the user's own board, beside the task queue. /start is the one
 	// crossing into the task plane — it enqueues a task and links the rows.
 	if d.DB != nil {
+		mux.HandleFunc("GET /api/work/overview", h.workOverview)
 		mux.HandleFunc("GET /api/work/tasks", h.listWork)
 		mux.HandleFunc("POST /api/work/tasks", h.createWork)
 		mux.HandleFunc("GET /api/work/tasks/{key}", h.getWork)
@@ -339,6 +344,7 @@ func New(d Deps) http.Handler {
 		mux.HandleFunc("POST /api/work/deliveries/{id}/decisions", h.workDeliveryDecision)
 		mux.HandleFunc("GET /api/work/connections/{id}/spaces/{space}/policy", h.workPolicy)
 		mux.HandleFunc("PUT /api/work/connections/{id}/spaces/{space}/policy", h.workPolicy)
+		mux.HandleFunc("POST /api/work/connections/{id}/spaces/{space}/policy-preset", h.applyWorkPolicyPreset)
 		mux.HandleFunc("GET /api/work/connections", h.listConnections)
 		mux.HandleFunc("POST /api/work/connections", h.connectTasks)
 		mux.HandleFunc("GET /api/work/connections/{id}", h.getConnection)
@@ -438,6 +444,24 @@ func New(d Deps) http.Handler {
 		mux.HandleFunc("GET /api/push/key", h.pushKey)
 		mux.HandleFunc("POST /api/push/subscribe", h.pushSubscribe)
 		mux.HandleFunc("POST /api/push/unsubscribe", h.pushUnsubscribe)
+	}
+	mux.HandleFunc("GET /api/channels", h.getChannels)
+	mux.HandleFunc("PUT /api/channels/config", h.saveChannelsConfig)
+	mux.HandleFunc("POST /api/channels/pair", h.createChannelPairCode)
+	mux.HandleFunc("DELETE /api/channels/bindings/{id}", h.revokeChannelBinding)
+	mux.HandleFunc("POST /api/channels/qr/start", h.startChannelQR)
+	mux.HandleFunc("GET /api/channels/qr/poll", h.pollChannelQR)
+	mux.HandleFunc("POST /api/channels/telegram/connect", h.connectTelegramQuick)
+	mux.HandleFunc("POST /api/channels/qq/connect", h.connectQQQuick)
+	mux.HandleFunc("POST /api/channels/disconnect", h.disconnectChannel)
+	mux.HandleFunc("GET /api/subplans/pending", h.listPendingSubPlans)
+	mux.HandleFunc("POST /api/subplans/{id}/reject", h.rejectSubPlan)
+	mux.HandleFunc("GET /api/collider/proposals", h.listColliderProposals)
+	mux.HandleFunc("POST /api/collider/proposals/{id}/accept", h.resolveColliderProposal(memory.ColliderStatusAccepted))
+	mux.HandleFunc("POST /api/collider/proposals/{id}/dismiss", h.resolveColliderProposal(memory.ColliderStatusDismissed))
+	h.reloadChannelGateway()
+	if d.OnChannelReviewReady != nil {
+		d.OnChannelReviewReady(h.pushChannelApproval)
 	}
 	mux.Handle("/", staticHandler(d.StaticDir))
 	return h.securityHeaders(authMiddleware(d.Token, maxRequestBody(mux)))
@@ -721,6 +745,11 @@ type handler struct {
 	todos      *todos.Store
 	cfg        *config.Config
 	configPath string
+
+	channelMu   sync.Mutex
+	channelGW   *channel.Gateway
+	channelStop context.CancelFunc
+	qrSessions  map[string]*channelQRSession
 	// cardFilePath is where the card API edits capabilities.yaml; empty
 	// means "ask the live engine which card it was built from".
 	cardFilePath string
