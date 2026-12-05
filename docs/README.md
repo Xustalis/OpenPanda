@@ -4,7 +4,7 @@ OpenPanda project docs that are intentionally part of the public source tree.
 
 ## User guides
 
-- [v0.1.x product direction](product.en.md) · [简体中文](product.md). When to add Panda to an existing agent setup, what reliable task delivery means, and the first-task acceptance scenario.
+- [v0.1.x product direction](product.en.md) · [简体中文](product.md). Not another AI — when to add Panda on top of existing agents, the define → execute → verify loop, and the first-task acceptance scenario.
 
 - [conversation-plan-goal.md](conversation-plan-goal.md) — persistent read-only planning, version confirmation and background goals shared by Web, CLI and TUI. (中文 · [English](conversation-plan-goal.en.md))
 

@@ -1,6 +1,8 @@
 # 🐼 OpenPanda
 
-**Sag Panda, was erledigt werden soll. Panda findet ein passendes Gerät und einen Agenten und bringt das Ergebnis zurück.**
+**Keine weitere KI — die Schicht, die alle deine KIs steuert.**
+
+Sag Panda, was erledigt werden soll. Panda verteilt die Arbeit auf deine Geräte und vorhandenen Agenten, verlangt Freigaben sowie unabhängige Prüfung und bringt das Ergebnis zurück.
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
@@ -14,17 +16,17 @@
 
 ## Wann sich Panda lohnt
 
-Wenn dein vorhandener Agent oder Harness die ganze Aufgabe abdeckt, bleib dabei. Panda lohnt sich, wenn Arbeit zwischen selbst verwalteten Geräten und verschiedenen Agenten wechseln muss und du Ergebnis, Prüfstatus und Hindernisse im ursprünglichen Gespräch sehen willst. Du behältst deine Werkzeuge und brauchst keinen von Panda betriebenen Scheduler oder Relay.
+KI-Agenten können längst echte Arbeit leisten, doch Menschen bleiben oft manuelle Vermittler — Fehler zwischen Fenstern kopieren, mehrere Rechner im Blick behalten und selbst nachprüfen, ob „fertig“ wirklich bestandene Tests bedeutet. Wenn dein vorhandener Agent oder Harness die ganze Aufgabe abdeckt, bleib dabei. Panda lohnt sich, wenn Arbeit zwischen selbst verwalteten Geräten und verschiedenen Agenten wechselt und du **klare Kriterien → geräteübergreifende Ausführung → unabhängige Abnahme** in einem Auftrag bündeln willst.
 
-Der [Schwerpunkt von v0.1.x](docs/product.en.md) ist der ganze Ablauf vom Auftrag über Zuweisung und Wiederaufnahme bis zur Übergabe. Eine beendete Ausführung ist noch keine bestandene Prüfung.
+OpenPanda trennt *Ausgabe liefern* strikt von *Prüfung bestehen*: riskante Aktionen warten auf manuelle Freigabe, ungeprüfte Läufe werden nicht stillschweigend geschlossen und Verbindungsabbrüche werden ohne Verlust des Aufgabenstatus gepuffert und fortgesetzt. Der [Schwerpunkt von v0.1.x](docs/product.en.md) ist genau dieser verlässliche Ablauf — ganz ohne herstellerbetriebenen Scheduler oder Relay.
 
-## Demo auf einem einzelnen Rechner
+## ▶ 50-Sekunden-Demo über mehrere Geräte
 
-![OpenPanda-Terminalsitzung, aufgezeichnet auf einem lokalen Quellcode-Build](site/media/openpanda-demo.gif)
+![50-Sekunden-Vorschau des geräteübergreifenden OpenPanda-Workflows](site/media/openpanda-demo.gif)
 
-[Vollständige Aufzeichnung, 81 Sekunden (MP4, 626 KB)](site/media/openpanda-demo.mp4) · [Screenshot der Konsole](site/media/console-task.webp) · [Einzelbild des Terminals](site/media/terminal-ask.webp)
+[Vollständiges 50-Sekunden-Video (MP4, 6,5 MB)](site/media/openpanda-demo.mp4) · [Screenshot der Konsole](site/media/console-task.webp) · [Einzelbild des Terminals](site/media/terminal-ask.webp)
 
-Aufgezeichnet am 2026-11-06 auf einem macOS-arm64-Rechner mit einem aus dem Quellcode gebauten v0.1.4. Der Ablauf zeigt `panda version`, `panda doctor`, `panda queue`, danach `panda ask -authorize` mit der Anweisung, `uptime` auszuführen und die Last zu melden, und endet mit der abgeschlossenen Aufgabe in `panda queue`. Aufgabe `01a1b154-c86c-7600-a83d-f7d11ffbb26e` lief über den opencode-Adapter und war nach 43 s abgeschlossen. Die angezeigten Lastwerte stammen aus einem echten Shell-Aufruf auf diesem Rechner.
+Drei Akte in 50 Sekunden: (1) der tägliche Engpass beim manuellen Wechseln zwischen mehreren KI-Fenstern und Rechnern; (2) eine zusammengesetzte Aufgabe über einen einzigen Einstieg an OpenPanda übergeben, sodass sie automatisch zerlegt und parallel an mehrere Online-Geräte verteilt wird; (3) den Kreis schließen mit ausdrücklicher Freigabe für riskante Schritte und unabhängigem Prüfnachweis, bevor die Aufgabe als abgeschlossen gilt.
 
 ---
 
@@ -277,7 +279,7 @@ Wohin es als Nächstes geht. Die `v0.0.x`-Kernel-Spur ist abgeschlossen und blei
 
 ## 🔭 Vision
 
-Heute konzentriert sich OpenPanda auf Geräte und Agenten, die Entwickler selbst betreiben. Satelliten im tiefen Raum zeigen das Problem im Extrem: Knoten haben unterschiedliche Fähigkeiten, ihre Verbindungen können unterbrochen sein. Das ist eine langfristige Vision, kein unterstützter Einsatz und kein Nachweis einer Ausführung im Orbit.
+Wir glauben, dass AGI nicht allein als monolithisches Gehirn in einem einzigen Cloud-Rechenzentrum entsteht, sondern in der Zusammenarbeit heterogener Knoten auf den Geräten, die Menschen selbst betreiben. Heute konzentriert sich OpenPanda auf diesen verlässlichen lokalen Ausführungs- und Prüfkreislauf im Entwickleralltag. Satelliten im tiefen Raum und unterbrochene Netze (DTN) zeigen dasselbe Koordinationsproblem im Extrem: unterschiedliche Fähigkeiten, zeitweilig getrennte Verbindungen. Das bleibt eine langfristige Vision — kein unterstützter Einsatz und kein Nachweis einer Ausführung im Orbit.
 
 ---
 

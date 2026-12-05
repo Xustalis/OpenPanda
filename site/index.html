@@ -192,9 +192,9 @@
   <div class="wrap hero-inner">
     <div class="hero-copy">
       <p class="hero-kicker reveal"><span>OPENPANDA</span> <i>/</i> <span data-i18n="hero.kicker">LOCAL-FIRST ORCHESTRATION KERNEL</span></p>
-      <h1 class="hero-title reveal" data-i18n="hero.title">让异构的智能体与设备，<br>像一个整体一样工作。</h1>
-      <p class="hero-en reveal" lang="en" data-i18n="hero.en">Make heterogeneous agents and devices work as one.</p>
-      <p class="hero-sub reveal" data-i18n="hero.sub">你只说一句话。理解、拆解、派活、盯完、验收，它全包。真正动手的，是你早就装好的 Claude Code、Codex，和桌上那几台机器。</p>
+      <h1 class="hero-title reveal" data-i18n="hero.title">不是又一个 AI，<br>是替你管住所有 AI 的那个。</h1>
+      <p class="hero-en reveal" lang="en" data-i18n="hero.en">Not another AI — the one that runs them all.</p>
+      <p class="hero-sub reveal" data-i18n="hero.sub">你只说一句话。交代标准、跨机执行、高危审批、独立验收，它全包。真正动手的，是你早就装好的 Claude Code、Codex，和桌上那几台机器。</p>
       <div class="hero-cta reveal">
         <div class="install-pill">
           <span class="prompt">$</span>
@@ -357,11 +357,28 @@
          build, not a hand-drawn mock. The caption states where they came from. -->
     <div class="product-view reveal">
       <div class="view-tabs" role="tablist" aria-label="产品视图" data-i18n-aria="s3.tabs.aria">
-        <button class="view-tab on" id="view-tab-console" role="tab" aria-selected="true" aria-controls="view-console" tabindex="0" data-view="console" data-i18n="s3.tab.console">控制台</button>
-        <button class="view-tab" id="view-tab-term" role="tab" aria-selected="false" aria-controls="view-term" tabindex="-1" data-view="term" data-i18n="s3.tab.term">终端</button>
+        <button class="view-tab on" id="view-tab-term" role="tab" aria-selected="true" aria-controls="view-term" tabindex="0" data-view="term" data-i18n="s3.tab.term">50 秒演示</button>
+        <button class="view-tab" id="view-tab-console" role="tab" aria-selected="false" aria-controls="view-console" tabindex="-1" data-view="console" data-i18n="s3.tab.console">控制台</button>
       </div>
       <div class="console-bleed">
-      <div class="console-frame" id="view-console" data-panel="console" role="tabpanel" aria-labelledby="view-tab-console" tabindex="0">
+      <div class="term-frame" id="view-term" data-panel="term" role="tabpanel" aria-labelledby="view-tab-term" tabindex="0">
+        <div class="term-chrome">
+          <span class="dots"><i></i><i></i><i></i></span>
+          <span class="term-title" data-i18n="s3.rec.term">OpenPanda — 跨设备闭环演示 · 50s</span>
+          <span class="term-tag" data-i18n="s3.rec.tag">REC · 50s</span>
+        </div>
+        <div class="term-body is-video">
+          <video class="term-video" controls preload="none" playsinline width="1920" height="1080"
+                 poster="media/demo-poster.webp"
+                 aria-label="OpenPanda 50 秒跨设备闭环演示：从多窗口手工接力痛点，到一句话拆解并派发至多台在线设备并行推进，再到高危操作人工审批与独立验收结案"
+                 data-i18n-aria="s3.shot.term">
+            <source src="media/openpanda-demo.mp4" type="video/mp4" />
+            <span data-i18n="s3.demo.fallback">浏览器不支持内嵌视频，可下载同目录下的 openpanda-demo.mp4 观看。</span>
+          </video>
+        </div>
+      </div>
+
+      <div class="console-frame" id="view-console" data-panel="console" role="tabpanel" aria-labelledby="view-tab-console" tabindex="0" hidden>
         <div class="console-chrome">
           <span class="dots"><i></i><i></i><i></i></span>
           <span class="console-title" data-i18n="s3.rec.console">OpenPanda — 控制台 · 实机截图</span>
@@ -377,24 +394,7 @@
       </div>
       <!-- /console-frame -->
 
-      <div class="term-frame" id="view-term" data-panel="term" role="tabpanel" aria-labelledby="view-tab-term" tabindex="0" hidden>
-        <div class="term-chrome">
-          <span class="dots"><i></i><i></i><i></i></span>
-          <span class="term-title" data-i18n="s3.rec.term">panda — 实机录制 · zsh</span>
-          <span class="term-tag" data-i18n="s3.rec.tag">REC · 81s</span>
-        </div>
-        <div class="term-body is-video">
-          <video class="term-video" controls preload="none" playsinline width="1008" height="604"
-                 poster="media/demo-poster.webp"
-                 aria-label="OpenPanda 终端实机录屏：依次运行 panda version、panda doctor、panda queue、panda ask 完成任务、panda queue 查看结果"
-                 data-i18n-aria="s3.shot.term">
-            <source src="media/openpanda-demo.mp4" type="video/mp4" />
-            <span data-i18n="s3.demo.fallback">浏览器不支持内嵌视频，可下载同目录下的 openpanda-demo.mp4 观看。</span>
-          </video>
-        </div>
-      </div>
-
-      <p class="figure-caption"><b>FIG. 01</b><span data-i18n="s3.caption">2026-11-06，本机从源码构建 v0.1.4 后的实机录制。panda ask 让模型在本机执行 uptime，任务 01a1b154 由 opencode 适配器在 43 秒内完成；控制台截图与终端视频来自同一次运行。</span><a class="media-dl" href="media/openpanda-demo.mp4" data-i18n="s3.demo.link">完整录屏 · MP4 626 KB</a></p>
+      <p class="figure-caption"><b>FIG. 01</b><span data-i18n="s3.caption">50 秒跨设备工作流演示：从多窗口手工接力的日常痛点切入，展示 OpenPanda 统一入口拆解任务并派发至多台在线设备并行推进，高危操作经人工审批后放行，结果与独立复核证据分离呈现、验收通过再结案。</span><a class="media-dl" href="media/openpanda-demo.mp4" data-i18n="s3.demo.link">完整视频 · MP4 6.5 MB</a></p>
       </div>
     </div>
 
@@ -402,7 +402,7 @@
       <article class="flow reveal"><span class="flow-num">01</span><h3 data-i18n="s3.flow1.t">理解意图</h3><p data-i18n="s3.flow1.d">先分清这是闲聊、查询，还是真要动手的事。只有第三种，才往下走。</p></article>
       <article class="flow reveal"><span class="flow-num">02</span><h3 data-i18n="s3.flow2.t">拆成任务图</h3><p data-i18n="s3.flow2.d">一件事拆成几步，每步的产物交给下一步。怎么派，你不用管。</p></article>
       <article class="flow reveal"><span class="flow-num">03</span><h3 data-i18n="s3.flow3.t">按能力卡路由</h3><p data-i18n="s3.flow3.d">谁有那台机器、谁能跑那个工具，卡片上写着。按条件挑，不按顺序轮。</p></article>
-      <article class="flow reveal"><span class="flow-num">04</span><h3 data-i18n="s3.flow4.t">监督、验收、交付</h3><p data-i18n="s3.flow4.d">每一步都有裁判验收，不合格带因重派。不可逆的动作，会停下来等你点头。</p></article>
+      <article class="flow reveal"><span class="flow-num">04</span><h3 data-i18n="s3.flow4.t">审批、验收、交付</h3><p data-i18n="s3.flow4.d">干完不等于验收通过：不可逆操作先停等人工授权，独立复核过关再结案，不合格带因重派。</p></article>
     </div>
   </div>
 </section>

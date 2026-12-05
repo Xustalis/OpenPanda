@@ -1,6 +1,8 @@
 # 🐼 OpenPanda
 
-**Tell Panda what you need done. It finds a device and agent that can do the work and brings back the result.**
+**Not another AI — the one that runs them all.**
+
+Tell Panda what needs to get done. It routes the work across your devices and existing agents, enforces approvals and independent verification, and brings back the result.
 
 Self-hosted · peer-to-peer · no vendor relay · ~40 MB RSS · macOS / Linux / Windows
 
@@ -16,17 +18,17 @@ Self-hosted · peer-to-peer · no vendor relay · ~40 MB RSS · macOS / Linux / 
 
 ## When to use OpenPanda
 
-Keep your existing agent or harness if it already handles the whole job. Add Panda when work has to move between machines and tools you manage, and you want the result, verification and blockers back in the original conversation. The agents still do the work; Panda handles dispatch and handoff without requiring a vendor-hosted scheduler or relay.
+AI coding agents can already do real work, yet people still end up as manual dispatchers—copying errors across windows, watching separate machines, and double-checking whether "done" actually passed tests. Keep your existing agent or harness if it already handles the whole job. Add Panda when work spans devices and tools you manage, and you want **defined acceptance → cross-device execution → independent verification** kept in one task.
 
-The [v0.1.x product priority](docs/product.en.md) is to make that handoff reliable from the first request through recovery and delivery. An execution ending is not the same as its checks passing.
+OpenPanda strictly separates *returning an output* from *passing verification*: risky operations pause for human approval, unverified runs do not silently close as done, and interrupted links buffer and resume without losing task custody. The [v0.1.x product priority](docs/product.en.md) is to make that handoff reliable from first instruction to verified delivery, without a vendor-hosted scheduler or relay.
 
-## ▶ Single-machine demo
+## ▶ 50-second multi-device demo
 
-![OpenPanda terminal session recorded on a local source build](site/media/openpanda-demo.gif)
+![OpenPanda 50-second multi-device workflow preview](site/media/openpanda-demo.gif)
 
-[Full 81-second recording (MP4, 626 KB)](site/media/openpanda-demo.mp4) · [Console screenshot](site/media/console-task.webp) · [Terminal still](site/media/terminal-ask.webp)
+[Full 50-second video (MP4, 6.5 MB)](site/media/openpanda-demo.mp4) · [Console screenshot](site/media/console-task.webp) · [Terminal still](site/media/terminal-ask.webp)
 
-Recorded 2026-11-06 on one macOS arm64 machine running v0.1.4 built from source. The clip runs `panda version`, `panda doctor`, `panda queue`, then `panda ask -authorize` with a request to run `uptime` and report the load average, and closes on the finished task in `panda queue`. Task `01a1b154-c86c-7600-a83d-f7d11ffbb26e` ran through the opencode adapter and settled in 43 s. The `uptime` figures on screen come from a real shell call on that machine.
+Three acts in 50 seconds: (1) the everyday bottleneck of juggling multiple AI windows and devices by hand; (2) handing a multi-step task to OpenPanda from one entry point so it decomposes and dispatches work in parallel across online devices; (3) closing the loop with explicit human approval on high-risk actions and independent verification evidence before a task settles as done.
 
 ---
 
@@ -296,7 +298,7 @@ Where the project goes next. The `v0.0.x` kernel track is complete and stays her
 
 ## 🔭 Vision
 
-Today, OpenPanda focuses on the devices and agents developers already manage. Deep-space satellites illustrate the same problem at its limit: different machines have different capabilities, and their links may come and go. That is a long-term direction, not a supported deployment or evidence of flight testing.
+We believe AGI will not live solely as a monolithic brain inside one cloud data center — it emerges when heterogeneous nodes collaborate across the devices and tools people actually own. Today, OpenPanda focuses on making that local-first execution and verification loop dependable on everyday developer machines. Deep-space and intermittent-link networks (DTN) illustrate the same coordination problem at its engineering limit: different nodes, different capabilities, links that come and go. That remains a long-term direction, not a supported deployment or evidence of flight testing.
 
 ---
 
