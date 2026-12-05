@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// ColliderProposalStatus tracks the lifecycle of one collision evaluation.
+const (
+	ColliderStatusSilent    = "silent"
+	ColliderStatusPending   = "pending"
+	ColliderStatusPushed    = "pushed"
+	ColliderStatusAccepted  = "accepted"
+	ColliderStatusDismissed = "dismissed"
+)
+
+const (
+	defaultMaxDailyCollisions = 2
+	defaultMinConfidence      = 0.85
+)
+
+// CollisionResult is the output of one cheap model collision call.
+// Silence is the default state: a genuine insight must clear MinConfidence and
+// set Silent=false.
+type CollisionResult struct {
+	Silent          bool
+	UnresolvedID    string
+	TriggerFragment string
+	InsightMD       string
+	Confidence      float64
+}
+
+// ColliderModel abstracts the cheap LLM call that collides UNRESOLVED.md items
+// against unfiltered recent fragments.
+type ColliderModel interface {
+	Collide(ctx context.Context, unresolved []UnresolvedItem, unfilteredFragments []string) (CollisionResult, error)
+}
+
+// ColliderProposal is one durable row in collider_proposals (Schema V87).
+// Proposals are NEVER auto-executed; they surface to the WebUI proposal queue
+// and optionally push a restrained opening card to paired mobile channels.
+type ColliderProposal struct {
+	ProposalID      string  `json:"proposal_id"`
+	UnresolvedID    string  `json:"unresolved_id,omitempty"`
+	TriggerFragment string  `json:"trigger_fragment,omitempty"`
+	InsightMD       string  `json:"insight_md,omitempty"`
+	Confidence      float64 `json:"confidence"`
+	Status          string  `json:"status"`
+	PushedAt        int64   `json:"pushed_at,omitempty"`
+	CreatedAt       int64   `json:"created_at"`
+}
+
+// Collider implements the minimal honest presence layer:
+//   - Unfiltered inputs × UNRESOLVED.md gravity field
+//   - Hard daily budget cap (default <= 2 model calls / 24h)
+//   - High expression bar (silence is default; proposals never auto-execute)
+type Collider struct {
+	db                 *sql.DB
+	unresolved         *UnresolvedStore
+	model              ColliderModel
+	maxDailyCollisions int
+	minConfidence      float64
+	now                func() time.Time
+
+	// OnSpeak, when set, is called ONLY when a collision clears the expression
+	// gate (Silent=false && Confidence>=minConfidence). Typically wired to push
+	// a restrained card via internal/channel.Gateway.
+	OnSpeak func(ctx context.Context, p ColliderProposal) error
+}
+
+// ColliderOptions configures a Collider instance.
+type ColliderOptions struct {
+	MaxDailyCollisions int
+	MinConfidence      float64
+	OnSpeak            func(ctx context.Context, p ColliderProposal) error
+}
+
+// NewCollider constructs a presence Collider backed by SQLite and UNRESOLVED.md.
+func NewCollider(db *sql.DB, unresolved *UnresolvedStore, model ColliderModel, opts ColliderOptions) *Collider {
+	maxDaily := opts.MaxDailyCollisions
+	if maxDaily <= 0 {
+		maxDaily = defaultMaxDailyCollisions
+	}
+	minConf := opts.MinConfidence
+	if minConf <= 0 || minConf > 1 {
+		minConf = defaultMinConfidence
+	}
+	return &Collider{
+		db:                 db,
+		unresolved:         unresolved,
+		model:              model,
+		maxDailyCollisions: maxDaily,
+		minConfidence:      minConf,
+		now:                time.Now,
+		OnSpeak:            opts.OnSpeak,
+	}
+}
+
+// RunWindow executes at most one collision evaluation if the 24h budget cap
+// has not been reached and both UNRESOLVED.md and fragments are non-empty.
+// Returns (proposal, spoke, err).
+func (c *Collider) RunWindow(ctx context.Context, unfilteredFragments []string) (*ColliderProposal, bool, error) {
+	if c.model == nil || c.unresolved == nil || len(unfilteredFragments) == 0 {
+		return nil, false, nil
+	}
+	since := c.now().Add(-24 * time.Hour).Unix()
+	var used int
+	if err := c.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM collider_proposals WHERE created_at >= ?`, since,
+	).Scan(&used); err != nil {
+		return nil, false, err
+	}
+	if used >= c.maxDailyCollisions {
+		return nil, false, nil
+	}
+
+	items, err := c.unresolved.ListActive(0)
+	if err != nil || len(items) == 0 {
+		return nil, false, err
+	}
+
+	res, err := c.model.Collide(ctx, items, unfilteredFragments)
+	if err != nil {
+		return nil, false, err
+	}
+
+	now := c.now().Unix()
+	prop := ColliderProposal{
+		ProposalID:      "col_" + uuid.NewString()[:8],
+		UnresolvedID:    strings.TrimSpace(res.UnresolvedID),
+		TriggerFragment: strings.TrimSpace(res.TriggerFragment),
+		InsightMD:       strings.TrimSpace(res.InsightMD),
+		Confidence:      res.Confidence,
+		Status:          ColliderStatusSilent,
+		CreatedAt:       now,
+	}
+
+	shouldSpeak := !res.Silent && prop.InsightMD != "" && res.Confidence >= c.minConfidence
+	if shouldSpeak {
+		prop.Status = ColliderStatusPending
+	}
+
+	_, err = c.db.ExecContext(ctx,
+		`INSERT INTO collider_proposals
+		 (proposal_id, unresolved_id, trigger_fragment, insight_md, confidence, status, pushed_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+		prop.ProposalID, prop.UnresolvedID, prop.TriggerFragment, prop.InsightMD, prop.Confidence, prop.Status, prop.CreatedAt,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Natural decay happens alongside the window so unhit items gently sink.
+	_, _ = c.unresolved.Decay(0.90)
+
+	if !shouldSpeak {
+		return &prop, false, nil
+	}
+
+	if c.OnSpeak != nil {
+		if err := c.OnSpeak(ctx, prop); err == nil {
+			prop.Status = ColliderStatusPushed
+			prop.PushedAt = c.now().Unix()
+			_, _ = c.db.ExecContext(ctx,
+				`UPDATE collider_proposals SET status = ?, pushed_at = ? WHERE proposal_id = ?`,
+				prop.Status, prop.PushedAt, prop.ProposalID,
+			)
+		}
+	}
+	return &prop, true, nil
+}
+
+// ListProposals returns non-silent proposals for the WebUI proposal queue.
+func (c *Collider) ListProposals(ctx context.Context, limit int) ([]ColliderProposal, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT proposal_id, unresolved_id, trigger_fragment, insight_md, confidence, status, pushed_at, created_at
+		 FROM collider_proposals WHERE status != 'silent' ORDER BY created_at DESC LIMIT ?`, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ColliderProposal
+	for rows.Next() {
+		var p ColliderProposal
+		if err := rows.Scan(&p.ProposalID, &p.UnresolvedID, &p.TriggerFragment, &p.InsightMD,
+			&p.Confidence, &p.Status, &p.PushedAt, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// UpdateProposalStatus marks a proposal accepted or dismissed by the user.
+func (c *Collider) UpdateProposalStatus(ctx context.Context, proposalID, status string) error {
+	if status != ColliderStatusAccepted && status != ColliderStatusDismissed {
+		return fmt.Errorf("collider: invalid status %q", status)
+	}
+	res, err := c.db.ExecContext(ctx,
+		`UPDATE collider_proposals SET status = ? WHERE proposal_id = ?`, status, proposalID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("collider: proposal %q not found", proposalID)
+	}
+	return nil
+}

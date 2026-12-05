@@ -142,6 +142,13 @@ const zhCN: Messages = {
   "work.preset.researchOnly": "仅开启预研",
   "work.preset.off": "暂停自动化",
   "work.modeAuto": "跟随各任务自身审批模式（仅草稿）",
+  "work.card.confirmNow": "去确认",
+  "work.card.viewDraft": "查看草稿",
+  "work.card.prepareNow": "让 Panda 准备",
+  "work.renew14d": "续期 14 天",
+  "work.retrySync": "重试同步",
+  "work.inlineReview": "展开核对并一键确认",
+  "work.syncAllDone": "已全部同步（{count} 项）",
   "work.connectionScopes": "申请权限",
   "work.addSpace": "连接团队空间",
   "work.policyLimits": "预算、并发与任务范围",
@@ -972,6 +979,7 @@ const zhCN: Messages = {
   'settings.testFail': '连接失败：',
   'settings.saved': '已保存 — 下一条消息即使用新配置。',
   'settings.mcp': 'MCP 服务器',
+  'settings.channels': '手机控制',
   'settings.mcpCommand': '启动命令',
 
   // Agent CLIs (queue redesign)

@@ -144,6 +144,13 @@ const en: Messages = {
   "work.preset.researchOnly": "Research Only",
   "work.preset.off": "Pause Automation",
   "work.modeAuto": "Follow each task's approval mode (draft only)",
+  "work.card.confirmNow": "Review & confirm",
+  "work.card.viewDraft": "View draft",
+  "work.card.prepareNow": "Prepare draft",
+  "work.renew14d": "Renew 14d",
+  "work.retrySync": "Retry sync",
+  "work.inlineReview": "Inspect & decide inline",
+  "work.syncAllDone": "All {count} sync events delivered",
   "work.connectionScopes": "Requested permissions",
   "work.addSpace": "Connect a team space",
   "work.policyLimits": "Limits and task filters",
@@ -981,6 +988,7 @@ const en: Messages = {
   'settings.testFail': 'Connection failed:',
   'settings.saved': 'Saved — the next message uses the new settings.',
   'settings.mcp': 'MCP server',
+  'settings.channels': 'Mobile control',
   'settings.mcpCommand': 'Launch command',
 
   // Agent CLIs (queue redesign)

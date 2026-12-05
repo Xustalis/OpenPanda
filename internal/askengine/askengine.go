@@ -1606,10 +1606,15 @@ func (e *Engine) initSchedulerLocked(cardPath string) error {
 			ProjectMemory: func(name string) ([]string, error) { m, err := e.projects.Load(name); return m.Entries, err },
 		})
 		if err := e.taskFlow.Start(ownCtx); err != nil {
-			cancel()
-			return fmt.Errorf("start business runtime: %w", err)
+			if errors.Is(err, taskflow.ErrRuntimeHeld) {
+				e.logger.Warn("askengine: task synchronization runtime held by another process; continuing without duplicate sync loop")
+			} else {
+				cancel()
+				return fmt.Errorf("start business runtime: %w", err)
+			}
+		} else {
+			e.goBG("askengine: task integration", func() { _ = e.taskFlow.Wait(context.Background()) })
 		}
-		e.goBG("askengine: task integration", func() { _ = e.taskFlow.Wait(context.Background()) })
 		sched.StartQueueScheduler(ownCtx)
 		// A queue engine executes tasks off the shared store, so it also owns
 		// the task-lifecycle sweeps: without them a waiting_context park never

@@ -142,6 +142,13 @@ const de: Messages = {
   "work.preset.researchOnly": "Nur Recherche",
   "work.preset.off": "Automatisierung pausieren",
   "work.modeAuto": "Freigabemodus der Aufgabe folgen (nur Entwurf)",
+  "work.card.confirmNow": "Prüfen & bestätigen",
+  "work.card.viewDraft": "Entwurf ansehen",
+  "work.card.prepareNow": "Entwurf vorbereiten",
+  "work.renew14d": "14 T. verlängern",
+  "work.retrySync": "Sync wiederholen",
+  "work.inlineReview": "Direkt prüfen & entscheiden",
+  "work.syncAllDone": "Alle {count} Sync-Ereignisse zugestellt",
   "work.connectionScopes": "Angeforderte Berechtigungen",
   "work.addSpace": "Teambereich verbinden",
   "work.policyLimits": "Limits und Aufgabenfilter",
@@ -977,6 +984,7 @@ const de: Messages = {
   'settings.testFail': 'Verbindung fehlgeschlagen:',
   'settings.saved': 'Gespeichert — die nächste Nachricht nutzt die neuen Einstellungen.',
   'settings.mcp': 'MCP-Server',
+  'settings.channels': 'Mobilsteuerung',
   'settings.mcpCommand': 'Startbefehl',
 
   // Agent CLIs (queue redesign)

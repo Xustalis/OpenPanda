@@ -66,6 +66,10 @@ type Config struct {
 	// turns a source event into queued work. Inert while enabled=false, which
 	// is the default — a port that accepts the internet is opt-in.
 	Intake IntakeConfig `yaml:"intake"`
+	// Channels configures outbound-first mobile IM gateways (Feishu WS,
+	// WeCom/WeChat, QQ Bot WS, DingTalk Stream, Telegram long-polling). Inert
+	// while enabled=false.
+	Channels ChannelsConfig `yaml:"channels"`
 }
 
 // IntakeConfig configures the inbound webhook listener.
@@ -501,6 +505,22 @@ const (
 // MemoryConfig holds memory-system tunables.
 type MemoryConfig struct {
 	Limits MemoryLimitsConfig `yaml:"limits"`
+	// BlockExternalPromotion, when true, closes the narrow daily->dream
+	// repeated-emphasis whitelist for external-sourced log lines so untrusted
+	// task titles never promote into global MEMORY.md.
+	BlockExternalPromotion bool `yaml:"block_external_promotion,omitempty"`
+	// Collider configures the opt-in minimal honest presence collider attached
+	// after the daily Dreaming consolidation cycle.
+	Collider ColliderConfig `yaml:"collider,omitempty"`
+}
+
+// ColliderConfig bounds the post-dream collision window (daily budget hard
+// cap, high expression threshold, silence by default).
+type ColliderConfig struct {
+	Enabled            bool    `yaml:"enabled" json:"enabled"`
+	MaxDailyCollisions int     `yaml:"max_daily_collisions,omitempty" json:"max_daily_collisions,omitempty"`
+	MinConfidence      float64 `yaml:"min_confidence,omitempty" json:"min_confidence,omitempty"`
+	PushToChannels     bool    `yaml:"push_to_channels,omitempty" json:"push_to_channels,omitempty"`
 }
 
 // MemoryLimitsConfig caps the size of each memory file class. Zero or
@@ -1648,6 +1668,9 @@ func (c *Config) Validate() error {
 	if err := c.Intake.Validate(); err != nil {
 		return err
 	}
+	if err := c.Channels.Validate(); err != nil {
+		return err
+	}
 	for i, entry := range c.Network.AllowCleartextFor {
 		if err := validateCleartextScope(entry); err != nil {
 			return fmt.Errorf("config: network.allow_cleartext_for[%d] %q: %w", i, entry, err)
@@ -2312,6 +2335,21 @@ func (c *Config) applyEnv() {
 	// the config file that gets copied between machines.
 	if v := os.Getenv("OPENPANDA_INTAKE_SECRET"); v != "" {
 		c.Intake.GitHub.Secret = v
+	}
+	if v := os.Getenv("OPENPANDA_FEISHU_APP_SECRET"); v != "" {
+		c.Channels.Feishu.AppSecret = v
+	}
+	if v := os.Getenv("OPENPANDA_WECOM_SECRET"); v != "" {
+		c.Channels.WeCom.Secret = v
+	}
+	if v := os.Getenv("OPENPANDA_QQ_APP_SECRET"); v != "" {
+		c.Channels.QQ.AppSecret = v
+	}
+	if v := os.Getenv("OPENPANDA_DINGTALK_CLIENT_SECRET"); v != "" {
+		c.Channels.DingTalk.ClientSecret = v
+	}
+	if v := os.Getenv("OPENPANDA_TELEGRAM_BOT_TOKEN"); v != "" {
+		c.Channels.Telegram.BotToken = v
 	}
 	if v := os.Getenv("OPENPANDA_UDP_LISTEN"); v != "" {
 		c.Network.UDPListen = v

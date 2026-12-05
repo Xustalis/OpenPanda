@@ -119,6 +119,9 @@ var migrations = []Migration{
 	{Version: 82, Name: "preserve_conversation_evidence_and_replies", Apply: migrateV82},
 	{Version: 83, Name: "fence_user_note_handoff", Apply: migrateV83},
 	{Version: 84, Name: "distinguish_side_ask_rounds", Apply: migrateV84},
+	{Version: 85, Name: "channel_bindings_and_sessions", Apply: migrateV85},
+	{Version: 86, Name: "subplan_proposals", Apply: migrateV86},
+	{Version: 87, Name: "collider_proposals", Apply: migrateV87},
 }
 
 func migrateV83(tx MigrationExec) error {

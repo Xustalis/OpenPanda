@@ -38,6 +38,7 @@ import { ItemSettings } from '../components/item-settings'
 import { SystemView } from './system'
 import { shortcuts, shortcutKeys, chordOf, eventChord, saveBindings, useBindings, shortcutIds, type ShortcutID, type Bindings } from '../shortcuts'
 import { ModelsSection } from './models'
+import { ChannelsSection } from './channels'
 import { loadAgentRoster } from '../utils/agent-roster'
 
 /** The subprocess sandbox's writable half. Kept here rather than in the API
@@ -53,6 +54,7 @@ export type Section =
   | 'policy'
   | 'agents'
   | 'mcp'
+  | 'channels'
   | 'skills'
   | 'system'
 
@@ -86,6 +88,7 @@ const GROUPS: Array<{ label: string; items: Array<{ id: Section; label: string; 
     items: [
       { id: 'policy', label: 'settings.policy', icon: 'shield' },
       { id: 'agents', label: 'settings.group.agents', icon: 'bot' },
+      { id: 'channels', label: 'settings.channels', icon: 'plug' },
       { id: 'mcp', label: 'settings.mcp', icon: 'plug' },
       { id: 'skills', label: 'nav.skills', icon: 'sparkles' },
     ],
@@ -251,6 +254,7 @@ export function SettingsView(props: {
             {section === 'team' && <TeamSection />}
             {section === 'policy' && <PolicySection actions={actions} />}
             {section === 'agents' && <AgentsTab actions={actions} />}
+            {section === 'channels' && <ChannelsSection />}
             {section === 'mcp' && <MCPSection actions={actions} settings={mcp} />}
             {section === 'skills' && <SkillsView />}
             {section === 'system' && <SystemView />}

@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package panel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/channel"
+	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/core"
+)
+
+type channelQRSession struct {
+	ID        string
+	Platform  string
+	Token     string // qrcode (weixin) or device_code (feishu)
+	BaseOrDom string // base_url (weixin) or domain (feishu)
+	ExpiresAt time.Time
+}
+
+type channelConfigView struct {
+	Enabled bool `json:"enabled"`
+	Weixin  struct {
+		Enabled     bool   `json:"enabled"`
+		BotID       string `json:"bot_id"`
+		OwnerUserID string `json:"owner_user_id"`
+		HasToken    bool   `json:"has_token"`
+	} `json:"weixin"`
+	Feishu struct {
+		Enabled   bool   `json:"enabled"`
+		AppID     string `json:"app_id"`
+		Domain    string `json:"domain"`
+		HasSecret bool   `json:"has_secret"`
+	} `json:"feishu"`
+	WeCom struct {
+		Enabled           bool   `json:"enabled"`
+		CorpID            string `json:"corp_id"`
+		AgentID           int    `json:"agent_id"`
+		CallbackListen    string `json:"callback_listen"`
+		CallbackPath      string `json:"callback_path"`
+		HasSecret         bool   `json:"has_secret"`
+		HasToken          bool   `json:"has_token"`
+		HasEncodingAESKey bool   `json:"has_encoding_aes_key"`
+	} `json:"wecom"`
+	QQ struct {
+		Enabled   bool   `json:"enabled"`
+		AppID     string `json:"app_id"`
+		Sandbox   bool   `json:"sandbox"`
+		HasSecret bool   `json:"has_secret"`
+	} `json:"qq"`
+	DingTalk struct {
+		Enabled   bool   `json:"enabled"`
+		ClientID  string `json:"client_id"`
+		HasSecret bool   `json:"has_secret"`
+	} `json:"dingtalk"`
+	Telegram struct {
+		Enabled  bool `json:"enabled"`
+		HasToken bool `json:"has_token"`
+	} `json:"telegram"`
+}
+
+func redactChannelsConfig(ch config.ChannelsConfig) channelConfigView {
+	var v channelConfigView
+	v.Enabled = ch.Enabled
+
+	v.Weixin.Enabled = ch.Weixin.Enabled
+	v.Weixin.BotID = ch.Weixin.BotID
+	v.Weixin.OwnerUserID = ch.Weixin.OwnerUserID
+	v.Weixin.HasToken = strings.TrimSpace(ch.Weixin.BotToken) != ""
+
+	v.Feishu.Enabled = ch.Feishu.Enabled
+	v.Feishu.AppID = ch.Feishu.AppID
+	v.Feishu.Domain = ch.Feishu.Domain
+	v.Feishu.HasSecret = strings.TrimSpace(ch.Feishu.AppSecret) != ""
+
+	v.WeCom.Enabled = ch.WeCom.Enabled
+	v.WeCom.CorpID = ch.WeCom.CorpID
+	v.WeCom.AgentID = ch.WeCom.AgentID
+	v.WeCom.CallbackListen = ch.WeCom.CallbackListen
+	v.WeCom.CallbackPath = ch.WeCom.CallbackPath
+	v.WeCom.HasSecret = strings.TrimSpace(ch.WeCom.Secret) != ""
+	v.WeCom.HasToken = strings.TrimSpace(ch.WeCom.Token) != ""
+	v.WeCom.HasEncodingAESKey = strings.TrimSpace(ch.WeCom.EncodingAESKey) != ""
+
+	v.QQ.Enabled = ch.QQ.Enabled
+	v.QQ.AppID = ch.QQ.AppID
+	v.QQ.Sandbox = ch.QQ.Sandbox
+	v.QQ.HasSecret = strings.TrimSpace(ch.QQ.AppSecret) != ""
+
+	v.DingTalk.Enabled = ch.DingTalk.Enabled
+	v.DingTalk.ClientID = ch.DingTalk.ClientID
+	v.DingTalk.HasSecret = strings.TrimSpace(ch.DingTalk.ClientSecret) != ""
+
+	v.Telegram.Enabled = ch.Telegram.Enabled
+	v.Telegram.HasToken = strings.TrimSpace(ch.Telegram.BotToken) != ""
+	return v
+}
+
+// panelChannelSink bridges mobile IM messages directly into the live panel
+// askengine and SQLite store so scanning a QR code in `panda web` works
+// immediately without restarting a separate daemon.
+type panelChannelSink struct {
+	h *handler
+}
+
+func (s *panelChannelSink) Ask(ctx context.Context, sessionID, text string, _ []string, onProgress func(channel.AskProgress)) (string, error) {
+	eng := s.h.currentEngine()
+	if eng == nil {
+		return "", errors.New("未配置模型，请先在设置→模型中配置一个可用模型")
+	}
+	res, err := eng.AskTurnsScoped(ctx, nil, text, askengine.AskScope{SessionID: sessionID}, false, askengine.StreamCallbacks{
+		OnProgress: func(ev askengine.Progress) {
+			if onProgress != nil {
+				onProgress(channel.AskProgress{Phase: string(ev.Kind), Note: ev.Detail})
+			}
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if res == nil {
+		return "(no output)", nil
+	}
+	if strings.TrimSpace(res.Answer) != "" {
+		return res.Answer, nil
+	}
+	if res.TaskID != "" {
+		return fmt.Sprintf("任务 `%s` 已提交。", res.TaskID), nil
+	}
+	return "已完成。", nil
+}
+
+func (s *panelChannelSink) ResolveApproval(ctx context.Context, taskID, action, _ string) (string, error) {
+	if s.h.db == nil {
+		return "", errors.New("database not attached")
+	}
+	taskID = strings.TrimSpace(taskID)
+	if strings.ToLower(action) == "reject" {
+		_, err := s.h.db.ExecContext(ctx,
+			`UPDATE tasks SET state = 'rejected', updated_at = ? WHERE task_id = ? AND state = 'review'`,
+			time.Now().Unix(), taskID)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已拒绝任务 `%s`。", taskID), nil
+	}
+	_, err := s.h.db.ExecContext(ctx,
+		`UPDATE tasks SET state = 'queued', approval_disposition = 'approved', updated_at = ? WHERE task_id = ? AND state = 'review'`,
+		time.Now().Unix(), taskID)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("已批准任务 `%s`，正在恢复执行。", taskID), nil
+}
+
+func (s *panelChannelSink) StatusSummary(ctx context.Context) (string, error) {
+	if s.h.db == nil {
+		return "OpenPanda 在线", nil
+	}
+	var queued, running, review int
+	_ = s.h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = 'queued'`).Scan(&queued)
+	_ = s.h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = 'running'`).Scan(&running)
+	_ = s.h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = 'review'`).Scan(&review)
+	name := "OpenPanda"
+	if s.h.cfg != nil && s.h.cfg.Node.Name != "" {
+		name = s.h.cfg.Node.Name
+	}
+	return fmt.Sprintf("节点：`%s`\n运行中：%d | 排队中：%d | 待审批：%d", name, running, queued, review), nil
+}
+
+func (s *panelChannelSink) NodesSummary(ctx context.Context) (string, error) {
+	if s.h.db == nil {
+		return "- 本机在线", nil
+	}
+	rows, err := s.h.db.QueryContext(ctx, `SELECT node_id, name, status FROM nodes ORDER BY name`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id, name, status string
+		if rows.Scan(&id, &name, &status) == nil {
+			lines = append(lines, fmt.Sprintf("- **%s** (`%s`) — %s", name, id, status))
+		}
+	}
+	if len(lines) == 0 {
+		return "- 本机在线", nil
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func (s *panelChannelSink) CancelSession(ctx context.Context, sessionID string) (string, error) {
+	if s.h.db == nil {
+		return "无活动任务", nil
+	}
+	res, err := s.h.db.ExecContext(ctx,
+		`UPDATE tasks SET state = 'canceled', updated_at = ? WHERE session_id = ? AND state IN ('queued','running','review')`,
+		time.Now().Unix(), sessionID)
+	if err != nil {
+		return "", err
+	}
+	n, _ := res.RowsAffected()
+	return fmt.Sprintf("已取消 %d 个活动任务。", n), nil
+}
+
+func (s *panelChannelSink) TranscribeAudio(_ context.Context, _ string) (string, error) {
+	return "", errors.New("audio transcription not configured")
+}
+
+// reloadChannelGateway hot-restarts the in-panel channel gateway so newly
+// scanned or saved channels go live immediately with zero manual restart.
+func (h *handler) reloadChannelGateway() {
+	if h.db == nil || h.cfg == nil {
+		return
+	}
+	h.channelMu.Lock()
+	defer h.channelMu.Unlock()
+
+	if h.channelStop != nil {
+		h.channelStop()
+		h.channelStop = nil
+		h.channelGW = nil
+	}
+	if !h.cfg.Channels.Enabled || len(h.cfg.Channels.ActivePlatforms()) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	gw := channel.NewGateway(channel.NewStore(h.db), &panelChannelSink{h: h}, slog.Default())
+	if channel.RegisterFromConfig(gw, h.cfg.Channels) == 0 {
+		cancel()
+		return
+	}
+	h.channelGW = gw
+	h.channelStop = cancel
+	go func() {
+		_ = gw.Start(ctx)
+	}()
+}
+
+// pushChannelApproval forwards a task entering tier-2 review to all paired
+// mobile IM accounts when the in-panel channel gateway is active.
+func (h *handler) pushChannelApproval(tk core.Task) {
+	h.channelMu.Lock()
+	gw := h.channelGW
+	h.channelMu.Unlock()
+	if gw == nil {
+		return
+	}
+	nodeName := "OpenPanda"
+	if h.cfg != nil && h.cfg.Node.Name != "" {
+		nodeName = h.cfg.Node.Name
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = gw.PushApproval(ctx, channel.ApprovalRequest{
+		TaskID:   tk.TaskID,
+		Title:    tk.Title,
+		Summary:  tk.Intent,
+		NodeName: nodeName,
+	})
+}
+
+// persistChannels validates, saves config.yaml (when configPath is set), updates
+// h.cfg.Channels, and hot-reloads the live channel gateway.
+func (h *handler) persistChannels(next config.ChannelsConfig) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if h.configPath != "" {
+		if err := config.UpdateChannelsSection(h.configPath, next); err != nil {
+			return err
+		}
+	}
+	if h.cfg != nil {
+		h.cfg.Channels = next
+	}
+	h.reloadChannelGateway()
+	return nil
+}
+
+// getChannels serves GET /api/channels — returns configured mobile IM
+// platforms (with secrets redacted), live connection status, and bindings.
+func (h *handler) getChannels(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	store := channel.NewStore(h.db)
+	bindings, err := store.ListBindings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	var ch config.ChannelsConfig
+	if h.cfg != nil {
+		ch = h.cfg.Channels
+	}
+	platforms := ch.ActivePlatforms()
+	if platforms == nil {
+		platforms = []string{}
+	}
+	if bindings == nil {
+		bindings = []channel.Binding{}
+	}
+	h.channelMu.Lock()
+	var live []channel.DriverStatus
+	if h.channelGW != nil {
+		live = h.channelGW.Statuses()
+	}
+	h.channelMu.Unlock()
+	if live == nil {
+		live = []channel.DriverStatus{}
+	}
+	writeJSON(w, map[string]any{
+		"enabled":   ch.Enabled,
+		"platforms": platforms,
+		"live":      live,
+		"bindings":  bindings,
+		"config":    redactChannelsConfig(ch),
+	})
+}
+
+// startChannelQR serves POST /api/channels/qr/start — launches one-scan QR
+// login for personal WeChat (iLink Bot API) or Feishu / Lark one-click bot
+// registration.
+func (h *handler) startChannelQR(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Platform string `json:"platform"` // weixin | feishu
+		Domain   string `json:"domain"`   // feishu | lark
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	plat := strings.ToLower(strings.TrimSpace(req.Platform))
+	sid := "qr_" + uuid.NewString()[:10]
+
+	switch plat {
+	case channel.PlatformWeixin:
+		base := ""
+		if h.cfg != nil {
+			base = h.cfg.Channels.Weixin.BaseURL
+		}
+		res, err := channel.StartWeixinQR(r.Context(), base)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		h.saveQRSession(&channelQRSession{
+			ID:        sid,
+			Platform:  channel.PlatformWeixin,
+			Token:     res.QRCode,
+			BaseOrDom: res.BaseURL,
+			ExpiresAt: time.Now().Add(5 * time.Minute),
+		})
+		writeJSON(w, map[string]any{
+			"session_id": sid,
+			"platform":   channel.PlatformWeixin,
+			"qr_url":     res.QRURL,
+			"qr_svg":     res.QRSVG,
+			"expires_in": 300,
+		})
+
+	case channel.PlatformFeishu:
+		dom := strings.TrimSpace(req.Domain)
+		if dom == "" {
+			dom = "feishu"
+		}
+		res, err := channel.StartFeishuQR(r.Context(), dom)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		h.saveQRSession(&channelQRSession{
+			ID:        sid,
+			Platform:  channel.PlatformFeishu,
+			Token:     res.DeviceCode,
+			BaseOrDom: res.Domain,
+			ExpiresAt: time.Now().Add(time.Duration(res.ExpiresIn) * time.Second),
+		})
+		writeJSON(w, map[string]any{
+			"session_id": sid,
+			"platform":   channel.PlatformFeishu,
+			"qr_url":     res.VerifyURL,
+			"qr_svg":     res.QRSVG,
+			"interval":   res.Interval,
+			"expires_in": res.ExpiresIn,
+		})
+
+	default:
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("QR login is supported for weixin and feishu (got %q)", plat))
+	}
+}
+
+func (h *handler) saveQRSession(s *channelQRSession) {
+	h.channelMu.Lock()
+	defer h.channelMu.Unlock()
+	if h.qrSessions == nil {
+		h.qrSessions = make(map[string]*channelQRSession)
+	}
+	now := time.Now()
+	for k, v := range h.qrSessions {
+		if now.After(v.ExpiresAt) {
+			delete(h.qrSessions, k)
+		}
+	}
+	h.qrSessions[s.ID] = s
+}
+
+func (h *handler) getQRSession(id string) *channelQRSession {
+	h.channelMu.Lock()
+	defer h.channelMu.Unlock()
+	if h.qrSessions == nil {
+		return nil
+	}
+	return h.qrSessions[id]
+}
+
+func (h *handler) deleteQRSession(id string) {
+	h.channelMu.Lock()
+	defer h.channelMu.Unlock()
+	delete(h.qrSessions, id)
+}
+
+// pollChannelQR serves GET /api/channels/qr/poll?session=<id> — checks scan
+// status and, on confirmation, automatically saves credentials, pairs the
+// scanning user as owner, and hot-starts the driver.
+func (h *handler) pollChannelQR(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.URL.Query().Get("session"))
+	sess := h.getQRSession(sid)
+	if sess == nil || time.Now().After(sess.ExpiresAt) {
+		writeJSON(w, map[string]any{"status": "expired"})
+		return
+	}
+
+	switch sess.Platform {
+	case channel.PlatformWeixin:
+		st, err := channel.PollWeixinQR(r.Context(), sess.BaseOrDom, sess.Token)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		if st.Status != "confirmed" {
+			writeJSON(w, map[string]any{"status": st.Status})
+			return
+		}
+		h.deleteQRSession(sid)
+		var next config.ChannelsConfig
+		if h.cfg != nil {
+			next = h.cfg.Channels
+		}
+		baseURL := st.BaseURL
+		if baseURL == "" {
+			baseURL = sess.BaseOrDom
+		}
+		next.Enabled = true
+		next.Weixin = config.WeixinConfig{
+			Enabled:     true,
+			BotToken:    st.BotToken,
+			BotID:       st.BotID,
+			OwnerUserID: st.UserID,
+			BaseURL:     baseURL,
+		}
+		if err := h.persistChannels(next); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if h.db != nil && st.UserID != "" {
+			_, _ = channel.NewStore(h.db).UpsertBinding(r.Context(), channel.PlatformWeixin, st.UserID, st.UserID, "微信本人")
+		}
+		writeJSON(w, map[string]any{
+			"status":    "confirmed",
+			"platform":  channel.PlatformWeixin,
+			"connected": true,
+		})
+
+	case channel.PlatformFeishu:
+		st, err := channel.PollFeishuQR(r.Context(), sess.BaseOrDom, sess.Token)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		if st.Status != "confirmed" {
+			writeJSON(w, map[string]any{"status": st.Status, "error": st.Error})
+			return
+		}
+		h.deleteQRSession(sid)
+		var next config.ChannelsConfig
+		if h.cfg != nil {
+			next = h.cfg.Channels
+		}
+		next.Enabled = true
+		next.Feishu = config.FeishuConfig{
+			Enabled:   true,
+			AppID:     st.AppID,
+			AppSecret: st.AppSecret,
+			Domain:    sess.BaseOrDom,
+		}
+		if err := h.persistChannels(next); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		var pairCode string
+		if h.db != nil {
+			store := channel.NewStore(h.db)
+			if st.OpenID != "" {
+				_, _ = store.UpsertBinding(r.Context(), channel.PlatformFeishu, st.OpenID, st.OpenID, "飞书本人")
+			} else if pc, err := store.CreatePairingCode(r.Context(), channel.PlatformFeishu, channel.DefaultPairingTTL); err == nil {
+				pairCode = pc.Code
+			}
+		}
+		writeJSON(w, map[string]any{
+			"status":    "confirmed",
+			"platform":  channel.PlatformFeishu,
+			"app_id":    st.AppID,
+			"pair_code": pairCode,
+			"connected": true,
+		})
+	}
+}
+
+// connectTelegramQuick serves POST /api/channels/telegram/connect — validates
+// BotToken via getMe, saves + hot-starts Telegram long-polling, and returns a
+// scannable Deep Link QR code (https://t.me/<bot>?start=pair_<code>) for
+// zero-typing one-tap pairing.
+func (h *handler) connectTelegramQuick(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var req struct {
+		BotToken string `json:"bot_token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	tok := strings.TrimSpace(req.BotToken)
+	if tok == "" && h.cfg != nil {
+		tok = strings.TrimSpace(h.cfg.Channels.Telegram.BotToken)
+	}
+	if tok == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("bot_token is required"))
+		return
+	}
+	drv := channel.NewTelegramDriver(config.TelegramConfig{Enabled: true, BotToken: tok})
+	info, err := drv.GetMe(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("Telegram Token 校验失败：%w", err))
+		return
+	}
+
+	var next config.ChannelsConfig
+	if h.cfg != nil {
+		next = h.cfg.Channels
+	}
+	next.Enabled = true
+	next.Telegram = config.TelegramConfig{Enabled: true, BotToken: tok}
+	if err := h.persistChannels(next); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	pc, err := channel.NewStore(h.db).CreatePairingCode(r.Context(), channel.PlatformTelegram, channel.DefaultPairingTTL)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	deepLink := fmt.Sprintf("https://t.me/%s?start=pair_%s", info.Username, pc.Code)
+	qrSVG := ""
+	if m, err := channel.EncodeQR(deepLink); err == nil {
+		qrSVG = m.SVG()
+	}
+	writeJSON(w, map[string]any{
+		"ok":           true,
+		"bot_username": info.Username,
+		"deep_link":    deepLink,
+		"qr_svg":       qrSVG,
+		"pair_code":    pc.Code,
+	})
+}
+
+// connectQQQuick serves POST /api/channels/qq/connect — accepts a single-line
+// "AppID:AppSecret" (or separate fields), saves + hot-starts QQ Bot WS v2, and
+// returns a ready-to-send 6-digit pairing code.
+func (h *handler) connectQQQuick(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var req struct {
+		Token     string `json:"token"` // optional "AppID:AppSecret" single-line paste
+		AppID     string `json:"app_id"`
+		AppSecret string `json:"app_secret"`
+		Sandbox   bool   `json:"sandbox"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	appID := strings.TrimSpace(req.AppID)
+	appSecret := strings.TrimSpace(req.AppSecret)
+	if tok := strings.TrimSpace(req.Token); tok != "" && (appID == "" || appSecret == "") {
+		parts := strings.SplitN(tok, ":", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("请按 AppID:AppSecret 格式粘贴（中间用英文冒号分隔）"))
+			return
+		}
+		appID = strings.TrimSpace(parts[0])
+		appSecret = strings.TrimSpace(parts[1])
+	}
+	if appID == "" || appSecret == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("app_id and app_secret are required"))
+		return
+	}
+
+	var next config.ChannelsConfig
+	if h.cfg != nil {
+		next = h.cfg.Channels
+	}
+	next.Enabled = true
+	next.QQ = config.QQConfig{
+		Enabled:   true,
+		AppID:     appID,
+		AppSecret: appSecret,
+		Sandbox:   req.Sandbox,
+	}
+	if err := h.persistChannels(next); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	pc, err := channel.NewStore(h.db).CreatePairingCode(r.Context(), channel.PlatformQQ, channel.DefaultPairingTTL)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":        true,
+		"app_id":    appID,
+		"pair_code": pc.Code,
+	})
+}
+
+// disconnectChannel serves POST /api/channels/disconnect — disables one
+// platform and hot-reloads the live gateway.
+func (h *handler) disconnectChannel(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Platform string `json:"platform"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	var next config.ChannelsConfig
+	if h.cfg != nil {
+		next = h.cfg.Channels
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Platform)) {
+	case channel.PlatformWeixin:
+		next.Weixin.Enabled = false
+	case channel.PlatformFeishu:
+		next.Feishu.Enabled = false
+	case channel.PlatformTelegram:
+		next.Telegram.Enabled = false
+	case channel.PlatformQQ:
+		next.QQ.Enabled = false
+	case channel.PlatformWeCom:
+		next.WeCom.Enabled = false
+	case channel.PlatformDingTalk:
+		next.DingTalk.Enabled = false
+	default:
+		writeErr(w, http.StatusBadRequest, errors.New("unknown platform"))
+		return
+	}
+	if len(next.ActivePlatforms()) == 0 {
+		next.Enabled = false
+	}
+	if err := h.persistChannels(next); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "platforms": next.ActivePlatforms()})
+}
+
+// saveChannelsConfig serves PUT /api/channels/config — merges non-empty secret
+// updates, validates, persists to config.yaml, and hot-reloads the gateway.
+func (h *handler) saveChannelsConfig(w http.ResponseWriter, r *http.Request) {
+	var req config.ChannelsConfig
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	if h.cfg != nil {
+		prev := h.cfg.Channels
+		if strings.TrimSpace(req.Weixin.BotToken) == "" {
+			req.Weixin.BotToken = prev.Weixin.BotToken
+		}
+		if strings.TrimSpace(req.Feishu.AppSecret) == "" {
+			req.Feishu.AppSecret = prev.Feishu.AppSecret
+		}
+		if strings.TrimSpace(req.WeCom.Secret) == "" {
+			req.WeCom.Secret = prev.WeCom.Secret
+		}
+		if strings.TrimSpace(req.WeCom.Token) == "" {
+			req.WeCom.Token = prev.WeCom.Token
+		}
+		if strings.TrimSpace(req.WeCom.EncodingAESKey) == "" {
+			req.WeCom.EncodingAESKey = prev.WeCom.EncodingAESKey
+		}
+		if strings.TrimSpace(req.QQ.AppSecret) == "" {
+			req.QQ.AppSecret = prev.QQ.AppSecret
+		}
+		if strings.TrimSpace(req.DingTalk.ClientSecret) == "" {
+			req.DingTalk.ClientSecret = prev.DingTalk.ClientSecret
+		}
+		if strings.TrimSpace(req.Telegram.BotToken) == "" {
+			req.Telegram.BotToken = prev.Telegram.BotToken
+		}
+	}
+	if err := h.persistChannels(req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":        true,
+		"enabled":   req.Enabled,
+		"platforms": req.ActivePlatforms(),
+		"config":    redactChannelsConfig(req),
+	})
+}
+
+// createChannelPairCode serves POST /api/channels/pair — generates a one-time
+// 6-digit pairing code valid for 5 minutes.
+func (h *handler) createChannelPairCode(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var req struct {
+		Platform string `json:"platform"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	}
+	store := channel.NewStore(h.db)
+	pc, err := store.CreatePairingCode(r.Context(), strings.ToLower(strings.TrimSpace(req.Platform)), channel.DefaultPairingTTL)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, pc)
+}
+
+// revokeChannelBinding serves DELETE /api/channels/bindings/{id}.
+func (h *handler) revokeChannelBinding(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("binding id is required"))
+		return
+	}
+	store := channel.NewStore(h.db)
+	if err := store.RevokeBinding(r.Context(), id); err != nil {
+		if errors.Is(err, channel.ErrBindingNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "binding_id": id})
+}

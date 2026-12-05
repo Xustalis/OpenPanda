@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
+	"github.com/Xustalis/OpenPanda/internal/channel"
 	"github.com/Xustalis/OpenPanda/internal/commander"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/configsync"
@@ -591,6 +592,18 @@ func runDaemon(args []string) {
 	// because an admitted event is immediately queued and must not wait for a
 	// scheduler that is still recovering. Inert unless enabled.
 	startIntake(ctx, logger, coreNode, cfg.Intake)
+	if chGW := startChannels(ctx, logger, coreNode, db, cfg); chGW != nil {
+		coreNode.TaskStore().SetOnReview(func(tk core.Task) {
+			nctx, ncancel := context.WithTimeout(ctx, 15*time.Second)
+			defer ncancel()
+			_ = chGW.PushApproval(nctx, channel.ApprovalRequest{
+				TaskID:   tk.TaskID,
+				Title:    tk.Title,
+				Summary:  tk.Intent,
+				NodeName: cfg.Node.Name,
+			})
+		})
+	}
 
 	// Dreaming (docs/memory-lifecycle.md): consolidate the daily logs into long-term memory
 	// in the background — only while the node is idle, at most once per day.
@@ -599,6 +612,7 @@ func runDaemon(args []string) {
 	// dream cadence). Promotions land in the audit log (EvMemoryPromotion) so
 	// the Web console can show — and correct or delete — what was memorized.
 	dreamer := memory.NewDreamer(hermes)
+	dreamer.BlockExternalPromotion = cfg.Memory.BlockExternalPromotion
 	audit := security.NewAudit(db)
 	// P2-9: the dreamer's audit records carry the same attestation as the
 	// kernel's. Install the signer before the scheduler goroutine starts —

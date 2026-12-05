@@ -142,6 +142,13 @@ const ja: Messages = {
   "work.preset.researchOnly": "調査のみ",
   "work.preset.off": "自動化を一時停止",
   "work.modeAuto": "各タスクの承認モードに従う（下書きのみ）",
+  "work.card.confirmNow": "確認する",
+  "work.card.viewDraft": "下書きを見る",
+  "work.card.prepareNow": "下書きを準備",
+  "work.renew14d": "14日間延長",
+  "work.retrySync": "同期を再試行",
+  "work.inlineReview": "ここで内容を確認して決定",
+  "work.syncAllDone": "全 {count} 件の同期が完了",
   "work.connectionScopes": "要求する権限",
   "work.addSpace": "チームスペースに接続",
   "work.policyLimits": "予算・同時実行数・タスク範囲",
@@ -975,6 +982,7 @@ const ja: Messages = {
   'settings.testFail': '接続失敗:',
   'settings.saved': '保存しました — 次のメッセージから新設定が使われます。',
   'settings.mcp': 'MCP サーバー',
+  'settings.channels': 'モバイル制御',
   'settings.mcpCommand': '起動コマンド',
 
   // Agent CLIs (queue redesign)

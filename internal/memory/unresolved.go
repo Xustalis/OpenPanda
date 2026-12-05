@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	unresolvedFileName  = "UNRESOLVED.md"
+	unresolvedMinWeight = 0.15
+	unresolvedMaxItems  = 64
+)
+
+// UnresolvedItem is one open question in the system's gravity field: failed
+// tasks, contradictory memories, recurring corrections, or recurring dream
+// themes. It is NOT a user todo list — it silently bends incoming fragments
+// during the post-dream collision window and decays when never hit.
+type UnresolvedItem struct {
+	ID        string  `json:"id"`
+	Question  string  `json:"question"`
+	Source    string  `json:"source"` // failed_task | contradiction | correction | dream_theme
+	Weight    float64 `json:"weight"`
+	LastHit   int64   `json:"last_hit"`
+	CreatedAt int64   `json:"created_at"`
+}
+
+// UnresolvedStore persists UNRESOLVED.md under the memory directory with 0600
+// permissions and file locking.
+type UnresolvedStore struct {
+	dir string
+	now func() time.Time
+}
+
+// NewUnresolvedStore opens (or lazily creates) UNRESOLVED.md inside dir.
+func NewUnresolvedStore(dir string) *UnresolvedStore {
+	return &UnresolvedStore{dir: dir, now: time.Now}
+}
+
+func (s *UnresolvedStore) path() string {
+	return filepath.Join(s.dir, unresolvedFileName)
+}
+
+// Add records a new unresolved question (or reinforces an existing identical
+// question by resetting its weight to 1.0).
+func (s *UnresolvedStore) Add(question, source string) (UnresolvedItem, error) {
+	question = strings.TrimSpace(question)
+	if question == "" {
+		return UnresolvedItem{}, fmt.Errorf("memory: unresolved question must not be empty")
+	}
+	if source == "" {
+		source = "dream_theme"
+	}
+	release, err := lockRoot(s.dir)
+	if err != nil {
+		return UnresolvedItem{}, err
+	}
+	defer release()
+
+	items, err := s.loadUnlocked()
+	if err != nil {
+		return UnresolvedItem{}, err
+	}
+	now := s.now().Unix()
+	for i := range items {
+		if strings.EqualFold(strings.TrimSpace(items[i].Question), question) {
+			items[i].Weight = 1.0
+			items[i].LastHit = now
+			if err := s.saveUnlocked(items); err != nil {
+				return UnresolvedItem{}, err
+			}
+			return items[i], nil
+		}
+	}
+	item := UnresolvedItem{
+		ID:        "unr_" + uuid.NewString()[:8],
+		Question:  question,
+		Source:    source,
+		Weight:    1.0,
+		LastHit:   now,
+		CreatedAt: now,
+	}
+	items = append(items, item)
+	if len(items) > unresolvedMaxItems {
+		sort.Slice(items, func(i, j int) bool { return items[i].Weight > items[j].Weight })
+		items = items[:unresolvedMaxItems]
+	}
+	if err := s.saveUnlocked(items); err != nil {
+		return UnresolvedItem{}, err
+	}
+	return item, nil
+}
+
+// ListActive returns items whose weight is at least minWeight (defaults to
+// unresolvedMinWeight when <= 0), sorted by descending weight.
+func (s *UnresolvedStore) ListActive(minWeight float64) ([]UnresolvedItem, error) {
+	if minWeight <= 0 {
+		minWeight = unresolvedMinWeight
+	}
+	release, err := lockRoot(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	items, err := s.loadUnlocked()
+	if err != nil {
+		return nil, err
+	}
+	var active []UnresolvedItem
+	for _, it := range items {
+		if it.Weight >= minWeight {
+			active = append(active, it)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool { return active[i].Weight > active[j].Weight })
+	return active, nil
+}
+
+// Decay multiplies every item's weight by factor (e.g. 0.85 per dream cycle)
+// and drops items that sink below unresolvedMinWeight.
+func (s *UnresolvedStore) Decay(factor float64) (remaining int, err error) {
+	if factor <= 0 || factor >= 1 {
+		factor = 0.85
+	}
+	release, err := lockRoot(s.dir)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+
+	items, err := s.loadUnlocked()
+	if err != nil {
+		return 0, err
+	}
+	var kept []UnresolvedItem
+	for _, it := range items {
+		it.Weight *= factor
+		if it.Weight >= unresolvedMinWeight {
+			kept = append(kept, it)
+		}
+	}
+	if err := s.saveUnlocked(kept); err != nil {
+		return 0, err
+	}
+	return len(kept), nil
+}
+
+func (s *UnresolvedStore) loadUnlocked() ([]UnresolvedItem, error) {
+	data, err := os.ReadFile(s.path())
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var items []UnresolvedItem
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		// Each persisted line carries a human-readable bullet followed by an
+		// HTML comment with the machine-readable JSON metadata.
+		const marker = "<!-- "
+		idx := strings.Index(line, marker)
+		if idx < 0 {
+			continue
+		}
+		end := strings.LastIndex(line, " -->")
+		if end <= idx+len(marker) {
+			continue
+		}
+		var it UnresolvedItem
+		if json.Unmarshal([]byte(line[idx+len(marker):end]), &it) == nil && it.ID != "" {
+			items = append(items, it)
+		}
+	}
+	return items, nil
+}
+
+func (s *UnresolvedStore) saveUnlocked(items []UnresolvedItem) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("# UNRESOLVED\n\n")
+	b.WriteString("<!-- OpenPanda gravity field: open questions that bend post-dream collisions. Not a user todo list. -->\n\n")
+	for _, it := range items {
+		meta, _ := json.Marshal(it)
+		fmt.Fprintf(&b, "- [%.2f] (%s) %s <!-- %s -->\n", it.Weight, it.Source, it.Question, string(meta))
+	}
+	tmp := s.path() + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path())
+}

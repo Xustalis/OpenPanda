@@ -142,6 +142,13 @@ const es: Messages = {
   "work.preset.researchOnly": "Solo investigación",
   "work.preset.off": "Pausar automatización",
   "work.modeAuto": "Seguir el modo de aprobación de cada tarea (solo borrador)",
+  "work.card.confirmNow": "Revisar y confirmar",
+  "work.card.viewDraft": "Ver borrador",
+  "work.card.prepareNow": "Preparar borrador",
+  "work.renew14d": "Renovar 14 d",
+  "work.retrySync": "Reintentar sync",
+  "work.inlineReview": "Revisar y decidir aquí",
+  "work.syncAllDone": "Los {count} eventos de sincronización enviados",
   "work.connectionScopes": "Permisos solicitados",
   "work.addSpace": "Conectar un espacio de equipo",
   "work.policyLimits": "Límites y filtros de tareas",
@@ -977,6 +984,7 @@ const es: Messages = {
   'settings.testFail': 'Conexión fallida:',
   'settings.saved': 'Guardado — el próximo mensaje usa la nueva configuración.',
   'settings.mcp': 'Servidor MCP',
+  'settings.channels': 'Control móvil',
   'settings.mcpCommand': 'Comando de arranque',
 
   // Agent CLIs (queue redesign)

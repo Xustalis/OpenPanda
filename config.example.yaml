@@ -743,3 +743,36 @@ push:
 #     - event: task_review
 #       command: 'curl -s -X POST https://ntfy.example/panda -d "{title} 待审批"'
 #       timeout_s: 5
+
+# Mobile IM control channels (outbound-first, zero public IP required for
+# Feishu WS, QQ Bot WS, DingTalk Stream, and Telegram long-polling; WeCom
+# supports official AES-256-CBC callback + WeChat plugin interop).
+# Pair your phone locally with: panda channel pair
+channels:
+  enabled: false
+  feishu:
+    enabled: false
+    app_id: ""
+    app_secret: ""   # or OPENPANDA_FEISHU_APP_SECRET
+    domain: "feishu" # "feishu" or "lark"
+  wecom:
+    enabled: false
+    corp_id: ""
+    agent_id: 0
+    secret: ""       # or OPENPANDA_WECOM_SECRET
+    token: ""
+    encoding_aes_key: ""
+    callback_listen: "127.0.0.1:7790"
+    callback_path: "/hooks/wecom"
+  qq:
+    enabled: false
+    app_id: ""
+    app_secret: ""   # or OPENPANDA_QQ_APP_SECRET
+    sandbox: false
+  dingtalk:
+    enabled: false
+    client_id: ""
+    client_secret: "" # or OPENPANDA_DINGTALK_CLIENT_SECRET
+  telegram:
+    enabled: false
+    bot_token: ""    # or OPENPANDA_TELEGRAM_BOT_TOKEN
