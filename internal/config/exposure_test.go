@@ -21,29 +21,36 @@ func loadExposureYAML(t *testing.T, body string) *Config {
 	return cfg
 }
 
-func TestFreshInstallIsLoopbackOnly(t *testing.T) {
+// TestFreshInstallIsLANExposed pins the default a person meets on the second
+// device: no config file means a node the LAN can reach and discover, with
+// the console still on this machine.
+func TestFreshInstallIsLANExposed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.yaml")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.Network.Exposure(); got != ExposureLoopback {
-		t.Fatalf("exposure = %q, want loopback", got)
+	if got := cfg.Network.Exposure(); got != ExposureLAN {
+		t.Fatalf("exposure = %q, want lan", got)
 	}
-	if cfg.Network.ListenAddr != "127.0.0.1:7836" {
-		t.Errorf("listen_addr = %q, want loopback", cfg.Network.ListenAddr)
+	if cfg.Network.ListenAddr != "0.0.0.0:7836" {
+		t.Errorf("listen_addr = %q, want the wildcard bind", cfg.Network.ListenAddr)
 	}
 	if cfg.Network.PanelAddr != "127.0.0.1:7840" {
-		t.Errorf("panel_addr = %q, want loopback", cfg.Network.PanelAddr)
+		t.Errorf("panel_addr = %q, the console must stay on loopback in lan mode", cfg.Network.PanelAddr)
 	}
-	if cfg.Network.UDPListen != "127.0.0.1:7836" {
-		t.Errorf("udp_listen = %q, want loopback", cfg.Network.UDPListen)
+	if cfg.Network.UDPListen != "" {
+		t.Errorf("udp_listen = %q, want empty (follows the bus port on every interface)", cfg.Network.UDPListen)
 	}
-	if cfg.Network.DiscoveryAddr != "off" || cfg.Network.DiscoveryAutoDial {
-		t.Errorf("discovery = %q/%v, want off/false", cfg.Network.DiscoveryAddr, cfg.Network.DiscoveryAutoDial)
+	if !cfg.Network.DiscoveryEnabled() || cfg.Network.DiscoveryAddrOrDefault() != ":7837" || !cfg.Network.DiscoveryAutoDial {
+		t.Errorf("discovery = %q/%v, want the default :7837 listener with auto-dial", cfg.Network.DiscoveryAddr, cfg.Network.DiscoveryAutoDial)
 	}
 }
 
+// TestExplicitLoopbackRewritesEveryBind is also the shape every 0.1.5–0.1.7
+// install has on disk: `panda init` wrote loopback next to the legacy binds.
+// The lan default is what an absent mode means — it must leave that file a
+// loopback node until the operator edits the line.
 func TestExplicitLoopbackRewritesEveryBind(t *testing.T) {
 	cfg := loadExposureYAML(t, `
 network:
@@ -82,6 +89,41 @@ network:
 	}
 	if cfg.Network.DiscoveryAddr != "" || !cfg.Network.DiscoveryAutoDial {
 		t.Errorf("legacy discovery defaults changed: %q/%v", cfg.Network.DiscoveryAddr, cfg.Network.DiscoveryAutoDial)
+	}
+}
+
+// TestDiscoveryEnabledAgreesWithExposure pins the one rule the pairing
+// surfaces read: a loopback or public node never reports discovery on, even
+// when its file still spells the discovery defaults out, while lan and legacy
+// follow discovery_addr. The cause is what an empty device list prints, so it
+// is asserted with it.
+func TestDiscoveryEnabledAgreesWithExposure(t *testing.T) {
+	const addrOff = `network.discovery_addr: "off"`
+	const loopbackCause = "network.exposure_mode: loopback"
+	cases := []struct {
+		name  string
+		net   NetworkConfig
+		on    bool
+		cause string
+	}{
+		{"fresh install file", NetworkConfig{ExposureMode: ExposureLAN, ListenAddr: "0.0.0.0:7836", DiscoveryAutoDial: true}, true, ""},
+		// `panda init` wrote this shape for every 0.1.5–0.1.7 install.
+		{"explicit loopback beside the legacy binds", NetworkConfig{ExposureMode: ExposureLoopback, ListenAddr: "0.0.0.0:7836", DiscoveryAutoDial: true}, false, loopbackCause},
+		{"loopback with a discovery bind", NetworkConfig{ExposureMode: ExposureLoopback, DiscoveryAddr: ":7837"}, false, loopbackCause},
+		{"unnormalised default", Default().Network, true, ""},
+		{"blank mode is the default", NetworkConfig{}, true, ""},
+		{"public", NetworkConfig{ExposureMode: ExposurePublic}, false, "network.exposure_mode: public"},
+		{"lan switched off", NetworkConfig{ExposureMode: ExposureLAN, DiscoveryAddr: "off"}, false, addrOff},
+		{"legacy default", NetworkConfig{ExposureMode: ExposureLegacy}, true, ""},
+		{"legacy switched off", NetworkConfig{ExposureMode: ExposureLegacy, DiscoveryAddr: "off"}, false, addrOff},
+	}
+	for _, tc := range cases {
+		if got := tc.net.DiscoveryEnabled(); got != tc.on {
+			t.Errorf("%s: DiscoveryEnabled() = %v, want %v", tc.name, got, tc.on)
+		}
+		if got := tc.net.DiscoveryOffCause(); got != tc.cause {
+			t.Errorf("%s: DiscoveryOffCause() = %q, want %q", tc.name, got, tc.cause)
+		}
 	}
 }
 
@@ -208,23 +250,22 @@ func TestBindClassifiers(t *testing.T) {
 }
 
 // Default() is what `panda init` and every section writer materialise on
-// disk. A node with no config file is loopback-only (Load says so), so the
-// marshalled defaults must resolve the same way: writing the legacy bind with
-// an empty exposure_mode made resolveExposureMode read the file back as
-// LEGACY, and doctor flagged a brand-new install for a bind its owner never
-// chose.
-func TestMarshalledDefaultsResolveToLoopback(t *testing.T) {
+// disk. A node with no config file is a lan node (Load says so), so the
+// marshalled defaults must resolve the same way: writing the binds with an
+// empty exposure_mode made resolveExposureMode read the file back as LEGACY,
+// and doctor flagged a brand-new install for a mode its owner never chose.
+func TestMarshalledDefaultsResolveToLAN(t *testing.T) {
 	out, err := marshalYAML(Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode := resolveExposureMode(out, false); mode != ExposureLoopback {
-		t.Fatalf("defaults resolve to %q, want loopback", mode)
+	if mode := resolveExposureMode(out, false); mode != ExposureLAN {
+		t.Fatalf("defaults resolve to %q, want lan", mode)
 	}
 }
 
 // A pre-0.1.5 document that only declared a bind must keep reading as legacy
-// even though Default() now names loopback — that is the compatibility rule
+// even though Default() names lan — that is the compatibility rule
 // `init --force` relies on when it merges an old file over the defaults.
 func TestResolveExposureKeepsLegacyDocuments(t *testing.T) {
 	raw := []byte("network:\n  listen_addr: \"0.0.0.0:7836\"\n")

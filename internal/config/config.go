@@ -991,6 +991,38 @@ func (n NetworkConfig) DiscoveryAddrOrDefault() string {
 	return n.DiscoveryAddr
 }
 
+// DiscoveryEnabled reports whether LAN discovery is on for this node — the
+// one answer every surface that renders a discovered-device list asks. The
+// exposure modes that keep the node to itself force discovery_addr to "off"
+// while loading (applyExposure), so a config that merely LOOKS discovery-on
+// (the file `panda init` wrote for 0.1.5–0.1.7 pairs `exposure_mode:
+// loopback` with `listen_addr: 0.0.0.0:7836` and `discovery_auto_dial:
+// true`) is not. Testing the mode as well keeps a config that never went
+// through Load — Default(), a hand-built struct — from reporting a listener
+// its own exposure forbids.
+func (n NetworkConfig) DiscoveryEnabled() bool {
+	switch n.Exposure() {
+	case ExposureLoopback, ExposurePublic:
+		return false
+	}
+	return n.DiscoveryAddr != "off"
+}
+
+// DiscoveryOffCause names the setting that keeps LAN discovery off, spelled
+// the way the operator finds it in config.yaml — the remediation every
+// discovered-device list prints when it is empty for that reason. Empty while
+// discovery is on.
+func (n NetworkConfig) DiscoveryOffCause() string {
+	if n.DiscoveryEnabled() {
+		return ""
+	}
+	switch n.Exposure() {
+	case ExposureLoopback, ExposurePublic:
+		return "network.exposure_mode: " + n.Exposure()
+	}
+	return `network.discovery_addr: "off"`
+}
+
 // ContactConfig is one scheduled transmission window. start/end accept an
 // RFC3339 timestamp ("2026-09-25T02:00:00Z") or unix seconds; period accepts
 // a Go duration ("24h") or seconds and repeats the window when set;
@@ -1902,20 +1934,21 @@ func Default() *Config {
 			Kind:          NodeKindPhysical,
 		},
 		Network: NetworkConfig{
-			// A node with no config file is loopback-only (see Load), so the
-			// value has to be written down: every writer that materialises
+			// The mode has to be written down: every writer that materialises
 			// Default() on disk — `panda init`, UpdateNetworkSection on a
 			// missing file — otherwise emits `listen_addr: 0.0.0.0:7836`
 			// with an empty exposure_mode, which resolveExposureMode reads
 			// back as LEGACY. That is how a brand-new install ended up
-			// flagged "legacy exposure" by doctor on its first run.
-			ExposureMode: ExposureLoopback,
-			// These are the pre-0.1.5 (legacy) binds. Load() resolves
-			// exposure_mode from the YAML and rewrites every one of them:
-			// a fresh install becomes loopback-only, an existing config that
-			// declared a bind keeps these values verbatim. Keeping the legacy
-			// values here is what makes decodeStrict preserve old behaviour
-			// for configs that omit discovery_addr / udp_listen.
+			// flagged "legacy exposure" by doctor on its first run. lan is
+			// the default — a node its own LAN cannot reach cannot be
+			// discovered or paired (see exposure.go).
+			ExposureMode: ExposureLAN,
+			// These are the pre-0.1.5 (legacy) binds, and what a lan node
+			// binds. Load() resolves exposure_mode from the YAML and rewrites
+			// every one of them for loopback; an existing config that declared
+			// a bind keeps these values verbatim. Keeping the legacy values
+			// here is what makes decodeStrict preserve old behaviour for
+			// configs that omit discovery_addr / udp_listen.
 			ListenAddr: "0.0.0.0:7836",
 			// Loopback by default (P1-24): the panel speaks plain HTTP, so a
 			// wildcard bind would expose the Bearer token and task contents to

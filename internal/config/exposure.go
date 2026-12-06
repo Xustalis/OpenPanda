@@ -17,14 +17,26 @@ import (
 // from the mode, so a diagnostic (doctor, status, card) and the actual
 // listeners can never disagree about the node's reach.
 //
-//	loopback — nothing leaves the machine. New installs land here.
+//	loopback — nothing leaves the machine. Opt in to keep a node to itself.
 //	lan      — the mesh is reachable from the local network; the web console
-//	           stays on loopback unless panel_addr is set explicitly.
+//	           stays on loopback unless panel_addr is set explicitly. New
+//	           installs land here.
 //	public   — the mesh is reachable from a public interface. Discovery is
 //	           disabled, cleartext dials are refused, and stable credentials
 //	           are mandatory (Validate fails closed otherwise).
 //	legacy   — pre-0.1.5 behaviour, kept for configs that already declared an
 //	           explicit listen_addr. No bind is rewritten.
+//
+// lan is the default because a node its own LAN cannot reach cannot be
+// discovered or paired: the second device a person brings has no way in
+// except a typed address. Nothing unauthenticated opens with it — the bus
+// admits a hello only with the shared secret, datagrams are sealed, a beacon
+// carries no credential, and the console stays on this machine. loopback
+// stays one line away, and a config that already says loopback keeps saying
+// it: the default is what an absent or blank mode means, never a rewrite of
+// a mode the operator wrote. On a host with a public IP a wildcard bind is a
+// public bind; that deployment is what public (or loopback, or an overlay
+// address) is for — see SECURITY.md.
 const (
 	ExposureLoopback = "loopback"
 	ExposureLAN      = "lan"
@@ -44,11 +56,12 @@ func ValidExposureMode(m string) bool {
 }
 
 // Exposure returns the normalized mode. Callers that did not go through
-// Load() (tests, programmatically built configs) get the safe default.
+// Load() (tests, programmatically built configs) get the default — the same
+// lan a fresh install gets, so a blank mode means one thing everywhere.
 func (n NetworkConfig) Exposure() string {
 	m := strings.ToLower(strings.TrimSpace(n.ExposureMode))
 	if m == "" {
-		return ExposureLoopback
+		return ExposureLAN
 	}
 	return m
 }
@@ -127,7 +140,7 @@ func exposureFromEnv() bool {
 
 // resolveExposureMode implements the 0.1.x compatibility rule: an explicit
 // exposure_mode wins; a config that already declared a bind keeps its old
-// behaviour as legacy; everything else (a fresh install) is loopback.
+// behaviour as legacy; everything else (a fresh install) is lan.
 func resolveExposureMode(raw []byte, envMode bool) string {
 	if envMode && os.Getenv("OPENPANDA_EXPOSURE_MODE") != "" {
 		return strings.ToLower(strings.TrimSpace(os.Getenv("OPENPANDA_EXPOSURE_MODE")))
@@ -139,7 +152,7 @@ func resolveExposureMode(raw []byte, envMode bool) string {
 	if explicitBind || exposureFromEnv() {
 		return ExposureLegacy
 	}
-	return ExposureLoopback
+	return ExposureLAN
 }
 
 // ResolveExposure reports the mode a raw config document declares, applying

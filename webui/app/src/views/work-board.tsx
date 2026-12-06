@@ -78,9 +78,10 @@ function sortTasksByUrgency(list: WorkTask[]): WorkTask[] {
   })
 }
 
-export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter = '', onClearBucket }: {
+export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter = '', onClearBucket, onPrepare, preparingKey = '' }: {
   tasks: WorkTask[]; directory?: Directory | null; open(task: WorkTask): void; ready: boolean
   signals?: Record<string, WorkTaskSignal>; bucketFilter?: string; onClearBucket?(): void
+  onPrepare?(task: WorkTask): void; preparingKey?: string
 }) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
@@ -108,15 +109,23 @@ export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter
   const hasFilters = !!(query || status || owner || bucketFilter)
 
   const renderCard = (task: WorkTask) => {
+    const key = task.connectionId + ':' + workTaskKey(task)
     const sig = signalFor(task)
     const badges = signalBadges(sig)
-    return <article class="card board-task" key={task.connectionId + ':' + workTaskKey(task)}>
+    const bucket = taskBucket(task, sig)
+    const canQuickPrepare = !task.local && bucket !== 'done' && !!onPrepare && !sig?.runState && !sig?.eligibilityReason && !!task.snapshot.permissions.execute
+    return <article class="card board-task" key={key}>
       <button class="work-title" onClick={() => open(task)}>
         <span>{task.snapshot.title}</span>
         <Icon name="chevron-right" size={16} />
       </button>
       {badges.length > 0 && <div class="work-signal-row">{badges.map((b, i) => <span key={i} class="work-signal-badge" data-tone={b.tone}>{b.label}</span>)}</div>}
       <TaskFacts task={task} directory={directory} />
+      {bucket !== 'done' && (sig?.needsDecision || sig?.hasDraft || canQuickPrepare) && <div class="work-card-actions">
+        {sig?.needsDecision && <button type="button" class="btn small primary" onClick={() => open(task)}>{t('work.card.confirmNow')}</button>}
+        {!sig?.needsDecision && sig?.hasDraft && <button type="button" class="btn small" onClick={() => open(task)}>{t('work.card.viewDraft')}</button>}
+        {canQuickPrepare && <button type="button" class="btn small" disabled={preparingKey === key} onClick={() => onPrepare?.(task)}>{t('work.card.prepareNow')}</button>}
+      </div>}
     </article>
   }
 

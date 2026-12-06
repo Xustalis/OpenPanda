@@ -281,59 +281,18 @@
       <p class="lede reveal" data-i18n="s2.lede">一个 MainAgent 拆任务、派活、等汇报。它同时是调度器、消息总线和单点故障。</p>
     </div>
 
-    <div class="topo-grid">
-      <figure class="topo star reveal">
-        <div class="topo-head"><span class="mono-label" data-i18n="s2.star">星状</span><span class="mono-label">STAR</span></div>
-        <div class="topo-stage">
-          <!-- Labels live inside the SVG, not as absolutely-positioned spans:
-               the old tags drifted off their nodes at every width, and the centre
-               one overflowed its circle. Coordinates here scale with the figure. -->
-          <svg viewBox="0 0 440 320" class="topo-svg" role="img" aria-label="星状拓扑：四个阶段的消息都要经中心 MainAgent 转达" data-i18n-aria="s2.star.aria">
-            <path class="topo-dash" d="M88 74 Q 220 8 352 74" />
-            <text class="tl-note" x="220" y="34" data-i18n="s2.star.hop">上报 → 转达 · 两跳延迟</text>
-            <path class="topo-line" d="M220 160 L88 74 M220 160 L352 74 M220 160 L88 246 M220 160 L352 246" />
-            <circle class="topo-node" cx="88" cy="74" r="21" />
-            <circle class="topo-node" cx="352" cy="74" r="21" />
-            <circle class="topo-node" cx="88" cy="246" r="21" />
-            <circle class="topo-node" cx="352" cy="246" r="21" />
-            <circle class="topo-warn-ring" cx="220" cy="160" r="54" />
-            <circle class="topo-center" cx="220" cy="160" r="40" />
-            <text class="tl-in" x="220" y="164">MainAgent</text>
-            <text class="tl" x="88" y="116" data-i18n="s2.stage.a">阶段 A</text>
-            <text class="tl" x="352" y="116" data-i18n="s2.stage.b">阶段 B</text>
-            <text class="tl" x="88" y="288" data-i18n="s2.stage.c">阶段 C</text>
-            <text class="tl" x="352" y="288" data-i18n="s2.stage.d">阶段 D</text>
-          </svg>
-        </div>
-        <figcaption data-i18n="s2.star.note">中心 = 调度器 · 消息总线 · 单点故障</figcaption>
-      </figure>
-
-      <figure class="topo graph reveal">
-        <div class="topo-head"><span class="mono-label" data-i18n="s2.graph">图状</span><span class="mono-label">GRAPH</span></div>
-        <div class="topo-stage">
-          <svg viewBox="0 0 440 320" class="topo-svg" role="img" aria-label="图状拓扑：兄弟节点直接互发消息，不必经过中心" data-i18n-aria="s2.graph.aria">
-            <path class="topo-edge" d="M220 88 L88 158 M220 88 L352 158 M88 158 L352 158 M88 158 L148 262 M352 158 L322 262 M148 262 L322 262" />
-            <circle class="topo-node jade" cx="220" cy="58" r="30" />
-            <text class="tl-inv" x="220" y="62" data-i18n="s2.graph.root">发起节点</text>
-            <circle class="topo-node" cx="88" cy="158" r="21" />
-            <circle class="topo-node" cx="352" cy="158" r="21" />
-            <circle class="topo-node" cx="148" cy="262" r="21" />
-            <circle class="topo-node" cx="322" cy="262" r="21" />
-            <!-- A label riding the wire it describes: the sibling hop never
-                 touches the root, so it never pays the centre's queue. -->
-            <rect class="tl-chip" x="146" y="146" width="148" height="24" rx="12" />
-            <text class="tl-note" x="220" y="162" data-i18n="s2.graph.chip">沟通成本不进中心</text>
-            <circle class="topo-packet"><animateMotion dur="3.4s" repeatCount="indefinite" path="M220 88 L88 158" /></circle>
-            <circle class="topo-packet"><animateMotion dur="4.2s" begin="1.1s" repeatCount="indefinite" path="M220 88 L352 158" /></circle>
-            <circle class="topo-packet"><animateMotion dur="4.8s" begin="0.5s" repeatCount="indefinite" path="M322 262 L148 262" /></circle>
-            <text class="tl" x="88" y="200" data-i18n="s2.stage.a">阶段 A</text>
-            <text class="tl" x="352" y="200" data-i18n="s2.stage.b">阶段 B</text>
-            <text class="tl" x="148" y="304" data-i18n="s2.graph.sub">子任务</text>
-            <text class="tl" x="322" y="304" data-i18n="s2.graph.sub">子任务</text>
-          </svg>
-        </div>
-        <figcaption data-i18n="s2.graph.note">兄弟直接说话 · 节点可继续向下委派</figcaption>
-      </figure>
+    <div class="sim-stage reveal" id="graph-sim-stage">
+      <div class="sim-toolbar">
+        <span class="sim-toolbar-title"><i class="sim-live-dot" aria-hidden="true"></i><span data-i18n="s2.sim.title">多跳派发 · 经中继跨机重连 · macOS / Win / Linux 已实测</span></span>
+        <button id="btn-sim-fault" class="sim-toggle" type="button" aria-pressed="false" data-i18n="s2.sim.btn">模拟节点断开</button>
+      </div>
+      <div class="sim-canvas-box">
+        <canvas id="graph-sim-canvas" role="img" aria-label="中心化星状架构与 OpenPanda 跨机协同网的实时对比仿真：点击可模拟云端离线时的内网自治与 DTN 暂存" data-i18n-aria="s2.sim.aria"></canvas>
+      </div>
+      <div class="sim-status-bar">
+        <div id="sim-status-left" class="sim-status-cell" data-i18n="s2.sim.left">传统星状：单点云中心，离线则全网停摆</div>
+        <div id="sim-status-right" class="sim-status-cell is-jade" data-i18n="s2.sim.right">OpenPanda：同网直连 + 跨网经云中继（断线 DTN 暂存）</div>
+      </div>
     </div>
 
     <div class="graph-copy">

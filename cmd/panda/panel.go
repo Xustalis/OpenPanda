@@ -118,7 +118,7 @@ func runStatus(args []string) {
 		// node that hears beacons must still show them. --running filters the
 		// listing itself, so it suppresses this section like everywhere else.
 		if !*runningOnly {
-			printPendingTo(os.Stdout, db, loc)
+			printPendingTo(os.Stdout, db, cfg, loc)
 		}
 		return
 	}
@@ -263,7 +263,7 @@ func runStatus(args []string) {
 			fmt.Println(p.Muted(i18n.T(loc, "cli.status.localDown")))
 		}
 		printMeshLineTo(os.Stdout, loc, cfg, db, views)
-		printPendingTo(os.Stdout, db, loc)
+		printPendingTo(os.Stdout, db, cfg, loc)
 		printPairWaitingTo(os.Stdout, db, loc)
 	}
 }
@@ -379,9 +379,18 @@ func relayFallbackState(cfg *config.Config, bindings map[string]string, live map
 // machine's own `panda nodes` row before `nodes admit <id>` / `nodes add`.
 // Rows whose id already sits in the directory are filtered: joined, not
 // pending. Writer-scoped so the REPL can route it through commandOutput.
-func printPendingTo(w io.Writer, db *sql.DB, loc i18n.Locale) {
+//
+// An empty list says why when this node is the reason: a loopback node never
+// hears a beacon, and a bare `panda nodes` read as "no other panda on this
+// LAN" — the list and its missing cause were indistinguishable. cfg is nil
+// for a REPL without a config; nothing is known then, so nothing is claimed.
+func printPendingTo(w io.Writer, db *sql.DB, cfg *config.Config, loc i18n.Locale) {
 	pending, err := ledger.ListPending(db, 90*time.Second)
-	if err != nil || len(pending) == 0 {
+	if err != nil {
+		return
+	}
+	if len(pending) == 0 {
+		printDiscoveryOffTo(w, cfg, loc)
 		return
 	}
 	joined, err := ledger.Query(db, "", "")
@@ -425,6 +434,18 @@ func printPendingTo(w io.Writer, db *sql.DB, loc i18n.Locale) {
 	if lines > 0 {
 		fmt.Fprintln(w, p.Muted(i18n.T(loc, "cli.nodes.pending.hint")))
 	}
+}
+
+// printDiscoveryOffTo names the setting that keeps this node from hearing LAN
+// beacons. Muted like the rest of the section: it is an explanation, not a
+// fault — loopback is a legitimate choice — but it belongs next to the list
+// it empties, where the operator is already looking.
+func printDiscoveryOffTo(w io.Writer, cfg *config.Config, loc i18n.Locale) {
+	if cfg == nil || cfg.Network.DiscoveryEnabled() {
+		return
+	}
+	p := pal()
+	fmt.Fprintln(w, p.Muted(i18n.Tf(loc, "cli.nodes.pending.off", "cause", cfg.Network.DiscoveryOffCause())))
 }
 
 // printPairWaitingTo appends the pairing queue to `status`.

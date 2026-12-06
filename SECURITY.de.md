@@ -182,29 +182,35 @@ verbindlich:
    externe Exposition ein stabiles Token oder einen TLS-Reverse-Proxy.
    Auto-Login-URLs mit dem Token nicht in Chat- oder Ticket-Systeme
    einfügen.
-5. **Eine Neuinstallation lauscht nur auf Loopback; das zu öffnen ist ein
-   ausdrücklicher Schritt.** Mit `network.exposure_mode: loopback` (der
-   Standard) binden Bus, Konsole und UDP-Datenebene an `127.0.0.1`, und die
-   LAN-Discovery ist aus. Erst `lan` oder `public` macht den Bus erreichbar —
-   dann öffnen Datenebene und Discovery mit, und ein Daemon erzeugt beim
-   ersten Start zusätzlich ein `shared_secret` und schreibt es nach
-   `config.yaml`, sodass der Listener immer startet; ein leeres Secret hält
-   den Knoten nicht lokal. Ein unbekanntes Gerät kann den Port öffnen und die
-   Existenz des Knotens feststellen, passiert aber nicht die
+5. **Eine Neuinstallation ist aus ihrem LAN erreichbar; die Grenze ist das
+   Secret, nicht der Port.** `network.exposure_mode` ist standardmäßig `lan`:
+   Der Bus bindet `0.0.0.0:7836`, die UDP-Datenebene folgt ihm auf allen
+   Schnittstellen, die LAN-Discovery lauscht auf `:7837` — Geräte im selben
+   Netz können den Knoten ohne Konfiguration finden und koppeln —, und die
+   Konsole bleibt auf `127.0.0.1`. Ein Daemon erzeugt beim ersten Start ein
+   `shared_secret` und schreibt es nach `config.yaml`, sodass der Listener
+   immer startet; ein leeres Secret hält den Knoten nicht lokal. Ein
+   unbekanntes Gerät kann den Port öffnen, die Existenz des Knotens
+   feststellen und seine Discovery-Beacons lesen (Knoten-ID, Adresse, Version,
+   öffentlicher Schlüssel — nie ein Zugangsmittel), passiert aber nicht die
    HMAC-Mitgliedsprüfung und kann keine Tasks einreichen. Wer das Secret
    besitzt, ist Mitglied, und die Standard-Vertrauensstufe `mesh` akzeptiert
-   Delegationen automatisch (gleichbedeutend mit Fernausführung). Eine vor
-   0.1.5 geschriebene Konfiguration mit eigenen Bindings gilt als `legacy` und
-   behält sie.
+   Delegationen automatisch (gleichbedeutend mit Fernausführung). Um einen
+   Knoten ganz für sich zu behalten, setzen Sie `loopback`: Bus, Konsole und
+   UDP-Ebene zurück auf `127.0.0.1`, Discovery aus. Bestehende Konfigurationen
+   werden nicht umgeschrieben: Der `loopback`, den `panda init` für 0.1.5–0.1.7
+   geschrieben hat, bleibt `loopback`, und eine vor 0.1.5 geschriebene
+   Konfiguration mit eigenen Bindings gilt als `legacy` und behält sie.
 
 ## Einsatz auf einem Host mit öffentlicher IP
 
 `network.exposure_mode` ist der einzige Schalter dafür, wer diese Maschine
-erreichen kann: `loopback` (Standard für Neuinstallationen), `lan` (Bus im
-privaten Netz erreichbar, Konsole auf Loopback), `public` (über eine
-öffentliche Schnittstelle erreichbar; verlangt ein stabiles `shared_secret`
-und `panel_token`, schaltet Discovery ab und lehnt Klartext-Dials ab) und
-`legacy` (behält die Bindings von vor 0.1.5 unverändert). Beim Laden werden
+erreichen kann: `loopback` (alles auf Loopback, Discovery aus), `lan`
+(Standard für Neuinstallationen — Bus im privaten Netz erreichbar, Discovery
+ein, Konsole auf Loopback), `public` (über eine öffentliche Schnittstelle
+erreichbar; verlangt ein stabiles `shared_secret` und `panel_token`, schaltet
+Discovery ab und lehnt Klartext-Dials ab) und `legacy` (behält die Bindings
+von vor 0.1.5 unverändert). Beim Laden werden
 `listen_addr` / `panel_addr` / `udp_listen` / `discovery_*` daraus abgeleitet,
 sodass `panda doctor` die tatsächlich gebundenen Adressen meldet.
 

@@ -15,9 +15,13 @@ network:
   # exposure_mode is the single switch for who may reach this node. It
   # rewrites listen_addr, panel_addr, udp_listen and discovery_* at load time,
   # so `panda doctor` and the sockets always agree. Values:
-  #   loopback — nothing leaves this machine (default for new installs).
-  #   lan      — mesh reachable from the private network; the console stays
-  #              on 127.0.0.1 unless you set panel_addr yourself.
+  #   lan      — mesh reachable from the local network (default for new
+  #              installs): devices on the same LAN can discover and pair
+  #              with this node. The console stays on 127.0.0.1 unless you
+  #              set panel_addr yourself.
+  #   loopback — nothing leaves this machine: the bus answers on 127.0.0.1
+  #              only and LAN discovery is off. Opt in for a node that must
+  #              stay to itself.
   #   public   — reachable from a public interface. Requires an explicit
   #              shared_secret, refuses cleartext dials, disables LAN
   #              discovery, and requires a stable panel_token if the console
@@ -25,18 +29,23 @@ network:
   #              a security group instead of exposing the port to the internet.
   #   legacy   — keep every bind exactly as written below (pre-0.1.5 behaviour).
   # A config that already declares listen_addr/panel_addr/udp_listen but has
-  # no exposure_mode is treated as `legacy` automatically — upgrading never
-  # moves an existing node's sockets.
-  exposure_mode: "loopback"
+  # no exposure_mode is treated as `legacy` automatically, and a file that
+  # says loopback stays loopback — upgrading never moves an existing node's
+  # sockets.
+  exposure_mode: "lan"
   # PUBLIC-HOST WARNING: a wildcard bind listens on every interface, including
-  # a cloud host's public IP. The AEAD session cipher (capability "sessaead",
-  # keyed by the shared secret + both hello nonces) makes frames unreadable to
-  # a passive listener, but it authenticates membership, not devices: anyone
-  # holding shared_secret is a fully trusted mesh member and may delegate
-  # tasks (remote execution). See SECURITY.md ("云服务器 / 公网 IP 部署").
-  # With exposure_mode: loopback the host below is rewritten to 127.0.0.1;
-  # for lan use a private interface (e.g. "192.168.1.10:7836").
-  listen_addr: "127.0.0.1:7836"  # WebSocket listener (kernel daemon)
+  # a cloud host's public IP — and it is the default, so a cloud host must
+  # choose: `exposure_mode: public` for its hardening, loopback plus an
+  # overlay, or a listen_addr on the overlay interface. The AEAD session
+  # cipher (capability "sessaead", keyed by the shared secret + both hello
+  # nonces) makes frames unreadable to a passive listener, but it
+  # authenticates membership, not devices: anyone holding shared_secret is a
+  # fully trusted mesh member and may delegate tasks (remote execution). See
+  # SECURITY.md ("云服务器 / 公网 IP 部署").
+  # lan keeps the host as written: 0.0.0.0 is every interface (the default),
+  # or name one private interface (e.g. "192.168.1.10:7836") to stay off the
+  # rest. loopback rewrites it to 127.0.0.1.
+  listen_addr: "0.0.0.0:7836"  # WebSocket listener (kernel daemon)
   # ── Transport security: sessaead seals the wire; ws:// is NOT public-safe ──
   # Peers too old to negotiate sessaead fall back to plaintext, which the
   # cleartext policy still gates: loopback, Tailscale hosts, and

@@ -174,25 +174,32 @@ siguiente es obligatorio:
    exposición externa prolongada configure un token estable o un proxy
    inverso TLS. No pegue URLs de auto-login que contengan el token en
    chats ni en sistemas de tickets.
-5. **Una instalación nueva escucha solo en loopback; ampliarla es un acto
-   explícito.** Con `network.exposure_mode: loopback` (el valor por defecto),
-   el bus, la consola y el plano UDP se vinculan a `127.0.0.1` y el
-   descubrimiento LAN queda apagado. Solo `lan` o `public` hacen alcanzable el
-   bus: con ellos se abren el plano de datagramas y el descubrimiento, y el
-   daemon además genera un `shared_secret` y lo guarda en `config.yaml` en el
-   primer arranque, así que el listener siempre se inicia: un secreto vacío no
-   mantiene el nodo en local. Un dispositivo desconocido puede abrir el puerto
-   y detectar el nodo, pero no pasa la verificación HMAC de pertenencia ni
+5. **Una instalación nueva es alcanzable desde su LAN; la frontera es el
+   secreto, no el puerto.** `network.exposure_mode` vale `lan` por defecto: el
+   bus se vincula a `0.0.0.0:7836`, el plano UDP lo sigue en todas las
+   interfaces y el descubrimiento LAN escucha en `:7837` —los dispositivos de
+   la misma red pueden descubrir y emparejar el nodo sin configurar nada—,
+   mientras la consola se queda en `127.0.0.1`. El daemon genera un
+   `shared_secret` y lo guarda en `config.yaml` en el primer arranque, así que
+   el listener siempre se inicia: un secreto vacío no mantiene el nodo en
+   local. Un dispositivo desconocido puede abrir el puerto, detectar el nodo y
+   leer sus balizas de descubrimiento (id, dirección, versión y clave pública;
+   nunca una credencial), pero no pasa la verificación HMAC de pertenencia ni
    puede enviar tareas. Poseer ese secreto equivale a ser miembro, y el nivel
    de confianza por defecto es `mesh` (acepta delegaciones automáticamente, es
-   decir, ejecución remota). Una configuración anterior a 0.1.5 que declaraba
-   sus propios enlaces se trata como `legacy` y los conserva.
+   decir, ejecución remota). Para dejar el nodo solo en su máquina, use
+   `loopback`: bus, consola y plano UDP vuelven a `127.0.0.1` y el
+   descubrimiento queda apagado. Las configuraciones existentes no se
+   reescriben: el `loopback` que `panda init` escribió en 0.1.5–0.1.7 se
+   mantiene, y una configuración anterior a 0.1.5 que declaraba sus propios
+   enlaces se trata como `legacy` y los conserva.
 
 ## Despliegue en un host con IP pública
 
 `network.exposure_mode` es el único interruptor de quién puede alcanzar esta
-máquina: `loopback` (por defecto en instalaciones nuevas), `lan` (bus
-alcanzable en la red privada, consola en loopback), `public` (alcanzable desde
+máquina: `loopback` (todo en loopback, descubrimiento apagado), `lan` (por
+defecto en instalaciones nuevas: bus alcanzable en la red privada,
+descubrimiento encendido, consola en loopback), `public` (alcanzable desde
 una interfaz pública; exige `shared_secret` y `panel_token` estables, desactiva
 el descubrimiento y rechaza los enlaces en claro) y `legacy` (conserva los
 enlaces anteriores a 0.1.5 tal como están escritos). Al cargar se reescriben

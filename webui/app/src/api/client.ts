@@ -1117,15 +1117,26 @@ export interface PairView {
    *  pairing candidate, so an empty discover list with linked > 0 means
    *  "already connected", not "nothing on the network". */
   linked: number
-  /** This machine's own name and LAN address, printed above the list so the
-   *  operator can find it on the other screen — and type it there when the
-   *  beacon never arrives. Empty when the host has no non-loopback IPv4. */
+  /** This machine's own name and, where the mesh listener accepts connections
+   *  from other machines, its LAN address — printed above the list so the
+   *  operator can find it on the other screen and type it there when the
+   *  beacon never arrives. Empty when the host has no non-loopback IPv4, or
+   *  when the listener is loopback-bound and the address could not be dialed. */
   self_name: string
   self_addr: string
   /** Bare hosts of fleet nodes already online. A joined node still answers the
    *  sweep, so its row is labelled instead of offering a pairing it cannot
    *  complete. */
   linked_hosts: string[]
+  /** Whether this node listens for LAN beacons: "on" | "off". A loopback node
+   *  switches discovery off entirely — such a node can never fill
+   *  `discovered`, and the list has to say so rather than report an empty
+   *  LAN. */
+  discovery?: string
+  /** The config key that keeps discovery off, as the server spells it
+   *  (`network.exposure_mode: loopback` for a loopback node). Absent while
+   *  discovery is on. */
+  discovery_cause?: string
 }
 
 /** One address an active LAN sweep found accepting TCP on the mesh port. */

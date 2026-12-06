@@ -109,25 +109,30 @@ Ed25519 签名；`panda audit verify --task <id>` 校验单个任务的事件链
    且未配置 `panel_token` 时会生成一次性临时令牌并大声警告——`/api/*` 永不裸奔，
    但明文 HTTP 下令牌可被链路上的人嗅探，长期对外必须配置稳定 token 或 TLS
    反向代理。不要把带 token 的自动登录 URL 粘贴到聊天 / 工单系统。
-5. **新装默认只监听回环，对外暴露必须显式声明。** `network.exposure_mode`
-   为 `loopback`（新装默认）时，总线、控制台与 UDP 数据面全部绑 `127.0.0.1`，
-   LAN 发现关闭。改成 `lan` 或 `public` 之后总线才对私网 / 公网可达：UDP 数据面
-   与发现随之打开，daemon 首次启动还会自动生成 `shared_secret` 并写回
+5. **新装默认对局域网可达，边界是密钥而不是端口。** `network.exposure_mode`
+   新装默认 `lan`：总线绑 `0.0.0.0:7836`，UDP 数据面随总线监听所有网卡，LAN
+   发现绑 `:7837`，同一局域网的设备可以直接发现并配对本机；控制台仍只绑
+   `127.0.0.1`。daemon 首次启动会自动生成 `shared_secret` 并写回
    `config.yaml`，所以监听器一定会起来，不会因「未配置密钥」而留在本地。陌生
-   设备能连上端口、能探到节点存在，但过不了 HMAC 成员校验、不能下发任务；持有
-   该密钥即被视为全网成员，而默认信任档是 `mesh`（自动接受 `task_delegate`，
-   等价于远程执行）。0.1.5 之前自己写过绑定的配置按 `legacy` 处理，端口不会
-   被挪动。在有公网 IP 的机器上按「云服务器 / 公网 IP 部署」一节收窄绑定。
+   设备能连上端口、能探到节点存在，但过不了 HMAC 成员校验、不能下发任务；发现
+   信标只含节点 ID、地址、版本与公钥，不含任何凭据；持有该密钥即被视为全网
+   成员，而默认信任档是 `mesh`（自动接受 `task_delegate`，等价于远程执行）。要
+   彻底不对外，设 `loopback`：总线、控制台与 UDP 数据面全部收回 `127.0.0.1`，
+   LAN 发现关闭。已有配置不被改写：0.1.5–0.1.7 的 `panda init` 写的是
+   `loopback`，这类节点保持仅本机；0.1.5 之前自己写过绑定的配置按 `legacy`
+   处理。在有公网 IP 的机器上 `0.0.0.0` 就是公网监听，必须按「云服务器 / 公网 IP
+   部署」一节改成 `public` 或收窄绑定。
 
 ## 云服务器 / 公网 IP 部署
 
 `network.exposure_mode` 是决定「谁能连到这台机器」的唯一开关，取值
-`loopback`（新装默认，所有监听只在回环）、`lan`（总线在私网可达，控制台仍留
-回环）、`public`（公网可达，强制稳定 `shared_secret` 与 `panel_token`，关闭
-发现并拒绝明文拨号）、`legacy`（保持 0.1.5 之前写死的绑定）。加载时由它改写
-`listen_addr` / `panel_addr` / `udp_listen` / `discovery_*`，所以 `panda doctor`
-报告的地址与真实 socket 永远一致。已有配置若显式写过 `listen_addr` 等绑定，
-会自动按 `legacy` 处理，升级不会挪动现有节点的端口。
+`loopback`（所有监听只在回环，LAN 发现关闭）、`lan`（新装默认：总线在私网可达，
+LAN 发现开启，控制台仍留回环）、`public`（公网可达，强制稳定 `shared_secret` 与
+`panel_token`，关闭发现并拒绝明文拨号）、`legacy`（保持 0.1.5 之前写死的绑定）。
+加载时由它改写 `listen_addr` / `panel_addr` / `udp_listen` / `discovery_*`，所以
+`panda doctor` 报告的地址与真实 socket 永远一致。已有配置若显式写过
+`exposure_mode` 或 `listen_addr` 等绑定，会保持原样（后者按 `legacy`），升级不会
+挪动现有节点的端口。
 
 `panel_addr` 默认 `127.0.0.1:7840`，控制台本身不对外；总线、UDP 数据面与
 LAN 发现会对外。`--lan` 或 `panda service install --lan` 会把控制台也绑到

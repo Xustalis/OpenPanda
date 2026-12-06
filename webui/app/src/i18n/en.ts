@@ -2400,6 +2400,15 @@ const en: Messages = {
   'nodes.pair.stepConfirm': 'Confirm there',
   'nodes.pair.emptyTitle': 'No pairable devices yet',
   'nodes.pair.emptyHint': 'Make sure both devices are on the same LAN and the other panda daemon is running.',
+  // The list is empty because this node is not looking: a loopback node
+  // switches LAN discovery off. The server names the cause
+  // (`network.exposure_mode: loopback`) — the file `panda init` wrote for
+  // 0.1.5–0.1.7 pairs it with a LAN-shaped listen address, so it reads
+  // otherwise.
+  'nodes.pair.offTitle': 'LAN discovery is off on this device ({cause})',
+  'nodes.pair.offHint':
+    'It neither broadcasts nor listens for beacons, so no device can appear here. Set network.exposure_mode to lan on every device and restart panda, or pair by address below.',
+  'nodes.pair.checkExposure': 'Every device has network.exposure_mode: lan in config.yaml and has been restarted',
   'nodes.pair.refresh': 'Scan again',
   'nodes.pair.scanning': 'Scanning the LAN…',
   'nodes.pair.scanSummary': 'Scanned {n} addresses on {subnets} — {found} answered',

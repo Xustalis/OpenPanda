@@ -2395,6 +2395,10 @@ const es: Messages = {
   'nodes.pair.stepConfirm': 'Confirmar allí',
   'nodes.pair.emptyTitle': 'Aún no hay dispositivos para emparejar',
   'nodes.pair.emptyHint': 'Comprueba que ambos estén en la misma LAN y que el daemon de panda del otro equipo esté en marcha.',
+  'nodes.pair.offTitle': 'El descubrimiento LAN está desactivado en este dispositivo ({cause})',
+  'nodes.pair.offHint':
+    'No difunde ni escucha balizas, así que aquí no aparecerá ningún dispositivo. Pon network.exposure_mode en lan en cada dispositivo y reinicia panda, o empareja por dirección abajo.',
+  'nodes.pair.checkExposure': 'Cada dispositivo tiene network.exposure_mode: lan en config.yaml y ya se ha reiniciado',
   'nodes.pair.refresh': 'Volver a buscar',
   'nodes.pair.scanning': 'Explorando la LAN…',
   'nodes.pair.scanSummary': 'Exploradas {n} direcciones en {subnets} — {found} respondieron',

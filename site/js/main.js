@@ -671,3 +671,444 @@ addEventListener('keydown', (e) => {
   e.preventDefault()
   openPalette()
 })
+
+/* ── 02 · interactive star vs OpenPanda mesh simulation ────────────────── */
+const simStage = $('graph-sim-stage')
+const simCanvas = $('graph-sim-canvas')
+const btnSimFault = $('btn-sim-fault')
+const statusLeft = $('sim-status-left')
+const statusRight = $('sim-status-right')
+
+if (simCanvas) {
+  let simFault = false
+  let simVisible = false
+  let simRaf = 0
+
+  const simCopy = () => (lang() === 'en' ? {
+    btnNormal: 'Simulate Cloud Outage',
+    btnFault: 'Restore Cloud Online',
+    leftNormal: 'Centralised star: single cloud hub — when it drops, the whole fleet stalls',
+    leftFault: 'Cloud hub offline → all 6 devices unreachable, even inside the LAN',
+    rightNormal: 'OpenPanda: direct LAN peers + cloud relay across sites (DTN buffer on outage)',
+    rightFault: 'Cloud relay offline → LAN peers stay autonomous, cross-site queued in DTN',
+    starHead: 'Centralised Star Hub',
+    meshHead: 'OpenPanda P2P Mesh',
+    hubOn: 'HUB',
+    hubOff: 'OFF',
+    lost: 'Lost',
+    lanA: 'LAN A · Direct P2P',
+    lanB: 'LAN B · Remote LAN',
+    dtn: 'DTN Outbox Queue',
+    workers: ['MacBook', 'Linux', 'GPU Box', 'Cloud VM', 'Windows', 'Edge SBC'],
+    nodes: ['MacBook · Origin', 'Linux Peer', 'Windows', 'Cloud Relay · Blind', 'GPU Box', 'Edge SBC'],
+    relayOff: 'Relay offline · queued',
+    leg1Normal: '→ Green: direct LAN peers / cross-site via blind relay',
+    leg2Normal: '→ Gold: E2E encrypted return · independent verification',
+    leg1Fault: '⇢ Dashed: cross-site tasks buffered in DTN until reconnect',
+    leg2Fault: '→ Green/Gold: LAN A & B stay autonomous locally',
+  } : {
+    btnNormal: '模拟节点断开',
+    btnFault: '恢复节点在线',
+    leftNormal: '传统星状：单点云中心，离线则全网停摆',
+    leftFault: '云端中心离线 → 6 台全部失联，内网也停摆',
+    rightNormal: 'OpenPanda：同网直连 + 跨网经云中继（断线 DTN 暂存）',
+    rightFault: '云中继离线 → 内网自治照常跑，跨网 DTN 暂存',
+    starHead: '中心化星状架构',
+    meshHead: 'OpenPanda 跨机协同网',
+    hubOn: '中心',
+    hubOff: '离线',
+    lost: '失联',
+    lanA: '局域网 A · 内网直连',
+    lanB: '局域网 B · 异地内网',
+    dtn: 'DTN 暂存队列',
+    workers: ['MacBook', 'Linux', 'GPU 主机', '云服务器', 'Windows', '开发板'],
+    nodes: ['MacBook·发起', 'Linux 共享机', 'Windows', '云中继·盲转发', 'GPU 工作站', '边缘开发板'],
+    relayOff: '云中继离线·待重放',
+    leg1Normal: '→ 绿色：同网直连 / 跨网经云中继转发',
+    leg2Normal: '→ 金色：端到端加密回传 · 独立复核签收',
+    leg1Fault: '⇢ 虚线：发往云端任务进 DTN 暂存，恢复重放',
+    leg2Fault: '→ 绿/金：局域网 A/B 内网自治照常派发签收',
+  })
+
+  function fitSimCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const w = Math.max(320, Math.round(simCanvas.clientWidth || 960))
+    const h = Math.max(240, Math.round(simCanvas.clientHeight || 420))
+    if (simCanvas.width !== Math.round(w * dpr) || simCanvas.height !== Math.round(h * dpr)) {
+      simCanvas.width = Math.round(w * dpr)
+      simCanvas.height = Math.round(h * dpr)
+    }
+    const ctx = simCanvas.getContext('2d')
+    if (!ctx) return null
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    return { ctx, w, h }
+  }
+
+  function quadPt(p1, cp, p2, t) {
+    const inv = 1 - t
+    return {
+      x: inv * inv * p1.x + 2 * inv * t * cp.x + t * t * p2.x,
+      y: inv * inv * p1.y + 2 * inv * t * cp.y + t * t * p2.y,
+    }
+  }
+
+  function drawPill(ctx, text, x, y, color, bg = 'rgba(255,254,251,0.95)', fontSize = 12.5) {
+    ctx.font = `500 ${fontSize}px "Inter", "PingFang SC", system-ui, sans-serif`
+    const m = ctx.measureText(text)
+    const padX = 6
+    const pillH = fontSize + 6
+    ctx.fillStyle = bg
+    ctx.beginPath()
+    ctx.roundRect(x - m.width / 2 - padX, y - pillH * 0.62, m.width + padX * 2, pillH, 4)
+    ctx.fill()
+    ctx.fillStyle = color
+    ctx.textAlign = 'center'
+    ctx.fillText(text, x, y + 2)
+  }
+
+  function syncSimChrome() {
+    const c = simCopy()
+    simStage?.classList.toggle('is-fault-mode', simFault)
+    if (btnSimFault) {
+      btnSimFault.classList.toggle('is-fault', simFault)
+      btnSimFault.setAttribute('aria-pressed', String(simFault))
+      btnSimFault.textContent = simFault ? c.btnFault : c.btnNormal
+    }
+    if (statusLeft) {
+      statusLeft.textContent = simFault ? c.leftFault : c.leftNormal
+      statusLeft.classList.toggle('is-danger', simFault)
+    }
+    if (statusRight) {
+      statusRight.textContent = simFault ? c.rightFault : c.rightNormal
+    }
+  }
+
+  function drawUnifiedSim(t) {
+    const info = fitSimCanvas()
+    if (!info) return
+    const { ctx, w, h } = info
+    const c = simCopy()
+    const compact = w < 720
+    const labelSize = compact ? 10.5 : 12.5
+    ctx.clearRect(0, 0, w, h)
+
+    // Subtle precision dot grid
+    ctx.fillStyle = 'rgba(42, 34, 22, 0.065)'
+    for (let gx = 20; gx < w; gx += 24) {
+      for (let gy = 20; gy < h; gy += 24) {
+        ctx.fillRect(gx, gy, 1.2, 1.2)
+      }
+    }
+
+    const mid = w * 0.45
+    ctx.beginPath()
+    ctx.moveTo(mid, 18)
+    ctx.lineTo(mid, h - 18)
+    ctx.strokeStyle = 'rgba(42, 34, 22, 0.13)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+
+    ctx.font = `600 ${compact ? 12 : 14}px "Inter", "PingFang SC", system-ui, sans-serif`
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#787165'
+    ctx.fillText(c.starHead, 20, 30)
+    ctx.fillStyle = '#0d6c4e'
+    ctx.fillText(c.meshHead, mid + 20, 30)
+
+    // Left panel: Centralised Star
+    const scx = mid * 0.5
+    const scy = h * 0.53
+    const sWorkers = [
+      { x: mid * 0.22, y: h * 0.25, lbl: c.workers[0] },
+      { x: mid * 0.78, y: h * 0.25, lbl: c.workers[1] },
+      { x: mid * 0.14, y: h * 0.53, lbl: c.workers[2] },
+      { x: mid * 0.86, y: h * 0.53, lbl: c.workers[3] },
+      { x: mid * 0.22, y: h * 0.81, lbl: c.workers[4] },
+      { x: mid * 0.78, y: h * 0.81, lbl: c.workers[5] },
+    ]
+
+    sWorkers.forEach((wk, i) => {
+      ctx.beginPath()
+      ctx.moveTo(scx, scy)
+      ctx.lineTo(wk.x, wk.y)
+      ctx.lineWidth = 1.5
+      if (simFault) {
+        ctx.setLineDash([5, 5])
+        ctx.strokeStyle = 'rgba(180, 59, 59, 0.42)'
+      } else {
+        ctx.setLineDash([])
+        ctx.strokeStyle = 'rgba(42, 34, 22, 0.20)'
+      }
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      if (!simFault && !calm) {
+        const prog = ((t * 0.00036) + i * 0.17) % 1
+        const px = scx + (wk.x - scx) * prog
+        const py = scy + (wk.y - scy) * prog
+        ctx.beginPath()
+        ctx.arc(px, py, 3, 0, Math.PI * 2)
+        ctx.fillStyle = '#443f37'
+        ctx.fill()
+      }
+    })
+
+    const wR = compact ? 10 : 12.5
+    sWorkers.forEach((wk, i) => {
+      ctx.beginPath()
+      ctx.arc(wk.x, wk.y, wR, 0, Math.PI * 2)
+      ctx.fillStyle = simFault ? '#ede7da' : '#fffefb'
+      ctx.fill()
+      ctx.strokeStyle = simFault ? 'rgba(180, 59, 59, 0.45)' : 'rgba(42, 34, 22, 0.30)'
+      ctx.lineWidth = 1.5
+      ctx.stroke()
+
+      const lblY = (i === 0 || i === 1) ? wk.y - (wR + 10) : wk.y + (wR + 15)
+      drawPill(ctx, wk.lbl, wk.x, lblY, simFault ? '#938c80' : '#443f37', 'rgba(255,254,251,0.95)', labelSize)
+      if (simFault) {
+        const errY = (i === 0 || i === 1) ? wk.y + (wR + 13) : wk.y - (wR + 9)
+        drawPill(ctx, c.lost, wk.x, errY, '#b43b3b', 'rgba(251,234,234,0.95)', labelSize)
+      }
+    })
+
+    const hubR = compact ? 19 : 22
+    ctx.beginPath()
+    ctx.arc(scx, scy, hubR + 7, 0, Math.PI * 2)
+    ctx.strokeStyle = simFault ? 'rgba(180, 59, 59, 0.26)' : 'rgba(23, 21, 18, 0.14)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+
+    ctx.beginPath()
+    ctx.arc(scx, scy, hubR, 0, Math.PI * 2)
+    ctx.fillStyle = simFault ? '#fbeaea' : '#171512'
+    ctx.fill()
+    ctx.strokeStyle = simFault ? '#b43b3b' : '#171512'
+    ctx.lineWidth = 2
+    ctx.stroke()
+    ctx.font = `600 ${compact ? 11 : 12.5}px "Inter", "PingFang SC", system-ui, sans-serif`
+    ctx.textAlign = 'center'
+    ctx.fillStyle = simFault ? '#b43b3b' : '#faf7f0'
+    ctx.fillText(simFault ? c.hubOff : c.hubOn, scx, scy + 4)
+
+    // Right panel: OpenPanda P2P Mesh (LAN A + Cloud Relay + LAN B)
+    const rw = w - mid
+    const lanAX = mid + rw * 0.05, lanAY = h * 0.13, lanAW = rw * 0.38, lanAH = h * 0.75
+    const lanBX = mid + rw * 0.67, lanBY = h * 0.13, lanBW = rw * 0.28, lanBH = h * 0.75
+
+    function drawLanZone(x, y, zw, zh, title) {
+      ctx.save()
+      ctx.fillStyle = 'rgba(13, 108, 78, 0.032)'
+      ctx.strokeStyle = 'rgba(13, 108, 78, 0.26)'
+      ctx.lineWidth = 1.2
+      ctx.setLineDash([5, 5])
+      ctx.beginPath()
+      ctx.roundRect(x, y, zw, zh, 10)
+      ctx.fill()
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.font = `600 ${compact ? 9.5 : 11}px "Inter", "PingFang SC", system-ui, sans-serif`
+      ctx.fillStyle = '#0d6c4e'
+      ctx.textAlign = 'left'
+      ctx.fillText(title, x + 9, y + 16)
+      ctx.restore()
+    }
+
+    drawLanZone(lanAX, lanAY, lanAW, lanAH, c.lanA)
+    drawLanZone(lanBX, lanBY, lanBW, lanBH, c.lanB)
+
+    const mNodes = [
+      { x: mid + rw * 0.15, y: h * 0.52, lbl: c.nodes[0], code: 'N1', role: 'origin' },
+      { x: mid + rw * 0.34, y: h * 0.29, lbl: c.nodes[1], code: 'N2', role: 'lanA' },
+      { x: mid + rw * 0.34, y: h * 0.74, lbl: c.nodes[2], code: 'N3', role: 'lanA' },
+      { x: mid + rw * 0.55, y: h * 0.52, lbl: c.nodes[3], code: 'RLY', role: 'relay' },
+      { x: mid + rw * 0.81, y: h * 0.31, lbl: c.nodes[4], code: 'N4', role: 'lanB' },
+      { x: mid + rw * 0.81, y: h * 0.72, lbl: c.nodes[5], code: 'N5', role: 'lanB' },
+    ]
+
+    const meshUnderlay = [
+      [0, 1], [0, 2], [1, 2],
+      [4, 5],
+      [0, 3], [1, 3], [2, 3],
+      [3, 4], [3, 5],
+    ]
+    meshUnderlay.forEach(([a, b]) => {
+      const p1 = mNodes[a], p2 = mNodes[b]
+      ctx.beginPath()
+      ctx.moveTo(p1.x, p1.y)
+      ctx.lineTo(p2.x, p2.y)
+      ctx.setLineDash([2, 5])
+      ctx.strokeStyle = 'rgba(42, 34, 22, 0.11)'
+      ctx.lineWidth = 1
+      ctx.stroke()
+      ctx.setLineDash([])
+    })
+
+    const nodeR = compact ? 13 : 16
+    function drawDirectedEdge(aIdx, bIdx, opts) {
+      const p1 = mNodes[aIdx], p2 = mNodes[bIdx]
+      const dx = p2.x - p1.x, dy = p2.y - p1.y
+      const dist = Math.hypot(dx, dy) || 1
+      const ux = dx / dist, uy = dy / dist
+      const nx = -uy, ny = ux
+      const padStart = nodeR + 6, padEnd = nodeR + 8
+      const curve = opts.curve || 0
+
+      const sx = p1.x + ux * padStart + nx * (curve * 0.16)
+      const sy = p1.y + uy * padStart + ny * (curve * 0.16)
+      const ex = p2.x - ux * padEnd + nx * (curve * 0.16)
+      const ey = p2.y - uy * padEnd + ny * (curve * 0.16)
+      const cx = (sx + ex) * 0.5 + nx * curve
+      const cy = (sy + ey) * 0.5 + ny * curve
+
+      ctx.beginPath()
+      ctx.moveTo(sx, sy)
+      ctx.quadraticCurveTo(cx, cy, ex, ey)
+      ctx.strokeStyle = opts.color
+      ctx.lineWidth = opts.width || 2
+      if (opts.dash) ctx.setLineDash(opts.dash)
+      else ctx.setLineDash([])
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      const ang = Math.atan2(ey - cy, ex - cx)
+      const headLen = opts.headLen || 8
+      ctx.beginPath()
+      ctx.moveTo(ex, ey)
+      ctx.lineTo(ex - headLen * Math.cos(ang - 0.42), ey - headLen * Math.sin(ang - 0.42))
+      ctx.lineTo(ex - headLen * Math.cos(ang + 0.42), ey - headLen * Math.sin(ang + 0.42))
+      ctx.closePath()
+      ctx.fillStyle = opts.arrowColor || opts.color
+      ctx.fill()
+
+      if (opts.animate && !calm) {
+        const speed = opts.speed || 0.00040
+        const prog = ((t * speed) + (opts.phase || 0)) % 1
+        const pt = quadPt({ x: sx, y: sy }, { x: cx, y: cy }, { x: ex, y: ey }, prog)
+        ctx.beginPath()
+        ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2)
+        ctx.fillStyle = opts.glowColor || 'rgba(13, 108, 78, 0.18)'
+        ctx.fill()
+        ctx.beginPath()
+        ctx.arc(pt.x, pt.y, 3, 0, Math.PI * 2)
+        ctx.fillStyle = opts.dotColor || '#0d6c4e'
+        ctx.fill()
+      }
+    }
+
+    if (!simFault) {
+      drawDirectedEdge(0, 1, { color: 'rgba(13, 108, 78, 0.58)', arrowColor: '#0d6c4e', width: 2.0, animate: true, phase: 0.00 })
+      drawDirectedEdge(0, 2, { color: 'rgba(13, 108, 78, 0.58)', arrowColor: '#0d6c4e', width: 2.0, animate: true, phase: 0.22 })
+      drawDirectedEdge(0, 3, { color: 'rgba(13, 108, 78, 0.68)', arrowColor: '#0d6c4e', width: 2.1, curve: -12, animate: true, phase: 0.10 })
+      drawDirectedEdge(3, 4, { color: 'rgba(13, 108, 78, 0.68)', arrowColor: '#0d6c4e', width: 2.1, animate: true, phase: 0.45 })
+      drawDirectedEdge(4, 5, { color: 'rgba(13, 108, 78, 0.58)', arrowColor: '#0d6c4e', width: 2.0, animate: true, phase: 0.72 })
+      drawDirectedEdge(5, 3, {
+        color: 'rgba(180, 134, 68, 0.78)', arrowColor: '#b48644', dotColor: '#b48644',
+        glowColor: 'rgba(180, 134, 68, 0.22)', width: 2.0, curve: 12, animate: true, phase: 0.25,
+      })
+      drawDirectedEdge(3, 0, {
+        color: 'rgba(180, 134, 68, 0.78)', arrowColor: '#b48644', dotColor: '#b48644',
+        glowColor: 'rgba(180, 134, 68, 0.22)', width: 2.0, curve: 14, animate: true, phase: 0.65,
+      })
+    } else {
+      drawDirectedEdge(0, 1, { color: 'rgba(13, 108, 78, 0.84)', arrowColor: '#0d6c4e', width: 2.2, animate: true, speed: 0.00048, phase: 0.00 })
+      drawDirectedEdge(1, 2, { color: 'rgba(13, 108, 78, 0.80)', arrowColor: '#0d6c4e', width: 2.1, animate: true, speed: 0.00048, phase: 0.35 })
+      drawDirectedEdge(2, 0, {
+        color: 'rgba(180, 134, 68, 0.82)', arrowColor: '#b48644', dotColor: '#b48644',
+        glowColor: 'rgba(180, 134, 68, 0.24)', width: 2.1, animate: true, speed: 0.00044, phase: 0.68,
+      })
+      drawDirectedEdge(4, 5, { color: 'rgba(13, 108, 78, 0.82)', arrowColor: '#0d6c4e', width: 2.1, curve: -10, animate: true, speed: 0.00048, phase: 0.15 })
+      drawDirectedEdge(5, 4, {
+        color: 'rgba(180, 134, 68, 0.80)', arrowColor: '#b48644', dotColor: '#b48644',
+        glowColor: 'rgba(180, 134, 68, 0.24)', width: 2.0, curve: -10, animate: true, speed: 0.00044, phase: 0.65,
+      })
+      drawDirectedEdge(0, 3, { color: 'rgba(188, 91, 56, 0.84)', arrowColor: '#bc5b38', width: 2.0, dash: [6, 5], curve: -10, animate: false })
+      drawDirectedEdge(3, 4, { color: 'rgba(188, 91, 56, 0.36)', arrowColor: 'rgba(188, 91, 56, 0.48)', width: 1.4, dash: [4, 6], animate: false })
+      drawDirectedEdge(5, 3, { color: 'rgba(188, 91, 56, 0.80)', arrowColor: '#bc5b38', width: 1.9, dash: [6, 5], curve: 10, animate: false })
+      drawPill(ctx, c.dtn, (mNodes[0].x + mNodes[3].x) * 0.5 + 14, mNodes[0].y - 16, '#bc5b38', 'rgba(253,242,236,0.97)', labelSize)
+    }
+
+    mNodes.forEach((n, idx) => {
+      const off = simFault && idx === 3
+      const isRelay = n.role === 'relay'
+      const isOrigin = n.role === 'origin'
+      const r = isRelay ? nodeR + 1.5 : nodeR
+
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, r + 4.5, 0, Math.PI * 2)
+      ctx.strokeStyle = off
+        ? 'rgba(188, 91, 56, 0.32)'
+        : (isRelay ? 'rgba(180, 134, 68, 0.36)' : 'rgba(13, 108, 78, 0.16)')
+      ctx.lineWidth = isRelay ? 1.4 : 1
+      if (isRelay) ctx.setLineDash([3, 3])
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2)
+      ctx.fillStyle = off ? '#fdf2ec' : (isOrigin ? '#0d6c4e' : (isRelay ? '#131f33' : '#fffefb'))
+      ctx.fill()
+      ctx.strokeStyle = off ? '#bc5b38' : (isRelay ? '#b48644' : '#0d6c4e')
+      ctx.lineWidth = 2
+      ctx.stroke()
+
+      ctx.font = `600 ${compact ? 9.5 : 11}px "IBM Plex Mono", ui-monospace, monospace`
+      ctx.textAlign = 'center'
+      ctx.fillStyle = off ? '#bc5b38' : (isOrigin ? '#ffffff' : (isRelay ? '#e7cca0' : '#0d6c4e'))
+      ctx.fillText(off ? c.hubOff : n.code, n.x, n.y + 3.5)
+
+      const isTop = (idx === 1 || idx === 4)
+      const ly = isTop ? n.y - (r + 12) : n.y + (r + 15)
+      drawPill(ctx, off ? c.relayOff : n.lbl, n.x, ly, off ? '#bc5b38' : (isRelay ? '#8c6326' : '#171512'), 'rgba(255,254,251,0.95)', labelSize)
+    })
+
+    if (!compact) {
+      ctx.font = '500 11px "Inter", "PingFang SC", system-ui, sans-serif'
+      ctx.textAlign = 'right'
+      ctx.fillStyle = simFault ? '#bc5b38' : '#0d6c4e'
+      ctx.fillText(simFault ? c.leg1Fault : c.leg1Normal, w - 14, h - 22)
+      ctx.fillStyle = '#0d6c4e'
+      ctx.fillText(simFault ? c.leg2Fault : c.leg2Normal, w - 14, h - 7)
+      ctx.textAlign = 'left'
+    }
+  }
+
+  function simLoop(now) {
+    if (!simVisible || calm) { simRaf = 0; return }
+    drawUnifiedSim(now)
+    simRaf = requestAnimationFrame(simLoop)
+  }
+
+  function toggleSimFault() {
+    simFault = !simFault
+    syncSimChrome()
+    drawUnifiedSim(performance.now())
+  }
+
+  btnSimFault?.addEventListener('click', toggleSimFault)
+  simCanvas.addEventListener('click', toggleSimFault)
+  addEventListener('resize', () => drawUnifiedSim(performance.now()), { passive: true })
+
+  onLangChange(() => {
+    syncSimChrome()
+    drawUnifiedSim(performance.now())
+  })
+
+  if (canObserve) {
+    const simObs = new IntersectionObserver((entries) => {
+      simVisible = entries.some((e) => e.isIntersecting)
+      if (simVisible) {
+        drawUnifiedSim(performance.now())
+        if (!calm && !simRaf) simRaf = requestAnimationFrame(simLoop)
+      } else if (simRaf) {
+        cancelAnimationFrame(simRaf)
+        simRaf = 0
+      }
+    }, { threshold: 0.05 })
+    simObs.observe(simCanvas)
+  } else {
+    simVisible = true
+    drawUnifiedSim(performance.now())
+    if (!calm) simRaf = requestAnimationFrame(simLoop)
+  }
+  syncSimChrome()
+}

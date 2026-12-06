@@ -2381,6 +2381,10 @@ const ja: Messages = {
   'nodes.pair.stepConfirm': '相手側で確認',
   'nodes.pair.emptyTitle': 'ペアリング可能なデバイスがありません',
   'nodes.pair.emptyHint': '同じ LAN 上にあり、相手の panda daemon が動作しているか確認してください。',
+  'nodes.pair.offTitle': 'このデバイスは LAN 検出が無効です（{cause}）',
+  'nodes.pair.offHint':
+    'ビーコンの送受信を行わないため、ここにデバイスは表示されません。各デバイスの network.exposure_mode を lan にして panda を再起動するか、下でアドレスを指定してペアリングしてください。',
+  'nodes.pair.checkExposure': '各デバイスの config.yaml が network.exposure_mode: lan で、再起動済み',
   'nodes.pair.refresh': '再スキャン',
   'nodes.pair.scanning': 'LAN をスキャン中…',
   'nodes.pair.scanSummary': '{subnets} の {n} 件をスキャン — {found} 件が応答',

@@ -2382,6 +2382,10 @@ const zhCN: Messages = {
   'nodes.pair.stepConfirm': '对方确认',
   'nodes.pair.emptyTitle': '暂未发现可配对设备',
   'nodes.pair.emptyHint': '确认两台设备在同一局域网，并且对方的 panda daemon 正在运行。',
+  'nodes.pair.offTitle': '本机未开启局域网发现（{cause}）',
+  'nodes.pair.offHint':
+    '本机既不广播信标，也不监听，所以这里不会出现任何设备。把每台设备的 network.exposure_mode 改为 lan 并重启 panda；或者在下方按地址配对。',
+  'nodes.pair.checkExposure': '每台设备的 config.yaml 里都是 network.exposure_mode: lan，并且已重启',
   'nodes.pair.refresh': '重新扫描',
   'nodes.pair.scanning': '正在扫描局域网…',
   'nodes.pair.scanSummary': '已扫描 {subnets} 的 {n} 个地址，{found} 个有应答',

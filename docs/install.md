@@ -133,6 +133,8 @@ panda doctor --fix   # 顺手修掉能自动修的项（PATH 持久化、shared_
 
 > 开机自启服务以 `panda daemon` 启动（不带 `--config`/`--card`）：daemon 与交互运行一样自动发现配置——`OPENPANDA_CONFIG_PATH` 环境变量 → 用户级配置（macOS `~/Library/Application Support/openpanda/config.yaml`，Linux `~/.config/openpanda/config.yaml`，即 `panda init` 的写入位置）→ `/etc/openpanda/config.yaml`；能力卡按工作目录与配置同目录查找。因此请先 `panda init` 生成配置，否则 daemon 会以默认配置运行且无能力卡（无法执行任务）。
 
+> 新装的节点默认对局域网可达（`network.exposure_mode: lan`）：总线监听所有网卡，同网段的设备在工作空间点「新增设备」就能发现并配对；Web 控制台仍只在本机。第一次运行时 macOS / Windows 防火墙会询问是否允许 panda 接受传入连接——选「允许」，否则别的设备发现得了本机却连不上。0.1.5–0.1.7 生成的配置写的是 `loopback`：要让这类节点对局域网可达，把 `config.yaml` 里的 `exposure_mode` 改成 `lan` 并重启；反过来想仅限本机就改成 `loopback`。有公网 IP 的机器见下文「云服务器 / 公网 IP 部署」。
+
 ## 开机自启：手动控制
 
 - **macOS**（LaunchAgent，用户级，免 sudo）：
@@ -191,12 +193,16 @@ panda uninstall --backup-only
 
 ## 云服务器 / 公网 IP 部署
 
-`network.exposure_mode` 决定对外面：新装默认 `loopback`，总线与控制台都只在
-`127.0.0.1`（`7836` / `7840`），UDP 数据面绑定回环的总线同号端口（可用 `udp_listen: "off"` 关闭），LAN 发现关闭。改成 `lan` 后总线默认绑
-`0.0.0.0:7836`、发现绑 `:7837`，控制台仍在回环；`public` 额外强制稳定
-`shared_secret` 与 `panel_token`、关闭发现、拒绝明文拨号。已有配置只要显式写过
-`listen_addr` / `panel_addr` / `udp_listen`，就按 `legacy` 保持 0.1.5 之前的绑定，
-升级不会挪端口。
+`network.exposure_mode` 决定对外面：新装默认 `lan`，总线绑 `0.0.0.0:7836`（所有
+网卡）、UDP 数据面随总线监听同号端口（可用 `udp_listen: "off"` 关闭），LAN 发现绑
+`:7837`——同一局域网的设备可以直接发现并配对本机；控制台仍只绑 `127.0.0.1:7840`。
+改成 `loopback` 后总线、控制台与 UDP 数据面全部收回 `127.0.0.1`，LAN 发现关闭，
+节点仅本机可用；`public` 额外强制稳定 `shared_secret` 与 `panel_token`、关闭发现、
+拒绝明文拨号。已有配置保持原样：显式写过 `exposure_mode` 的（包括 `panda init`
+在 0.1.5–0.1.7 写下的 `loopback`）不会被改写，只写过 `listen_addr` / `panel_addr` /
+`udp_listen` 的按 `legacy` 保持 0.1.5 之前的绑定，升级不会挪端口。**在有公网 IP
+的机器上 `0.0.0.0` 就是公网监听**：云主机务必按下面的顺序改成 `public`，或把
+`listen_addr` 绑到 overlay / 回环地址。
 
 daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的地址监听总线。陌生设备能否连接取决于监听与网络策略；即使连得上端口，也过不了 HMAC 成员校验、下发不了任务；持有共享
 密钥即为 `mesh` 成员，可自动委派任务（等价于远程执行）。当前版本没有按设备或被
@@ -210,14 +216,14 @@ daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的
 1. 设 `network.exposure_mode: public`（云主机）或 `lan`（只有私网），再把
    `network.listen_addr` 绑到 Tailscale / WireGuard 的 overlay 网卡地址；
    `udp_listen: "off"`、`discovery_addr: "off"`、`discovery_auto_dial: false`。
-2. 安全组入站只放行 overlay 网段与端口。下表区分全新安装与显式组网，均不对
-   `0.0.0.0/0` 开放。
+2. 安全组入站只放行 overlay 网段与端口。全新安装的总线监听所有网卡，所以在
+   云主机上改完模式之前，不要对 `0.0.0.0/0` 放行 7836。下表区分全新安装与显式组网。
 
-   | 端口 | 用途 | 全新 loopback 安装 | 显式组网 |
+   | 端口 | 用途 | 全新安装（lan） | 显式组网 |
    | --- | --- | --- | --- |
-   | 7836/TCP | 节点间 WebSocket 总线 | `127.0.0.1` | lan/public 按 `listen_addr`，默认 `0.0.0.0` |
-   | 7836/UDP | 数据面（默认与总线同号） | `127.0.0.1`，可关闭 | 按 `udp_listen`，留空随总线，可关闭 |
-   | 7837/UDP | LAN 发现信标 | 关闭 | lan 默认 `:7837`；public 关闭 |
+   | 7836/TCP | 节点间 WebSocket 总线 | `0.0.0.0` | loopback 收回 `127.0.0.1`；public / overlay 按 `listen_addr` |
+   | 7836/UDP | 数据面（默认与总线同号） | 随总线，所有网卡 | 按 `udp_listen`，留空随总线，可关闭 |
+   | 7837/UDP | LAN 发现信标 | `:7837` | lan 同左；loopback / public 关闭 |
    | 7840/TCP | Web 控制台 | `127.0.0.1` | `--lan` 后为 `0.0.0.0` |
    | 动态 | 产物预览、项目开发服务器 | 回环 | 随 `--lan` 变 `0.0.0.0` |
 

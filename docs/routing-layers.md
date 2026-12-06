@@ -84,7 +84,7 @@
 
 恢复方式是在对端执行 `panda pair --secret <从本机 config.yaml 抄出的值> --peer <本机地址:7836>`，或用交互式 `panda pair <设备>` + 对端 `panda pair confirm` 重新交换密钥。配置里 `network.shared_secret` 为空时，`cmd/panda/netsetup.go` 会在内存中临时生成一个而不写盘，重启后又换一个，两端就会永久互相拒绝；`ApplyNetworkConfig` 因此拒绝用空值覆盖一个正在使用的密钥。
 
-`network.exposure_mode` 默认 `loopback`：监听压在 `127.0.0.1:7836`，发现与自动拨号都关闭。局域网组网要写 `lan`（或显式 `listen_addr`），否则即使配了 `network.peers`，也只能靠外拨，且对端无法反向接入。
+`network.exposure_mode` 新装默认 `lan`：监听在 `0.0.0.0:7836`，发现与自动拨号都开启，同网段的节点无需配置即可互相发现并接入。改成 `loopback` 后监听压在 `127.0.0.1:7836`，发现与自动拨号都关闭——那时即使配了 `network.peers`，也只能靠外拨，且对端无法反向接入。0.1.5–0.1.7 期间 `panda init` 写进配置的是 `exposure_mode: loopback`，这类已有节点会保持仅本机，直到手动把这一行改成 `lan` 并重启。
 
 **先确认地址，再怀疑密钥**。`network.peers` 存的是静态 IP，设备换 Wi-Fi、切热点或重拨号后网段会变，旧地址只剩拨号超时。判据是本机 `ipconfig getifaddr en0` 与 peer 地址是否同网段、`arp -n <peer>` 有没有条目、`nc -z -G 3 <host> 7836` 通不通；`panda nodes` 里节点仍显示 `offline` 但 `last_seen` 不再更新，配合日志里成片的 `peer dial failed … i/o timeout`，就是地址失效而非认证失败。此时更新 `network.peers` 为对端新地址即可，配置由 daemon 与 web 控制台各自的文件轮询在一秒内生效，无需重启。
 

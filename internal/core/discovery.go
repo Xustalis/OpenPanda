@@ -387,15 +387,45 @@ func (c *Core) serveDiscovery(ctx context.Context, conn *net.UDPConn, port int, 
 // silently stops being seen.
 func (c *Core) discoveryAnnounceLoop(ctx context.Context, conn *net.UDPConn, port int, advertiseAddr string) {
 	pub, priv, _ := c.nodeKeyPair()
+	// reaching tracks whether the last tick put a beacon on any wire. Only
+	// the edges of that state are worth a log line (see beaconTickOutcome).
+	reaching := true
 	tick := func() {
 		raw := marshalBeacon(c.nodeID, advertiseAddr, pub, priv)
 		if raw == nil {
 			return
 		}
-		for _, target := range beaconTargets(port) {
+		targets := beaconTargets(port)
+		sent := 0
+		var lastErr error
+		for _, target := range targets {
 			if _, err := conn.WriteToUDP(raw, target); err != nil {
+				// One target refusing is routine on a multi-homed host — a VPN
+				// or a host-only bridge that will not carry its directed
+				// broadcast — while the limited broadcast still gets through.
 				c.logger.Debug("discovery: beacon send failed", "target", target, "err", err)
+				lastErr = err
+				continue
 			}
+			sent++
+		}
+		// Shutdown closes the socket under this loop; that is not an outage.
+		if ctx.Err() != nil {
+			return
+		}
+		switch beaconTickOutcome(sent, reaching, lastErr) {
+		case beaconWentSilent:
+			reaching = false
+			// Every interface refused, so this node is invisible to the LAN
+			// while its log still says "listening" — the shape of a desktop
+			// that withheld local-network access from this process. At Debug
+			// it was indistinguishable from a LAN that simply has no peers.
+			c.logger.Warn("discovery: beacon broadcast failed on every interface — peers cannot discover this node",
+				"targets", len(targets), "err", lastErr,
+				"hint", "check the OS firewall and the local-network privacy permission for this process")
+		case beaconRecovered:
+			reaching = true
+			c.logger.Info("discovery: beacon broadcast recovered")
 		}
 	}
 	tick() // announce immediately — a rebooted node should not wait 15s to appear
@@ -409,6 +439,40 @@ func (c *Core) discoveryAnnounceLoop(ctx context.Context, conn *net.UDPConn, por
 			tick()
 		}
 	}
+}
+
+// beaconTick is what one announce tick did to the node's reach, which decides
+// whether it is worth a log line.
+type beaconTick int
+
+const (
+	beaconUnchanged   beaconTick = iota // reached some, as the last tick did
+	beaconStillSilent                   // reached none, as the last tick did
+	beaconWentSilent                    // reached none after reaching some
+	beaconRecovered                     // reached some again after a silent tick
+)
+
+// beaconTickOutcome reads one announce tick: sent targets accepted the beacon
+// out of the ones tried (lastErr is the refusal when none did), and reaching
+// says whether the previous tick reached any. Only the edges are news — a
+// silent LAN stays quiet after the first warning instead of repeating it every
+// beaconInterval, and a healthy one never speaks at all.
+func beaconTickOutcome(sent int, reaching bool, lastErr error) beaconTick {
+	if sent > 0 {
+		if reaching {
+			return beaconUnchanged
+		}
+		return beaconRecovered
+	}
+	// Nothing was sent AND nothing refused: there was no target to try. That
+	// is not an outage of the socket, so it says nothing either.
+	if lastErr == nil {
+		return beaconUnchanged
+	}
+	if reaching {
+		return beaconWentSilent
+	}
+	return beaconStillSilent
 }
 
 // beaconTargets lists the addresses one beacon should be sent to: the

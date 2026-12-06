@@ -2725,7 +2725,7 @@ func (r *repl) cmdNodes(arg string) {
 			r.outf("  %-16s %-8s %-8s %-30s %-18s %s\n", n.ID, n.NodeKind, n.Status, n.Chip, fp, seen)
 		}
 	}
-	printPendingTo(r.commandOutput(), r.db, r.loc)
+	printPendingTo(r.commandOutput(), r.db, r.cfg, r.loc)
 }
 
 // cmdAgents lists the agent CLIs this node can delegate to (same probe as

@@ -371,10 +371,14 @@ function DoctorCard() {
         )}
         <div class="doctor-actions">
           {fixable.size > 0 && (
+            // Fix all has to pick an exposure mode on the operator's behalf
+            // when a legacy row is among the failures: it declares lan, the
+            // default, which leaves the mesh where the wide bind already had
+            // it. The row's own buttons still offer the narrowing.
             <button
               class="btn small primary"
               disabled={busy}
-              onClick={() => void fix([], 'loopback', 'all')}
+              onClick={() => void fix([], 'lan', 'all')}
             >
               {fixing === 'all'
                 ? t('system.doctorFixing')

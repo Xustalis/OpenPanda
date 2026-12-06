@@ -166,7 +166,7 @@
       <li data-i18n="sc.s4.b2">密钥只经环境变量注入。shared_secret 只用 OPENPANDA_SHARED_SECRET 提供，不写进 config.yaml，不进任何公共仓库；生成用 openssl rand -hex 32。</li>
       <li data-i18n="sc.s4.b3">不给未知远端声明 tier-2 能力。capabilities.yaml 里的不可逆能力只授予你完全信任的节点。</li>
       <li data-i18n="sc.s4.b4">面板保持回环。panel_addr 只绑 127.0.0.1；非回环绑定且未配 panel_token 时会生成一次性令牌并大声告警。不要把带 token 的自动登录 URL 粘进聊天或工单。</li>
-      <li data-i18n="sc.s4.b5">默认回环监听。总线默认只听回环；未配置 shared_secret 时监听器根本不启动，节点仅本地运行。</li>
+      <li data-i18n="sc.s4.b5">把密钥当作边界，而不是端口。新装默认 lan：总线监听所有网卡，同网段设备可直接发现并配对；陌生设备过不了 HMAC 成员校验，但端口确实开着。云主机改 public，仅限本机改 loopback。</li>
       </ul>
       </section>
       <section class="pg-section" id="hooks">

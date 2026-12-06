@@ -2397,6 +2397,10 @@ const de: Messages = {
   'nodes.pair.stepConfirm': 'Dort bestätigen',
   'nodes.pair.emptyTitle': 'Noch kein koppelbares Gerät',
   'nodes.pair.emptyHint': 'Prüfe, ob beide Geräte im selben LAN sind und der panda-Daemon des anderen Geräts läuft.',
+  'nodes.pair.offTitle': 'LAN-Suche ist auf diesem Gerät aus ({cause})',
+  'nodes.pair.offHint':
+    'Es sendet und empfängt keine Beacons, daher erscheint hier kein Gerät. Setze network.exposure_mode auf lan auf jedem Gerät und starte panda neu — oder koppel unten per Adresse.',
+  'nodes.pair.checkExposure': 'Jedes Gerät hat network.exposure_mode: lan in config.yaml und wurde neu gestartet',
   'nodes.pair.refresh': 'Erneut suchen',
   'nodes.pair.scanning': 'LAN wird durchsucht…',
   'nodes.pair.scanSummary': '{n} Adressen in {subnets} geprüft — {found} antworten',

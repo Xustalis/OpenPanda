@@ -3,8 +3,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
+import { locales, setLocale, t } from '../i18n/index.ts'
 import {
   countdown,
+  emptyState,
   formatLeft,
   hostOf,
   ipSortKey,
@@ -91,6 +93,40 @@ describe('mergeCandidates', () => {
 
   it('returns an empty list for empty input', () => {
     assert.deepEqual(mergeCandidates([], []), [])
+  })
+})
+
+describe('emptyState', () => {
+  it('is not an empty state at all once a candidate is on screen', () => {
+    assert.equal(emptyState({ linked: 0, discovery: 'off' }, 1), 'hidden')
+  })
+
+  it('names discovery off as the cause when this node is not looking', () => {
+    assert.equal(emptyState({ linked: 0, discovery: 'off' }, 0), 'discovery-off')
+  })
+
+  it('prefers "already connected": linked devices answer the visit either way', () => {
+    assert.equal(emptyState({ linked: 2, discovery: 'off' }, 0), 'linked')
+  })
+
+  it('blames the LAN only when this node really is listening', () => {
+    assert.equal(emptyState({ linked: 0, discovery: 'on' }, 0), 'none')
+    // A panel older than the field: no claim either way.
+    assert.equal(emptyState({ linked: 0 }, 0), 'none')
+    assert.equal(emptyState(undefined, 0), 'none')
+  })
+
+  // The cause is the whole point of the title: a locale that drops or
+  // mistypes the placeholder would print "{cause}" to the operator — the raw
+  // key failure this console's parity guard exists to prevent, one level down.
+  it('names the cause in the discovery-off title in every locale', () => {
+    const cause = 'network.exposure_mode: loopback'
+    for (const locale of locales) {
+      setLocale(locale)
+      const title = t('nodes.pair.offTitle', { cause })
+      assert.ok(title.includes(cause), `${locale}: ${title}`)
+      assert.ok(!title.includes('{'), `${locale}: unreplaced placeholder in ${title}`)
+    }
   })
 })
 

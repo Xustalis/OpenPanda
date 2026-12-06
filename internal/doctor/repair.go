@@ -48,9 +48,11 @@ type Mutate func(fn func(*config.Config) error) error
 
 // RepairOptions carries the one decision a repair cannot make for the user.
 type RepairOptions struct {
-	// Exposure is the mode written for a legacy-exposure finding: loopback
-	// (default) or lan. Public is deliberately not offered — declaring a
-	// public bind is an operator decision with credentials attached.
+	// Exposure is the mode written for a legacy-exposure finding: loopback or
+	// lan, defaulting to lan — the default a fresh install gets, and the one
+	// that leaves the mesh where the wide legacy bind already had it. Public
+	// is deliberately not offered — declaring a public bind is an operator
+	// decision with credentials attached.
 	Exposure string
 	Mutate   Mutate
 }
@@ -170,7 +172,7 @@ func applyFix(c Check, configPath string, opts RepairOptions) RepairResult {
 	case FixExposure:
 		mode := strings.ToLower(strings.TrimSpace(opts.Exposure))
 		if mode == "" {
-			mode = config.ExposureLoopback
+			mode = config.ExposureLAN
 		}
 		if mode != config.ExposureLoopback && mode != config.ExposureLAN {
 			return fail("doctor.fix.exposure.invalid", "mode", mode)

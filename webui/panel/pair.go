@@ -76,8 +76,18 @@ type pairView struct {
 	// row on the *other* screen is the machine they are standing at, and when
 	// the beacon never arrives the only way in is to read this address out and
 	// type it there. Without it the panel knew every device except itself.
+	// SelfAddr is empty when the mesh listener is loopback-bound: that address
+	// is only printable where the other machine can dial it.
 	SelfName string `json:"self_name"`
 	SelfAddr string `json:"self_addr"`
+	// Discovery is "on" or "off", and DiscoveryCause names the config key that
+	// keeps it off (`network.exposure_mode: loopback` for the file `panda
+	// init` wrote for 0.1.5–0.1.7; empty while it is on). A loopback node
+	// neither broadcasts nor listens for beacons — so its Discovered list can
+	// only ever be empty. Without these the panel rendered that as "nothing on
+	// the LAN" and sent the operator to check the other machine.
+	Discovery      string `json:"discovery"`
+	DiscoveryCause string `json:"discovery_cause,omitempty"`
 }
 
 // pairRequestJSON is one inbound pairing request awaiting this operator.
@@ -164,16 +174,31 @@ func (h *handler) listPair(w http.ResponseWriter, r *http.Request) {
 	}
 	// Online fleet rows, this node excluded: the count the panel needs to say
 	// "your devices are already connected" instead of "nothing found".
-	var selfID, selfName, listenAddr string
+	var selfID, selfName, listenAddr, discoveryCause string
+	var discovery bool
 	h.readCfg(func(c *config.Config) {
 		selfID = core.RuntimeNodeID(c.Node.Name, c.Node.Kind, c.Node.EffectiveIdentity())
 		selfName = c.Node.Name
 		listenAddr = c.Network.ListenAddr
+		discovery = c.Network.DiscoveryEnabled()
+		discoveryCause = c.Network.DiscoveryOffCause()
 	})
 	view.SelfName = selfName
-	if ip, ok := selfIPv4(); ok {
-		view.SelfAddr = net.JoinHostPort(ip.String(), strconv.Itoa(meshPortFromListenAddr(listenAddr)))
+	// The address is what the operator reads out to type on the other
+	// machine, so it is printed only where that machine can dial it. A
+	// loopback-bound listener (exposure_mode: loopback) answers on 127.0.0.1
+	// alone: its LAN address looks like a way in and can only end in "device
+	// unreachable".
+	if !config.IsLoopbackBind(listenAddr) {
+		if ip, ok := selfIPv4(); ok {
+			view.SelfAddr = net.JoinHostPort(ip.String(), strconv.Itoa(meshPortFromListenAddr(listenAddr)))
+		}
 	}
+	view.Discovery = "off"
+	if discovery {
+		view.Discovery = "on"
+	}
+	view.DiscoveryCause = discoveryCause
 	_ = h.db.QueryRow(
 		`SELECT COUNT(1) FROM employee_cache WHERE status='online' AND last_seen > ? AND id != ?`,
 		time.Now().Add(-90*time.Second).Unix(), selfID,
