@@ -143,6 +143,9 @@ func Run(configPath string) []Check {
 			for _, c := range checkRelayFallback(cfg) {
 				add(c)
 			}
+			for _, c := range checkV020Assistant(cfg) {
+				add(c)
+			}
 			// Discovery is checked last among the network rows: its verdict
 			// ("nobody is listening for beacons") only makes sense once the
 			// mesh and database states above are known.

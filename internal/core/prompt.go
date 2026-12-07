@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/commander"
 	"github.com/Xustalis/OpenPanda/internal/contract"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
@@ -717,6 +718,12 @@ func (c *Core) logProjectTask(title string, ok bool, project string, loc ...i18n
 	line := i18n.Tf(targetLoc, "prompt.task.log_format", "title", title, "status", status)
 	if err := daily.AppendExternal(time.Now(), security.Redact(line)); err != nil {
 		c.logger.Warn("append daily log", "err", err)
+	}
+	if ok && project != "" && c.db != nil {
+		// Post-task distillation (v0.2.0): write reusable project continuity strictly
+		// inside project:<name>, never crossing the isolation wall into personal memory.
+		bc := commander.NewBriefCompiler(memory.NewLongTermStore(c.db))
+		_, _ = bc.DistillPostTask(context.Background(), project, "task.settled", security.Redact(line))
 	}
 }
 

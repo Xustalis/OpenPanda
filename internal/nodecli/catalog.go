@@ -196,8 +196,17 @@ var catalog = []Command{
 
 	// — memory —
 	{Names: []string{"memory"},
-		Usage:   "panda memory list|get|set|rm [name]",
+		Usage:   "panda memory list|get|set|rm|export|import|forget|verify [name]",
 		HelpKey: "cli.help.d.memory", Group: GroupMemory},
+	{Names: []string{"intent"},
+		Usage:   "panda intent list|add|promote|match|status",
+		HelpKey: "cli.help.d.intent", Group: GroupMemory},
+	{Names: []string{"grant"},
+		Usage:   "panda grant list|create|revoke",
+		HelpKey: "cli.help.d.grant", Group: GroupSettings},
+	{Names: []string{"brain"},
+		Usage:   "panda brain status|promote|mode <auto|manual>",
+		HelpKey: "cli.help.d.brain", Group: GroupRuntime},
 
 	// — settings —
 	{Names: []string{"model", "models"},

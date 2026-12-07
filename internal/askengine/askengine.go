@@ -35,6 +35,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/contract"
 	"github.com/Xustalis/OpenPanda/internal/conversation"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/decision"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
@@ -56,6 +57,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/storage"
 	"github.com/Xustalis/OpenPanda/internal/taskflow"
 	"github.com/Xustalis/OpenPanda/internal/util"
+	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
 // Options tunes how the engine is built.
@@ -170,6 +172,10 @@ type Engine struct {
 	daily  *memory.Daily
 	remind *reminders.Store
 	skills *skills.Store
+	// browserDriver optionally overrides auto-discovered ego-browser in tests.
+	browserDriver work.BrowserDriver
+	// criticCompleter optionally overrides cross-model Devil's Advocate critic in tests.
+	criticCompleter decision.CritiqueCompleter
 
 	mcp        *mcp.Client
 	mcpCommand string
@@ -528,6 +534,7 @@ func (e *Engine) ApplyRuntimeConfig(cfg config.RuntimeConfig) error {
 	}
 	e.cfgMu.Lock()
 	defer e.cfgMu.Unlock()
+	e.attachEgressHooks(client)
 	e.client.Store(client)
 	e.cfg.Model, e.cfg.Injection, e.cfg.Routing, e.cfg.Delegation = cfg.Model, cfg.Injection, cfg.Routing, cfg.Delegation
 	e.appliedRuntime = cfg
@@ -1168,6 +1175,7 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 	if e.skills != nil {
 		registerSkillTools(e.registry, e)
 	}
+	e.attachEgressHooks(client)
 	e.client.Store(client)
 
 	mcpCmd := opts.MCPCommand
@@ -2566,6 +2574,9 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			tracker.publish(true)
 		}
 		e.recordEntryUsage(context.WithoutCancel(ctx), res, client, requestUsage(), time.Since(askStart))
+		if scope.PersonalMemory && res != nil && err == nil && !res.EmptyResponse && strings.TrimSpace(res.Answer) != "" {
+			e.distillOwnerTurn(context.WithoutCancel(ctx), prompt, res.Answer)
+		}
 		if scope.RoundID != "" {
 			_ = e.Conversations(nil).store.Finish(context.WithoutCancel(ctx), scope.RoundID, requestUsage().Total())
 		}
@@ -2642,6 +2653,7 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 		if merr != nil {
 			e.logger.Warn("load memory", "err", merr)
 		}
+		conversationMemory = e.enrichCognitiveMemory(ctx, prompt, conversationMemory)
 	}
 
 	reg := e.currentRegistry()

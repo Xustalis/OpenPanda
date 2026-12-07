@@ -5,6 +5,9 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   api,
   ApiError,
+  type AssistantPersonalitySliders,
+  type AssistantPulse,
+  type AssistantVaultDoc,
   type MemoryFiles,
   type MemoryGraphNode,
   type ProjectDetail,
@@ -20,16 +23,19 @@ import { MemoryGraphView } from '../components/memory-graph'
 import { toast, toastError } from '../components/toast'
 import { confirmDialog } from '../components/confirm'
 
-type Tab = 'graph' | 'user' | 'memory' | 'dreams' | 'topics' | 'daily' | 'projects'
+type Tab = 'graph' | 'vault' | 'longterm' | 'egress' | 'user' | 'memory' | 'dreams' | 'topics' | 'daily' | 'projects'
 
 function memorySaveError(error: unknown) {
   if (error instanceof ApiError && error.status === 409) toast(t('memory.conflict'), 'error')
   else toastError(error)
 }
 
-const TABS: Tab[] = ['graph', 'user', 'memory', 'dreams', 'topics', 'daily', 'projects']
+const TABS: Tab[] = ['graph', 'vault', 'longterm', 'egress', 'user', 'memory', 'dreams', 'topics', 'daily', 'projects']
 const TAB_ICON: Record<Tab, IconName> = {
   graph: 'orbit',
+  vault: 'file-text',
+  longterm: 'search',
+  egress: 'shield',
   user: 'user',
   memory: 'lightbulb',
   dreams: 'moon',
@@ -177,6 +183,9 @@ export function MemoryView(props: { initialTab?: string }) {
           <div><h2>{t(`memory.${tab}`)}</h2><p>{t(`memory.guide.${tab}`)}</p></div>
         </div>
         {tab === 'graph' && <GraphTab refreshKey={tick} onOpen={(next, name) => { setGraphTarget({ tab: next, name }); setTab(next) }} />}
+        {tab === 'vault' && <OpenVaultTab refreshKey={tick} />}
+        {tab === 'longterm' && <LongTermSearchTab refreshKey={tick} />}
+        {tab === 'egress' && <EgressLedgerTab refreshKey={tick} />}
         {tab === 'user' && (
           <MemoryFileView
             file="user"
@@ -1254,3 +1263,297 @@ function countChars(content: string): number {
 }
 
 export type { MemoryFiles }
+
+function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
+  const [docs, setDocs] = useState<AssistantVaultDoc[]>([])
+  const [root, setRoot] = useState('')
+  const [selected, setSelected] = useState<AssistantVaultDoc | null>(null)
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [sliders, setSliders] = useState<AssistantPersonalitySliders>({
+    directness: 65,
+    warmth: 55,
+    humor: 40,
+    taste_strictness: 60,
+    proactive_freq: 50,
+  })
+  const [savingSliders, setSavingSliders] = useState(false)
+
+  const load = async () => {
+    try {
+      const [res, pers] = await Promise.all([
+        api.assistantVault(),
+        api.assistantPersonality().catch(() => null),
+      ])
+      setRoot(res.root)
+      setDocs(res.profiles ?? [])
+      const first = res.profiles?.[0]
+      if (!selected && first) {
+        setSelected(first)
+        setDraft(first.content)
+      }
+      if (pers?.personality) {
+        setSliders(pers.personality)
+      }
+    } catch (err) {
+      toastError(err)
+    }
+  }
+
+  useEffect(() => {
+    void load()
+  }, [refreshKey])
+
+  const onSave = async () => {
+    if (!selected || saving) return
+    setSaving(true)
+    try {
+      const res = await api.assistantSaveVaultProfile(selected.name, selected.sha256, draft)
+      if (res.profile) {
+        setSelected(res.profile)
+        toast(t('assistant.vaultSaved'))
+        await load()
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        toast(t('assistant.vaultConflict'), 'error')
+      } else {
+        toastError(err)
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const onSaveSliders = async (next: AssistantPersonalitySliders) => {
+    if (savingSliders) return
+    setSavingSliders(true)
+    try {
+      const res = await api.assistantSavePersonality(next)
+      if (res.personality) setSliders(res.personality)
+      toast(t('assistant.personalitySaved'), 'success')
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setSavingSliders(false)
+    }
+  }
+
+  const sliderRows: Array<{ key: keyof AssistantPersonalitySliders; label: string }> = [
+    { key: 'directness', label: t('assistant.personalityDirectness') },
+    { key: 'warmth', label: t('assistant.personalityWarmth') },
+    { key: 'humor', label: t('assistant.personalityHumor') },
+    { key: 'taste_strictness', label: t('assistant.personalityTaste') },
+    { key: 'proactive_freq', label: t('assistant.personalityProactive') },
+  ]
+
+  return (
+    <div style={{ display: 'grid', gap: '12px' }}>
+      <div class="card" style={{ padding: '14px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px', flexWrap: 'wrap' }}>
+          <div style={{ fontWeight: 600 }}>{t('assistant.personalityHeading')}</div>
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button
+              type="button"
+              class="btn small"
+              disabled={savingSliders}
+              onClick={() => {
+                const defaults: AssistantPersonalitySliders = {
+                  directness: 65,
+                  warmth: 55,
+                  humor: 40,
+                  taste_strictness: 60,
+                  proactive_freq: 50,
+                }
+                setSliders(defaults)
+                void onSaveSliders(defaults)
+              }}
+            >
+              {t('assistant.personalityReset')}
+            </button>
+            <button
+              type="button"
+              class="btn-primary small"
+              disabled={savingSliders}
+              onClick={() => void onSaveSliders(sliders)}
+            >
+              {t('assistant.personalitySave')}
+            </button>
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px 18px' }}>
+          {sliderRows.map((row) => (
+            <label key={row.key} style={{ display: 'grid', gap: '4px', fontSize: '13px' }}>
+              <span style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>{row.label}</span>
+                <span class="mono" style={{ opacity: 0.75 }}>{sliders[row.key]}</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={sliders[row.key]}
+                onInput={(e) => {
+                  const val = Number((e.target as HTMLInputElement).value)
+                  setSliders((prev) => ({ ...prev, [row.key]: val }))
+                }}
+              />
+            </label>
+          ))}
+        </div>
+      </div>
+
+      <div class="card" style={{ padding: '14px' }}>
+        {root && <div class="mono" style={{ fontSize: '11px', opacity: 0.65, marginBottom: '10px' }}>{root}</div>}
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+          {docs.map((d) => (
+            <button
+              key={d.name}
+              type="button"
+              class={`seg${selected?.name === d.name ? ' on' : ''}`}
+              onClick={() => { setSelected(d); setDraft(d.content) }}
+            >
+              {d.name}
+            </button>
+          ))}
+        </div>
+        {selected && (
+          <div>
+            <textarea
+              rows={14}
+              value={draft}
+              onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
+              style={{
+                width: '100%',
+                fontFamily: 'var(--font-mono, monospace)',
+                fontSize: '13px',
+                padding: '10px',
+                borderRadius: '8px',
+                border: '1px solid var(--line, rgba(128,128,128,0.25))',
+                background: 'transparent',
+                color: 'inherit',
+              }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '10px' }}>
+              <span class="mono" style={{ fontSize: '11px', opacity: 0.6 }}>sha256: {selected.sha256.slice(0, 12)}</span>
+              <button type="button" class="btn-primary" disabled={saving} onClick={onSave}>
+                {t('assistant.vaultSave')}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function LongTermSearchTab({ refreshKey }: { refreshKey: number }) {
+  const [query, setQuery] = useState('')
+  const [hits, setHits] = useState<Array<{ doc_id: string; scope: string; content: string; score: number }>>([])
+  const [pulse, setPulse] = useState<AssistantPulse | null>(null)
+
+  useEffect(() => {
+    void api.assistantPulse().then(setPulse).catch(() => {})
+  }, [refreshKey])
+
+  const onSearch = async (e: Event) => {
+    e.preventDefault()
+    const q = query.trim()
+    if (!q) return
+    try {
+      const res = await api.assistantSearchMemory(q)
+      setHits(res.hits ?? [])
+    } catch (err) {
+      toastError(err)
+    }
+  }
+
+  return (
+    <div class="card" style={{ padding: '14px' }}>
+      <form onSubmit={onSearch} style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
+        <input
+          type="text"
+          value={query}
+          onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+          placeholder={t('assistant.memorySearchPlaceholder')}
+          style={{
+            flex: 1,
+            padding: '6px 10px',
+            borderRadius: '8px',
+            border: '1px solid var(--line, rgba(128,128,128,0.25))',
+            background: 'transparent',
+            color: 'inherit',
+          }}
+        />
+        <button type="submit" class="btn-primary" disabled={!query.trim()}>
+          {t('assistant.memorySearchAction')}
+        </button>
+      </form>
+      {hits.length > 0 && (
+        <div style={{ marginBottom: '16px' }}>
+          {hits.map((h) => (
+            <div key={h.doc_id} style={{ padding: '8px 0', borderBottom: '1px solid var(--line, rgba(128,128,128,0.15))' }}>
+              <span class="mono" style={{ fontSize: '11px', opacity: 0.65, marginRight: '8px' }}>[{h.scope}]</span>
+              <span>{h.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {pulse && pulse.recent_captures.length > 0 && (
+        <div>
+          <div style={{ fontWeight: 600, marginBottom: '6px', fontSize: '12px', opacity: 0.75 }}>{t('assistant.pulseTitle')}</div>
+          {pulse.recent_captures.map((c) => (
+            <div key={c.episode_id} style={{ padding: '4px 0', fontSize: '13px' }}>
+              <span class="mono" style={{ fontSize: '11px', opacity: 0.6, marginRight: '8px' }}>{c.period_key}</span>
+              <span>{c.summary}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
+  const [pulse, setPulse] = useState<AssistantPulse | null>(null)
+
+  useEffect(() => {
+    void api.assistantPulse().then(setPulse).catch(() => {})
+  }, [refreshKey])
+
+  if (!pulse) return <LoadingState title={t('memory.egress')} sub={t('memory.guide.egress')} />
+
+  return (
+    <div style={{ display: 'grid', gap: '12px' }}>
+      <div class="card" style={{ padding: '14px' }}>
+        <div style={{ fontWeight: 600, marginBottom: '8px' }}>{t('memory.egress')}</div>
+        {pulse.egress_summary.length === 0 ? (
+          <div style={{ opacity: 0.65 }}>0 calls recorded in the last 30 days.</div>
+        ) : (
+          pulse.egress_summary.map((e) => (
+            <div key={e.provider} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--line, rgba(128,128,128,0.12))' }}>
+              <span style={{ fontWeight: 600 }}>{e.provider}</span>
+              <span class="mono" style={{ fontSize: '12px' }}>
+                {e.calls} calls · {e.total_tokens} tok · {e.redacted_calls} redacted
+              </span>
+            </div>
+          ))
+        )}
+      </div>
+      <div class="card" style={{ padding: '14px' }}>
+        <div style={{ fontWeight: 600, marginBottom: '8px' }}>{t('assistant.budgetsHeading')}</div>
+        {pulse.budgets.map((b) => (
+          <div key={b.bucket} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
+            <span>{b.bucket}</span>
+            <span class="mono">{b.used_today_tokens} / {b.daily_limit_tokens} tok</span>
+          </div>
+        ))}
+        {pulse.brain_initialized && pulse.brain_lease && (
+          <div class="mono" style={{ marginTop: '8px', fontSize: '12px', opacity: 0.8 }}>
+            Brain: {pulse.brain_lease.owner_node} · epoch {pulse.brain_lease.epoch} · failover={pulse.brain_lease.failover_mode}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

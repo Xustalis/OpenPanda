@@ -125,6 +125,10 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 	// Procedural skills tools: AI autonomous discovery, installation, and inspection of skills.
 	registerSkillTools(reg, e)
 
+	// v0.2.0 Cognitive & Action tools: 10-year memory search, Open Vault CAS
+	// read/edit, unified Intent management, and ego-browser inspection.
+	registerCognitiveTools(reg, e)
+
 	if rem != nil {
 		registerReminderTools(reg, rem)
 	}

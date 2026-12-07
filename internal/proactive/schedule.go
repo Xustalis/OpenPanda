@@ -20,6 +20,17 @@ type ScheduleBlock struct {
 	Source string `json:"source"`
 }
 
+// DefaultEnergyRhythm returns the standard daytime focus profile when no custom
+// Cognitive Twin curve has been recorded yet.
+func DefaultEnergyRhythm() cognition.EnergyRhythm {
+	return cognition.EnergyRhythm{
+		PeakHours:    []int{9, 10, 11, 14, 15},
+		FatigueHours: []int{13, 22, 23},
+		QuietStart:   23,
+		QuietEnd:     8,
+	}
+}
+
 // BuildDailySchedule combines today's read-only calendar events with the user's
 // Cognitive Twin energy rhythm and active campaign goals, always reserving a
 // social/relationship buffer block.

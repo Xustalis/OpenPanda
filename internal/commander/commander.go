@@ -98,6 +98,18 @@ type Router struct {
 	// a healthy candidate exists. Cleared by a successful run. Pointer-held so
 	// WithAgents' struct copy shares one state instead of copying a lock.
 	cooldown *agentCooldown
+	// briefCompiler, when set, compiles a whitelisted <cognitive_proxy_brief>
+	// from shareable working habits and current project memory before local
+	// agent dispatch (never injected into unconsented remote-origin tasks).
+	briefCompiler *BriefCompiler
+}
+
+// SetBriefCompiler attaches a v0.2.0 BriefCompiler to enrich local agent runs
+// with whitelisted working preferences while preserving the memory isolation wall.
+func (r *Router) SetBriefCompiler(bc *BriefCompiler) {
+	if r != nil {
+		r.briefCompiler = bc
+	}
 }
 
 // agentCooldown holds the per-agent dispatch-failure cooldown. The mutex lives
@@ -890,6 +902,11 @@ func (r *Router) Execute(ctx context.Context, plan Plan, prompt string, cwd stri
 		// review again with the same question (issue #165).
 		if authorized {
 			ctx = WithAuthorized(ctx)
+		}
+		if r.briefCompiler != nil && !RemoteTask(ctx) && !strings.Contains(prompt, "<cognitive_proxy_brief>") {
+			if brief, err := r.briefCompiler.Compile(ctx, filepath.Base(cwd)); err == nil && brief != "" {
+				prompt = brief + "\n" + prompt
+			}
 		}
 		return r.execAgent(ctx, plan, prompt, cwd)
 	case "manual":

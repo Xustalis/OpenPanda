@@ -71,3 +71,16 @@ func (f *NoiseFilter) Admit(sig SensorySignal) bool {
 	}
 	return false
 }
+
+// truncateUTF8Runes safely truncates UTF-8 text by rune count so multi-byte
+// CJK characters are never sliced mid-codepoint.
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}

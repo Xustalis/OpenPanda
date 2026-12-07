@@ -50,10 +50,7 @@ func (w *WebWatcher) CheckContent(targetURL, title, rawBody string, now time.Tim
 	if prev == hashHex {
 		return SensorySignal{}, false
 	}
-	snippet := plain
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := truncateUTF8Runes(plain, 300)
 	return SensorySignal{
 		ID:         "web-" + hashHex[:16],
 		Source:     "web_watch",

@@ -32,7 +32,7 @@ var (
 		regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`),
 		regexp.MustCompile(`(?i)\b(?:bearer|cookie|session_id)\s*[:=]\s*[A-Za-z0-9._-]{12,}`),
 		regexp.MustCompile(`(?i)(?:verification code|验证码|otp)[^\d]{0,16}\b\d{6}\b`),
-		regexp.MustCompile(`-----BEGIN [A-Z ]+ PRIVATE KEY-----`),
+		regexp.MustCompile(`-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`),
 		regexp.MustCompile(`\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b`), // 18-digit CN ID
 	}
 	s1PhoneRe = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
@@ -52,45 +52,175 @@ func ClassifySensitivity(text string) Sensitivity {
 	return SensitivityS2
 }
 
-// RedactForCloud enforces S0/S1/S2 egress rules.
+// RedactForCloud enforces S0/S1/S2 egress rules on a single string.
 // S0 returns ErrS0Blocked; S1 replaces PII with reversible local placeholders;
 // S2 returns trimmed text unchanged.
 func RedactForCloud(text string) (redacted string, level Sensitivity, mapping map[string]string, err error) {
-	level = ClassifySensitivity(text)
-	if level == SensitivityS0 {
-		return "", SensitivityS0, nil, ErrS0Blocked
+	sess := NewRedactionSession()
+	redacted, level, err = sess.RedactStrict(text)
+	if err != nil {
+		return "", level, nil, err
 	}
-	if level == SensitivityS2 {
-		return strings.TrimSpace(text), SensitivityS2, nil, nil
+	return redacted, level, sess.Mapping(), nil
+}
+
+// RedactionSession maintains a monotonic placeholder counter across an entire
+// multi-turn LLM request (system prompt + all turns + all structured blocks)
+// so distinct PII values in different turns never collide on the same token.
+type RedactionSession struct {
+	nextIdx     int
+	origToToken map[string]string
+	tokenToOrig map[string]string
+	highestSens Sensitivity
+	redacted    bool
+}
+
+// NewRedactionSession creates a fresh per-request reversible redactor.
+func NewRedactionSession() *RedactionSession {
+	return &RedactionSession{
+		origToToken: make(map[string]string),
+		tokenToOrig: make(map[string]string),
+		highestSens: SensitivityS2,
 	}
-	mapping = make(map[string]string)
+}
+
+// RedactStrict rejects S0 secrets with ErrS0Blocked and replaces S1 PII using
+// session-unique placeholders.
+func (s *RedactionSession) RedactStrict(text string) (string, Sensitivity, error) {
+	if ClassifySensitivity(text) == SensitivityS0 {
+		return "", SensitivityS0, ErrS0Blocked
+	}
+	out, lvl := s.redactS1(text)
+	if lvl == SensitivityS1 {
+		s.highestSens = SensitivityS1
+	}
+	return strings.TrimSpace(out), lvl, nil
+}
+
+// SanitizeOutbound scrubs any S0 secrets (never leaving raw keys/OTPs/cookies
+// on the wire) and replaces S1 PII with session-unique reversible placeholders.
+func (s *RedactionSession) SanitizeOutbound(text string) string {
+	if text == "" {
+		return ""
+	}
+	cur := text
+	if ClassifySensitivity(cur) == SensitivityS0 {
+		cur = Redact(cur)
+		s.redacted = true
+		s.highestSens = SensitivityS1
+		if ClassifySensitivity(cur) == SensitivityS0 {
+			for _, re := range s0Patterns {
+				cur = re.ReplaceAllString(cur, "[REDACTED_S0]")
+			}
+		}
+	}
+	out, lvl := s.redactS1(cur)
+	if lvl == SensitivityS1 {
+		s.highestSens = SensitivityS1
+	}
+	return out
+}
+
+func (s *RedactionSession) redactS1(text string) (string, Sensitivity) {
+	if !s1PhoneRe.MatchString(text) && !s1EmailRe.MatchString(text) {
+		return text, SensitivityS2
+	}
 	out := text
-	idx := 0
 	replaceWith := func(re *regexp.Regexp, label string) {
 		out = re.ReplaceAllStringFunc(out, func(match string) string {
-			for k, v := range mapping {
-				if v == match {
-					return k
-				}
+			if tok, ok := s.origToToken[match]; ok {
+				s.redacted = true
+				return tok
 			}
-			idx++
-			token := fmt.Sprintf("〈%s%d〉", label, idx)
-			mapping[token] = match
-			return token
+			s.nextIdx++
+			tok := fmt.Sprintf("〈%s%d〉", label, s.nextIdx)
+			s.origToToken[match] = tok
+			s.tokenToOrig[tok] = match
+			s.redacted = true
+			return tok
 		})
 	}
 	replaceWith(s1PhoneRe, "电话")
 	replaceWith(s1EmailRe, "邮箱")
-	return strings.TrimSpace(out), SensitivityS1, mapping, nil
+	return out, SensitivityS1
 }
+
+// Mapping returns a snapshot of placeholder -> original PII mappings for this request.
+func (s *RedactionSession) Mapping() map[string]string {
+	if len(s.tokenToOrig) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(s.tokenToOrig))
+	for k, v := range s.tokenToOrig {
+		cp[k] = v
+	}
+	return cp
+}
+
+// HighestSensitivity returns S1 if any S0/S1 material was sanitized in this session, else S2.
+func (s *RedactionSession) HighestSensitivity() Sensitivity { return s.highestSens }
+
+// Redacted reports whether any S0/S1 substitution occurred in this session.
+func (s *RedactionSession) Redacted() bool { return s.redacted }
 
 // RestorePlaceholders restores local S1 placeholders in a cloud response.
 func RestorePlaceholders(text string, mapping map[string]string) string {
+	if len(mapping) == 0 || text == "" {
+		return text
+	}
 	out := text
 	for token, orig := range mapping {
 		out = strings.ReplaceAll(out, token, orig)
 	}
 	return out
+}
+
+// StreamRestorer incrementally restores S1 placeholders (〈...〉) across
+// arbitrary chunk boundaries during live streaming so users never see raw
+// placeholder tokens flash in the UI.
+type StreamRestorer struct {
+	mapping map[string]string
+	emit    func(string)
+	pending string
+}
+
+func NewStreamRestorer(mapping map[string]string, emit func(string)) *StreamRestorer {
+	return &StreamRestorer{mapping: mapping, emit: emit}
+}
+
+func (sr *StreamRestorer) Write(delta string) {
+	if sr == nil || sr.emit == nil || delta == "" {
+		return
+	}
+	if len(sr.mapping) == 0 {
+		sr.emit(delta)
+		return
+	}
+	buf := sr.pending + delta
+	sr.pending = ""
+	buf = RestorePlaceholders(buf, sr.mapping)
+
+	// If buf ends with an unclosed '〈' within placeholder length, hold just that tail.
+	if openIdx := strings.LastIndex(buf, "〈"); openIdx != -1 {
+		tail := buf[openIdx:]
+		if !strings.Contains(tail, "〉") && len([]rune(tail)) <= 16 {
+			if openIdx > 0 {
+				sr.emit(buf[:openIdx])
+			}
+			sr.pending = tail
+			return
+		}
+	}
+	sr.emit(buf)
+}
+
+func (sr *StreamRestorer) Flush() {
+	if sr == nil || sr.emit == nil || sr.pending == "" {
+		return
+	}
+	out := RestorePlaceholders(sr.pending, sr.mapping)
+	sr.pending = ""
+	sr.emit(out)
 }
 
 // EgressEntry is one auditable cloud-model transmission row in egress_ledger.

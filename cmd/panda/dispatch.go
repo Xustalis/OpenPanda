@@ -105,6 +105,12 @@ func dispatchSub(sub string, args []string) {
 		runSession(args)
 	case "memory":
 		runMemory(args)
+	case "intent":
+		runIntent(args)
+	case "grant":
+		runGrant(args)
+	case "brain":
+		runBrain(args)
 	case "config":
 		runConfig(args)
 	case "model", "models":

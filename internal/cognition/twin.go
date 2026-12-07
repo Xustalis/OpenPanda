@@ -17,7 +17,29 @@ const (
 	AspectEnergy      = "energy_rhythm"
 	AspectFamiliarity = "domain_familiarity"
 	AspectTension     = "preference_tension"
+	AspectPersonality = "personality_sliders"
 )
+
+// PersonalitySliders captures the user's "关于你 & 我们" three-in-one personality
+// calibration sliders (each bounded 0..100, neutral default 50).
+type PersonalitySliders struct {
+	Directness      int `json:"directness"`       // 0=tactful .. 100=razor-direct
+	Warmth          int `json:"warmth"`           // 0=cool/detached .. 100=warm/companionate
+	Humor           int `json:"humor"`            // 0=strict/serious .. 100=playful/witty
+	TasteStrictness int `json:"taste_strictness"` // 0=accepting .. 100=high-bar critic
+	ProactiveFreq   int `json:"proactive_freq"`   // 0=quiet/on-demand .. 100=proactive partner
+}
+
+// DefaultPersonalitySliders returns balanced neutral starting points.
+func DefaultPersonalitySliders() PersonalitySliders {
+	return PersonalitySliders{
+		Directness:      65,
+		Warmth:          55,
+		Humor:           40,
+		TasteStrictness: 60,
+		ProactiveFreq:   50,
+	}
+}
 
 // EnergyRhythm records peak focus and quiet/fatigue hours (0-23).
 type EnergyRhythm struct {
@@ -49,6 +71,7 @@ type TwinSnapshot struct {
 	Energy      EnergyRhythm        `json:"energy"`
 	Familiarity []FamiliarityEntry  `json:"familiarity"`
 	Tensions    []PreferenceTension `json:"tensions"`
+	Personality PersonalitySliders  `json:"personality"`
 }
 
 // TwinStore persists Cognitive Twin state in SQLite with full transparency and reset support.
@@ -114,6 +137,92 @@ func (s *TwinStore) GetDomainFamiliarity(ctx context.Context, domain string) (fl
 	return e.Score, true, nil
 }
 
+// BumpDomainFamiliarity updates a domain's familiarity score smoothly using a
+// bounded running average so repeated interaction gently calibrates autonomy routing.
+func (s *TwinStore) BumpDomainFamiliarity(ctx context.Context, domain string, observed float64) error {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		return nil
+	}
+	if observed < 0 {
+		observed = 0
+	} else if observed > 1 {
+		observed = 1
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM cognitive_twin WHERE aspect = ? AND key = ?`, AspectFamiliarity, domain).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return s.SetDomainFamiliarity(ctx, domain, observed, 1)
+	}
+	if err != nil {
+		return err
+	}
+	var prev FamiliarityEntry
+	if json.Unmarshal([]byte(raw), &prev) != nil {
+		return s.SetDomainFamiliarity(ctx, domain, observed, 1)
+	}
+	samples := prev.Samples + 1
+	weight := 0.25
+	if samples <= 2 {
+		weight = 0.5
+	}
+	next := prev.Score*(1-weight) + observed*weight
+	return s.SetDomainFamiliarity(ctx, domain, next, samples)
+}
+
+func clampSlider(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+// GetPersonalitySliders returns the persisted personality calibration sliders,
+// falling back to balanced defaults when unset.
+func (s *TwinStore) GetPersonalitySliders(ctx context.Context) (PersonalitySliders, error) {
+	def := DefaultPersonalitySliders()
+	if s == nil || s.db == nil {
+		return def, nil
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM cognitive_twin WHERE aspect = ? AND key = 'default'`, AspectPersonality).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return def, nil
+	}
+	if err != nil {
+		return def, err
+	}
+	if err := json.Unmarshal([]byte(raw), &def); err != nil {
+		return DefaultPersonalitySliders(), err
+	}
+	def.Directness = clampSlider(def.Directness)
+	def.Warmth = clampSlider(def.Warmth)
+	def.Humor = clampSlider(def.Humor)
+	def.TasteStrictness = clampSlider(def.TasteStrictness)
+	def.ProactiveFreq = clampSlider(def.ProactiveFreq)
+	return def, nil
+}
+
+// SetPersonalitySliders persists user-tuned personality sliders (0..100).
+func (s *TwinStore) SetPersonalitySliders(ctx context.Context, p PersonalitySliders) (PersonalitySliders, error) {
+	p.Directness = clampSlider(p.Directness)
+	p.Warmth = clampSlider(p.Warmth)
+	p.Humor = clampSlider(p.Humor)
+	p.TasteStrictness = clampSlider(p.TasteStrictness)
+	p.ProactiveFreq = clampSlider(p.ProactiveFreq)
+	b, err := json.Marshal(p)
+	if err != nil {
+		return p, err
+	}
+	if err := s.upsert(ctx, AspectPersonality, "default", string(b), 1.0); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
 func (s *TwinStore) RecordPreferenceTension(ctx context.Context, key, stated, revealed string) error {
 	key = strings.TrimSpace(key)
 	obs := 1
@@ -134,7 +243,11 @@ func (s *TwinStore) Snapshot(ctx context.Context) (TwinSnapshot, error) {
 	if err != nil {
 		return TwinSnapshot{}, err
 	}
-	snap := TwinSnapshot{Energy: energy}
+	personality, err := s.GetPersonalitySliders(ctx)
+	if err != nil {
+		return TwinSnapshot{}, err
+	}
+	snap := TwinSnapshot{Energy: energy, Personality: personality}
 	rows, err := s.db.QueryContext(ctx, `SELECT aspect, value_json FROM cognitive_twin ORDER BY updated_at DESC`)
 	if err != nil {
 		return TwinSnapshot{}, err

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package work
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestComputerUseTrustZoneAndEphemeralScreenshotCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock scripts used in this test")
+	}
+	tmp := t.TempDir()
+
+	// Create mock panda-screen and panda-input scripts.
+	screenScript := filepath.Join(tmp, "panda-screen")
+	if err := os.WriteFile(screenScript, []byte("#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\nprintf 'PNG_EPHEMERAL_BYTES' > \"$out\"\necho \"$out\"\n"), 0o755); err != nil {
+		t.Fatalf("write mock panda-screen: %v", err)
+	}
+	inputScript := filepath.Join(tmp, "panda-input")
+	if err := os.WriteFile(inputScript, []byte("#!/bin/sh\necho \"executed:$*\"\n"), 0o755); err != nil {
+		t.Fatalf("write mock panda-input: %v", err)
+	}
+
+	ctrl := NewComputerUseController(tmp)
+	ctx := context.Background()
+
+	// 1. Public / untrusted zones must be hard-rejected.
+	err := ctrl.WithEphemeralScreen(ctx, "public", "", func(string, []byte) error { return nil })
+	if !errors.Is(err, ErrTrustZoneDenied) {
+		t.Fatalf("expected ErrTrustZoneDenied for public zone, got %v", err)
+	}
+	if _, err := ctrl.ExecuteInput(ctx, "peer", true, "pos"); !errors.Is(err, ErrTrustZoneDenied) {
+		t.Fatalf("expected ErrTrustZoneDenied for peer zone, got %v", err)
+	}
+
+	// 2. Ephemeral screenshot succeeds inside mesh zone AND is guaranteed deleted afterward.
+	var capturedPath string
+	var capturedBytes []byte
+	err = ctrl.WithEphemeralScreen(ctx, "mesh", "1", func(path string, b []byte) error {
+		capturedPath = path
+		capturedBytes = append([]byte(nil), b...)
+		if _, statErr := os.Stat(path); statErr != nil {
+			return statErr
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithEphemeralScreen mesh: %v", err)
+	}
+	if string(capturedBytes) != "PNG_EPHEMERAL_BYTES" {
+		t.Fatalf("unexpected screenshot bytes: %q", string(capturedBytes))
+	}
+	if _, statErr := os.Stat(capturedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("SECURITY VIOLATION: ephemeral screenshot was NOT deleted: %s (err=%v)", capturedPath, statErr)
+	}
+
+	// 3. Desktop input enforces Tier-2 grant and verb allowlist.
+	if _, err := ctrl.ExecuteInput(ctx, "mesh", false, "click", "100,200"); !errors.Is(err, ErrInputGrantRequired) {
+		t.Fatalf("expected ErrInputGrantRequired without Tier-2 grant, got %v", err)
+	}
+	if _, err := ctrl.ExecuteInput(ctx, "mesh", true, "rm -rf /"); !errors.Is(err, ErrInvalidInputVerb) {
+		t.Fatalf("expected ErrInvalidInputVerb for disallowed verb, got %v", err)
+	}
+	out, err := ctrl.ExecuteInput(ctx, "local", true, "click", "120,240")
+	if err != nil || !strings.Contains(out, "executed:click 120,240") {
+		t.Fatalf("expected valid local click to succeed, got out=%q err=%v", out, err)
+	}
+}

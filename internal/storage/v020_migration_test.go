@@ -45,6 +45,7 @@ func TestMigrateV88AndPreV020Backup(t *testing.T) {
 		"proactive_policy", "budget_buckets", "proactive_cards",
 		"memory_events", "memory_facts", "memory_episodes",
 		"memory_fts", "memory_vectors", "cognitive_twin", "innerlife_state",
+		"intents", "decision_weights", "brain_lease",
 	}
 	for _, tbl := range tables {
 		var name string

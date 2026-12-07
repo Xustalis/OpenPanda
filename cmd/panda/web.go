@@ -33,10 +33,12 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/devserver"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/log"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
@@ -45,6 +47,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/todos"
 	"github.com/Xustalis/OpenPanda/internal/updater"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
+	"github.com/Xustalis/OpenPanda/internal/work"
 	"github.com/Xustalis/OpenPanda/webui/panel"
 	"github.com/Xustalis/OpenPanda/webui/push"
 )
@@ -413,6 +416,40 @@ func runWeb(args []string) {
 		fmt.Println(i18n.Tf(loc, "web.portfallback", "orig", addr, "actual", bound))
 	}
 	guard.Go(nil, "web: panel serve", nil, func() { _ = srv.Serve(ln) })
+
+	// Standalone v0.2.0 passive sensory & proactive runner for `panda web`:
+	// watches local workspace + Open Vault + calendars/*.ics, advances TTL GC,
+	// and drafts isolated speculative artifacts even without `panda daemon`.
+	vaultDir := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
+	specRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "speculative")
+	calDir := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "calendars")
+	var webBrowser work.BrowserDriver
+	if ego, err := work.NewEgoDriver(""); err == nil {
+		webBrowser = ego
+	}
+	webSensory := proactive.NewSensoryRunner(db, proactive.SensoryRunnerConfig{
+		WatchDirs:       []string{cfg.Storage.WorkPath, vaultDir},
+		SpeculativeRoot: specRoot,
+		CalendarDir:     calDir,
+		ResolveCompleter: func() memory.PromptCompleter {
+			var mc config.ModelConfig
+			engines.ReadConfig(func(c *config.Config) {
+				if c != nil {
+					mc = c.Model
+				}
+			})
+			if mc.Model != "" {
+				if c, err := entry.NewClient(mc); err == nil {
+					return c
+				}
+			}
+			return nil
+		},
+		Browser: webBrowser,
+	})
+	guard.Go(logger, "web: sensory proactive runner", nil, func() {
+		webSensory.Run(ctx, 45*time.Second)
+	})
 
 	url := panelURL(ln.Addr().String())
 	if *noBrowser {

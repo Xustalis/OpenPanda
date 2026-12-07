@@ -1402,8 +1402,32 @@ export const api = {
   assistantPulse(): Promise<AssistantPulse> {
     return request('GET', '/api/assistant/pulse')
   },
-  assistantCapture(text: string): Promise<{ ok: boolean; event_id: string }> {
+  assistantCapture(text: string): Promise<{ ok: boolean; event_id: string; matched_intents?: AssistantIntent[] }> {
     return request('POST', '/api/assistant/capture', { text })
+  },
+  assistantCreateIntent(body: { title: string; kind?: string; horizon?: string; opportunity_patterns?: string[] }): Promise<AssistantIntent> {
+    return request('POST', '/api/assistant/intents', body)
+  },
+  assistantSearchMemory(q: string): Promise<{ query: string; hits: Array<{ doc_id: string; scope: string; content: string; score: number }> }> {
+    return request('GET', `/api/assistant/memory/search?q=${encodeURIComponent(q)}`)
+  },
+  assistantVault(): Promise<{ root: string; profiles: AssistantVaultDoc[] }> {
+    return request('GET', '/api/assistant/vault')
+  },
+  assistantSaveVaultProfile(name: string, expectedSha256: string, content: string): Promise<{ ok: boolean; profile?: AssistantVaultDoc }> {
+    return request('POST', `/api/assistant/vault/${encodeURIComponent(name)}`, { expected_sha256: expectedSha256, content })
+  },
+  assistantToggleInnerLife(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+    return request('POST', '/api/assistant/innerlife/toggle', { enabled })
+  },
+  assistantPersonality(): Promise<{ ok: boolean; personality: AssistantPersonalitySliders }> {
+    return request('GET', '/api/assistant/personality')
+  },
+  assistantSavePersonality(sliders: AssistantPersonalitySliders): Promise<{ ok: boolean; personality: AssistantPersonalitySliders }> {
+    return request('POST', '/api/assistant/personality', sliders)
+  },
+  assistantSensoryScan(): Promise<{ ok: boolean; cards_created: number }> {
+    return request('POST', '/api/assistant/sensory/scan')
   },
   assistantSetPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
     return request('POST', '/api/assistant/proactive/pause', { paused })
@@ -3979,11 +4003,53 @@ export interface AssistantScheduleBlock {
   source: string
 }
 
+export interface AssistantIntent {
+  id: string
+  kind: string
+  horizon: string
+  title: string
+  status: string
+  domain_safety: string
+  opportunity_patterns?: string[]
+}
+
+export interface AssistantVaultDoc {
+  name: string
+  path: string
+  sha256: string
+  content: string
+}
+
+export interface AssistantWeeklyReview {
+  accepted_cards: number
+  dismissed_cards: number
+  expired_cards: number
+  egress_calls: number
+  egress_tokens: number
+  active_grants: number
+  due_drift_count: number
+  suggestions: string[]
+}
+
+export interface AssistantPersonalitySliders {
+  directness: number
+  warmth: number
+  humor: number
+  taste_strictness: number
+  proactive_freq: number
+}
+
 export interface AssistantPulse {
   paused: boolean
   cards: AssistantCard[]
+  intents: AssistantIntent[]
   schedule: AssistantScheduleBlock[]
   recent_captures: Array<{ episode_id: string; summary: string; period_key: string }>
   budgets: Array<{ bucket: string; daily_limit_tokens: number; used_today_tokens: number; paused_until: number }>
   egress_summary: Array<{ provider: string; calls: number; total_tokens: number; redacted_calls: number }>
+  innerlife: Array<{ emotion: string; level: number; enabled: boolean }>
+  personality?: AssistantPersonalitySliders
+  weekly_review: AssistantWeeklyReview
+  brain_lease?: { owner_node: string; epoch: number; failover_mode: string }
+  brain_initialized?: boolean
 }

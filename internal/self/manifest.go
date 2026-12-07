@@ -191,10 +191,14 @@ var CriticalPathPrefixes = []string{
 	"internal/defense/",
 	"internal/bus/",
 	"internal/storage/",
-	// The self-evolution pipeline itself: a patch that weakens the gate, the
-	// manifest checks, or the swap guard is exactly the change a human must
-	// look at.
+	// The self-evolution pipeline itself and v0.2.0 constitutional guardrails:
+	// a patch that weakens the gate, eval corpus, budgets, decision invariants,
+	// or manifest checks must always require explicit human diff confirmation.
 	"internal/self/",
+	"internal/eval/",
+	"internal/proactive/",
+	"internal/decision/",
+	"internal/intent/",
 	// Executable payloads that leave this project's Go build: the Python
 	// adapters, voice sidecars and hardware drivers are installed next to the
 	// binary and run on every task, tests/ is executed by the gate itself,

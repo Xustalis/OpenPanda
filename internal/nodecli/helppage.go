@@ -92,7 +92,10 @@ var helpPage = []HelpSection{
 		{"connection connect|list|status|sync|disconnect", "cli.help.d.connection"},
 	}},
 	{Group: GroupMemory, Col: helpColWide, Rows: []HelpRow{
-		{"memory list|get|set|rm [name]", "cli.help.d.memory"},
+		{"memory list|get|set|rm|export|import|forget|verify", "cli.help.d.memory"},
+		{"intent list|add|promote|match|status", "cli.help.d.intent"},
+		{"grant list|create|revoke", "cli.help.d.grant"},
+		{"brain status|promote|mode <auto|manual>", "cli.help.d.brain"},
 	}},
 	{Group: GroupSettings, Col: helpColWide, Rows: []HelpRow{
 		{"model [status|list|add|rm|switch|test]", "cli.help.d.model"},
@@ -165,6 +168,9 @@ var completionVerbs = map[string][]string{
 	"auth":       {"login", "logout", "status"},
 	"hooks":      {"list", "test"},
 	"service":    {"install", "status", "restart", "uninstall"},
+	"intent":     {"list", "add", "promote", "match", "status"},
+	"grant":      {"list", "create", "revoke"},
+	"brain":      {"status", "promote", "mode"},
 }
 
 // CompletionVerbs returns the completion vocabulary. The map is a copy: a

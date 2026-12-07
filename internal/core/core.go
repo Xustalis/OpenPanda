@@ -738,6 +738,9 @@ func NewCore(db *sql.DB, nodeID string, card ledger.Card, tier int, logger *slog
 		// is non-mutating (Blocked, not Allow), so ranking never spends a
 		// half-open trial slot on an agent that may not run.
 		c.router.SetAgentBlocked(func(name string) bool { return c.breaker.Blocked("agent:" + name) })
+		if db != nil {
+			c.router.SetBriefCompiler(commander.NewBriefCompiler(memory.NewLongTermStore(db)))
+		}
 	}
 	// P2-9: hand the task store and the audit log this node's identity so
 	// every event and high-risk record they write carries the Ed25519

@@ -77,10 +77,7 @@ func (w *WorkspaceWatcher) Scan(now time.Time) ([]SensorySignal, error) {
 			if known && prev.sha256 == hashHex {
 				return nil
 			}
-			snippet := strings.TrimSpace(string(raw))
-			if len(snippet) > 240 {
-				snippet = snippet[:240]
-			}
+			snippet := truncateUTF8Runes(strings.TrimSpace(string(raw)), 240)
 			signals = append(signals, SensorySignal{
 				ID:         "ws-" + hashHex[:16],
 				Source:     "workspace_watch",

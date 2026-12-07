@@ -39,6 +39,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodecli"
 	"github.com/Xustalis/OpenPanda/internal/nodeidentity"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
 	"github.com/Xustalis/OpenPanda/internal/scheduler"
@@ -49,6 +50,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/taskflow"
 	"github.com/Xustalis/OpenPanda/internal/updater"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
+	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
 var version = versionpkg.Version
@@ -648,9 +650,37 @@ func runDaemon(args []string) {
 	).WithDaily(daily).WithProjects(projects)
 	dreamSched.OnError = func(err error) { logger.Warn("dreaming sweep", "err", err) }
 
-	// Presence Collider (v0.2.0 Phase 0): wire production LLMColliderModel onto
-	// OnDream so deep consolidation windows evaluate UNRESOLVED.md against
-	// recent unfiltered daily fragments under the strict 24h budget and silence gate.
+	// Presence Collider (v0.2.0): wire production LLMColliderModel onto
+	// OnDream under the independent organize budget bucket, plus start the
+	// background SensoryRunner loop (WorkspaceWatcher + local ICS + speculative
+	// workspace preparation with 7-day TTL GC).
+	if lease, err := core.NewBrainLeaseManager(db).AcquireOrHeartbeat(ctx, cfg.Node.Name, 0, 0); err != nil {
+		logger.Warn("brain lease heartbeat (running as read-only replica)", "err", err)
+	} else {
+		logger.Info("brain lease active", "owner", lease.OwnerNode, "epoch", lease.Epoch, "mode", lease.FailoverMode)
+	}
+	budgets := proactive.NewBudgetManager(db)
+	specRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "speculative")
+	calDir := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "calendars")
+	vaultDir := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
+	var sensoryBrowser work.BrowserDriver
+	if ego, err := work.NewEgoDriver(""); err == nil {
+		sensoryBrowser = ego
+	}
+	sensory := proactive.NewSensoryRunner(db, proactive.SensoryRunnerConfig{
+		WatchDirs:       []string{cfg.Storage.WorkPath, vaultDir},
+		SpeculativeRoot: specRoot,
+		CalendarDir:     calDir,
+		ResolveCompleter: func() memory.PromptCompleter {
+			if client := coreNode.BusinessModel(); client != nil {
+				return client
+			}
+			return nil
+		},
+		Browser: sensoryBrowser,
+	})
+	guard.Go(logger, "daemon: sensory proactive runner", cancel, func() { sensory.Run(ctx, 2*time.Minute) })
+
 	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
 	colliderModel := memory.NewLLMColliderModel(func() memory.PromptCompleter {
 		if client := coreNode.BusinessModel(); client != nil {
@@ -660,6 +690,10 @@ func runDaemon(args []string) {
 	})
 	collider := memory.NewCollider(db, unresolved, colliderModel, memory.ColliderOptions{})
 	dreamSched.OnDream = func(_ memory.Report) {
+		if err := budgets.CanSpend(ctx, proactive.BucketOrganize, 600); err != nil {
+			logger.Info("collider skipped by organize budget/429 guard", "reason", err)
+			return
+		}
 		frags := memory.RecentDailyFragments(daily, time.Now(), 3, 24)
 		if len(frags) == 0 {
 			return
@@ -671,6 +705,7 @@ func runDaemon(args []string) {
 			logger.Warn("collider window", "err", err)
 			return
 		}
+		_ = budgets.Consume(ctx, proactive.BucketOrganize, 500)
 		if spoke && prop != nil {
 			logger.Info("collider proposal created", "id", prop.ProposalID, "confidence", prop.Confidence)
 		}

@@ -61,3 +61,27 @@ func TestEgressLedgerRecordAndSummary(t *testing.T) {
 		t.Fatalf("unexpected summary: %+v err=%v", sum, err)
 	}
 }
+
+func TestRedactionSessionMultiTurnNoCollisionAndStreamRestore(t *testing.T) {
+	sess := NewRedactionSession()
+	s1 := sess.SanitizeOutbound("第一轮手机号 13900139000")
+	s2 := sess.SanitizeOutbound("第二轮手机号 13800138000 和邮箱 bob@example.com")
+	if strings.Contains(s1, "13900139000") || strings.Contains(s2, "13800138000") || strings.Contains(s2, "bob@example.com") {
+		t.Fatalf("PII leaked: s1=%q s2=%q", s1, s2)
+	}
+	if s1 == s2 || !strings.Contains(s1, "〈电话1〉") || !strings.Contains(s2, "〈电话2〉") || !strings.Contains(s2, "〈邮箱3〉") {
+		t.Fatalf("placeholder collision detected: s1=%q s2=%q", s1, s2)
+	}
+
+	// StreamRestorer restores placeholders even when split across arbitrary streaming chunks.
+	var emitted strings.Builder
+	sr := NewStreamRestorer(sess.Mapping(), func(chunk string) { emitted.WriteString(chunk) })
+	for _, chunk := range []string{"收到，已联系 〈电", "话1〉 以及 〈", "电话2〉 和 〈邮箱", "3〉 完成确认。"} {
+		sr.Write(chunk)
+	}
+	sr.Flush()
+	got := emitted.String()
+	if !strings.Contains(got, "13900139000") || !strings.Contains(got, "13800138000") || !strings.Contains(got, "bob@example.com") {
+		t.Fatalf("stream restore failed: %q", got)
+	}
+}

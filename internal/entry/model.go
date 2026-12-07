@@ -131,6 +131,9 @@ type Client struct {
 	// cache is the optional disk cache for entry-model decisions. Nil (the
 	// default) disables it; the engine attaches one over the node database.
 	cache atomic.Pointer[DiskCache]
+	// egress wires v0.2.0 privacy redaction, egress_ledger recording, budget
+	// accounting, and foreground 429 background silence. Nil disables hooks.
+	egress atomic.Pointer[EgressHooks]
 	// usageIn/usageOut accumulate the provider-reported token consumption of
 	// every successful call, so callers (the metrics path) can bill the
 	// commander model's own cost without threading usage through every
@@ -1116,20 +1119,33 @@ func (c *Client) CompleteTurnsWithTools(ctx context.Context, system string, turn
 		// "invalid key" instead of "not configured".
 		return Response{}, ErrNoKey
 	}
-	if c.apiType == config.APITypeOpenAI {
-		return c.completeOpenAI(ctx, system, turns, tools)
+	system, turns, mapping, meta := c.sanitizeOutboundRequest(system, turns)
+	beforeUsage := c.Usage()
+	var (
+		resp Response
+		err  error
+	)
+	switch c.apiType {
+	case config.APITypeOpenAI:
+		resp, err = c.completeOpenAI(ctx, system, turns, tools)
+	case config.APITypeResponses:
+		resp, err = c.completeResponses(ctx, system, turns, tools)
+	case config.APITypeGoogle:
+		resp, err = c.completeGoogle(ctx, system, turns, tools)
+	default:
+		req := messagesRequest{Model: c.model, MaxTokens: c.maxTokens, System: c.systemPayload(system), Messages: turnsToMessages(turns)}
+		if len(tools) > 0 {
+			req.Tools = tools
+		}
+		resp, err = c.completeWithRetry(ctx, req)
 	}
-	if c.apiType == config.APITypeResponses {
-		return c.completeResponses(ctx, system, turns, tools)
+	if err == nil {
+		c.recordEgressCall(c.Usage().Sub(beforeUsage), meta)
+		if len(mapping) > 0 && resp.Text != "" {
+			resp.Text = security.RestorePlaceholders(resp.Text, mapping)
+		}
 	}
-	if c.apiType == config.APITypeGoogle {
-		return c.completeGoogle(ctx, system, turns, tools)
-	}
-	req := messagesRequest{Model: c.model, MaxTokens: c.maxTokens, System: c.systemPayload(system), Messages: turnsToMessages(turns)}
-	if len(tools) > 0 {
-		req.Tools = tools
-	}
-	return c.completeWithRetry(ctx, req)
+	return resp, err
 }
 
 // turnsToMessages converts the internal Turn history into Messages API
@@ -1392,6 +1408,7 @@ func (c *Client) completeWithRetryFn(ctx context.Context, call func() (Response,
 		if err == nil {
 			return resp, nil
 		}
+		c.checkRateLimitError(ctx, err)
 		lastErr = err
 		if fixPassback != nil && !probed && passbackRequired(err) {
 			probed = true
