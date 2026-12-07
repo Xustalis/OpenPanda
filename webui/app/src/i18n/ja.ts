@@ -2650,6 +2650,20 @@ const ja: Messages = {
   'sessions.threads': '会話一覧',
 
   'sessions.workdirNone': 'ワークスペースを使わない',
+
+  'assistant.pulseTitle': '今日のパルス',
+  'assistant.capturePlaceholder': 'アイデア・リンク・メモを即座に記録...',
+  'assistant.captureAction': '記録',
+  'assistant.captureSaved': '10年メモリに保存しました。',
+  'assistant.captureBlocked': 'ブロックされました（S0機密情報または無効な入力）。',
+  'assistant.pauseProactive': '自律動作を一時停止',
+  'assistant.resumeProactive': '自律動作を再開',
+  'assistant.cardsHeading': '事前準備と引き継ぎ',
+  'assistant.cardsEmpty': '現在、保留中の下書きはありません。',
+  'assistant.cardAccept': '採用',
+  'assistant.cardDismiss': '閉じる',
+  'assistant.cardWhy': '理由',
+  'assistant.scheduleHeading': '今日のスケジュール',
 }
 
 export default ja

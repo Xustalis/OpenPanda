@@ -2677,6 +2677,20 @@ const en: Messages = {
   'sessions.threads': 'Conversations',
 
   'sessions.workdirNone': 'No workspace',
+
+  'assistant.pulseTitle': "Today's Pulse",
+  'assistant.capturePlaceholder': 'Quick capture a thought, link, or reminder...',
+  'assistant.captureAction': 'Capture',
+  'assistant.captureSaved': 'Captured to 10-year memory.',
+  'assistant.captureBlocked': 'Blocked (S0 secret or invalid input).',
+  'assistant.pauseProactive': 'Pause Proactive',
+  'assistant.resumeProactive': 'Resume Proactive',
+  'assistant.cardsHeading': 'Prepared Drafts & Hand-Offs',
+  'assistant.cardsEmpty': 'Quiet for now — no pending drafts.',
+  'assistant.cardAccept': 'Accept',
+  'assistant.cardDismiss': 'Dismiss',
+  'assistant.cardWhy': 'Why?',
+  'assistant.scheduleHeading': "Today's Schedule",
 }
 
 export default en

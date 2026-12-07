@@ -2650,6 +2650,20 @@ const zhCN: Messages = {
   'sessions.threads': '会话列表',
 
   'sessions.workdirNone': '不使用工作空间',
+
+  'assistant.pulseTitle': '今日脉搏',
+  'assistant.capturePlaceholder': '0.5 秒极速投喂想法、链接或待办...',
+  'assistant.captureAction': '投喂',
+  'assistant.captureSaved': '已记入 10 年记忆库。',
+  'assistant.captureBlocked': '已拦截（含 S0 密钥或无效内容）。',
+  'assistant.pauseProactive': '暂停主动行为',
+  'assistant.resumeProactive': '恢复主动行为',
+  'assistant.cardsHeading': '主动预制与交接卡片',
+  'assistant.cardsEmpty': '当前安静，暂无待确认预制草稿。',
+  'assistant.cardAccept': '采纳',
+  'assistant.cardDismiss': '忽略',
+  'assistant.cardWhy': '为什么会这样',
+  'assistant.scheduleHeading': '今日动态排程',
 }
 
 export default zhCN

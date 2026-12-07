@@ -51,6 +51,11 @@ func Migrate(db *sql.DB) error {
 		if m.Version <= version {
 			continue
 		}
+		if m.Version == v020MigrationVersion {
+			if err := backupBeforeV020(db, version); err != nil {
+				return fmt.Errorf("migrate v%d %s: %w", m.Version, m.Name, err)
+			}
+		}
 		if err := runMigration(db, m); err != nil {
 			return fmt.Errorf("migrate v%d %s: %w", m.Version, m.Name, err)
 		}

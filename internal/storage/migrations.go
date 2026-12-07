@@ -122,6 +122,7 @@ var migrations = []Migration{
 	{Version: 85, Name: "channel_bindings_and_sessions", Apply: migrateV85},
 	{Version: 86, Name: "subplan_proposals", Apply: migrateV86},
 	{Version: 87, Name: "collider_proposals", Apply: migrateV87},
+	{Version: 88, Name: "v020_cognitive_action_engine", Apply: migrateV88},
 }
 
 func migrateV83(tx MigrationExec) error {

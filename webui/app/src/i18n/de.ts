@@ -2669,6 +2669,20 @@ const de: Messages = {
   'sessions.threads': 'Unterhaltungen',
 
   'sessions.workdirNone': 'Ohne Arbeitsbereich',
+
+  'assistant.pulseTitle': 'Heutiger Puls',
+  'assistant.capturePlaceholder': 'Gedanken, Link oder Notiz schnell erfassen...',
+  'assistant.captureAction': 'Erfassen',
+  'assistant.captureSaved': 'Im 10-Jahres-Gedächtnis gespeichert.',
+  'assistant.captureBlocked': 'Blockiert (S0-Geheimnis oder ungültige Eingabe).',
+  'assistant.pauseProactive': 'Proaktivität pausieren',
+  'assistant.resumeProactive': 'Proaktivität fortsetzen',
+  'assistant.cardsHeading': 'Vorbereitete Entwürfe & Übergaben',
+  'assistant.cardsEmpty': 'Derzeit ruhig — keine offenen Entwürfe.',
+  'assistant.cardAccept': 'Übernehmen',
+  'assistant.cardDismiss': 'Verwerfen',
+  'assistant.cardWhy': 'Warum?',
+  'assistant.scheduleHeading': 'Heutiger Zeitplan',
 }
 
 export default de

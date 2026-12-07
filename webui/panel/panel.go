@@ -459,6 +459,13 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/collider/proposals", h.listColliderProposals)
 	mux.HandleFunc("POST /api/collider/proposals/{id}/accept", h.resolveColliderProposal(memory.ColliderStatusAccepted))
 	mux.HandleFunc("POST /api/collider/proposals/{id}/dismiss", h.resolveColliderProposal(memory.ColliderStatusDismissed))
+	mux.HandleFunc("GET /api/assistant/pulse", h.assistantPulse)
+	mux.HandleFunc("POST /api/assistant/capture", h.assistantCapture)
+	mux.HandleFunc("POST /api/assistant/proactive/pause", h.assistantSetPaused)
+	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
+	mux.HandleFunc("POST /api/assistant/cards/{id}/accept", h.assistantResolveCard("accepted"))
+	mux.HandleFunc("POST /api/assistant/cards/{id}/dismiss", h.assistantResolveCard("dismissed"))
+	mux.HandleFunc("GET /api/assistant/vault", h.assistantVault)
 	h.reloadChannelGateway()
 	if d.OnChannelReviewReady != nil {
 		d.OnChannelReviewReady(h.pushChannelApproval)

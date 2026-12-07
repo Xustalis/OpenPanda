@@ -131,6 +131,14 @@ func runMemory(args []string) {
 		runMemorySet(rest)
 	case "rm", "delete":
 		runMemoryRm(rest)
+	case "export":
+		runMemoryExport(rest)
+	case "import":
+		runMemoryImport(rest)
+	case "forget":
+		runMemoryForget(rest)
+	case "verify":
+		runMemoryVerify(rest)
 	case "help", "-h", "--help":
 		memoryUsage()
 	default:
@@ -144,6 +152,10 @@ func memoryUsage() {
 	fmt.Fprintln(os.Stderr, "  get <name> [--raw]      print a file's content (renders Markdown automatically on TTY)")
 	fmt.Fprintln(os.Stderr, "  set <name> [--file F]   replace a file (stdin by default; § separates entries)")
 	fmt.Fprintln(os.Stderr, "  rm topic:<name>         delete a topic file")
+	fmt.Fprintln(os.Stderr, "  export [--out F]        export 10-year events/facts/episodes as portable JSON")
+	fmt.Fprintln(os.Stderr, "  import [--file F]       import portable JSON memory bundle")
+	fmt.Fprintln(os.Stderr, "  forget <event-id>       hard-delete event payload via chain-preserving tombstone")
+	fmt.Fprintln(os.Stderr, "  verify                  verify 10-year memory event hash chain integrity")
 	fmt.Fprintln(os.Stderr, "names: user | memory | dreams | topic:<n> | project:<n> | daily:<date>")
 	fmt.Fprintln(os.Stderr, "       (dreams and daily:<date> are read-only)")
 }

@@ -23,6 +23,7 @@ import { Dock, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH, type DockEnv, type DockTab } from
 import { DockBrowser, type BrowserArtifact, type BrowserPageRequest } from '../components/dock-browser'
 import { DockFiles } from '../components/dock-files'
 import { DockChanges } from '../components/dock-changes'
+import { AssistantPulseBar } from '../components/assistant-pulse'
 import { SideChat } from '../components/side-chat'
 import { FileViewContext, type FileOpener, type FileRef } from '../components/file-link'
 import { ComposerContext } from '../components/composer-context'
@@ -3104,6 +3105,8 @@ export function SessionsView({
             )}
           </div>
         </header>
+
+        <AssistantPulseBar />
 
         <div
           class="chat-log"

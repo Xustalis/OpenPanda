@@ -1399,6 +1399,21 @@ export const api = {
   health(): Promise<HealthStatus> {
     return request('GET', '/api/healthz')
   },
+  assistantPulse(): Promise<AssistantPulse> {
+    return request('GET', '/api/assistant/pulse')
+  },
+  assistantCapture(text: string): Promise<{ ok: boolean; event_id: string }> {
+    return request('POST', '/api/assistant/capture', { text })
+  },
+  assistantSetPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
+    return request('POST', '/api/assistant/proactive/pause', { paused })
+  },
+  assistantCorrect(text: string): Promise<{ ok: boolean; message: string }> {
+    return request('POST', '/api/assistant/proactive/correct', { text })
+  },
+  assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean }> {
+    return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/${action}`)
+  },
 
   tasks(params?: {
     state?: string
@@ -3943,4 +3958,32 @@ export interface SkillRead {
  next_offset: number
  truncated: boolean
  resources?: string[]
+}
+
+export interface AssistantCard {
+  card_id: string
+  kind: string
+  title: string
+  summary: string
+  artifact_path?: string
+  handoff_space_id?: string
+  why_json?: string
+  status: string
+}
+
+export interface AssistantScheduleBlock {
+  start: string
+  end: string
+  kind: string
+  title: string
+  source: string
+}
+
+export interface AssistantPulse {
+  paused: boolean
+  cards: AssistantCard[]
+  schedule: AssistantScheduleBlock[]
+  recent_captures: Array<{ episode_id: string; summary: string; period_key: string }>
+  budgets: Array<{ bucket: string; daily_limit_tokens: number; used_today_tokens: number; paused_until: number }>
+  egress_summary: Array<{ provider: string; calls: number; total_tokens: number; redacted_calls: number }>
 }

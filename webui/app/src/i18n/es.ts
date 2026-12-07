@@ -2667,6 +2667,20 @@ const es: Messages = {
   'sessions.threads': 'Conversaciones',
 
   'sessions.workdirNone': 'Sin espacio de trabajo',
+
+  'assistant.pulseTitle': 'Pulso de hoy',
+  'assistant.capturePlaceholder': 'Captura rápida de una idea, enlace o nota...',
+  'assistant.captureAction': 'Capturar',
+  'assistant.captureSaved': 'Guardado en la memoria de 10 años.',
+  'assistant.captureBlocked': 'Bloqueado (secreto S0 o entrada inválida).',
+  'assistant.pauseProactive': 'Pausar proactividad',
+  'assistant.resumeProactive': 'Reanudar proactividad',
+  'assistant.cardsHeading': 'Borradores y entregas',
+  'assistant.cardsEmpty': 'Tranquilo por ahora — sin borradores pendientes.',
+  'assistant.cardAccept': 'Aceptar',
+  'assistant.cardDismiss': 'Descartar',
+  'assistant.cardWhy': '¿Por qué?',
+  'assistant.scheduleHeading': 'Agenda de hoy',
 }
 
 export default es
