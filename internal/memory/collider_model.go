@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+// PromptCompleter abstracts a single system+user LLM completion call (satisfied
+// by *entry.Client) without introducing a package dependency cycle.
+type PromptCompleter interface {
+	Complete(ctx context.Context, system, user string) (string, error)
+}
+
+// LLMColliderModel implements ColliderModel on top of any PromptCompleter.
+// Silence is strictly the default: malformed output or missing insight fields
+// degrade cleanly to Silent=true so background dreaming never spams the user.
+type LLMColliderModel struct {
+	resolve func() PromptCompleter
+}
+
+// NewLLMColliderModel constructs a production ColliderModel backed by a dynamic
+// PromptCompleter resolver (e.g. coreNode.BusinessModel). Returning nil from
+// resolve causes Collide to return Silent=true without error.
+func NewLLMColliderModel(resolve func() PromptCompleter) *LLMColliderModel {
+	return &LLMColliderModel{resolve: resolve}
+}
+
+const colliderSystemPrompt = `You are OpenPanda's background presence collider.
+Your job is to inspect a small list of unresolved long-term questions (UNRESOLVED.md) alongside recent unfiltered daily fragments.
+Silence is the default state (at least 65% of windows should remain silent).
+Only set "silent": false when a recent fragment genuinely illuminates, challenges, or unlocks one of the unresolved questions with a concrete, non-obvious connection.
+Never invent facts, never flatter, and never propose autonomous external actions.
+
+Respond with a single JSON object ONLY (no prose outside JSON):
+{
+  "silent": true,
+  "unresolved_id": "",
+  "trigger_fragment": "",
+  "insight_md": "",
+  "confidence": 0.0
+}`
+
+type colliderWireResponse struct {
+	Silent          bool    `json:"silent"`
+	UnresolvedID    string  `json:"unresolved_id"`
+	TriggerFragment string  `json:"trigger_fragment"`
+	InsightMD       string  `json:"insight_md"`
+	Confidence      float64 `json:"confidence"`
+}
+
+// Collide invokes the configured LLM with unresolved questions and recent
+// fragments, parsing a strict JSON response with silence-by-default fallback.
+func (m *LLMColliderModel) Collide(ctx context.Context, unresolved []UnresolvedItem, unfilteredFragments []string) (CollisionResult, error) {
+	if m == nil || m.resolve == nil || len(unresolved) == 0 || len(unfilteredFragments) == 0 {
+		return CollisionResult{Silent: true}, nil
+	}
+	client := m.resolve()
+	if client == nil {
+		return CollisionResult{Silent: true}, nil
+	}
+
+	var b strings.Builder
+	b.WriteString("## UNRESOLVED QUESTIONS\n")
+	for _, u := range unresolved {
+		fmt.Fprintf(&b, "- [%s] (weight=%.2f): %s\n", u.ID, u.Weight, u.Question)
+	}
+	b.WriteString("\n## RECENT UNFILTERED FRAGMENTS\n")
+	for _, f := range unfilteredFragments {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "- %s\n", f)
+	}
+
+	raw, err := client.Complete(ctx, colliderSystemPrompt, b.String())
+	if err != nil {
+		return CollisionResult{Silent: true}, err
+	}
+	return parseColliderJSON(raw), nil
+}
+
+func parseColliderJSON(raw string) CollisionResult {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.Index(s, "\n"); idx != -1 {
+			s = s[idx+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end != -1 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	if start := strings.IndexByte(s, '{'); start != -1 {
+		if end := strings.LastIndexByte(s, '}'); end > start {
+			s = s[start : end+1]
+		}
+	}
+	var w colliderWireResponse
+	if err := json.Unmarshal([]byte(s), &w); err != nil {
+		return CollisionResult{Silent: true}
+	}
+	if w.Silent || strings.TrimSpace(w.InsightMD) == "" {
+		return CollisionResult{Silent: true, Confidence: w.Confidence}
+	}
+	if w.Confidence < 0 {
+		w.Confidence = 0
+	}
+	if w.Confidence > 1 {
+		w.Confidence = 1
+	}
+	return CollisionResult{
+		Silent:          false,
+		UnresolvedID:    strings.TrimSpace(w.UnresolvedID),
+		TriggerFragment: strings.TrimSpace(w.TriggerFragment),
+		InsightMD:       strings.TrimSpace(w.InsightMD),
+		Confidence:      w.Confidence,
+	}
+}
+
+// RecentDailyFragments reads up to maxLines non-empty lines from the last N
+// days of daily logs to feed the Collider without pre-filtering by topic.
+func RecentDailyFragments(daily *Daily, now time.Time, days, maxLines int) []string {
+	if daily == nil || days <= 0 || maxLines <= 0 {
+		return nil
+	}
+	var out []string
+	for d := 0; d < days && len(out) < maxLines; d++ {
+		path := daily.PathFor(now.AddDate(0, 0, -d))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(raw), "\n")
+		for i := len(lines) - 1; i >= 0 && len(out) < maxLines; i-- {
+			line := strings.TrimSpace(lines[i])
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			out = append(out, line)
+		}
+	}
+	return out
+}

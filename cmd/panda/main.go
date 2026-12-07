@@ -647,6 +647,34 @@ func runDaemon(args []string) {
 		5*time.Minute,
 	).WithDaily(daily).WithProjects(projects)
 	dreamSched.OnError = func(err error) { logger.Warn("dreaming sweep", "err", err) }
+
+	// Presence Collider (v0.2.0 Phase 0): wire production LLMColliderModel onto
+	// OnDream so deep consolidation windows evaluate UNRESOLVED.md against
+	// recent unfiltered daily fragments under the strict 24h budget and silence gate.
+	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
+	colliderModel := memory.NewLLMColliderModel(func() memory.PromptCompleter {
+		if client := coreNode.BusinessModel(); client != nil {
+			return client
+		}
+		return nil
+	})
+	collider := memory.NewCollider(db, unresolved, colliderModel, memory.ColliderOptions{})
+	dreamSched.OnDream = func(_ memory.Report) {
+		frags := memory.RecentDailyFragments(daily, time.Now(), 3, 24)
+		if len(frags) == 0 {
+			return
+		}
+		cctx, ccancel := context.WithTimeout(ctx, 45*time.Second)
+		defer ccancel()
+		prop, spoke, err := collider.RunWindow(cctx, frags)
+		if err != nil {
+			logger.Warn("collider window", "err", err)
+			return
+		}
+		if spoke && prop != nil {
+			logger.Info("collider proposal created", "id", prop.ProposalID, "confidence", prop.Confidence)
+		}
+	}
 	guard.Go(logger, "daemon: dream scheduler", cancel, func() { dreamSched.Run(ctx) })
 
 	// Reminders (design P1-28): claim due reminders in the background and

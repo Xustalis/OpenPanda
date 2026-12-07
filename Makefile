@@ -41,7 +41,7 @@ NPM_INSTALL ?= npm ci --no-fund --no-audit
 
 .PHONY: all build web web-test web-gate build-webui build-darwin-amd64 build-darwin-arm64 build-linux-arm64 build-linux-amd64 build-windows-amd64 build-windows-arm64 \
         release-darwin-amd64 release-darwin-arm64 release-linux-arm64 release-linux-amd64 release-windows-amd64 release-windows-arm64 \
-        dev test test-go test-python adapter-test vet staticcheck fmt fmt-check site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local
+        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local
 
 all: build
 
@@ -174,6 +174,11 @@ package:
 # its own gate leg).
 adapter-test:
 	python3 tests/adapter_contract_test.py
+
+# v0.2.0 assistant security and quality eval gate: runs the red-team indirect
+# prompt-injection corpus (0% bypass hard gate) and dual-domain taint invariants.
+eval-assistant:
+	$(GO) test -v ./internal/eval/...
 
 # TUI mouse-ownership check. It needs its own leg because the regression it
 # catches is invisible to unit tests: it is about the bytes the binary writes to
