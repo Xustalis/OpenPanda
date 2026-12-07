@@ -31,6 +31,7 @@ var BuiltinActionClasses = map[string]ActionClass{
 	"money.pay":         {Name: "money.pay", Reversible: false, ExternalCommitment: true, MovesMoney: true, IdentityBound: true, DefaultMode: "deny"},
 	"social.post":       {Name: "social.post", Reversible: false, ExternalCommitment: true, IdentityBound: true, DefaultMode: "draft_only"},
 	"commitment.accept": {Name: "commitment.accept", Reversible: false, ExternalCommitment: true, IdentityBound: true, DefaultMode: "draft_only"},
+	"desktop.control":   {Name: "desktop.control", Reversible: false, ExternalCommitment: false, IdentityBound: true, DefaultMode: "ask"},
 }
 
 // ErrGrantSourceRejected is returned if a non-user-confirmed caller tries to mint a Grant.
@@ -172,6 +173,45 @@ func (l *CommitmentLedger) Confirm(ctx context.Context, commitmentID, grantID st
 		grantID, l.now().Unix(), commitmentID,
 	)
 	return err
+}
+
+func (l *CommitmentLedger) UpdateStatus(ctx context.Context, commitmentID, status string) error {
+	status = strings.ToLower(strings.TrimSpace(status))
+	switch status {
+	case "draft", "confirmed", "cancelled", "fulfilled":
+	default:
+		return errors.New("defense: invalid commitment status")
+	}
+	_, err := l.db.ExecContext(ctx,
+		`UPDATE commitment_ledger SET status = ?, updated_at = ? WHERE commitment_id = ?`,
+		status, l.now().Unix(), strings.TrimSpace(commitmentID),
+	)
+	return err
+}
+
+func (l *CommitmentLedger) ListOpen(ctx context.Context, limit int) ([]Commitment, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := l.db.QueryContext(ctx,
+		`SELECT commitment_id, counterparty, summary, action_class, grant_id, status, due_at, created_at, updated_at
+		 FROM commitment_ledger
+		 WHERE status IN ('draft', 'confirmed')
+		 ORDER BY CASE WHEN due_at > 0 THEN due_at ELSE 9999999999 END ASC, created_at DESC
+		 LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Commitment
+	for rows.Next() {
+		var c Commitment
+		if err := rows.Scan(&c.CommitmentID, &c.Counterparty, &c.Summary, &c.ActionClass, &c.GrantID, &c.Status, &c.DueAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func (l *CommitmentLedger) List(ctx context.Context, limit int) ([]Commitment, error) {

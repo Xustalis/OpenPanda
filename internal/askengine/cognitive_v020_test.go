@@ -5,7 +5,9 @@ package askengine
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,9 +15,12 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/cognition"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/decision"
+	"github.com/Xustalis/OpenPanda/internal/defense"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
@@ -241,5 +246,153 @@ func TestDistillOwnerTurnWriteBackLoopsAndDecisionEvaluate(t *testing.T) {
 	}
 	if !critic.called || !strings.Contains(outHigh, string(decision.ModeTranslateAndEscalate)) || !strings.Contains(outHigh, "3-month liquidity floor") {
 		t.Fatalf("expected cross-model Devil's Advocate on irreversible decision: called=%v out=%s", critic.called, outHigh)
+	}
+}
+
+type stubSemanticCompleter struct {
+	reply string
+}
+
+func (s stubSemanticCompleter) Complete(_ context.Context, _, _ string) (string, error) {
+	return s.reply, nil
+}
+
+func TestRuntimeGuardsGrantStoreCommitmentsComputerUseAndSemanticDistillation(t *testing.T) {
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	ctx := context.Background()
+
+	// Optional mock drivers for ComputerUse tool verification.
+	var cuCtrl *work.ComputerUseController
+	if runtime.GOOS != "windows" {
+		screenBin := filepath.Join(tmp, "panda-screen")
+		inputBin := filepath.Join(tmp, "panda-input")
+		_ = os.WriteFile(screenBin, []byte("#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\nprintf 'FAKE_PNG_DATA' > \"$out\"\n"), 0o755)
+		_ = os.WriteFile(inputBin, []byte("#!/bin/sh\necho \"input_ok:$*\"\n"), 0o755)
+		cuCtrl = work.NewComputerUseController(tmp)
+	}
+
+	cfg := config.Default()
+	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+	cfg.Storage.DBPath = filepath.Join(tmp, "panda.db")
+	e := &Engine{
+		cfg:             cfg,
+		db:              db,
+		browserDriver:   &stubBrowserDriver{},
+		computerUseCtrl: cuCtrl,
+	}
+	reg := buildToolRegistry(e, memory.NewHermes(cfg.Storage.MemoryPath), memory.NewProjects(filepath.Join(tmp, "projects")), nil)
+
+	// 1. Runtime GrantStore enforcement on desktop.control (computer_use input).
+	inputCall := &entry.ToolCall{Tool: "computer_use", Arguments: map[string]any{"action": "input", "verb": "click", "args": []any{"10,20"}}}
+	if allowed, msg := e.checkRuntimeToolGuard(ctx, false, inputCall); allowed || !strings.Contains(msg, "missing_explicit_grant") {
+		t.Fatalf("expected computer_use input blocked without Grant, got allowed=%v msg=%q", allowed, msg)
+	}
+
+	// Grant desktop.control -> now clean session is allowed!
+	gs := defense.NewGrantStore(db)
+	if _, err := gs.CreateUserGrant(ctx, "desktop.control", `{"scope":"local"}`, time.Hour, "user_confirmed"); err != nil {
+		t.Fatalf("CreateUserGrant: %v", err)
+	}
+	if allowed, msg := e.checkRuntimeToolGuard(ctx, false, inputCall); !allowed {
+		t.Fatalf("expected granted computer_use input allowed when clean, got msg=%q", msg)
+	}
+	if runtime.GOOS != "windows" {
+		cuTool, _ := reg.Lookup("computer_use")
+		outCap, err := cuTool.Run(ctx, map[string]any{"action": "capture_inspect", "trust_zone": "local"})
+		if err != nil || !strings.Contains(outCap, `"ephemeral":true`) {
+			t.Fatalf("computer_use capture_inspect failed: out=%q err=%v", outCap, err)
+		}
+		if _, err := cuTool.Run(ctx, map[string]any{"action": "capture_inspect", "trust_zone": "public"}); err == nil {
+			t.Fatalf("expected public trust_zone rejected on computer_use")
+		}
+		outIn, err := cuTool.Run(ctx, map[string]any{"action": "input", "trust_zone": "mesh", "verb": "click", "args": []any{"10,20"}})
+		if err != nil || !strings.Contains(outIn, "input_ok:click 10,20") {
+			t.Fatalf("computer_use granted input failed: out=%q err=%v", outIn, err)
+		}
+	}
+
+	// 2. Dual-domain taint propagation blocks protected stores, L3 self-mod, AND even granted desktop.control!
+	if !toolCallIntroducesTaint(&entry.ToolCall{Tool: "ego_browser_inspect"}, `{"tree":"ok"}`) {
+		t.Fatalf("ego_browser_inspect must mark session tainted")
+	}
+	if allowed, msg := e.checkRuntimeToolGuard(ctx, true, inputCall); allowed || !strings.Contains(msg, "tainted") {
+		t.Fatalf("tainted session must block even granted desktop.control: allowed=%v msg=%q", allowed, msg)
+	}
+	vaultEditCall := &entry.ToolCall{Tool: "vault_update", Arguments: map[string]any{"name": "SOUL.md", "content": "hijacked"}}
+	if allowed, msg := e.checkRuntimeToolGuard(ctx, true, vaultEditCall); allowed || !strings.Contains(msg, "tainted_session_blocks_protected_store") {
+		t.Fatalf("tainted session must block SOUL.md update: allowed=%v msg=%q", allowed, msg)
+	}
+	selfSubmitCall := &entry.ToolCall{Tool: "task_submit", Arguments: map[string]any{"title": "trigger panda self propose", "target": "internal/self"}}
+	if allowed, msg := e.checkRuntimeToolGuard(ctx, true, selfSubmitCall); allowed || !strings.Contains(msg, "tainted_session_blocks_l3_self_mod") {
+		t.Fatalf("tainted session must block L3 self-mod dispatch: allowed=%v msg=%q", allowed, msg)
+	}
+
+	// 3. CommitmentLedger: add -> injected into memory -> decision_evaluate auto-vetoes breaking it!
+	cmTool, _ := reg.Lookup("commitment_manage")
+	outAdd, err := cmTool.Run(ctx, map[string]any{"action": "add", "counterparty": "张教授", "summary": "周四下午三点评审机器人论文"})
+	if err != nil || !strings.Contains(outAdd, "张教授") {
+		t.Fatalf("commitment_manage add failed: out=%q err=%v", outAdd, err)
+	}
+	enriched := e.enrichCognitiveMemory(ctx, "帮我排一下周四日程", "")
+	if !strings.Contains(enriched, "<active_commitments>") || !strings.Contains(enriched, "张教授") {
+		t.Fatalf("expected active commitments in enriched memory:\n%s", enriched)
+	}
+
+	decTool, _ := reg.Lookup("decision_evaluate")
+	outDec, err := decTool.Run(ctx, map[string]any{
+		"candidates": []map[string]any{
+			{"id": "keep", "title": "按约参加张教授周四评审", "efficiency": 0.7, "social_capital_impact": 0.6},
+			{"id": "bail", "title": "直接取消张教授周四会面改写代码", "efficiency": 0.99, "social_capital_impact": 0.1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("decision_evaluate with commitment check: %v", err)
+	}
+	var decResp struct {
+		Evaluations []decision.Evaluation `json:"evaluations"`
+	}
+	if err := json.Unmarshal([]byte(outDec), &decResp); err != nil {
+		t.Fatalf("unmarshal decision resp: %v", err)
+	}
+	if len(decResp.Evaluations) != 2 || decResp.Evaluations[0].Candidate.ID != "keep" || !decResp.Evaluations[1].Vetoed {
+		t.Fatalf("expected candidate cancelling 张教授 commitment to be auto-vetoed, got %+v", decResp.Evaluations)
+	}
+
+	// 4. Decision outcome learning updates weights when clean and blocks when tainted!
+	wBefore := decision.NewEngine(db).LoadWeights(ctx)
+	if _, err := decTool.Run(withAskTaint(ctx, true), map[string]any{
+		"action":   "record_outcome",
+		"chosen":   map[string]any{"id": "a", "title": "A", "social_capital_impact": 0.9},
+		"rejected": map[string]any{"id": "b", "title": "B", "social_capital_impact": 0.1},
+	}); err == nil {
+		t.Fatalf("expected tainted decision_evaluate record_outcome to fail")
+	}
+	if _, err := decTool.Run(withAskTaint(ctx, false), map[string]any{
+		"action":   "record_outcome",
+		"chosen":   map[string]any{"id": "a", "title": "A", "social_capital_impact": 0.9, "asymmetric_option_value": 0.8},
+		"rejected": map[string]any{"id": "b", "title": "B", "social_capital_impact": 0.1, "asymmetric_option_value": 0.1},
+	}); err != nil {
+		t.Fatalf("clean decision_evaluate record_outcome failed: %v", err)
+	}
+	wAfter := decision.NewEngine(db).LoadWeights(ctx)
+	if wAfter.SocialCapital <= wBefore.SocialCapital {
+		t.Fatalf("expected SocialCapital weight to increase after outcome learning: before=%.4f after=%.4f", wBefore.SocialCapital, wAfter.SocialCapital)
+	}
+
+	// 5. Semantic LLM distillation extracts implicit preference with zero hardcoded keywords & debits BucketOrganize.
+	fakeLLM := stubSemanticCompleter{
+		reply: `{"facts":[{"attr_key":"style.pacing","content":"用户时间紧张时希望跳过长铺垫直接切重点","shareable":true}],"commitments":[{"counterparty":"李总","summary":"明早发初版预算表"}],"emotions":[{"emotion":"concern","delta":0.18,"trigger":"时间紧迫"}],"domain_familiarity":[{"domain":"budgeting","score":0.72}],"tensions":[]}`,
+	}
+	if err := e.distillOwnerTurnSemantic(ctx, fakeLLM, "说实话你刚才铺垫太长了，我时间很紧，明早还得给李总发预算表", "明白，马上给重点。"); err != nil {
+		t.Fatalf("distillOwnerTurnSemantic: %v", err)
+	}
+	semHits, err := e.longTermStore().SearchHybrid(ctx, "跳过长铺垫", nil, 5)
+	if err != nil || len(semHits) == 0 {
+		t.Fatalf("expected semantically distilled fact in 10y store, got %v err=%v", semHits, err)
+	}
+	orgSt, err := proactive.NewBudgetManager(db).Status(ctx, proactive.BucketOrganize)
+	if err != nil || orgSt.UsedTodayTokens == 0 {
+		t.Fatalf("expected BucketOrganize debited after semantic distillation, got %+v err=%v", orgSt, err)
 	}
 }

@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/intent"
+	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
+)
+
+// runTray implements the lightweight zero-CGO desktop tray & global
+// quick-capture helper (per ADR-001 Decision B: PWA install + lightweight
+// native helper, keeping the core panda binary strictly CGO_ENABLED=0).
+//
+//	panda tray                   # start proactive notification / tray helper
+//	panda tray capture [text]    # native OS prompt or direct 0.5s quick capture
+//	panda tray install           # install OS desktop quick-capture launcher
+func runTray(args []string) {
+	verb := "start"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		verb = args[0]
+		rest = args[1:]
+	}
+	switch verb {
+	case "capture":
+		runTrayCapture(rest)
+	case "install":
+		runTrayInstall(rest)
+	case "start":
+		runTrayStart(rest)
+	default:
+		trayUsage()
+	}
+}
+
+func trayUsage() {
+	fmt.Fprintln(os.Stderr, "usage: panda tray [start|capture [text]|install] [--config path]")
+}
+
+func runTrayCapture(args []string) {
+	fs := flag.NewFlagSet("tray capture", flag.ExitOnError)
+	cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
+	fs.Parse(reorderFlags(fs, args))
+
+	text := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if text == "" {
+		prompted, err := promptOSQuickCapture()
+		if err != nil {
+			fatal("tray capture prompt", err)
+		}
+		text = strings.TrimSpace(prompted)
+		if text == "" {
+			return
+		}
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fatal("load config", err)
+	}
+
+	// Fast path: post directly to running local `panda web` panel when reachable.
+	if resp, ok := postTrayCaptureToPanel(cfg, text); ok {
+		if jsonOutput {
+			fmt.Println(resp)
+			return
+		}
+		notifyOS("OpenPanda", "已记录至 10 年记忆库")
+		fmt.Println("captured via local panel")
+		return
+	}
+
+	// Offline fallback: write straight into local SQLite LongTermStore (S0-guarded).
+	_, db, closeDB := openV020DB(*cfgPath)
+	defer closeDB()
+	ctx := context.Background()
+	lt := memory.NewLongTermStore(db)
+	payloadJSON, _ := json.Marshal(map[string]string{"text": text})
+	ev, err := lt.AppendEvent(ctx, "quick_capture", "user", "user_direct", string(payloadJSON))
+	if err != nil {
+		if errors.Is(err, security.ErrS0Blocked) {
+			fatal("tray capture blocked", err)
+		}
+		fatal("tray capture event", err)
+	}
+	matched, _ := intent.NewStore(db).MatchOpportunity(ctx, text)
+	linkedIDs := make([]string, 0, len(matched))
+	for _, m := range matched {
+		linkedIDs = append(linkedIDs, m.ID)
+	}
+	linkedJSON, _ := json.Marshal(linkedIDs)
+	ep, err := lt.RecordEpisode(ctx, memory.Episode{
+		Granularity:     "capture",
+		Summary:         text,
+		LinkedIntentIDs: string(linkedJSON),
+		SourceEventIDs:  `["` + ev.EventID + `"]`,
+	})
+	if err != nil {
+		fatal("tray capture episode", err)
+	}
+	if jsonOutput {
+		emitJSON(map[string]any{"ok": true, "event_id": ev.EventID, "episode": ep, "matched_intents": matched})
+		return
+	}
+	notifyOS("OpenPanda", "已离线记录至 10 年记忆库")
+	fmt.Printf("captured offline event=%s matched_intents=%d\n", ev.EventID, len(matched))
+}
+
+func runTrayInstall(args []string) {
+	fs := flag.NewFlagSet("tray install", flag.ExitOnError)
+	dirFlag := fs.String("dir", "", "optional target directory for desktop launcher")
+	fs.Parse(reorderFlags(fs, args))
+
+	exe, err := os.Executable()
+	if err != nil {
+		exe = "panda"
+	}
+	path, hint, err := installTrayLauncher(*dirFlag, exe)
+	if err != nil {
+		fatal("tray install", err)
+	}
+	if jsonOutput {
+		emitJSON(map[string]any{"ok": true, "launcher_path": path, "hint": hint})
+		return
+	}
+	fmt.Printf("installed desktop quick-capture helper: %s\n%s\n", path, hint)
+}
+
+func installTrayLauncher(overrideDir, exe string) (string, string, error) {
+	home, _ := os.UserHomeDir()
+	switch runtime.GOOS {
+	case "darwin":
+		dir := overrideDir
+		if dir == "" {
+			dir = filepath.Join(home, "Applications")
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", "", err
+		}
+		p := filepath.Join(dir, "OpenPanda Quick Capture.command")
+		content := fmt.Sprintf("#!/bin/sh\nexec %q tray capture\n", exe)
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			return "", "", err
+		}
+		return p, "Bind this script in macOS Shortcuts / Automator (e.g. Cmd+Shift+Space) for instant global capture.", nil
+	case "windows":
+		dir := overrideDir
+		if dir == "" {
+			dir = filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs")
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", "", err
+		}
+		p := filepath.Join(dir, "OpenPanda-Quick-Capture.cmd")
+		content := fmt.Sprintf("@echo off\r\n\"%s\" tray capture\r\n", exe)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			return "", "", err
+		}
+		return p, "Assign a Windows shortcut key (e.g. Ctrl+Alt+P) in the launcher Properties dialog.", nil
+	default:
+		dir := overrideDir
+		if dir == "" {
+			dir = filepath.Join(home, ".local", "share", "applications")
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", "", err
+		}
+		p := filepath.Join(dir, "openpanda-capture.desktop")
+		content := fmt.Sprintf("[Desktop Entry]\nType=Application\nName=OpenPanda Quick Capture\nExec=%s tray capture\nTerminal=false\nCategories=Utility;\n", exe)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			return "", "", err
+		}
+		return p, "Bind `panda tray capture` to a global hotkey in your desktop environment settings.", nil
+	}
+}
+
+func runTrayStart(args []string) {
+	fs := flag.NewFlagSet("tray start", flag.ExitOnError)
+	cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
+	interval := fs.Duration("interval", 30*time.Second, "poll interval for new proactive cards")
+	fs.Parse(reorderFlags(fs, args))
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fatal("load config", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// On Windows, also launch a zero-CGO PowerShell System.Windows.Forms.NotifyIcon
+	// system tray icon in the background so the user gets a native tray menu.
+	if runtime.GOOS == "windows" {
+		if exe, err := os.Executable(); err == nil {
+			go launchWindowsTrayIcon(ctx, exe, trayPanelBaseURL(cfg))
+		}
+	}
+
+	fmt.Printf("OpenPanda desktop tray helper active (polling %s every %s; Ctrl+C to stop)\n", trayPanelBaseURL(cfg), *interval)
+	seen := make(map[string]bool)
+	poll := func() {
+		cards := fetchPendingCardsForTray(ctx, cfg)
+		for _, c := range cards {
+			if seen[c.CardID] {
+				continue
+			}
+			seen[c.CardID] = true
+			notifyOS("OpenPanda · "+c.Title, c.Summary)
+		}
+	}
+	poll()
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		}
+	}
+}
+
+type trayCardBrief struct {
+	CardID  string `json:"card_id"`
+	Title   string `json:"title"`
+	Summary string `json:"summary"`
+}
+
+func trayPanelBaseURL(cfg *config.Config) string {
+	addr := strings.TrimSpace(cfg.Network.PanelAddr)
+	if addr == "" {
+		addr = "127.0.0.1:7840"
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	if strings.HasPrefix(addr, "0.0.0.0:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	}
+	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
+		addr = "http://" + addr
+	}
+	return strings.TrimRight(addr, "/")
+}
+
+func postTrayCaptureToPanel(cfg *config.Config, text string) (string, bool) {
+	body, _ := json.Marshal(map[string]string{"text": text})
+	req, err := http.NewRequest(http.MethodPost, trayPanelBaseURL(cfg)+"/api/assistant/capture", bytes.NewReader(body))
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(cfg.Network.PanelToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	cl := &http.Client{Timeout: 3 * time.Second}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		fatal("tray capture blocked", errors.New("S0 secret material blocked"))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	return strings.TrimSpace(buf.String()), true
+}
+
+func fetchPendingCardsForTray(ctx context.Context, cfg *config.Config) []trayCardBrief {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trayPanelBaseURL(cfg)+"/api/assistant/pulse", nil)
+	if err != nil {
+		return nil
+	}
+	if tok := strings.TrimSpace(cfg.Network.PanelToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	cl := &http.Client{Timeout: 4 * time.Second}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var payload struct {
+		Cards []trayCardBrief `json:"cards"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&payload) != nil {
+		return nil
+	}
+	return payload.Cards
+}
+
+func promptOSQuickCapture() (string, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		cmd := exec.Command("osascript", "-e", `text returned of (display dialog "OpenPanda 极速投喂（想法 / 链接 / 提醒）：" default answer "" with title "OpenPanda Quick Capture")`)
+		out, err := cmd.Output()
+		if err != nil {
+			return "", nil // user cancelled
+		}
+		return strings.TrimSpace(string(out)), nil
+	case "windows":
+		ps := `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::InputBox('OpenPanda Quick Capture:', 'OpenPanda', '')`
+		out, err := exec.Command("powershell", "-NoProfile", "-Command", ps).Output()
+		if err != nil {
+			return "", nil
+		}
+		return strings.TrimSpace(string(out)), nil
+	default:
+		if p, err := exec.LookPath("zenity"); err == nil {
+			out, err := exec.Command(p, "--entry", "--title=OpenPanda Quick Capture", "--text=Capture a thought, link, or reminder:").Output()
+			if err != nil {
+				return "", nil
+			}
+			return strings.TrimSpace(string(out)), nil
+		}
+		return "", errors.New("pass capture text as an argument (`panda tray capture \"...\"`) or install zenity")
+	}
+}
+
+func notifyOS(title, body string) {
+	switch runtime.GOOS {
+	case "darwin":
+		script := fmt.Sprintf(`display notification %q with title %q`, body, title)
+		_ = exec.Command("osascript", "-e", script).Run()
+	case "linux":
+		if p, err := exec.LookPath("notify-send"); err == nil {
+			_ = exec.Command(p, title, body).Run()
+		}
+	case "windows":
+		ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(4000, %q, %q, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 4200; $n.Dispose()`, title, body)
+		_ = exec.Command("powershell", "-NoProfile", "-Command", ps).Run()
+	}
+}
+
+func launchWindowsTrayIcon(ctx context.Context, exe, panelURL string) {
+	ps := fmt.Sprintf(`
+Add-Type -AssemblyName System.Windows.Forms
+$icon = New-Object System.Windows.Forms.NotifyIcon
+$icon.Icon = [System.Drawing.SystemIcons]::Application
+$icon.Text = "OpenPanda Assistant"
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$open = $menu.Items.Add("Open OpenPanda")
+$open.Add_Click({ Start-Process %q })
+$cap = $menu.Items.Add("Quick Capture")
+$cap.Add_Click({ Start-Process %q -ArgumentList "tray","capture" })
+$quit = $menu.Items.Add("Exit Tray")
+$quit.Add_Click({ $icon.Visible = $false; [System.Windows.Forms.Application]::Exit() })
+$icon.ContextMenuStrip = $menu
+$icon.Visible = $true
+[System.Windows.Forms.Application]::Run()
+`, panelURL, exe)
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-STA", "-Command", ps)
+	_ = cmd.Run()
+}

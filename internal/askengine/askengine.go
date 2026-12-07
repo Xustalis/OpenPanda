@@ -176,6 +176,10 @@ type Engine struct {
 	browserDriver work.BrowserDriver
 	// criticCompleter optionally overrides cross-model Devil's Advocate critic in tests.
 	criticCompleter decision.CritiqueCompleter
+	// semanticDistiller optionally overrides the LLM used for background semantic L1 distillation in tests.
+	semanticDistiller memory.PromptCompleter
+	// computerUseCtrl optionally overrides auto-resolved panda-screen/panda-input controller in tests.
+	computerUseCtrl *work.ComputerUseController
 
 	mcp        *mcp.Client
 	mcpCommand string
@@ -2527,6 +2531,10 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			onReasoning(text)
 		}
 	}
+	// sessionTainted tracks whether untrusted external content (web pages, emails,
+	// fenced external text) has entered this ask, enforcing v0.2.0 dual-domain
+	// anti-hijacking across tools, protected stores, L3 self-mod, and write-back.
+	sessionTainted := promptOrHistoryTainted(prompt, history)
 	defer func() {
 		// A panic anywhere in the pipeline — a tool adapter, a stream
 		// callback, a malformed parsed payload — ends this one ask with a
@@ -2574,8 +2582,10 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			tracker.publish(true)
 		}
 		e.recordEntryUsage(context.WithoutCancel(ctx), res, client, requestUsage(), time.Since(askStart))
-		if scope.PersonalMemory && res != nil && err == nil && !res.EmptyResponse && strings.TrimSpace(res.Answer) != "" {
-			e.distillOwnerTurn(context.WithoutCancel(ctx), prompt, res.Answer)
+		if scope.PersonalMemory && !sessionTainted && res != nil && err == nil && !res.EmptyResponse && strings.TrimSpace(res.Answer) != "" {
+			bgCtx := context.WithoutCancel(ctx)
+			e.distillOwnerTurn(bgCtx, prompt, res.Answer)
+			e.maybeDistillOwnerTurnSemanticAsync(bgCtx, client, prompt, res.Answer)
 		}
 		if scope.RoundID != "" {
 			_ = e.Conversations(nil).store.Finish(context.WithoutCancel(ctx), scope.RoundID, requestUsage().Total())
@@ -3119,6 +3129,12 @@ rounds:
 					out.Task.Spec.Constraints = append(out.Task.Spec.Constraints, choice)
 				}
 			}
+			if err := checkTaskSpecTaintGuard(sessionTainted, out.Task.Title, out.Task.Spec.Target+" "+prompt); err != nil {
+				return budgetAdvisory(&Result{
+					Kind:   "answer",
+					Answer: fmt.Sprintf("已由安全内核拦截：%v", err),
+				}), nil
+			}
 			cb.progress(Progress{Kind: ProgressTask, Name: out.Task.Title})
 			res := e.submitTask(ctx, out.Task, prompt, authorize, submitScope, accumulatedReasoning.String(), cb, e.awaitQueued, effectiveLocale)
 			if e.queueTasks && !e.awaitQueued {
@@ -3265,9 +3281,20 @@ rounds:
 				// Execute against the same registry snapshot classification
 				// saw: a mid-ask SetMCPCommand swap would otherwise make the
 				// model's tool call hit a registry that no longer knows it.
-				toolCtx := context.WithValue(ctx, toolActivityStatusKey{}, &currentActivity.Status)
-				result, runErr := executeToolChecked(toolCtx, reg, call, toolAuthorized, toolDenied, approvalMode, effectiveLocale)
+				toolCtx := withAskTaint(context.WithValue(ctx, toolActivityStatusKey{}, &currentActivity.Status), sessionTainted)
+				var result string
+				var runErr error
+				if allowed, blockMsg := e.checkRuntimeToolGuard(toolCtx, sessionTainted, call); !allowed {
+					result = blockMsg
+					runErr = errors.New(blockMsg)
+					currentActivity.Status = "refused"
+				} else {
+					result, runErr = executeToolChecked(toolCtx, reg, call, toolAuthorized, toolDenied, approvalMode, effectiveLocale)
+				}
 				finishToolActivity(cb, currentActivity, result, runErr)
+				if toolCallIntroducesTaint(call, result) {
+					sessionTainted = true
+				}
 				if runErr != nil {
 					var pe *toolPanicError
 					if errors.As(runErr, &pe) {

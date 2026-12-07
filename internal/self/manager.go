@@ -294,6 +294,13 @@ func (m *Manager) Import(src string) (Set, error) {
 // Mint assembles a patch set from the worktree's diff against baseRef, signs
 // it with the node key, and queues it — the producing half of the pipeline.
 func (m *Manager) Mint(ctx context.Context, baseRef, title, version string, pub ed25519.PublicKey, priv ed25519.PrivateKey, gate GateDigest) (Set, error) {
+	// v0.2.0 runtime anti-hijacking gate: a sensing or tainted session may never
+	// mint or enqueue L3 kernel self-modification patches.
+	if domain, tainted := SessionTaintFromContext(ctx); domain != "" || tainted {
+		if err := CheckProposalEligibility(domain, tainted); err != nil {
+			return Set{}, err
+		}
+	}
 	release, err := m.AcquireWorktreeLock(ctx)
 	if err != nil {
 		return Set{}, err

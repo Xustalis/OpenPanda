@@ -650,35 +650,37 @@ func runDaemon(args []string) {
 	).WithDaily(daily).WithProjects(projects)
 	dreamSched.OnError = func(err error) { logger.Warn("dreaming sweep", "err", err) }
 
-	// Presence Collider (v0.2.0): wire production LLMColliderModel onto
-	// OnDream under the independent organize budget bucket, plus start the
-	// background SensoryRunner loop (WorkspaceWatcher + local ICS + speculative
-	// workspace preparation with 7-day TTL GC).
-	if lease, err := core.NewBrainLeaseManager(db).AcquireOrHeartbeat(ctx, cfg.Node.Name, 0, 0); err != nil {
-		logger.Warn("brain lease heartbeat (running as read-only replica)", "err", err)
-	} else {
-		logger.Info("brain lease active", "owner", lease.OwnerNode, "epoch", lease.Epoch, "mode", lease.FailoverMode)
-	}
+	// Presence Collider & Single-Brain Lease Watchdog (v0.2.0):
+	// continuous heartbeat + auto-failover loop (30s tick) + background
+	// SensoryRunner (WorkspaceWatcher + WebWatcher + read-only IMAP + ICS + TTL GC).
+	brainMgr := core.NewBrainLeaseManager(db)
+	guard.Go(logger, "daemon: single-brain lease watchdog", nil, func() {
+		brainMgr.RunLeaseLoop(ctx, core.BrainLeaseLoopConfig{
+			NodeName:         cfg.Node.Name,
+			Interval:         30 * time.Second,
+			OfflineThreshold: core.DefaultBrainOfflineAfter,
+			MaxSyncLag:       50,
+			PeerURLs:         cfg.Assistant.BrainPeerURLs,
+			OnRoleChange: func(isPrimary bool, epoch int64) {
+				if isPrimary {
+					logger.Info("brain lease active", "owner", cfg.Node.Name, "epoch", epoch)
+				} else {
+					logger.Warn("brain lease demoted to read-only replica", "node", cfg.Node.Name, "epoch", epoch)
+				}
+			},
+		})
+	})
 	budgets := proactive.NewBudgetManager(db)
-	specRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "speculative")
-	calDir := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "calendars")
-	vaultDir := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
 	var sensoryBrowser work.BrowserDriver
 	if ego, err := work.NewEgoDriver(""); err == nil {
 		sensoryBrowser = ego
 	}
-	sensory := proactive.NewSensoryRunner(db, proactive.SensoryRunnerConfig{
-		WatchDirs:       []string{cfg.Storage.WorkPath, vaultDir},
-		SpeculativeRoot: specRoot,
-		CalendarDir:     calDir,
-		ResolveCompleter: func() memory.PromptCompleter {
-			if client := coreNode.BusinessModel(); client != nil {
-				return client
-			}
-			return nil
-		},
-		Browser: sensoryBrowser,
-	})
+	sensory := proactive.NewSensoryRunner(db, sensoryRunnerConfigFor(cfg, func() memory.PromptCompleter {
+		if client := coreNode.BusinessModel(); client != nil {
+			return client
+		}
+		return nil
+	}, sensoryBrowser))
 	guard.Go(logger, "daemon: sensory proactive runner", cancel, func() { sensory.Run(ctx, 2*time.Minute) })
 
 	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)

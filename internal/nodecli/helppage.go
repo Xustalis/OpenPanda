@@ -96,6 +96,7 @@ var helpPage = []HelpSection{
 		{"intent list|add|promote|match|status", "cli.help.d.intent"},
 		{"grant list|create|revoke", "cli.help.d.grant"},
 		{"brain status|promote|mode <auto|manual>", "cli.help.d.brain"},
+		{"tray [start|capture [text]|install]", "cli.help.d.tray"},
 	}},
 	{Group: GroupSettings, Col: helpColWide, Rows: []HelpRow{
 		{"model [status|list|add|rm|switch|test]", "cli.help.d.model"},
@@ -171,6 +172,7 @@ var completionVerbs = map[string][]string{
 	"intent":     {"list", "add", "promote", "match", "status"},
 	"grant":      {"list", "create", "revoke"},
 	"brain":      {"status", "promote", "mode"},
+	"tray":       {"start", "capture", "install"},
 }
 
 // CompletionVerbs returns the completion vocabulary. The map is a copy: a

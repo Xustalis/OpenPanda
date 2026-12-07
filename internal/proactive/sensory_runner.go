@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,37 +25,60 @@ import (
 
 var signalURLRe = regexp.MustCompile(`https?://[^\s<>"'\)\]]+`)
 
+// WatchURLTarget identifies one HTTP/HTTPS URL monitored read-only by WebWatcher.
+type WatchURLTarget struct {
+	URL   string
+	Label string
+}
+
+// IMAPTarget identifies one read-only IMAP mailbox polled via RFC 3501 EXAMINE + BODY.PEEK.
+type IMAPTarget struct {
+	Addr        string // host:port (defaults to :993 when port omitted)
+	Username    string
+	PasswordEnv string // env var holding IMAP password (never plaintext in config)
+	MaxMessages int
+}
+
 // SensoryRunnerConfig configures the background passive sensory & speculative
 // work loop.
 type SensoryRunnerConfig struct {
 	WatchDirs        []string
-	SpeculativeRoot  string                        // isolated draft output directory (<scratch>/speculative)
-	CalendarDir      string                        // optional directory containing read-only *.ics files
-	ResolveCompleter func() memory.PromptCompleter // optional live LLM to draft real tailored prep materials
-	Browser          work.BrowserDriver            // optional ego-browser / chrome-cdp driver to fetch referenced URLs read-only
+	WatchURLs        []WatchURLTarget
+	IMAPAccounts     []IMAPTarget
+	WebClient        *http.Client                                                                                // optional override for tests
+	IMAPFetcher      func(ctx context.Context, addr, user, pass string, max int) ([]intake.SensorySignal, error) // defaults to intake.FetchIMAPReadOnlyHeaders
+	SpeculativeRoot  string                                                                                      // isolated draft output directory (<scratch>/speculative)
+	CalendarDir      string                                                                                      // optional directory containing read-only *.ics files
+	ResolveCompleter func() memory.PromptCompleter                                                               // optional live LLM to draft real tailored prep materials
+	Browser          work.BrowserDriver                                                                          // optional ego-browser / chrome-cdp driver to fetch referenced URLs read-only
 }
 
 // SensoryRunner connects passive sensory sources (WorkspaceWatcher, ICS calendars,
-// targeted WebWatcher) to the unified Intent pool, creating real isolated
-// speculative preparation directories and proactive_cards under strict budget,
-// pause, and Novelty Gate guardrails.
+// targeted WebWatcher, and read-only IMAP) to the unified Intent pool, creating
+// real isolated speculative preparation directories and proactive_cards under
+// strict budget, pause, and Novelty Gate guardrails.
 type SensoryRunner struct {
-	db      *sql.DB
-	cfg     SensoryRunnerConfig
-	watcher *intake.WorkspaceWatcher
-	filter  *intake.NoiseFilter
-	novelty *NoveltyGate
-	now     func() time.Time
+	db         *sql.DB
+	cfg        SensoryRunnerConfig
+	watcher    *intake.WorkspaceWatcher
+	webWatcher *intake.WebWatcher
+	filter     *intake.NoiseFilter
+	novelty    *NoveltyGate
+	now        func() time.Time
 
 	mu             sync.Mutex
 	lastIntentHash map[string]string
 }
 
 func NewSensoryRunner(db *sql.DB, cfg SensoryRunnerConfig) *SensoryRunner {
+	if cfg.IMAPFetcher == nil {
+		cfg.IMAPFetcher = intake.FetchIMAPReadOnlyHeaders
+	}
 	return &SensoryRunner{
 		db:             db,
 		cfg:            cfg,
 		watcher:        intake.NewWorkspaceWatcher(cfg.WatchDirs),
+		webWatcher:     intake.NewWebWatcher(cfg.WebClient),
 		filter:         intake.NewNoiseFilter(nil),
 		novelty:        NewNoveltyGate(2),
 		now:            time.Now,
@@ -110,6 +134,51 @@ func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
 	signals, err := r.watcher.Scan(now)
 	if err != nil {
 		return 0, err
+	}
+
+	// Poll configured read-only WebWatcher URLs (0-token SHA-256 diff).
+	for _, wu := range r.cfg.WatchURLs {
+		targetURL := strings.TrimSpace(wu.URL)
+		if targetURL == "" {
+			continue
+		}
+		label := strings.TrimSpace(wu.Label)
+		if label == "" {
+			label = targetURL
+		}
+		wctx, wcancel := context.WithTimeout(ctx, 15*time.Second)
+		sig, changed, werr := r.webWatcher.Poll(wctx, targetURL, label)
+		wcancel()
+		if werr == nil && changed {
+			signals = append(signals, sig)
+		}
+	}
+
+	// Poll configured read-only IMAP mailboxes (RFC 3501 EXAMINE + BODY.PEEK).
+	for _, acc := range r.cfg.IMAPAccounts {
+		addr := strings.TrimSpace(acc.Addr)
+		user := strings.TrimSpace(acc.Username)
+		passEnv := strings.TrimSpace(acc.PasswordEnv)
+		if addr == "" || user == "" || passEnv == "" {
+			continue
+		}
+		pass := os.Getenv(passEnv)
+		if pass == "" {
+			continue
+		}
+		if !strings.Contains(addr, ":") {
+			addr += ":993"
+		}
+		maxMsg := acc.MaxMessages
+		if maxMsg <= 0 {
+			maxMsg = 10
+		}
+		ictx, icancel := context.WithTimeout(ctx, 15*time.Second)
+		mailSigs, ierr := r.cfg.IMAPFetcher(ictx, addr, user, pass, maxMsg)
+		icancel()
+		if ierr == nil && len(mailSigs) > 0 {
+			signals = append(signals, mailSigs...)
+		}
 	}
 
 	intentStore := intent.NewStore(r.db)

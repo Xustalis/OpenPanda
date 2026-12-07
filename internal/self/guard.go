@@ -3,9 +3,40 @@
 package self
 
 import (
+	"context"
 	"errors"
 	"strings"
 )
+
+type sessionTaintKey struct{}
+
+type sessionTaintState struct {
+	domain  string
+	tainted bool
+}
+
+// WithSessionTaint attaches dual-domain execution taint state onto ctx so
+// L3 kernel self-modification (Manager.Mint) enforces anti-hijacking at runtime.
+func WithSessionTaint(ctx context.Context, domain string, tainted bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sessionTaintKey{}, sessionTaintState{
+		domain:  strings.TrimSpace(domain),
+		tainted: tainted,
+	})
+}
+
+// SessionTaintFromContext reads the dual-domain taint state attached to ctx.
+func SessionTaintFromContext(ctx context.Context) (domain string, tainted bool) {
+	if ctx == nil {
+		return "acting", false
+	}
+	if st, ok := ctx.Value(sessionTaintKey{}).(sessionTaintState); ok {
+		return st.domain, st.tainted
+	}
+	return "acting", false
+}
 
 // ErrTaintedSelfProposal is returned when a sensing or tainted session attempts
 // to invoke L3 kernel self-modification (`panda self propose` or queue writes).

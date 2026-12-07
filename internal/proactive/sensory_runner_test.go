@@ -4,12 +4,15 @@ package proactive
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
@@ -136,5 +139,86 @@ func TestSensoryRunnerEndToEndBeyondXiaodouLoop(t *testing.T) {
 	}
 	if !foundCal {
 		t.Fatalf("expected real calendar block in daily schedule, got %+v", blocks)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSensoryRunnerPollsWebWatcherAndReadOnlyIMAP(t *testing.T) {
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	specDir := filepath.Join(tmp, "speculative")
+	ctx := context.Background()
+
+	// Seed two active intents: one for web release notices, one for IMAP emails.
+	itStore := intent.NewStore(db)
+	if _, err := itStore.Create(ctx, intent.Intent{
+		Kind:                intent.KindCampaign,
+		Horizon:             "quarter",
+		Title:               "关注 Go 1.27 安全发布",
+		OpportunityPatterns: []string{"Go 1.27", "安全补丁"},
+		Status:              intent.StatusActive,
+	}); err != nil {
+		t.Fatalf("create web intent: %v", err)
+	}
+	if _, err := itStore.Create(ctx, intent.Intent{
+		Kind:                intent.KindCampaign,
+		Horizon:             "month",
+		Title:               "华东赛区组委会通知跟进",
+		OpportunityPatterns: []string{"组委会", "复赛名单"},
+		Status:              intent.StatusActive,
+	}); err != nil {
+		t.Fatalf("create imap intent: %v", err)
+	}
+
+	t.Setenv("TEST_IMAP_PASS", "app-password-only-in-env")
+	mockHTTP := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("<html><body><h1>Go 1.27 安全补丁已发布</h1><p>请及时升级。</p></body></html>")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	imapCalled := false
+	runner := NewSensoryRunner(db, SensoryRunnerConfig{
+		SpeculativeRoot: specDir,
+		WatchURLs:       []WatchURLTarget{{URL: "https://go.dev/doc/devel/release", Label: "Go Releases"}},
+		WebClient:       mockHTTP,
+		IMAPAccounts:    []IMAPTarget{{Addr: "imap.example.com:993", Username: "owner@example.com", PasswordEnv: "TEST_IMAP_PASS"}},
+		IMAPFetcher: func(_ context.Context, addr, user, pass string, max int) ([]intake.SensorySignal, error) {
+			imapCalled = true
+			if pass != "app-password-only-in-env" {
+				t.Errorf("unexpected imap password: %q", pass)
+			}
+			return []intake.SensorySignal{{
+				ID:         "mail-imap-1",
+				Source:     "imap_readonly",
+				Title:      "组委会复赛名单公示",
+				Snippet:    "From: committee@contest.org | Subject: 组委会复赛名单公示",
+				Hash:       "imap-hash-0001",
+				Tainted:    true,
+				ObservedAt: time.Now(),
+			}}, nil
+		},
+	})
+
+	created, err := runner.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if !imapCalled {
+		t.Fatalf("expected IMAPFetcher to be invoked")
+	}
+	if created != 2 {
+		t.Fatalf("expected 2 proactive cards (1 WebWatcher + 1 read-only IMAP), got %d", created)
+	}
+	// Second sweep with unchanged content must produce 0 new cards (0-token dedup!).
+	created2, err := runner.RunOnce(ctx)
+	if err != nil || created2 != 0 {
+		t.Fatalf("expected 0 duplicate cards on unchanged second sweep, got %d err=%v", created2, err)
 	}
 }

@@ -83,12 +83,25 @@ type ExportBundle struct {
 // LongTermStore manages the v0.2.0 10-year immutable event log, time-aware facts,
 // fractal episodes, and zero-CGO FTS5/int8 hybrid index.
 type LongTermStore struct {
-	db  *sql.DB
-	now func() time.Time
+	db       *sql.DB
+	now      func() time.Time
+	embedder Embedder
 }
 
 func NewLongTermStore(db *sql.DB) *LongTermStore {
-	return &LongTermStore{db: db, now: time.Now}
+	return &LongTermStore{
+		db:       db,
+		now:      time.Now,
+		embedder: NewLocalSemanticEmbedder(),
+	}
+}
+
+// WithEmbedder overrides the default local zero-CGO int8 semantic embedder.
+func (s *LongTermStore) WithEmbedder(e Embedder) *LongTermStore {
+	if e != nil {
+		s.embedder = e
+	}
+	return s
 }
 
 func computePayloadHash(payload string) string {
@@ -265,6 +278,15 @@ func (s *LongTermStore) UpsertFact(ctx context.Context, f LongTermFact) (LongTer
 	); err != nil {
 		return LongTermFact{}, err
 	}
+	if s.embedder != nil {
+		if vec, err := s.embedder.EmbedInt8(ctx, f.AttrKey+" "+f.Content); err == nil && len(vec) > 0 {
+			_, _ = tx.ExecContext(ctx,
+				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+				f.FactID, s.embedder.ModelTag(), len(vec), vec, f.UpdatedAt,
+			)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return LongTermFact{}, err
 	}
@@ -316,6 +338,15 @@ func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode,
 	); err != nil {
 		return Episode{}, err
 	}
+	if s.embedder != nil {
+		if vec, err := s.embedder.EmbedInt8(ctx, ep.Summary); err == nil && len(vec) > 0 {
+			_, _ = tx.ExecContext(ctx,
+				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+				ep.EpisodeID, s.embedder.ModelTag(), len(vec), vec, ep.CreatedAt,
+			)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return Episode{}, err
 	}
@@ -332,71 +363,167 @@ func (s *LongTermStore) StoreVector(ctx context.Context, docID, modelTag string,
 	return err
 }
 
-// SearchHybrid executes two-stage retrieval: FTS5 top-50 recall followed by
-// optional int8 cosine reranking + RRF fusion.
+// BackfillVectors embeds any existing active facts or episodes that do not yet
+// have an int8 vector row in memory_vectors.
+func (s *LongTermStore) BackfillVectors(ctx context.Context) (int, error) {
+	if s.embedder == nil {
+		return 0, nil
+	}
+	indexed := 0
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT fact_id, attr_key, content FROM memory_facts
+		 WHERE valid_to = 0 AND fact_id NOT IN (SELECT doc_id FROM memory_vectors)`)
+	if err == nil {
+		type item struct{ id, text string }
+		var pending []item
+		for rows.Next() {
+			var id, key, content string
+			if rows.Scan(&id, &key, &content) == nil {
+				pending = append(pending, item{id: id, text: key + " " + content})
+			}
+		}
+		_ = rows.Close()
+		for _, it := range pending {
+			if vec, err := s.embedder.EmbedInt8(ctx, it.text); err == nil && len(vec) > 0 {
+				if s.StoreVector(ctx, it.id, s.embedder.ModelTag(), vec) == nil {
+					indexed++
+				}
+			}
+		}
+	}
+	epRows, err := s.db.QueryContext(ctx,
+		`SELECT episode_id, summary FROM memory_episodes
+		 WHERE episode_id NOT IN (SELECT doc_id FROM memory_vectors)`)
+	if err == nil {
+		type item struct{ id, text string }
+		var pending []item
+		for epRows.Next() {
+			var id, sum string
+			if epRows.Scan(&id, &sum) == nil {
+				pending = append(pending, item{id: id, text: sum})
+			}
+		}
+		_ = epRows.Close()
+		for _, it := range pending {
+			if vec, err := s.embedder.EmbedInt8(ctx, it.text); err == nil && len(vec) > 0 {
+				if s.StoreVector(ctx, it.id, s.embedder.ModelTag(), vec) == nil {
+					indexed++
+				}
+			}
+		}
+	}
+	return indexed, nil
+}
+
+// SearchHybrid executes true two-stage hybrid retrieval:
+//  1. FTS5 BM25 top-50 lexical recall
+//  2. Local int8 semantic vector cosine scan + Reciprocal Rank Fusion (RRF)
+//
+// When queryVec is nil, the store automatically computes it using its local
+// zero-CGO Embedder so every production caller benefits from semantic recall
+// even when literal keywords do not overlap.
 func (s *LongTermStore) SearchHybrid(ctx context.Context, query string, queryVec []byte, topK int) ([]SearchHit, error) {
 	if topK <= 0 {
 		topK = 5
 	}
-	ftsQ := BuildFTSQuery(query)
-	if ftsQ == "" {
-		return nil, nil
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT doc_id, scope FROM memory_fts WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT 50`, ftsQ)
-	if err != nil {
-		return nil, err
-	}
-	type cand struct {
-		id    string
-		scope string
-		rank  int
-	}
-	var cands []cand
-	rank := 0
-	for rows.Next() {
-		rank++
-		var c cand
-		c.rank = rank
-		if err := rows.Scan(&c.id, &c.scope); err != nil {
-			_ = rows.Close()
-			return nil, err
+	if len(queryVec) == 0 && s.embedder != nil && strings.TrimSpace(query) != "" {
+		if v, err := s.embedder.EmbedInt8(ctx, query); err == nil && len(v) > 0 {
+			queryVec = v
 		}
-		cands = append(cands, c)
-	}
-	_ = rows.Close()
-	if len(cands) == 0 {
-		return nil, nil
 	}
 
-	vecScores := make(map[string]float64, len(cands))
-	if len(queryVec) > 0 {
-		placeholders := strings.Repeat("?,", len(cands))
-		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, len(cands))
-		for i, c := range cands {
-			args[i] = c.id
+	type cand struct {
+		id      string
+		scope   string
+		ftsRank int
+		vecRank int
+		cosine  float64
+	}
+	byID := make(map[string]*cand)
+
+	// Stage 1: FTS5 lexical recall (top-50).
+	if ftsQ := BuildFTSQuery(query); ftsQ != "" {
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT doc_id, scope FROM memory_fts WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT 50`, ftsQ)
+		if err != nil {
+			return nil, err
 		}
-		vrows, err := s.db.QueryContext(ctx, `SELECT doc_id, vec FROM memory_vectors WHERE doc_id IN (`+placeholders+`)`, args...)
+		rank := 0
+		for rows.Next() {
+			rank++
+			var id, scope string
+			if err := rows.Scan(&id, &scope); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			byID[id] = &cand{id: id, scope: scope, ftsRank: rank}
+		}
+		_ = rows.Close()
+	}
+
+	// Stage 2: int8 semantic vector cosine recall & reranking.
+	if len(queryVec) > 0 {
+		type vecHit struct {
+			id  string
+			cos float64
+		}
+		var vecHits []vecHit
+		vrows, err := s.db.QueryContext(ctx, `SELECT doc_id, vec FROM memory_vectors`)
 		if err == nil {
 			for vrows.Next() {
 				var id string
 				var blob []byte
-				if scanErr := vrows.Scan(&id, &blob); scanErr == nil {
-					vecScores[id] = CosineInt8(queryVec, blob)
+				if scanErr := vrows.Scan(&id, &blob); scanErr == nil && len(blob) == len(queryVec) {
+					cos := CosineInt8(queryVec, blob)
+					if c, exists := byID[id]; exists {
+						c.cosine = cos
+					}
+					if cos >= 0.30 {
+						vecHits = append(vecHits, vecHit{id: id, cos: cos})
+					}
 				}
 			}
 			_ = vrows.Close()
 		}
+		sort.Slice(vecHits, func(i, j int) bool { return vecHits[i].cos > vecHits[j].cos })
+		if len(vecHits) > 50 {
+			vecHits = vecHits[:50]
+		}
+		for idx, vh := range vecHits {
+			if c, exists := byID[vh.id]; exists {
+				c.vecRank = idx + 1
+				c.cosine = vh.cos
+			} else {
+				byID[vh.id] = &cand{
+					id:      vh.id,
+					scope:   s.lookupDocScope(ctx, vh.id),
+					vecRank: idx + 1,
+					cosine:  vh.cos,
+				}
+			}
+		}
 	}
 
-	hits := make([]SearchHit, 0, len(cands))
-	for _, c := range cands {
+	if len(byID) == 0 {
+		return nil, nil
+	}
+
+	hits := make([]SearchHit, 0, len(byID))
+	for _, c := range byID {
 		content := s.lookupDocContent(ctx, c.id)
 		if content == "" {
 			continue
 		}
-		score := 1.0/float64(60+c.rank) + 0.01*vecScores[c.id]
+		var score float64
+		if c.ftsRank > 0 {
+			score += 1.0 / float64(60+c.ftsRank)
+		}
+		if c.vecRank > 0 {
+			score += 0.85 / float64(60+c.vecRank)
+		}
+		if c.cosine > 0 {
+			score += 0.02 * c.cosine
+		}
 		hits = append(hits, SearchHit{DocID: c.id, Scope: c.scope, Content: content, Score: score})
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
@@ -404,6 +531,14 @@ func (s *LongTermStore) SearchHybrid(ctx context.Context, query string, queryVec
 		hits = hits[:topK]
 	}
 	return hits, nil
+}
+
+func (s *LongTermStore) lookupDocScope(ctx context.Context, docID string) string {
+	var scope string
+	if err := s.db.QueryRowContext(ctx, `SELECT scope FROM memory_facts WHERE fact_id = ?`, docID).Scan(&scope); err == nil && scope != "" {
+		return scope
+	}
+	return "episode"
 }
 
 func (s *LongTermStore) lookupDocContent(ctx context.Context, docID string) string {

@@ -9,5 +9,19 @@
   "icons": [
     { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ],
+  "shortcuts": [
+    {
+      "name": "Quick Capture & Today's Pulse",
+      "short_name": "Capture",
+      "url": "/#/",
+      "description": "Open Today's Pulse & instant capture"
+    },
+    {
+      "name": "Open Vault & 10-Year Memory",
+      "short_name": "Vault",
+      "url": "/#/memory",
+      "description": "Inspect Open Vault profiles, 10-year search, and personality sliders"
+    }
   ]
 }

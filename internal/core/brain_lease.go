@@ -5,8 +5,10 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -192,6 +194,177 @@ func (m *BrainLeaseManager) FenceWrite(ctx context.Context, nodeName string, cla
 		return ErrStaleEpochDemoted
 	}
 	return nil
+}
+
+// LocalSyncSeq returns the highest monotonic seq present in memory_events.
+func (m *BrainLeaseManager) LocalSyncSeq(ctx context.Context) int64 {
+	if m == nil || m.db == nil {
+		return 0
+	}
+	var seq sql.NullInt64
+	_ = m.db.QueryRowContext(ctx, `SELECT MAX(seq) FROM memory_events`).Scan(&seq)
+	if seq.Valid {
+		return seq.Int64
+	}
+	return 0
+}
+
+// SyncFromPeer adopts a peer BrainLease when the peer carries a strictly higher
+// monotonic epoch (or fresher heartbeat for the same epoch), ensuring a
+// reconnecting former primary immediately observes leadership transfer and demotes.
+func (m *BrainLeaseManager) SyncFromPeer(ctx context.Context, peer BrainLease) (BrainLease, bool, error) {
+	if strings.TrimSpace(peer.OwnerNode) == "" || peer.Epoch <= 0 {
+		return BrainLease{}, false, nil
+	}
+	cur, ok, err := m.Status(ctx)
+	if err != nil {
+		return BrainLease{}, false, err
+	}
+	if ok && peer.Epoch < cur.Epoch {
+		return cur, false, nil
+	}
+	if ok && peer.Epoch == cur.Epoch && peer.LastHeartbeatAt <= cur.LastHeartbeatAt {
+		return cur, false, nil
+	}
+	mode := peer.FailoverMode
+	if mode != FailoverModeAuto && mode != FailoverModeManual {
+		mode = FailoverModeAuto
+	}
+	now := m.now().Unix()
+	if !ok {
+		_, err = m.db.ExecContext(ctx,
+			`INSERT INTO brain_lease(lease_id, owner_node, epoch, failover_mode, last_heartbeat_at, last_sync_seq, updated_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?)`,
+			primaryBrainLeaseID, peer.OwnerNode, peer.Epoch, mode, peer.LastHeartbeatAt, peer.LastSyncSeq, now,
+		)
+	} else {
+		_, err = m.db.ExecContext(ctx,
+			`UPDATE brain_lease SET owner_node = ?, epoch = ?, failover_mode = ?, last_heartbeat_at = ?, last_sync_seq = ?, updated_at = ?
+			 WHERE lease_id = ?`,
+			peer.OwnerNode, peer.Epoch, mode, peer.LastHeartbeatAt, peer.LastSyncSeq, now, primaryBrainLeaseID,
+		)
+	}
+	if err != nil {
+		return BrainLease{}, false, err
+	}
+	peer.LeaseID = primaryBrainLeaseID
+	peer.FailoverMode = mode
+	peer.UpdatedAt = now
+	return peer, true, nil
+}
+
+// BrainLeaseLoopConfig configures the continuous background single-brain
+// heartbeat & auto-failover watchdog loop.
+type BrainLeaseLoopConfig struct {
+	NodeName         string
+	Interval         time.Duration
+	OfflineThreshold time.Duration
+	MaxSyncLag       int64
+	PeerURLs         []string // optional LAN/mesh peer panel base URLs to poll /api/assistant/brain
+	HTTPClient       *http.Client
+	OnRoleChange     func(isPrimary bool, epoch int64)
+}
+
+// StepOnce runs one deterministic tick of the single-brain watchdog:
+//   - Polls any configured peers to detect higher-epoch leadership changes.
+//   - Refreshes the lease heartbeat if this node is the active Brain.
+//   - Attempts automatic failover (in "auto" mode) if the current Brain has been
+//     offline longer than OfflineThreshold and this replica's sync lag is within bounds.
+func (m *BrainLeaseManager) StepOnce(ctx context.Context, cfg BrainLeaseLoopConfig) (isPrimary bool, lease BrainLease, err error) {
+	node := strings.TrimSpace(cfg.NodeName)
+	if node == "" {
+		return false, BrainLease{}, fmt.Errorf("core/brain_lease: node name required")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	for _, base := range cfg.PeerURLs {
+		u := strings.TrimRight(strings.TrimSpace(base), "/")
+		if u == "" {
+			continue
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u+"/api/assistant/brain", nil)
+		if rerr != nil {
+			continue
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			continue
+		}
+		var payload struct {
+			Initialized bool       `json:"initialized"`
+			Lease       BrainLease `json:"lease"`
+		}
+		if resp.StatusCode == http.StatusOK {
+			if json.NewDecoder(resp.Body).Decode(&payload) == nil && payload.Initialized {
+				_, _, _ = m.SyncFromPeer(ctx, payload.Lease)
+			}
+		}
+		_ = resp.Body.Close()
+	}
+
+	localSeq := m.LocalSyncSeq(ctx)
+	cur, ok, err := m.Status(ctx)
+	if err != nil {
+		return false, BrainLease{}, err
+	}
+	if !ok || cur.OwnerNode == node {
+		next, aerr := m.AcquireOrHeartbeat(ctx, node, cur.Epoch, localSeq)
+		if aerr != nil {
+			return false, next, aerr
+		}
+		return true, next, nil
+	}
+
+	// Another node currently owns the lease: attempt auto-failover if threshold exceeded.
+	maxLag := cfg.MaxSyncLag
+	if maxLag == 0 {
+		maxLag = 50
+	}
+	promoted, ferr := m.TryFailover(ctx, node, localSeq, cfg.OfflineThreshold, maxLag, false)
+	if ferr == nil {
+		return true, promoted, nil
+	}
+	if errors.Is(ferr, ErrBrainStillHealthy) || errors.Is(ferr, ErrManualConfirmRequired) || errors.Is(ferr, ErrReplicaTooStale) {
+		return false, cur, nil
+	}
+	return false, cur, ferr
+}
+
+// RunLeaseLoop continuously maintains single-brain heartbeat and automatic
+// failover watchdog checks until ctx is cancelled.
+func (m *BrainLeaseManager) RunLeaseLoop(ctx context.Context, cfg BrainLeaseLoopConfig) {
+	interval := cfg.Interval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	var haveRole bool
+	var wasPrimary bool
+	var lastEpoch int64
+	runStep := func() {
+		primary, lease, err := m.StepOnce(ctx, cfg)
+		if err != nil {
+			return
+		}
+		if cfg.OnRoleChange != nil && (!haveRole || primary != wasPrimary || lease.Epoch != lastEpoch) {
+			haveRole = true
+			wasPrimary = primary
+			lastEpoch = lease.Epoch
+			cfg.OnRoleChange(primary, lease.Epoch)
+		}
+	}
+	runStep()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runStep()
+		}
+	}
 }
 
 func maxInt64(a, b int64) int64 {

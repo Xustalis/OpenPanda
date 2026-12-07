@@ -417,36 +417,38 @@ func runWeb(args []string) {
 	}
 	guard.Go(nil, "web: panel serve", nil, func() { _ = srv.Serve(ln) })
 
-	// Standalone v0.2.0 passive sensory & proactive runner for `panda web`:
-	// watches local workspace + Open Vault + calendars/*.ics, advances TTL GC,
+	// Standalone v0.2.0 passive sensory & single-brain watchdog for `panda web`:
+	// watches local workspace + Open Vault + configured WebWatcher URLs + read-only
+	// IMAP + calendars/*.ics, advances TTL GC, maintains brain lease heartbeat,
 	// and drafts isolated speculative artifacts even without `panda daemon`.
-	vaultDir := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
-	specRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "speculative")
-	calDir := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "calendars")
+	webBrain := core.NewBrainLeaseManager(db)
+	guard.Go(logger, "web: single-brain lease watchdog", nil, func() {
+		webBrain.RunLeaseLoop(ctx, core.BrainLeaseLoopConfig{
+			NodeName:         cfg.Node.Name,
+			Interval:         30 * time.Second,
+			OfflineThreshold: core.DefaultBrainOfflineAfter,
+			MaxSyncLag:       50,
+			PeerURLs:         cfg.Assistant.BrainPeerURLs,
+		})
+	})
 	var webBrowser work.BrowserDriver
 	if ego, err := work.NewEgoDriver(""); err == nil {
 		webBrowser = ego
 	}
-	webSensory := proactive.NewSensoryRunner(db, proactive.SensoryRunnerConfig{
-		WatchDirs:       []string{cfg.Storage.WorkPath, vaultDir},
-		SpeculativeRoot: specRoot,
-		CalendarDir:     calDir,
-		ResolveCompleter: func() memory.PromptCompleter {
-			var mc config.ModelConfig
-			engines.ReadConfig(func(c *config.Config) {
-				if c != nil {
-					mc = c.Model
-				}
-			})
-			if mc.Model != "" {
-				if c, err := entry.NewClient(mc); err == nil {
-					return c
-				}
+	webSensory := proactive.NewSensoryRunner(db, sensoryRunnerConfigFor(cfg, func() memory.PromptCompleter {
+		var mc config.ModelConfig
+		engines.ReadConfig(func(c *config.Config) {
+			if c != nil {
+				mc = c.Model
 			}
-			return nil
-		},
-		Browser: webBrowser,
-	})
+		})
+		if mc.Model != "" {
+			if c, err := entry.NewClient(mc); err == nil {
+				return c
+			}
+		}
+		return nil
+	}, webBrowser))
 	guard.Go(logger, "web: sensory proactive runner", nil, func() {
 		webSensory.Run(ctx, 45*time.Second)
 	})

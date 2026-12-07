@@ -88,6 +88,16 @@ func (s *LoopStore) ListPendingCards(ctx context.Context, limit int) ([]Proactiv
 	return out, rows.Err()
 }
 
+// GetCard fetches a single proactive card by ID.
+func (s *LoopStore) GetCard(ctx context.Context, cardID string) (ProactiveCard, error) {
+	var c ProactiveCard
+	err := s.db.QueryRowContext(ctx,
+		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
+		 FROM proactive_cards WHERE card_id = ?`, strings.TrimSpace(cardID),
+	).Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt)
+	return c, err
+}
+
 // ResolveCard marks a card accepted or dismissed and feeds bounded implicit
 // feedback into proactive_policy (asymmetric red line: never raises ActionClass Grant).
 func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) error {

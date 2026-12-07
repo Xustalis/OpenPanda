@@ -70,6 +70,9 @@ type Config struct {
 	// WeCom/WeChat, QQ Bot WS, DingTalk Stream, Telegram long-polling). Inert
 	// while enabled=false.
 	Channels ChannelsConfig `yaml:"channels"`
+	// Assistant configures v0.2.0 personal assistant sensory sources (web/IMAP
+	// watchers), optional local embeddings, semantic distillation, and brain peers.
+	Assistant AssistantConfig `yaml:"assistant,omitempty"`
 }
 
 // IntakeConfig configures the inbound webhook listener.

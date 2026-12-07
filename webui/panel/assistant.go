@@ -5,7 +5,9 @@ package panel
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/cognition"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/decision"
+	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
 	"github.com/Xustalis/OpenPanda/internal/intent"
@@ -102,11 +106,16 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 	weekly, _ := proactive.BuildWeeklyReview(ctx, h.db, now)
 	lease, leaseOK, _ := core.NewBrainLeaseManager(h.db).Status(ctx)
 	personality, _ := twin.GetPersonalitySliders(ctx)
+	commitments, _ := defense.NewCommitmentLedger(h.db).ListOpen(ctx, 15)
+	if commitments == nil {
+		commitments = []defense.Commitment{}
+	}
 
 	writeJSON(w, map[string]any{
 		"paused":            paused,
 		"cards":             cards,
 		"intents":           intents,
+		"commitments":       commitments,
 		"schedule":          schedule,
 		"recent_captures":   captures,
 		"budgets":           []proactive.BucketStatus{orgSt, workSt},
@@ -273,19 +282,233 @@ func (h *handler) assistantCorrect(w http.ResponseWriter, r *http.Request) {
 }
 
 // assistantResolveCard serves POST /api/assistant/cards/{id}/accept|dismiss.
+// Accepting a card with isolated draft files materializes them cleanly into
+// <work_path>/deliverables/<slug>/ and feeds a bounded outcome signal into the
+// anti-hijacking decision weights.
 func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.db == nil {
 			writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 			return
 		}
+		ctx := r.Context()
 		id := strings.TrimSpace(r.PathValue("id"))
-		if err := proactive.NewLoopStore(h.db).ResolveCard(r.Context(), id, status); err != nil {
+		loop := proactive.NewLoopStore(h.db)
+		card, cardErr := loop.GetCard(ctx, id)
+		if err := loop.ResolveCard(ctx, id, status); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "card_id": id, "status": status})
+
+		// Bounded decision weight evolution from real user card acceptance/dismissal.
+		decEng := decision.NewEngine(h.db)
+		if status == "accepted" {
+			_ = decEng.LearnFromOutcome(ctx,
+				decision.Candidate{ID: id, Title: card.Title, CampaignProgress: 0.85, AsymmetricOptionValue: 0.70, SocialCapitalImpact: 0.40},
+				decision.Candidate{ID: "defer", Title: "Defer", CampaignProgress: 0.25, AsymmetricOptionValue: 0.20, SocialCapitalImpact: 0.30},
+				false,
+			)
+		} else {
+			_ = decEng.LearnFromOutcome(ctx,
+				decision.Candidate{ID: "defer", Title: "Defer", Efficiency: 0.75, EnergyFriction: 0.10, SocialCapitalImpact: 0.40},
+				decision.Candidate{ID: id, Title: card.Title, Efficiency: 0.40, EnergyFriction: 0.55, SocialCapitalImpact: 0.30},
+				false,
+			)
+		}
+
+		appliedPath := ""
+		var appliedFiles []string
+		if status == "accepted" && cardErr == nil && strings.TrimSpace(card.ArtifactPath) != "" {
+			specRoot, workRoot := h.speculativeAndWorkRoots()
+			if workRoot != "" && isConfinedUnder(card.ArtifactPath, specRoot) {
+				slug := filepath.Base(filepath.Clean(card.ArtifactPath))
+				if slug != "" && slug != "." && slug != ".." {
+					destDir := filepath.Join(workRoot, "deliverables", slug)
+					if files, cerr := copyRegularFilesFlat(card.ArtifactPath, destDir); cerr == nil && len(files) > 0 {
+						appliedPath = destDir
+						appliedFiles = files
+					}
+				}
+			}
+		}
+
+		writeJSON(w, map[string]any{
+			"ok":            true,
+			"card_id":       id,
+			"status":        status,
+			"applied_path":  appliedPath,
+			"applied_files": appliedFiles,
+		})
 	}
+}
+
+// assistantPreviewCard serves GET /api/assistant/cards/{id}/preview — returns
+// the isolated speculative draft files (PREP_DRAFT.md, SOURCE_SNAPSHOT.txt, etc.)
+// confined strictly under the speculative workspace root.
+func (h *handler) assistantPreviewCard(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	card, err := proactive.NewLoopStore(h.db).GetCard(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	type previewFile struct {
+		Name    string `json:"name"`
+		Content string `json:"content"`
+		Size    int64  `json:"size"`
+	}
+	files := []previewFile{}
+	specRoot, _ := h.speculativeAndWorkRoots()
+	if strings.TrimSpace(card.ArtifactPath) != "" && isConfinedUnder(card.ArtifactPath, specRoot) {
+		if ents, derr := os.ReadDir(card.ArtifactPath); derr == nil {
+			for _, ent := range ents {
+				if ent.IsDir() || len(files) >= 8 {
+					continue
+				}
+				info, ierr := ent.Info()
+				if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				raw, rerr := os.ReadFile(filepath.Join(card.ArtifactPath, ent.Name()))
+				if rerr != nil {
+					continue
+				}
+				if len(raw) > 64<<10 {
+					raw = raw[:64<<10]
+				}
+				files = append(files, previewFile{
+					Name:    ent.Name(),
+					Content: string(raw),
+					Size:    info.Size(),
+				})
+			}
+		}
+	}
+	writeJSON(w, map[string]any{"ok": true, "card": card, "files": files})
+}
+
+func (h *handler) speculativeAndWorkRoots() (specRoot, workRoot string) {
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		if dbp := strings.TrimSpace(c.Storage.DBPath); dbp != "" {
+			specRoot = filepath.Join(filepath.Dir(dbp), "speculative")
+		}
+		workRoot = strings.TrimSpace(c.Storage.WorkPath)
+	})
+	return specRoot, workRoot
+}
+
+func isConfinedUnder(target, root string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(root) == "" {
+		return false
+	}
+	absTarget, err1 := filepath.Abs(filepath.Clean(target))
+	absRoot, err2 := filepath.Abs(filepath.Clean(root))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func copyRegularFilesFlat(srcDir, dstDir string) ([]string, error) {
+	ents, err := os.ReadDir(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return nil, err
+	}
+	var copied []string
+	for _, ent := range ents {
+		if ent.IsDir() {
+			continue
+		}
+		info, ierr := ent.Info()
+		if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+		if rerr != nil {
+			continue
+		}
+		dstPath := filepath.Join(dstDir, ent.Name())
+		if err := os.WriteFile(dstPath, raw, 0o644); err != nil {
+			return copied, err
+		}
+		copied = append(copied, ent.Name())
+	}
+	return copied, nil
+}
+
+// assistantDecisionOutcome serves POST /api/assistant/decision/outcome —
+// records a real user choice to update bounded decision_weights.
+func (h *handler) assistantDecisionOutcome(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		Chosen   decision.Candidate `json:"chosen"`
+		Rejected decision.Candidate `json:"rejected"`
+		Tainted  bool               `json:"tainted"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	eng := decision.NewEngine(h.db)
+	if err := eng.LearnFromOutcome(r.Context(), body.Chosen, body.Rejected, body.Tainted); err != nil {
+		if errors.Is(err, decision.ErrTaintedWeightMutation) {
+			writeErr(w, http.StatusForbidden, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "weights": eng.LoadWeights(r.Context())})
+}
+
+// assistantBrainStatus serves GET /api/assistant/brain for multi-device peer sync.
+func (h *handler) assistantBrainStatus(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	lease, ok, err := core.NewBrainLeaseManager(h.db).Status(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "initialized": ok, "lease": lease})
+}
+
+// assistantBrainSync serves POST /api/assistant/brain/sync to replicate higher-epoch peer leases.
+func (h *handler) assistantBrainSync(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var peer core.BrainLease
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&peer); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	merged, updated, err := core.NewBrainLeaseManager(h.db).SyncFromPeer(r.Context(), peer)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "updated": updated, "lease": merged})
 }
 
 // assistantVault serves GET /api/assistant/vault (lists the 5 open Vault profiles).
@@ -388,7 +611,10 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var watchDirs []string
+	var watchURLs []proactive.WatchURLTarget
+	var imapAccounts []proactive.IMAPTarget
 	var specRoot string
+	var calDir string
 	var completer memory.PromptCompleter
 	h.readCfg(func(c *config.Config) {
 		if c == nil {
@@ -397,8 +623,31 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		if wp := strings.TrimSpace(c.Storage.WorkPath); wp != "" {
 			watchDirs = append(watchDirs, wp)
 		}
+		watchDirs = append(watchDirs, c.Assistant.EffectiveWatchDirs()...)
 		if dbp := strings.TrimSpace(c.Storage.DBPath); dbp != "" {
 			specRoot = filepath.Join(filepath.Dir(dbp), "speculative")
+		}
+		calDir = strings.TrimSpace(c.Assistant.CalendarDir)
+		for _, u := range c.Assistant.WatchURLs {
+			if strings.TrimSpace(u.URL) != "" {
+				watchURLs = append(watchURLs, proactive.WatchURLTarget{URL: u.URL, Label: u.Label})
+			}
+		}
+		for _, a := range c.Assistant.IMAPAccounts {
+			if strings.TrimSpace(a.Host) != "" && strings.TrimSpace(a.Username) != "" {
+				addr := strings.TrimSpace(a.Host)
+				if a.Port > 0 {
+					addr = fmt.Sprintf("%s:%d", addr, a.Port)
+				} else if !strings.Contains(addr, ":") {
+					addr += ":993"
+				}
+				imapAccounts = append(imapAccounts, proactive.IMAPTarget{
+					Addr:        addr,
+					Username:    a.Username,
+					PasswordEnv: a.PasswordEnv,
+					MaxMessages: 10,
+				})
+			}
 		}
 		if mc := c.Model; strings.TrimSpace(mc.Model) != "" {
 			if cl, err := entry.NewClient(mc); err == nil {
@@ -406,6 +655,9 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
+	if calDir == "" {
+		calDir = h.calendarsDir()
+	}
 	if vr := h.vaultRoot(); vr != "" {
 		watchDirs = append(watchDirs, vr)
 	}
@@ -415,8 +667,10 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 	}
 	runner := proactive.NewSensoryRunner(h.db, proactive.SensoryRunnerConfig{
 		WatchDirs:       watchDirs,
+		WatchURLs:       watchURLs,
+		IMAPAccounts:    imapAccounts,
 		SpeculativeRoot: specRoot,
-		CalendarDir:     h.calendarsDir(),
+		CalendarDir:     calDir,
 		ResolveCompleter: func() memory.PromptCompleter {
 			return completer
 		},

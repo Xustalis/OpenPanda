@@ -3,6 +3,7 @@
 package self
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -56,5 +57,12 @@ func TestV020ConstitutionalCriticalPrefixesAndTaintGuard(t *testing.T) {
 	}
 	if got := RecommendEvolutionLayer("kernel_race_bug"); got != LayerL3Kernel {
 		t.Fatalf("kernel_race_bug -> %s, want L3", got)
+	}
+
+	// Runtime enforcement inside Manager.Mint blocks tainted sessions before worktree lock.
+	mgr := New(dir, dir, nil)
+	taintedCtx := WithSessionTaint(context.Background(), "acting", true)
+	if _, err := mgr.Mint(taintedCtx, "HEAD", "injected patch", "0.2.0", nil, nil, GateDigest{}); !errors.Is(err, ErrTaintedSelfProposal) {
+		t.Fatalf("Manager.Mint did not reject tainted context: got %v", err)
 	}
 }

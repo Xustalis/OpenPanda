@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useState } from 'preact/hooks'
-import { api, type AssistantPulse, type AssistantVaultDoc } from '../api/client'
+import { api, type AssistantCardPreviewFile, type AssistantPulse, type AssistantVaultDoc } from '../api/client'
 import { t } from '../i18n'
 
 type PulseTab = 'today' | 'campaigns' | 'vault' | 'safety'
@@ -20,6 +20,9 @@ export function AssistantPulseBar() {
   const [capture, setCapture] = useState('')
   const [saving, setSaving] = useState(false)
   const [whyCardId, setWhyCardId] = useState<string | null>(null)
+  const [previewCardId, setPreviewCardId] = useState<string | null>(null)
+  const [previewFiles, setPreviewFiles] = useState<AssistantCardPreviewFile[]>([])
+  const [previewLoading, setPreviewLoading] = useState(false)
   const [feedback, setFeedback] = useState('')
 
   // Campaigns inline add
@@ -162,9 +165,34 @@ export function AssistantPulseBar() {
     }
   }
 
+  const togglePreview = async (cardId: string) => {
+    if (previewCardId === cardId) {
+      setPreviewCardId(null)
+      setPreviewFiles([])
+      return
+    }
+    setPreviewCardId(cardId)
+    setPreviewLoading(true)
+    try {
+      const res = await api.assistantPreviewCard(cardId)
+      setPreviewFiles(res.files ?? [])
+    } catch {
+      setPreviewFiles([])
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
+
   const resolveCard = async (cardId: string, action: 'accept' | 'dismiss') => {
     try {
-      await api.assistantResolveCard(cardId, action)
+      const res = await api.assistantResolveCard(cardId, action)
+      if (action === 'accept' && res.applied_path) {
+        setFeedback(t('assistant.cardApplied', { path: res.applied_path }))
+      }
+      if (previewCardId === cardId) {
+        setPreviewCardId(null)
+        setPreviewFiles([])
+      }
       await refresh()
     } catch {
       // ignore
@@ -273,13 +301,23 @@ export function AssistantPulseBar() {
                     >
                       <div style={{ fontWeight: 600 }}>{c.title}</div>
                       <div style={{ opacity: 0.85, marginTop: '2px' }}>{c.summary}</div>
-                      <div style={{ display: 'flex', gap: '6px', marginTop: '6px' }}>
+                      {c.artifact_path && (
+                        <div class="mono" style={{ fontSize: '10px', opacity: 0.6, marginTop: '2px', wordBreak: 'break-all' }}>
+                          {c.artifact_path}
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
                         <button type="button" class="btn-ghost" onClick={() => resolveCard(c.card_id, 'accept')}>
                           {t('assistant.cardAccept')}
                         </button>
                         <button type="button" class="btn-ghost" onClick={() => resolveCard(c.card_id, 'dismiss')}>
                           {t('assistant.cardDismiss')}
                         </button>
+                        {c.artifact_path && (
+                          <button type="button" class="btn-ghost" onClick={() => togglePreview(c.card_id)}>
+                            {previewCardId === c.card_id ? t('assistant.cardHidePreview') : t('assistant.cardPreview')}
+                          </button>
+                        )}
                         <button
                           type="button"
                           class="btn-ghost"
@@ -288,6 +326,35 @@ export function AssistantPulseBar() {
                           {t('assistant.cardWhy')}
                         </button>
                       </div>
+                      {previewCardId === c.card_id && (
+                        <div
+                          style={{
+                            marginTop: '6px',
+                            padding: '6px',
+                            borderRadius: '6px',
+                            background: 'rgba(128,128,128,0.08)',
+                            maxHeight: '220px',
+                            overflow: 'auto',
+                          }}
+                        >
+                          {previewLoading ? (
+                            <div style={{ opacity: 0.7 }}>...</div>
+                          ) : previewFiles.length === 0 ? (
+                            <div style={{ opacity: 0.7 }}>{t('assistant.cardNoFiles')}</div>
+                          ) : (
+                            previewFiles.map((f) => (
+                              <div key={f.name} style={{ marginBottom: '6px' }}>
+                                <div class="mono" style={{ fontSize: '11px', fontWeight: 600, opacity: 0.8 }}>
+                                  {f.name}
+                                </div>
+                                <pre style={{ margin: '2px 0 0', fontSize: '11px', whiteSpace: 'pre-wrap' }}>
+                                  {f.content}
+                                </pre>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
                       {whyCardId === c.card_id && c.why_json && (
                         <pre style={{ marginTop: '4px', fontSize: '11px', whiteSpace: 'pre-wrap', opacity: 0.75 }}>{c.why_json}</pre>
                       )}
@@ -316,6 +383,18 @@ export function AssistantPulseBar() {
                     <span>{b.title}</span>
                   </div>
                 ))}
+                {pulse.commitments && pulse.commitments.length > 0 && (
+                  <div style={{ marginTop: '10px' }}>
+                    <div style={{ fontWeight: 600, marginBottom: '4px' }}>{t('assistant.commitmentsHeading')}</div>
+                    {pulse.commitments.map((cm) => (
+                      <div key={cm.commitment_id} style={{ padding: '2px 0', opacity: 0.9 }}>
+                        <span class="mono" style={{ opacity: 0.65, marginRight: '6px' }}>[{cm.status}]</span>
+                        <span style={{ fontWeight: 600 }}>{cm.counterparty}: </span>
+                        <span>{cm.summary}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

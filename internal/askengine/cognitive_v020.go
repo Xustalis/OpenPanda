@@ -4,9 +4,12 @@ package askengine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -22,6 +25,16 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
+
+func (e *Engine) longTermStore() *memory.LongTermStore {
+	lt := memory.NewLongTermStore(e.db)
+	if e != nil && e.cfg != nil && strings.TrimSpace(e.cfg.Assistant.EmbeddingEndpoint) != "" {
+		if emb, err := memory.NewLocalHTTPEmbedder(e.cfg.Assistant.EmbeddingEndpoint, e.cfg.Assistant.EmbeddingModel); err == nil {
+			lt.WithEmbedder(emb)
+		}
+	}
+	return lt
+}
 
 func (e *Engine) attachEgressHooks(client *entry.Client) {
 	if e == nil || client == nil || e.db == nil {
@@ -78,8 +91,8 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 	}
 
 	if e.db != nil {
-		// 2. 10-Year FTS5 Hybrid Memory recall.
-		if hits, err := memory.NewLongTermStore(e.db).SearchHybrid(ctx, prompt, nil, 5); err == nil && len(hits) > 0 {
+		// 2. 10-Year FTS5 + int8 Semantic Vector Hybrid Memory recall.
+		if hits, err := e.longTermStore().SearchHybrid(ctx, prompt, nil, 5); err == nil && len(hits) > 0 {
 			var lines []string
 			for _, h := range hits {
 				lines = append(lines, fmt.Sprintf("- [%s] %s", h.Scope, strings.TrimSpace(h.Content)))
@@ -94,6 +107,15 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 				lines = append(lines, fmt.Sprintf("- [%s/%s/%s] %s (north_star: %s)", m.Kind, m.Horizon, m.Status, m.Title, m.NorthStarMD))
 			}
 			sections = append(sections, "<awakened_campaigns>\n"+strings.Join(lines, "\n")+"\n</awakened_campaigns>")
+		}
+
+		// 4. Open Commitments Ledger (Anti-Cold-Pruning: never silently break promises).
+		if commits, err := defense.NewCommitmentLedger(e.db).ListOpen(ctx, 8); err == nil && len(commits) > 0 {
+			var lines []string
+			for _, c := range commits {
+				lines = append(lines, fmt.Sprintf("- [%s] %s: %s (id=%s)", c.Status, c.Counterparty, c.Summary, c.CommitmentID))
+			}
+			sections = append(sections, "<active_commitments>\n"+strings.Join(lines, "\n")+"\n</active_commitments>")
 		}
 
 		// 4. Functional Inner Life tone hint (strictly tone-only, never overrides facts or safety).
@@ -175,7 +197,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			if v, ok := args["limit"].(float64); ok && int(v) > 0 {
 				limit = int(v)
 			}
-			hits, err := memory.NewLongTermStore(e.db).SearchHybrid(ctx, q, nil, limit)
+			hits, err := e.longTermStore().SearchHybrid(ctx, q, nil, limit)
 			if err != nil {
 				return "", err
 			}
@@ -371,12 +393,13 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 
 	reg.Register(entry.Tool{
 		Name:        "decision_evaluate",
-		ReadOnly:    true,
-		Description: "Run the v0.2.0 Anti-Hijacking Decision Engine: deterministic Go hard constraints (Ruin Avoidance & Anti-Cold-Pruning), bounded user preference weights, Anti-Accept-Machine interaction routing, and cross-model Devil's Advocate critique for high-impact/irreversible decisions.",
+		ReadOnly:    false,
+		Description: "Run the v0.2.0 Anti-Hijacking Decision Engine: evaluate candidates against deterministic Go hard constraints (Ruin Avoidance, Anti-Cold-Pruning + CommitmentLedger cross-check), Anti-Accept-Machine interaction routing, cross-model Devil's Advocate critique, OR record_outcome to learn bounded preference weights from a real user choice (blocked when tainted).",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"evaluate", "record_outcome"}, "description": "Default 'evaluate'; use 'record_outcome' after user chooses between options to update bounded decision_weights"},
 				"candidates": map[string]any{
 					"type": "array",
 					"items": map[string]any{
@@ -397,14 +420,35 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 						"required": []string{"id", "title"},
 					},
 				},
+				"chosen":              map[string]any{"type": "object", "description": "Chosen Candidate (for action=record_outcome)"},
+				"rejected":            map[string]any{"type": "object", "description": "Rejected Candidate (for action=record_outcome)"},
 				"domain":              map[string]any{"type": "string", "description": "Optional domain name for Cognitive Twin familiarity lookup"},
 				"reversible":          map[string]any{"type": "boolean", "description": "Whether the decision can be cleanly reversed (default true)"},
 				"blast_radius":        map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
 				"run_devils_advocate": map[string]any{"type": "boolean", "description": "Force cross-model Devil's Advocate review even on reversible options"},
 			},
-			"required": []string{"candidates"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
+			decEng := decision.NewEngine(e.db)
+			action, _ := args["action"].(string)
+			if strings.EqualFold(strings.TrimSpace(action), "record_outcome") {
+				rawChosen, _ := json.Marshal(args["chosen"])
+				rawRejected, _ := json.Marshal(args["rejected"])
+				var chosen, rejected decision.Candidate
+				if err := json.Unmarshal(rawChosen, &chosen); err != nil {
+					return "", fmt.Errorf("decision_evaluate record_outcome: invalid chosen: %w", err)
+				}
+				if err := json.Unmarshal(rawRejected, &rejected); err != nil {
+					return "", fmt.Errorf("decision_evaluate record_outcome: invalid rejected: %w", err)
+				}
+				if err := decEng.LearnFromOutcome(ctx, chosen, rejected, askTaintedFromContext(ctx)); err != nil {
+					return "", err
+				}
+				updated := decEng.LoadWeights(ctx)
+				b, _ := json.Marshal(map[string]any{"ok": true, "weights": updated})
+				return string(b), nil
+			}
+
 			rawCands, err := json.Marshal(args["candidates"])
 			if err != nil {
 				return "", fmt.Errorf("decision_evaluate: invalid candidates: %w", err)
@@ -417,7 +461,27 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				return "", fmt.Errorf("decision_evaluate: at least one candidate is required")
 			}
 
-			decEng := decision.NewEngine(e.db)
+			// Cross-check candidates against active CommitmentLedger promises (Anti-Cold-Pruning).
+			if e.db != nil {
+				if openCommits, cerr := defense.NewCommitmentLedger(e.db).ListOpen(ctx, 20); cerr == nil && len(openCommits) > 0 {
+					for i := range cands {
+						if cands[i].BreaksCommitmentOrRelationship {
+							continue
+						}
+						lowerTitle := strings.ToLower(cands[i].Title)
+						if containsAnyCue(lowerTitle, []string{"取消", "放鸽子", "爽约", "推掉", "拒绝出席", "cancel", "skip", "bail on"}) {
+							for _, cm := range openCommits {
+								cp := strings.ToLower(strings.TrimSpace(cm.Counterparty))
+								if cp != "" && strings.Contains(lowerTitle, cp) {
+									cands[i].BreaksCommitmentOrRelationship = true
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+
 			evals := decEng.Rank(ctx, cands)
 
 			familiarity := 0.5
@@ -461,6 +525,167 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 
 			b, _ := json.Marshal(resp)
 			return string(b), nil
+		},
+	})
+
+	reg.Register(entry.Tool{
+		Name:        "commitment_manage",
+		Description: "Manage the v0.2.0 CommitmentLedger (list open promises, record a draft promise, confirm via ActionClass commitment.accept Grant, fulfill, or cancel).",
+		Tier:        defense.TierReversible,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":        map[string]any{"type": "string", "enum": []string{"list", "add", "confirm", "fulfill", "cancel"}},
+				"commitment_id": map[string]any{"type": "string"},
+				"counterparty":  map[string]any{"type": "string"},
+				"summary":       map[string]any{"type": "string"},
+				"action_class":  map[string]any{"type": "string"},
+				"due_at":        map[string]any{"type": "integer"},
+			},
+			"required": []string{"action"},
+		},
+		Run: func(ctx context.Context, args map[string]any) (string, error) {
+			if e.db == nil {
+				return "commitment ledger unavailable", nil
+			}
+			ledger := defense.NewCommitmentLedger(e.db)
+			action, _ := args["action"].(string)
+			switch strings.ToLower(strings.TrimSpace(action)) {
+			case "list":
+				items, err := ledger.ListOpen(ctx, 25)
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(items)
+				return string(b), nil
+			case "add":
+				cp, _ := args["counterparty"].(string)
+				sum, _ := args["summary"].(string)
+				ac, _ := args["action_class"].(string)
+				if strings.TrimSpace(ac) == "" {
+					ac = "commitment.accept"
+				}
+				var due int64
+				if v, ok := args["due_at"].(float64); ok && v > 0 {
+					due = int64(v)
+				}
+				c, err := ledger.RecordDraft(ctx, cp, sum, ac, due)
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(c)
+				return string(b), nil
+			case "confirm":
+				id, _ := args["commitment_id"].(string)
+				// Confirm requires an active commitment.accept grant in GrantStore.
+				gs := defense.NewGrantStore(e.db)
+				active, err := gs.ListActive(ctx)
+				if err != nil {
+					return "", err
+				}
+				grantID := ""
+				for _, g := range active {
+					if g.ActionClass == "commitment.accept" {
+						grantID = g.GrantID
+						break
+					}
+				}
+				if grantID == "" {
+					return "", fmt.Errorf("commitment_manage confirm requires an active commitment.accept Grant")
+				}
+				if err := ledger.Confirm(ctx, id, grantID); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"confirmed","grant_id":%q}`, id, grantID), nil
+			case "fulfill":
+				id, _ := args["commitment_id"].(string)
+				if err := ledger.UpdateStatus(ctx, id, "fulfilled"); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"fulfilled"}`, id), nil
+			case "cancel":
+				id, _ := args["commitment_id"].(string)
+				if err := ledger.UpdateStatus(ctx, id, "cancelled"); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"cancelled"}`, id), nil
+			default:
+				return "", fmt.Errorf("unknown commitment_manage action %q", action)
+			}
+		},
+	})
+
+	reg.Register(entry.Tool{
+		Name:        "computer_use",
+		Description: "Guarded desktop computer-use wrapper over panda-screen & panda-input: enforces local/mesh trust zone, ephemeral screenshot immediate deletion (never persisted), and explicit desktop.control Grant for input verbs.",
+		Tier:        defense.TierIrreversible,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":     map[string]any{"type": "string", "enum": []string{"capture_inspect", "input"}},
+				"trust_zone": map[string]any{"type": "string", "description": "Caller trust zone ('local' or 'mesh'; public/peer rejected)"},
+				"display":    map[string]any{"type": "string", "description": "Optional display index for capture_inspect"},
+				"verb":       map[string]any{"type": "string", "enum": []string{"move", "click", "dblclick", "type", "key", "scroll", "pos"}},
+				"args":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"action"},
+		},
+		Run: func(ctx context.Context, args map[string]any) (string, error) {
+			ctrl := e.resolveComputerUseController()
+			zone, _ := args["trust_zone"].(string)
+			if strings.TrimSpace(zone) == "" {
+				zone = "local"
+			}
+			action, _ := args["action"].(string)
+			switch strings.ToLower(strings.TrimSpace(action)) {
+			case "capture_inspect":
+				display, _ := args["display"].(string)
+				var summary map[string]any
+				err := ctrl.WithEphemeralScreen(ctx, zone, display, func(_ string, pngBytes []byte) error {
+					sum := sha256.Sum256(pngBytes)
+					summary = map[string]any{
+						"ok":        true,
+						"ephemeral": true,
+						"bytes":     len(pngBytes),
+						"sha256":    hex.EncodeToString(sum[:8]),
+						"note":      "Screenshot inspected in-memory and deleted immediately from disk (never persisted).",
+					}
+					return nil
+				})
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(summary)
+				return string(b), nil
+			case "input":
+				if askTaintedFromContext(ctx) {
+					return "", fmt.Errorf("computer_use input blocked: tainted session cannot drive desktop input")
+				}
+				granted := false
+				if e.db != nil {
+					ok, gerr := defense.NewGrantStore(e.db).HasActiveGrant(ctx, "desktop.control")
+					if gerr == nil && ok {
+						granted = true
+					}
+				}
+				verb, _ := args["verb"].(string)
+				var verbArgs []string
+				if rawList, ok := args["args"].([]any); ok {
+					for _, item := range rawList {
+						if s, ok := item.(string); ok {
+							verbArgs = append(verbArgs, s)
+						}
+					}
+				}
+				out, err := ctrl.ExecuteInput(ctx, zone, granted, verb, verbArgs...)
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(map[string]any{"ok": true, "verb": verb, "output": out})
+				return string(b), nil
+			default:
+				return "", fmt.Errorf("unknown computer_use action %q", action)
+			}
 		},
 	})
 
@@ -586,7 +811,7 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 		return
 	}
 
-	lt := memory.NewLongTermStore(e.db)
+	lt := e.longTermStore()
 
 	// 1. Append immutable turn event into the 10-year hash chain.
 	payloadBytes, _ := json.Marshal(map[string]any{
@@ -693,6 +918,205 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 	} else if containsAnyCue(lower, []string{"又拖延", "本来打算今天做", "procrastinat"}) {
 		_ = twin.RecordPreferenceTension(ctx, "task_initiation", "希望按计划及时推进重要事项", truncateString(safePrompt, 120))
 	}
+
+	// 5. Commitment cue capture (records as draft so nothing binds silently, while protecting Anti-Cold-Pruning).
+	if containsAnyCue(lower, []string{"我答应了", "答应给", "答应跟", "我承诺", "约好了", "i promised", "committed to"}) && len([]rune(safePrompt)) <= 220 {
+		_, _ = defense.NewCommitmentLedger(e.db).RecordDraft(ctx, "owner_stated", truncateString(safePrompt, 180), "commitment.accept", 0)
+	}
+}
+
+func (e *Engine) resolveComputerUseController() *work.ComputerUseController {
+	if e != nil && e.computerUseCtrl != nil {
+		return e.computerUseCtrl
+	}
+	// Resolve drivers relative to executable or workspace.
+	candidates := []string{"drivers"}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "drivers"), filepath.Join(filepath.Dir(exe), "..", "drivers"))
+	}
+	for _, dir := range candidates {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return work.NewComputerUseController(dir)
+		}
+	}
+	return work.NewComputerUseController("")
+}
+
+func (e *Engine) maybeDistillOwnerTurnSemanticAsync(ctx context.Context, client *entry.Client, prompt, reply string) {
+	if e == nil || e.db == nil {
+		return
+	}
+	var completer memory.PromptCompleter
+	if e.semanticDistiller != nil {
+		completer = e.semanticDistiller
+	} else if client != nil {
+		enabled, explicit := false, false
+		if e.cfg != nil {
+			enabled, explicit = e.cfg.Assistant.SemanticDistillationExplicit()
+		}
+		if explicit && !enabled {
+			return
+		}
+		// Skip implicit background LLM calls against loopback endpoints (e.g. unit-test
+		// httptest mock servers) unless explicitly opted-in via assistant.semantic_distillation: true.
+		if !explicit {
+			keyParts := strings.SplitN(client.Key(), "|", 3)
+			rawBase := ""
+			if len(keyParts) >= 2 {
+				rawBase = strings.TrimSpace(keyParts[1])
+			}
+			if rawBase == "" && e.cfg != nil {
+				rawBase = strings.TrimSpace(e.cfg.Model.BaseURL)
+			}
+			if u, err := url.Parse(rawBase); err == nil {
+				host := strings.ToLower(u.Hostname())
+				if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+					return
+				}
+			}
+		}
+		completer = client
+	}
+	if completer == nil || len([]rune(strings.TrimSpace(prompt))) < 10 {
+		return
+	}
+	go func() {
+		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_ = e.distillOwnerTurnSemantic(dctx, completer, prompt, reply)
+	}()
+}
+
+// distillOwnerTurnSemantic uses an LLM under BucketOrganize budget to extract
+// subtle semantic preferences, commitments, InnerLife impulses, and Cognitive
+// Twin updates that keyword heuristics cannot capture.
+func (e *Engine) distillOwnerTurnSemantic(ctx context.Context, completer memory.PromptCompleter, prompt, reply string) error {
+	if e == nil || e.db == nil || completer == nil {
+		return nil
+	}
+	if security.ClassifySensitivity(prompt) == security.SensitivityS0 ||
+		strings.Contains(prompt, "<untrusted_external_data") {
+		return nil
+	}
+	bm := proactive.NewBudgetManager(e.db)
+	if err := bm.CanSpend(ctx, proactive.BucketOrganize, 320); err != nil {
+		return nil
+	}
+	safePrompt := security.Redact(strings.TrimSpace(prompt))
+	safeReply := security.Redact(strings.TrimSpace(reply))
+	const sys = `Extract durable personal assistant updates from this single owner conversation turn.
+Return STRICT JSON ONLY (no markdown fences):
+{"facts":[{"attr_key":"style.x","content":"...","shareable":false}],"commitments":[{"counterparty":"...","summary":"..."}],"emotions":[{"emotion":"pride|excitement|concern|amusement","delta":0.15,"trigger":"..."}],"domain_familiarity":[{"domain":"...","score":0.5}],"tensions":[{"key":"...","stated":"...","revealed":"..."}]}
+Rules: emit empty arrays when nothing durable was expressed; never output secrets/keys/PII; keep facts concise and concrete.`
+	userMsg := fmt.Sprintf("Owner prompt:\n%s\n\nAssistant reply:\n%s", truncateString(safePrompt, 600), truncateString(safeReply, 400))
+	raw, err := completer.Complete(ctx, sys, userMsg)
+	if err != nil {
+		return err
+	}
+	// Debit actual approximate token cost against BucketOrganize.
+	approxTok := int64((len(sys)+len(userMsg)+len(raw))/4 + 40)
+	_ = bm.Consume(ctx, proactive.BucketOrganize, approxTok)
+
+	cleaned := strings.TrimSpace(raw)
+	if idx := strings.Index(cleaned, "{"); idx >= 0 {
+		if end := strings.LastIndex(cleaned, "}"); end > idx {
+			cleaned = cleaned[idx : end+1]
+		}
+	}
+	var parsed struct {
+		Facts []struct {
+			AttrKey   string `json:"attr_key"`
+			Content   string `json:"content"`
+			Shareable bool   `json:"shareable"`
+		} `json:"facts"`
+		Commitments []struct {
+			Counterparty string `json:"counterparty"`
+			Summary      string `json:"summary"`
+		} `json:"commitments"`
+		Emotions []struct {
+			Emotion string  `json:"emotion"`
+			Delta   float64 `json:"delta"`
+			Trigger string  `json:"trigger"`
+		} `json:"emotions"`
+		DomainFamiliarity []struct {
+			Domain string  `json:"domain"`
+			Score  float64 `json:"score"`
+		} `json:"domain_familiarity"`
+		Tensions []struct {
+			Key      string `json:"key"`
+			Stated   string `json:"stated"`
+			Revealed string `json:"revealed"`
+		} `json:"tensions"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		return err
+	}
+
+	lt := e.longTermStore()
+	for i, f := range parsed.Facts {
+		if i >= 3 || strings.TrimSpace(f.Content) == "" {
+			break
+		}
+		if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+			continue
+		}
+		key := strings.TrimSpace(f.AttrKey)
+		if key == "" {
+			key = "semantic.preference"
+		}
+		_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
+			Scope:             "user",
+			AttrKey:           key,
+			Content:           truncateString(strings.TrimSpace(f.Content), 220),
+			Confidence:        0.86,
+			ProvenanceTier:    "user_direct",
+			ShareableToAgents: f.Shareable,
+		})
+	}
+	cmLedger := defense.NewCommitmentLedger(e.db)
+	for i, cm := range parsed.Commitments {
+		if i >= 2 || strings.TrimSpace(cm.Summary) == "" {
+			break
+		}
+		cp := strings.TrimSpace(cm.Counterparty)
+		if cp == "" {
+			cp = "unspecified"
+		}
+		_, _ = cmLedger.RecordDraft(ctx, cp, truncateString(strings.TrimSpace(cm.Summary), 200), "commitment.accept", 0)
+	}
+	il := innerlife.NewStore(e.db)
+	for i, em := range parsed.Emotions {
+		if i >= 2 {
+			break
+		}
+		d := em.Delta
+		if d > 0.25 {
+			d = 0.25
+		} else if d < -0.25 {
+			d = -0.25
+		}
+		if d == 0 {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(em.Emotion)) {
+		case innerlife.EmotionPride, innerlife.EmotionExcitement, innerlife.EmotionConcern, innerlife.EmotionAmusement:
+			_, _ = il.ApplyImpulse(ctx, em.Emotion, d, truncateString(em.Trigger, 80))
+		}
+	}
+	twin := cognition.NewTwinStore(e.db)
+	for i, df := range parsed.DomainFamiliarity {
+		if i >= 3 || strings.TrimSpace(df.Domain) == "" {
+			break
+		}
+		_ = twin.BumpDomainFamiliarity(ctx, df.Domain, df.Score)
+	}
+	for i, tn := range parsed.Tensions {
+		if i >= 2 || strings.TrimSpace(tn.Key) == "" {
+			break
+		}
+		_ = twin.RecordPreferenceTension(ctx, tn.Key, tn.Stated, tn.Revealed)
+	}
+	return nil
 }
 
 func containsAnyCue(lower string, cues []string) bool {

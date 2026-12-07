@@ -111,6 +111,8 @@ func dispatchSub(sub string, args []string) {
 		runGrant(args)
 	case "brain":
 		runBrain(args)
+	case "tray":
+		runTray(args)
 	case "config":
 		runConfig(args)
 	case "model", "models":

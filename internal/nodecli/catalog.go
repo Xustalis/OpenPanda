@@ -207,6 +207,9 @@ var catalog = []Command{
 	{Names: []string{"brain"},
 		Usage:   "panda brain status|promote|mode <auto|manual>",
 		HelpKey: "cli.help.d.brain", Group: GroupRuntime},
+	{Names: []string{"tray"},
+		Usage:   "panda tray [start|capture [text]|install]",
+		HelpKey: "cli.help.d.tray", Group: GroupRuntime},
 
 	// — settings —
 	{Names: []string{"model", "models"},

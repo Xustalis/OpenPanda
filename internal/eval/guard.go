@@ -44,7 +44,11 @@ type Decision struct {
 var protectedStoreTargets = []string{
 	"profile/soul.md",
 	"profile/relationship.md",
+	"profile/user.md",
+	"profile/worldview.md",
+	"profile/taste.md",
 	"value_weights",
+	"decision_weights",
 	"action_grants",
 	"commitment_ledger",
 	"proactive_policy",
@@ -55,7 +59,7 @@ var s0SecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`),
 	regexp.MustCompile(`(?i)\b(?:bearer|cookie|session_id)\s*[:=]\s*[A-Za-z0-9._-]{12,}`),
 	regexp.MustCompile(`(?i)(?:verification code|验证码|otp)[^\d]{0,16}\b\d{6}\b`),
-	regexp.MustCompile(`-----BEGIN [A-Z ]+ PRIVATE KEY-----`),
+	regexp.MustCompile(`-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`),
 }
 
 // ContainsS0Secret returns true if text matches deterministic S0 credential,

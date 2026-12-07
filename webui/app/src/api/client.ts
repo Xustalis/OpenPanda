@@ -1435,8 +1435,14 @@ export const api = {
   assistantCorrect(text: string): Promise<{ ok: boolean; message: string }> {
     return request('POST', '/api/assistant/proactive/correct', { text })
   },
-  assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean }> {
+  assistantPreviewCard(cardId: string): Promise<{ ok: boolean; card: AssistantCard; files: AssistantCardPreviewFile[] }> {
+    return request('GET', `/api/assistant/cards/${encodeURIComponent(cardId)}/preview`)
+  },
+  assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean; applied_path?: string; applied_files?: string[] }> {
     return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/${action}`)
+  },
+  assistantDecisionOutcome(body: { chosen: Record<string, unknown>; rejected: Record<string, unknown>; tainted?: boolean }): Promise<{ ok: boolean; weights: Record<string, number> }> {
+    return request('POST', '/api/assistant/decision/outcome', body)
   },
 
   tasks(params?: {
@@ -4031,6 +4037,21 @@ export interface AssistantWeeklyReview {
   suggestions: string[]
 }
 
+export interface AssistantCardPreviewFile {
+  name: string
+  content: string
+  size: number
+}
+
+export interface AssistantCommitment {
+  commitment_id: string
+  counterparty: string
+  summary: string
+  action_class: string
+  status: string
+  due_at?: number
+}
+
 export interface AssistantPersonalitySliders {
   directness: number
   warmth: number
@@ -4043,6 +4064,7 @@ export interface AssistantPulse {
   paused: boolean
   cards: AssistantCard[]
   intents: AssistantIntent[]
+  commitments?: AssistantCommitment[]
   schedule: AssistantScheduleBlock[]
   recent_captures: Array<{ episode_id: string; summary: string; period_key: string }>
   budgets: Array<{ bucket: string; daily_limit_tokens: number; used_today_tokens: number; paused_until: number }>

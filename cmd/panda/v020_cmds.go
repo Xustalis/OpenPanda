@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,7 +16,10 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/intent"
+	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	"github.com/Xustalis/OpenPanda/internal/storage"
+	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
 func openV020DB(configPath string) (*config.Config, *sql.DB, func()) {
@@ -290,4 +294,51 @@ func runBrain(args []string) {
 
 func brainUsage() {
 	fmt.Fprintln(os.Stderr, "usage: panda brain <status|promote|mode> [args]")
+}
+
+// sensoryRunnerConfigFor maps config.Config (including assistant.watch_urls,
+// assistant.imap_accounts, assistant.watch_dirs, and assistant.calendar_dir)
+// into a live proactive.SensoryRunnerConfig shared by `panda daemon` and `panda web`.
+func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptCompleter, browser work.BrowserDriver) proactive.SensoryRunnerConfig {
+	specRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "speculative")
+	calDir := strings.TrimSpace(cfg.Assistant.CalendarDir)
+	if calDir == "" {
+		calDir = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "calendars")
+	}
+	vaultDir := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
+	watchDirs := []string{cfg.Storage.WorkPath, vaultDir}
+	watchDirs = append(watchDirs, cfg.Assistant.EffectiveWatchDirs()...)
+
+	var watchURLs []proactive.WatchURLTarget
+	for _, u := range cfg.Assistant.WatchURLs {
+		if strings.TrimSpace(u.URL) != "" {
+			watchURLs = append(watchURLs, proactive.WatchURLTarget{URL: u.URL, Label: u.Label})
+		}
+	}
+	var imapAccounts []proactive.IMAPTarget
+	for _, a := range cfg.Assistant.IMAPAccounts {
+		if strings.TrimSpace(a.Host) != "" && strings.TrimSpace(a.Username) != "" {
+			addr := strings.TrimSpace(a.Host)
+			if a.Port > 0 {
+				addr = fmt.Sprintf("%s:%d", addr, a.Port)
+			} else if !strings.Contains(addr, ":") {
+				addr += ":993"
+			}
+			imapAccounts = append(imapAccounts, proactive.IMAPTarget{
+				Addr:        addr,
+				Username:    a.Username,
+				PasswordEnv: a.PasswordEnv,
+				MaxMessages: 10,
+			})
+		}
+	}
+	return proactive.SensoryRunnerConfig{
+		WatchDirs:        watchDirs,
+		WatchURLs:        watchURLs,
+		IMAPAccounts:     imapAccounts,
+		SpeculativeRoot:  specRoot,
+		CalendarDir:      calDir,
+		ResolveCompleter: resolve,
+		Browser:          browser,
+	}
 }
