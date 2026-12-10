@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ const (
 
 	StatusActive    = "active"
 	StatusDormant   = "dormant"
+	StatusBlocked   = "blocked"
+	StatusReviewDue = "review_due"
 	StatusAdvancing = "advancing"
 	StatusAchieved  = "achieved"
 	StatusPivoted   = "pivoted"
@@ -195,17 +198,95 @@ func (s *Store) MatchOpportunity(ctx context.Context, text string) ([]Intent, er
 	return matched, nil
 }
 
-// FindDueForDriftReview returns active/dormant campaigns whose NextReviewAt has passed.
+// FindDueForDriftReview returns active/dormant/blocked campaigns whose NextReviewAt has passed.
 func (s *Store) FindDueForDriftReview(ctx context.Context) ([]Intent, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT intent_id, kind, origin, horizon, title, north_star_md, done_criteria, owner, current_phase, key_bottleneck, opportunity_patterns, domain_safety, salience, stagnation_days, next_review_at, status, linked_goal_id, created_at, updated_at
-		 FROM intents WHERE kind = 'campaign' AND status IN ('active', 'dormant') AND next_review_at > 0 AND next_review_at <= ?`,
+		 FROM intents WHERE kind = 'campaign' AND status IN ('active', 'dormant', 'blocked') AND next_review_at > 0 AND next_review_at <= ?`,
 		s.now().Unix())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanIntents(rows)
+}
+
+// MissedReviewItem preserves the original scheduled review date of a campaign
+// whose review window elapsed while the Brain was offline.
+type MissedReviewItem struct {
+	IntentID      string `json:"intent_id"`
+	Title         string `json:"title"`
+	OriginalDueAt int64  `json:"original_due_at"`
+	NextReviewAt  int64  `json:"next_review_at"`
+}
+
+// MissedReviewRollup collapses all reviews missed during offline/downtime into
+// ONE single summary digest entry without re-running backlogged schedules.
+type MissedReviewRollup struct {
+	Items   []MissedReviewItem `json:"items"`
+	Summary string             `json:"summary"`
+}
+
+// RollupMissedReviews finds all overdue campaigns as of now, marks them
+// review_due, advances their next_review_at strictly past now (so repeated ticks
+// never spam duplicate reminders), and returns one merged rollup preserving each
+// campaign's original due date.
+func (s *Store) RollupMissedReviews(ctx context.Context, now time.Time) (MissedReviewRollup, error) {
+	if now.IsZero() {
+		now = s.now()
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT intent_id, kind, origin, horizon, title, north_star_md, done_criteria, owner, current_phase, key_bottleneck, opportunity_patterns, domain_safety, salience, stagnation_days, next_review_at, status, linked_goal_id, created_at, updated_at
+		 FROM intents
+		 WHERE kind = 'campaign' AND status IN ('active', 'dormant', 'blocked') AND next_review_at > 0 AND next_review_at <= ?
+		 ORDER BY next_review_at ASC`, now.Unix())
+	if err != nil {
+		return MissedReviewRollup{}, err
+	}
+	due, err := scanIntents(rows)
+	_ = rows.Close()
+	if err != nil || len(due) == 0 {
+		return MissedReviewRollup{}, err
+	}
+
+	var rollup MissedReviewRollup
+	var titles []string
+	for _, it := range due {
+		nextAt := nextReviewCadence(now, it.Horizon).Unix()
+		_, _ = s.db.ExecContext(ctx,
+			`UPDATE intents SET status = ?, next_review_at = ?, updated_at = ? WHERE intent_id = ?`,
+			StatusReviewDue, nextAt, now.Unix(), it.ID,
+		)
+		rollup.Items = append(rollup.Items, MissedReviewItem{
+			IntentID:      it.ID,
+			Title:         it.Title,
+			OriginalDueAt: it.NextReviewAt,
+			NextReviewAt:  nextAt,
+		})
+		titles = append(titles, fmt.Sprintf("「%s」（原定 %s）", it.Title, time.Unix(it.NextReviewAt, 0).UTC().Format("2006-01-02")))
+	}
+	rollup.Summary = fmt.Sprintf("离线期间共有 %d 项长期战役到达复核窗口，已合并为本次摘要（不补跑历史打扰）：%s", len(rollup.Items), strings.Join(titles, "、"))
+	return rollup, nil
+}
+
+// MarkBlocked transitions a campaign to blocked with an explicit bottleneck note.
+func (s *Store) MarkBlocked(ctx context.Context, id, bottleneck string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE intents SET status = ?, key_bottleneck = ?, updated_at = ? WHERE intent_id = ?`,
+		StatusBlocked, strings.TrimSpace(bottleneck), s.now().Unix(), strings.TrimSpace(id),
+	)
+	return err
+}
+
+func nextReviewCadence(now time.Time, horizon string) time.Time {
+	switch strings.ToLower(strings.TrimSpace(horizon)) {
+	case "day", "week":
+		return now.AddDate(0, 0, 7)
+	case "month", "quarter":
+		return now.AddDate(0, 1, 0)
+	default:
+		return now.AddDate(0, 3, 0)
+	}
 }
 
 // CheckDomainGuardrail enforces sensitive-domain boundaries: health campaigns

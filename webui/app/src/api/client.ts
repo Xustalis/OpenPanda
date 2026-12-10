@@ -1411,6 +1411,31 @@ export const api = {
   assistantSearchMemory(q: string): Promise<{ query: string; hits: Array<{ doc_id: string; scope: string; content: string; score: number }> }> {
     return request('GET', `/api/assistant/memory/search?q=${encodeURIComponent(q)}`)
   },
+  assistantMemoryFacts(): Promise<{ facts: AssistantMemoryFact[]; episodes: AssistantMemoryEpisode[] }> {
+    return request('GET', '/api/assistant/memory/facts')
+  },
+  assistantCreateFact(content: string, category: AssistantMemoryCategory): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
+    return request('POST', '/api/assistant/memory/facts', { content, category })
+  },
+  assistantUpdateFact(id: string, content: string): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
+    return request('PUT', `/api/assistant/memory/facts/${encodeURIComponent(id)}`, { content })
+  },
+  assistantDeleteFact(id: string): Promise<{ ok: boolean; deleted: string }> {
+    return request('DELETE', `/api/assistant/memory/facts/${encodeURIComponent(id)}`)
+  },
+  assistantDeleteEpisode(id: string): Promise<{ ok: boolean; deleted: string }> {
+    return request('DELETE', `/api/assistant/memory/episodes/${encodeURIComponent(id)}`)
+  },
+  assistantMemoryNarrative(loc?: string): Promise<{ narrative: AssistantMemoryNarrative; has_material: boolean }> {
+    const q = loc ? `?locale=${encodeURIComponent(loc)}` : ''
+    return request('GET', `/api/assistant/memory/narrative${q}`)
+  },
+  assistantSaveNarrative(content: string, expectedSha256?: string): Promise<{ ok: boolean; narrative: AssistantMemoryNarrative }> {
+    return request('PUT', '/api/assistant/memory/narrative', { content, expected_sha256: expectedSha256 ?? '' })
+  },
+  assistantSynthesizeNarrative(loc?: string): Promise<{ ok: boolean; narrative: AssistantMemoryNarrative }> {
+    return request('POST', '/api/assistant/memory/narrative/synthesize', { locale: loc ?? '' })
+  },
   assistantVault(): Promise<{ root: string; profiles: AssistantVaultDoc[] }> {
     return request('GET', '/api/assistant/vault')
   },
@@ -1438,11 +1463,44 @@ export const api = {
   assistantPreviewCard(cardId: string): Promise<{ ok: boolean; card: AssistantCard; files: AssistantCardPreviewFile[] }> {
     return request('GET', `/api/assistant/cards/${encodeURIComponent(cardId)}/preview`)
   },
+  assistantEditCardDraft(cardId: string, filename: string, content: string): Promise<{ ok: boolean; filename: string; feedback: { edit_ratio: number; classification: string; episode_recorded: boolean } }> {
+    return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/edit`, { filename, content })
+  },
   assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean; applied_path?: string; applied_files?: string[] }> {
     return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/${action}`)
   },
   assistantDecisionOutcome(body: { chosen: Record<string, unknown>; rejected: Record<string, unknown>; tainted?: boolean }): Promise<{ ok: boolean; weights: Record<string, number> }> {
     return request('POST', '/api/assistant/decision/outcome', body)
+  },
+  assistantMind(): Promise<AssistantMindResponse> {
+    return request('GET', '/api/assistant/mind')
+  },
+  assistantFractalCompact(): Promise<{ ok: boolean; report: AssistantFractalReport }> {
+    return request('POST', '/api/assistant/fractal/compact')
+  },
+  assistantVaultSync(): Promise<{ ok: boolean; synced: number; notes: string[] }> {
+    return request('POST', '/api/assistant/vault/sync')
+  },
+  assistantBrainStatus(): Promise<AssistantBrainStatus> {
+    return request('GET', '/api/assistant/brain')
+  },
+  assistantBrainSyncNow(peerUrl?: string): Promise<AssistantBrainSyncNowResponse> {
+    return request('POST', '/api/assistant/brain/sync-now', peerUrl ? { peer_url: peerUrl } : {})
+  },
+  assistantPrefConflicts(): Promise<{ ok: boolean; conflicts: AssistantPrefConflict[] }> {
+    return request('GET', '/api/assistant/preferences/conflicts')
+  },
+  assistantResolvePrefConflict(id: string, acceptProposed: boolean): Promise<{ ok: boolean; conflict_id: string }> {
+    return request('POST', `/api/assistant/preferences/conflicts/${encodeURIComponent(id)}/resolve`, { accept_proposed: acceptProposed })
+  },
+  assistantRateIdea(body: { card_id: string; valuable: boolean; novelty_rating?: number; week_key?: string }): Promise<{ ok: boolean; expression_bar: number }> {
+    return request('POST', '/api/assistant/ideas/rate', body)
+  },
+  assistantBlindEvalSummary(): Promise<{ ok: boolean; summary: AssistantBlindEvalSummary }> {
+    return request('GET', '/api/assistant/eval/blind')
+  },
+  assistantRecordBlindEval(body: { task_summary: string; winner: 'engine' | 'direct' | 'tie'; notes?: string }): Promise<{ ok: boolean }> {
+    return request('POST', '/api/assistant/eval/blind', body)
   },
 
   tasks(params?: {
@@ -4041,6 +4099,91 @@ export interface AssistantCardPreviewFile {
   name: string
   content: string
   size: number
+  binary?: boolean
+}
+
+export interface AssistantMindResponse {
+  ok: boolean
+  mind: {
+    stage: string
+    turn_count: number
+    worldview?: string[]
+    taste?: string[]
+    milestones?: string[]
+  }
+  fractal_counts: Record<string, number>
+  chain_ok: boolean
+  events_verified: number
+}
+
+export interface AssistantFractalReport {
+  daily_created: number
+  weekly_created: number
+  monthly_created: number
+  yearly_created: number
+  archived_files: number
+}
+
+export interface AssistantPrefConflict {
+  conflict_id: string
+  scope: string
+  attr_key: string
+  existing_fact_id: string
+  existing_content: string
+  proposed_content: string
+  status: string
+  created_at: number
+}
+
+export interface AssistantBlindEvalSummary {
+  total_runs: number
+  engine_wins: number
+  direct_wins: number
+  ties: number
+  engine_win_rate: number
+  meets_gate: boolean
+  threshold: number
+}
+
+export interface AssistantBrainSyncSummary {
+  local_seq: number
+  local_chain_hash: string
+  vault_digest: string
+  vault_file_count: number
+  pending_outbox: number
+  orphan_count: number
+}
+
+export interface AssistantBrainStatus {
+  ok: boolean
+  initialized: boolean
+  local_node: string
+  is_primary: boolean
+  configured_peers: number
+  lease: {
+    owner_node: string
+    epoch: number
+    failover_mode: string
+    last_heartbeat_at: number
+    last_sync_seq: number
+  }
+  sync_summary?: AssistantBrainSyncSummary
+}
+
+export interface AssistantBrainSyncNowResponse {
+  ok: boolean
+  error?: string
+  mesh_peers_triggered: number
+  results: Array<{
+    peer_key: string
+    events_applied: number
+    facts_applied: number
+    episodes_applied: number
+    vault_files_applied: number
+    vault_conflicts?: string[]
+    lag: number
+  }>
+  sync_summary?: AssistantBrainSyncSummary
 }
 
 export interface AssistantCommitment {
@@ -4050,6 +4193,39 @@ export interface AssistantCommitment {
   action_class: string
   status: string
   due_at?: number
+}
+
+export type AssistantMemoryCategory = 'about' | 'preferences' | 'projects' | 'events'
+
+export interface AssistantMemoryFact {
+  fact_id: string
+  scope: string
+  attr_key: string
+  category: AssistantMemoryCategory
+  content: string
+  confidence: number
+  provenance_tier: string
+  shareable_to_agents: boolean
+  updated_at: number
+}
+
+export interface AssistantMemoryEpisode {
+  episode_id: string
+  granularity: string
+  period_key: string
+  summary: string
+  created_at: number
+}
+
+export interface AssistantMemoryNarrative {
+  path?: string
+  content: string
+  sha256: string
+  source_hash?: string
+  user_edited: boolean
+  generated_by: string
+  updated_at: number
+  stale: boolean
 }
 
 export interface AssistantPersonalitySliders {

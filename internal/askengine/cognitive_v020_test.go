@@ -396,3 +396,243 @@ func TestRuntimeGuardsGrantStoreCommitmentsComputerUseAndSemanticDistillation(t 
 		t.Fatalf("expected BucketOrganize debited after semantic distillation, got %+v err=%v", orgSt, err)
 	}
 }
+
+func TestAssistantManageToolAndConversationalCalibration(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "data", "panda.db")
+	workPath := filepath.Join(tmp, "work")
+	specDir := filepath.Join(tmp, "data", "speculative", "contest-prep")
+	if err := os.MkdirAll(specDir, 0o755); err != nil {
+		t.Fatalf("mkdir spec: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(specDir, "PREP_DRAFT.md"), []byte("# 赛前准备\n检查报名材料"), 0o600); err != nil {
+		t.Fatalf("write draft: %v", err)
+	}
+
+	e := &Engine{
+		db: db,
+		cfg: &config.Config{
+			Storage: config.StorageConfig{
+				DBPath:     dbPath,
+				WorkPath:   workPath,
+				MemoryPath: filepath.Join(tmp, "memory", "MEMORY.md"),
+			},
+		},
+	}
+
+	// 1. Seed a pending proactive card and verify enrichCognitiveMemory surfaces it naturally.
+	loop := proactive.NewLoopStore(db)
+	card, err := loop.CreateCard(ctx, proactive.ProactiveCard{
+		Kind:         "speculative_draft",
+		Title:        "已为机器人赛准备初稿",
+		Summary:      "检测到官网更新，已生成 PREP_DRAFT.md",
+		ArtifactPath: specDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateCard: %v", err)
+	}
+	if enriched := e.enrichCognitiveMemory(ctx, "早上好", ""); !strings.Contains(enriched, "<pending_proactive_drafts") || !strings.Contains(enriched, card.CardID) {
+		t.Fatalf("expected pending proactive draft in conversation context, got:\n%s", enriched)
+	}
+
+	reg := entry.NewRegistry()
+	registerCognitiveTools(reg, e)
+	tool, ok := reg.Lookup("assistant_manage")
+	if !ok {
+		t.Fatal("assistant_manage tool not registered")
+	}
+
+	// 2. Schedule & weekly_review work directly in conversation.
+	schedOut, err := tool.Run(ctx, map[string]any{"action": "schedule"})
+	if err != nil || !strings.Contains(schedOut, "schedule") {
+		t.Fatalf("schedule failed: %q err=%v", schedOut, err)
+	}
+	revOut, err := tool.Run(ctx, map[string]any{"action": "weekly_review"})
+	if err != nil || !strings.Contains(revOut, "accepted_cards") {
+		t.Fatalf("weekly_review failed: %q err=%v", revOut, err)
+	}
+
+	// 3. preview_draft reads confined draft files and triggers taint propagation.
+	prevCall := &entry.ToolCall{Tool: "assistant_manage", Arguments: map[string]any{"action": "preview_draft", "card_id": card.CardID}}
+	if !toolCallIntroducesTaint(prevCall, "{}") {
+		t.Fatal("preview_draft must introduce session taint")
+	}
+	prevOut, err := tool.Run(ctx, prevCall.Arguments)
+	if err != nil || !strings.Contains(prevOut, "检查报名材料") {
+		t.Fatalf("preview_draft failed: %q err=%v", prevOut, err)
+	}
+
+	// 4. Tainted session cannot accept_draft or calibrate_style or adjust_proactive.
+	for _, mutAction := range []string{"accept_draft", "adjust_proactive", "calibrate_style"} {
+		call := &entry.ToolCall{Tool: "assistant_manage", Arguments: map[string]any{"action": mutAction}}
+		if allowed, _ := e.checkRuntimeToolGuard(ctx, true, call); allowed {
+			t.Fatalf("tainted session must block assistant_manage %s", mutAction)
+		}
+	}
+
+	// 5. Clean owner session accepts draft -> files materialized into deliverables.
+	accOut, err := tool.Run(ctx, map[string]any{"action": "accept_draft", "card_id": card.CardID})
+	if err != nil || !strings.Contains(accOut, "deliverables") {
+		t.Fatalf("accept_draft failed: %q err=%v", accOut, err)
+	}
+
+	// 6. Pause proactive via conversation -> suppresses pending drafts block.
+	if _, err := tool.Run(ctx, map[string]any{"action": "adjust_proactive", "paused": true}); err != nil {
+		t.Fatalf("pause failed: %v", err)
+	}
+	if enriched := e.enrichCognitiveMemory(ctx, "早上好", ""); !strings.Contains(enriched, "<proactive_status>paused") {
+		t.Fatalf("expected paused proactive status, got:\n%s", enriched)
+	}
+
+	// 7. Conversational style calibration updates TwinStore and injects natural guidance.
+	calOut, err := tool.Run(ctx, map[string]any{"action": "calibrate_style", "dimension": "directness", "direction": "more", "note": "回答直奔结论"})
+	if err != nil || !strings.Contains(calOut, "conclusion-first") {
+		t.Fatalf("calibrate_style failed: %q err=%v", calOut, err)
+	}
+	if enriched := e.enrichCognitiveMemory(ctx, "聊聊", ""); !strings.Contains(enriched, "guidance:") || !strings.Contains(enriched, "conclusion-first") {
+		t.Fatalf("expected natural style guidance in enriched memory, got:\n%s", enriched)
+	}
+
+	// 8. Multiple explicit preferences in distillOwnerTurn do NOT overwrite each other.
+	e.distillOwnerTurn(ctx, "记住我不吃香菜", "好的")
+	e.distillOwnerTurn(ctx, "记住我喜欢凌晨写代码", "好的")
+	facts, err := e.longTermStore().ListActiveFacts(ctx, "user", 50)
+	if err != nil {
+		t.Fatalf("ListActiveFacts: %v", err)
+	}
+	var sawCilantro, sawNight bool
+	for _, f := range facts {
+		if strings.Contains(f.Content, "香菜") {
+			sawCilantro = true
+		}
+		if strings.Contains(f.Content, "凌晨写代码") {
+			sawNight = true
+		}
+	}
+	if !sawCilantro || !sawNight {
+		t.Fatalf("expected both explicit preferences preserved without overwrite, got %+v", facts)
+	}
+}
+
+func TestNextGenCognitiveLoopMindDecisionProxyAndInspectUI(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	e := &Engine{
+		db: db,
+		cfg: &config.Config{
+			Storage: config.StorageConfig{
+				DBPath:     filepath.Join(tmp, "data", "panda.db"),
+				WorkPath:   filepath.Join(tmp, "work"),
+				MemoryPath: filepath.Join(tmp, "memory", "MEMORY.md"),
+			},
+		},
+		computerUseCtrl: &work.ComputerUseController{
+			InspectFunc: func(_ context.Context, appName string, _ int) (work.UISnapshot, error) {
+				return work.UISnapshot{
+					Platform:    "darwin",
+					AppName:     appName,
+					WindowTitle: "报名表",
+					Elements: []work.UIElement{
+						{Ref: "@u1", Role: "AXButton", Name: "保存草稿", X: 100, Y: 200, W: 80, H: 30},
+					},
+				}, nil
+			},
+		},
+	}
+
+	// 1. Semantic distillation evolves WORLDVIEW, TASTE, RELATIONSHIP milestone, and emergent long-horizon Intent.
+	distillLLM := stubSemanticCompleter{
+		reply: `{
+			"facts": [],
+			"commitments": [],
+			"emotions": [{"emotion":"excitement","delta":0.2,"trigger":"确立下一代引擎架构"}],
+			"domain_familiarity": [{"domain":"systems","score":0.85}],
+			"tensions": [],
+			"worldview": [{"topic":"local_cognitive_os","stance":"个人AI引擎必须扎根本地设备网络","evidence":"跨设备实战","conviction":0.88}],
+			"taste": [{"domain":"architecture","principle":"拒绝浅层壳子，坚持可验证的真实引擎能力","anti_pattern":"关键词硬编码伪装智能","evidence":"v0.2.0复盘"}],
+			"milestones": [{"key":"v020_upgrade","summary":"一起攻破了下一代认知与行动引擎"}],
+			"emergent_intents": [{"title":"10年个人知识与作品沉淀","horizon":"decade","north_star":"把每次思考与项目积累成复利资产","patterns":["知识沉淀","复利","作品"]}]
+		}`,
+	}
+	if err := e.distillOwnerTurnSemantic(ctx, distillLLM, "我们要把 OpenPanda 做成真正超越普通工具的下一代本地认知引擎，把十年思考做成复利", "同意，拒绝浅层壳子。"); err != nil {
+		t.Fatalf("distillOwnerTurnSemantic: %v", err)
+	}
+
+	// 2. Enriched system memory includes <living_inner_mind> with worldview, taste, and milestone.
+	enriched := e.enrichCognitiveMemory(ctx, "帮我看看这个架构设计怎么样", "")
+	if !strings.Contains(enriched, "<living_inner_mind") ||
+		!strings.Contains(enriched, "扎根本地设备网络") ||
+		!strings.Contains(enriched, "拒绝浅层壳子") {
+		t.Fatalf("expected living_inner_mind with worldview & taste in enriched memory, got:\n%s", enriched)
+	}
+
+	// 3. Natural-language dilemma mode in decision_evaluate works end-to-end without manual 0..1 candidate JSON.
+	e.semanticDistiller = stubSemanticCompleter{
+		reply: `{
+			"domain": "systems",
+			"reversible": true,
+			"blast_radius": "low",
+			"real_life_impact_3mo": "保持纯Go零CGO可让跨平台发布零维护负担",
+			"undo_or_fallback_path": "如需复杂排版可随时切换到独立导出服务",
+			"candidates": [
+				{"id":"pure_go","title":"用纯Go stdlib生成OOXML","efficiency":0.85,"energy_friction":0.2,"campaign_progress":0.9,"social_capital_impact":0.2,"asymmetric_option_value":0.6,"capped_downside":true,"ruin_risk":false,"breaks_commitment_or_relationship":false,"failure_mode":"复杂图表需后续补齐"},
+				{"id":"heavy_cgo","title":"引入重型CGO桌面库","efficiency":0.5,"energy_friction":0.8,"campaign_progress":0.4,"social_capital_impact":0.0,"asymmetric_option_value":0.1,"capped_downside":false,"ruin_risk":true,"breaks_commitment_or_relationship":false,"failure_mode":"破坏跨平台编译链"}
+			]
+		}`,
+	}
+	reg := entry.NewRegistry()
+	registerCognitiveTools(reg, e)
+
+	decTool, ok := reg.Lookup("decision_evaluate")
+	if !ok {
+		t.Fatal("decision_evaluate tool not registered")
+	}
+	decOut, err := decTool.Run(ctx, map[string]any{
+		"dilemma": "生成 Word/Excel 交付文档时，是用纯 Go 生成 OOXML 还是引入重型 CGO 库？",
+		"domain":  "systems",
+	})
+	if err != nil {
+		t.Fatalf("decision_evaluate dilemma mode failed: %v", err)
+	}
+	if !strings.Contains(decOut, "pure_go") || !strings.Contains(decOut, "converge_and_proceed") {
+		t.Fatalf("expected converged pure_go advice, got: %s", decOut)
+	}
+
+	// 4. cognitive_proxy_plan decomposes overloaded workload and injects evolved taste into autonomous tracks.
+	e.semanticDistiller = stubSemanticCompleter{
+		reply: `{
+			"tracks": [
+				{"id":"t1","title":"自动生成比赛技术报告Word与Excel","kind":"autonomous_prep","requires_external_sign":false,"instruction":"产出成品包","success_criteria":"REPORT.docx + xlsx"},
+				{"id":"t2","title":"正式提交竞赛报名承诺","kind":"decision_fork","requires_external_sign":true,"counterparty":"大赛组委会","action_class":"commitment.accept","instruction":"确认成员名单后提交","success_criteria":"人工确认"}
+			]
+		}`,
+	}
+	proxyTool, ok := reg.Lookup("cognitive_proxy_plan")
+	if !ok {
+		t.Fatal("cognitive_proxy_plan tool not registered")
+	}
+	proxyOut, err := proxyTool.Run(ctx, map[string]any{"goal": "准备比赛报告并提交报名"})
+	if err != nil {
+		t.Fatalf("cognitive_proxy_plan failed: %v", err)
+	}
+	if !strings.Contains(proxyOut, "拒绝浅层壳子") || !strings.Contains(proxyOut, "大赛组委会") {
+		t.Fatalf("expected taste brief injection & commitment fork in proxy output: %s", proxyOut)
+	}
+
+	// 5. computer_use inspect_ui returns OS Accessibility semantic tree before screenshots.
+	cuTool, ok := reg.Lookup("computer_use")
+	if !ok {
+		t.Fatal("computer_use tool not registered")
+	}
+	cuOut, err := cuTool.Run(ctx, map[string]any{"action": "inspect_ui", "app_name": "Safari"})
+	if err != nil {
+		t.Fatalf("computer_use inspect_ui failed: %v", err)
+	}
+	if !strings.Contains(cuOut, "@u1") || !strings.Contains(cuOut, "保存草稿") {
+		t.Fatalf("expected semantic UI tree from inspect_ui, got: %s", cuOut)
+	}
+}

@@ -33,8 +33,8 @@ func TestBuildDeliverablePackMultiFormatAndXSSSafe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildDeliverablePack: %v", err)
 	}
-	if len(manifest.Files) != 5 {
-		t.Fatalf("expected 5 deliverable files (md, html, csv, xls, manifest), got %v", manifest.Files)
+	if len(manifest.Files) != 8 {
+		t.Fatalf("expected 8 deliverable files (md, docx, pptx, html, csv, xls, xlsx, manifest), got %v", manifest.Files)
 	}
 
 	// Verify UTF-8 BOM CSV.

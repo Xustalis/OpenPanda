@@ -722,8 +722,12 @@ func (c *Core) logProjectTask(title string, ok bool, project string, loc ...i18n
 	if ok && project != "" && c.db != nil {
 		// Post-task distillation (v0.2.0): write reusable project continuity strictly
 		// inside project:<name>, never crossing the isolation wall into personal memory.
+		// Derive a deterministic per-title attr_key so distinct settled tasks accumulate
+		// cleanly instead of overwriting a single row.
 		bc := commander.NewBriefCompiler(memory.NewLongTermStore(c.db))
-		_, _ = bc.DistillPostTask(context.Background(), project, "task.settled", security.Redact(line))
+		sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(title))))
+		attrKey := fmt.Sprintf("task.settled.%x", sum[:4])
+		_, _ = bc.DistillPostTask(context.Background(), project, attrKey, security.Redact(line))
 	}
 }
 

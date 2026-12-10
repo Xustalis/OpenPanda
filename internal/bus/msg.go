@@ -103,6 +103,12 @@ const (
 	// field is absent, their pull never comes, sync simply never starts.
 	MsgDirPull = "dir_pull"
 	MsgDirRows = "dir_rows"
+	// MsgMemorySyncPull/MsgMemorySyncPush carry v0.2.0 personal long-term
+	// memory, cognitive state, deletion receipts, and Open Vault incremental
+	// replication between trusted mesh-tier peers across subnets (riding
+	// direct WS, punched UDP, or E2E-sealed blind transit relay).
+	MsgMemorySyncPull = "memory_sync_pull"
+	MsgMemorySyncPush = "memory_sync_push"
 	// MsgDialCheck/MsgDialCheckAck are the AutoNAT-style proof (cross-network
 	// mesh M2/P5): a node that wants to CLAIM rendezvous asks peers to dial
 	// its advertised address back. The ability is verified, not asserted —

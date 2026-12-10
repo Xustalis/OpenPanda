@@ -32,18 +32,42 @@ func TestBudgetBucketsAnd429CircuitBreaker(t *testing.T) {
 		t.Fatalf("foreground should remain uncapped: %v", err)
 	}
 
-	// Trigger foreground 429 -> background buckets silenced for 24h.
+	// Trigger 1st foreground 429 -> exponential backoff starts at 15m.
 	if err := bm.TriggerForeground429(ctx, "http_429"); err != nil {
-		t.Fatalf("TriggerForeground429: %v", err)
+		t.Fatalf("TriggerForeground429 #1: %v", err)
 	}
 	if err := bm.CanSpend(ctx, BucketWork, 100); !errors.Is(err, ErrBucketPaused) {
 		t.Fatalf("expected ErrBucketPaused on work bucket, got %v", err)
 	}
+	st1, _ := bm.Status(ctx, BucketWork)
+	if st1.BackoffStep != 1 || st1.PausedUntil != now.Add(15*time.Minute).Unix() {
+		t.Fatalf("expected step=1 and +15m pause, got %+v", st1)
+	}
 
-	// After 25h, day rolls over and 429 silence expires.
-	now = now.Add(25 * time.Hour)
+	// 2nd consecutive 429 -> doubles to 30m!
+	if err := bm.TriggerForeground429(ctx, "http_429"); err != nil {
+		t.Fatalf("TriggerForeground429 #2: %v", err)
+	}
+	st2, _ := bm.Status(ctx, BucketWork)
+	if st2.BackoffStep != 2 || st2.PausedUntil != now.Add(30*time.Minute).Unix() {
+		t.Fatalf("expected step=2 and +30m pause, got %+v", st2)
+	}
+
+	// Probe recovery lifts backoff immediately and resets step to 0.
+	if err := bm.RecordProbeSuccess(ctx); err != nil {
+		t.Fatalf("RecordProbeSuccess: %v", err)
+	}
 	if err := bm.Consume(ctx, BucketWork, 500); err != nil {
-		t.Fatalf("expected work bucket resumed after 25h, got %v", err)
+		t.Fatalf("expected work bucket resumed after probe recovery, got %v", err)
+	}
+
+	// Auth failure (401/403) must NOT enter 429 quota silence!
+	if err := bm.RecordProviderFailure(ctx, FailureKindAuthInvalid, "invalid_api_key"); err != nil {
+		t.Fatalf("RecordProviderFailure: %v", err)
+	}
+	stAuth, _ := bm.Status(ctx, BucketWork)
+	if stAuth.LastFailureKind != FailureKindAuthInvalid || stAuth.PausedUntil != 0 {
+		t.Fatalf("auth failure must not trigger quota pause: %+v", stAuth)
 	}
 }
 

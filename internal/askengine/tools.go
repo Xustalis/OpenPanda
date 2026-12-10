@@ -32,6 +32,9 @@ import (
 // Run, after New has (maybe) attached the scheduler.
 func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projects, rem *reminders.Store) *entry.Registry {
 	mem := memory.NewTool(hermes, projects)
+	if e != nil && e.db != nil {
+		mem.WithLongTerm(e.longTermStore())
+	}
 	reg := entry.NewRegistry()
 
 	targetEnum := map[string]any{"type": "string", "enum": []string{"user", "memory", "project"}}

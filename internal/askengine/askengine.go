@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"github.com/Xustalis/OpenPanda/internal/activity"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -180,6 +181,8 @@ type Engine struct {
 	semanticDistiller memory.PromptCompleter
 	// computerUseCtrl optionally overrides auto-resolved panda-screen/panda-input controller in tests.
 	computerUseCtrl *work.ComputerUseController
+	// webHTTPClient optionally overrides HTTP transport for web_fetch_extract in tests.
+	webHTTPClient *http.Client
 
 	mcp        *mcp.Client
 	mcpCommand string
@@ -1426,6 +1429,22 @@ func (e *Engine) initSchedulerLocked(cardPath string) error {
 		sched.SetMemoryStores(e.injector, e.daily, e.skills)
 	}
 	sched.SetProjectStores(projectstore.NewStore(e.db), e.cfg.Storage.ProjectsPath)
+	vaultDir := ""
+	if mp := strings.TrimSpace(e.cfg.Storage.MemoryPath); mp != "" {
+		vaultDir = filepath.Join(filepath.Dir(mp), "vault")
+	}
+	var syncMounts []memory.VaultMount
+	for _, vm := range e.cfg.Assistant.VaultMounts {
+		if strings.TrimSpace(vm.Path) != "" {
+			syncMounts = append(syncMounts, memory.VaultMount{
+				Path:  vm.Path,
+				Mode:  vm.Mode,
+				Label: vm.Label,
+				Sync:  vm.Sync,
+			})
+		}
+	}
+	sched.SetVaultSyncConfig(vaultDir, syncMounts)
 	sched.SetWorkDir(e.cfg.Storage.WorkPath)
 	// Same workspace-scratch rule as daemon wiring: a work path that is not
 	// the node data dir is a user-visible workspace, so runtime scratch

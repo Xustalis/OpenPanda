@@ -61,12 +61,24 @@ func BuildDeliverablePack(outDir string, spec DeliverableSpec) (DeliverableManif
 
 	var files []string
 
-	// 1. Markdown report.
+	// 1. Markdown report + real zero-CGO OOXML Word document (.docx).
 	mdPath := filepath.Join(outDir, "REPORT.md")
 	if err := WriteMarkdownDeliverable(mdPath, title, spec.Subtitle, spec.Sections, spec.Tables); err != nil {
 		return DeliverableManifest{}, err
 	}
 	files = append(files, "REPORT.md")
+
+	docxPath := filepath.Join(outDir, "REPORT.docx")
+	if err := WriteDOCXDeliverable(docxPath, title, spec.Subtitle, spec.Sections, spec.Tables); err != nil {
+		return DeliverableManifest{}, err
+	}
+	files = append(files, "REPORT.docx")
+
+	pptxPath := filepath.Join(outDir, "DECK.pptx")
+	if err := WritePPTXDeliverable(pptxPath, title, spec.Subtitle, spec.Sections, spec.Tables); err != nil {
+		return DeliverableManifest{}, err
+	}
+	files = append(files, "DECK.pptx")
 
 	// 2. Printable / PDF-ready self-contained HTML report.
 	htmlPath := filepath.Join(outDir, "PRINTABLE.html")
@@ -92,6 +104,12 @@ func BuildDeliverablePack(outDir string, spec DeliverableSpec) (DeliverableManif
 			return DeliverableManifest{}, err
 		}
 		files = append(files, xlsName)
+
+		xlsxName := base + ".xlsx"
+		if err := WriteXLSXDeliverable(filepath.Join(outDir, xlsxName), tbl.Name, tbl.Headers, tbl.Rows); err != nil {
+			return DeliverableManifest{}, err
+		}
+		files = append(files, xlsxName)
 	}
 
 	manifest := DeliverableManifest{

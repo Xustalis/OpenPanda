@@ -159,10 +159,13 @@ func (e *Engine) LearnFromOutcome(ctx context.Context, chosen, rejected Candidat
 	return nil
 }
 
-// Rank evaluates candidates with deterministic Go hard constraints FIRST, then
-// scores surviving options with explainable rationale and failure mode.
+// Rank evaluates candidates with deterministic Go hard constraints FIRST
+// (Ruin Avoidance, Anti-Cold-Pruning + user-confirmed Protected Relationships),
+// then scores surviving options using DefaultWeights during cold-start (<20
+// labeled decisions per v0.2.0 review) or bounded learned weights once calibrated.
 func (e *Engine) Rank(ctx context.Context, candidates []Candidate) []Evaluation {
-	w := e.LoadWeights(ctx)
+	w, samples, learnedActive := e.LoadEffectiveWeights(ctx)
+	protected, _ := e.ListConfirmedProtectedRelationships(ctx)
 	out := make([]Evaluation, 0, len(candidates))
 	for _, c := range candidates {
 		ev := Evaluation{
@@ -180,12 +183,20 @@ func (e *Engine) Rank(ctx context.Context, candidates []Candidate) []Evaluation 
 			out = append(out, ev)
 			continue
 		}
-		// Hard Constraint 2: Anti-Cold-Pruning social capital & promise floor.
+		// Hard Constraint 2: Anti-Cold-Pruning social capital, promise floor & user-confirmed protected people.
 		if c.BreaksCommitmentOrRelationship || c.SocialCapitalImpact < -0.5 {
 			ev.Vetoed = true
 			ev.VetoReason = "anti_cold_pruning: 禁止以短期效率为由擅自推脱已许诺事项或损害关键人情信任"
 			out = append(out, ev)
 			continue
+		}
+		if c.SocialCapitalImpact < 0 {
+			if person := matchProtectedPerson(c.Title, protected); person != "" {
+				ev.Vetoed = true
+				ev.VetoReason = fmt.Sprintf("anti_cold_pruning: 命中用户确认的重要关系清单「%s」，禁止以短期效率牺牲该关系", person)
+				out = append(out, ev)
+				continue
+			}
 		}
 
 		// Score surviving candidates with protected serendipity option value bonus.
@@ -201,9 +212,13 @@ func (e *Engine) Rank(ctx context.Context, candidates []Candidate) []Evaluation 
 			serendipityBonus
 
 		ev.Score = score
+		modeTag := "已校准权重"
+		if !learnedActive {
+			modeTag = fmt.Sprintf("冷启动默认基线(%d/%d样本)", samples, MinSamplesForLearnedWeights)
+		}
 		ev.WhyRecommended = fmt.Sprintf(
-			"综合得分 %.2f（推进=%.2f，人情/信任=%.2f，非对称期权=%.2f，精力摩擦=%.2f）",
-			score, c.CampaignProgress, c.SocialCapitalImpact, c.AsymmetricOptionValue, c.EnergyFriction,
+			"综合得分 %.2f [%s]（推进=%.2f，人情/信任=%.2f，非对称期权=%.2f，精力摩擦=%.2f）",
+			score, modeTag, c.CampaignProgress, c.SocialCapitalImpact, c.AsymmetricOptionValue, c.EnergyFriction,
 		)
 		out = append(out, ev)
 	}

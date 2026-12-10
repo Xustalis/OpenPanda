@@ -4,6 +4,7 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
 
@@ -95,8 +99,16 @@ func TestAssistantPersonalityAndSensoryEndpoints(t *testing.T) {
 
 	recPrev := httptest.NewRecorder()
 	h.ServeHTTP(recPrev, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/cards/"+cardID+"/preview", nil)))
-	if recPrev.Code != http.StatusOK || !strings.Contains(recPrev.Body.String(), "PREP_DRAFT.md") {
-		t.Fatalf("card preview failed: status=%d body=%s", recPrev.Code, recPrev.Body.String())
+	if recPrev.Code != http.StatusOK || !strings.Contains(recPrev.Body.String(), "PREP_DRAFT.md") || !strings.Contains(recPrev.Body.String(), `"binary":true`) {
+		t.Fatalf("card preview failed (expected PREP_DRAFT.md + binary REPORT.docx marker): status=%d body=%s", recPrev.Code, recPrev.Body.String())
+	}
+
+	// 4b. Edit draft text via POST /api/assistant/cards/{id}/edit and verify implicit diff learning.
+	editPayload := `{"filename":"PREP_DRAFT.md","content":"# 改写后的参赛准备清单\n完全精简为三条硬指标：1. 报名表 2. 技术方案 3. 答辩 PPT。"}`
+	recEdit := httptest.NewRecorder()
+	h.ServeHTTP(recEdit, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/cards/"+cardID+"/edit", bytes.NewBufferString(editPayload))))
+	if recEdit.Code != http.StatusOK || !strings.Contains(recEdit.Body.String(), `"edit_ratio"`) {
+		t.Fatalf("card edit failed: status=%d body=%s", recEdit.Code, recEdit.Body.String())
 	}
 
 	recAcc := httptest.NewRecorder()
@@ -141,5 +153,194 @@ func TestAssistantPersonalityAndSensoryEndpoints(t *testing.T) {
 	h.ServeHTTP(recBrain, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/brain", nil)))
 	if recBrain.Code != http.StatusOK || !strings.Contains(recBrain.Body.String(), `"peer-brain"`) {
 		t.Fatalf("brain status failed: %d body=%s", recBrain.Code, recBrain.Body.String())
+	}
+
+	// 7. Unified organized memory fact CRUD endpoints (create -> list -> update -> delete).
+	recCreate := httptest.NewRecorder()
+	h.ServeHTTP(recCreate, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/memory/facts", bytes.NewBufferString(`{"content":"偏好简洁直接的中文回答","category":"preferences"}`))))
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("create fact failed: %d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var createRes struct {
+		Fact struct {
+			FactID   string `json:"fact_id"`
+			Category string `json:"category"`
+		} `json:"fact"`
+	}
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &createRes); err != nil || createRes.Fact.FactID == "" || createRes.Fact.Category != "preferences" {
+		t.Fatalf("unexpected create fact response: %+v body=%s", createRes, recCreate.Body.String())
+	}
+
+	recList := httptest.NewRecorder()
+	h.ServeHTTP(recList, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/memory/facts", nil)))
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), "偏好简洁直接") {
+		t.Fatalf("list facts failed: %d body=%s", recList.Code, recList.Body.String())
+	}
+
+	recUpd := httptest.NewRecorder()
+	h.ServeHTTP(recUpd, auth(httptest.NewRequest(http.MethodPut, "/api/assistant/memory/facts/"+createRes.Fact.FactID, bytes.NewBufferString(`{"content":"偏好结论先行的中文回答"}`))))
+	if recUpd.Code != http.StatusOK || !strings.Contains(recUpd.Body.String(), "结论先行") {
+		t.Fatalf("update fact failed: %d body=%s", recUpd.Code, recUpd.Body.String())
+	}
+	var updRes struct {
+		Fact struct {
+			FactID string `json:"fact_id"`
+		} `json:"fact"`
+	}
+	_ = json.Unmarshal(recUpd.Body.Bytes(), &updRes)
+
+	recDel := httptest.NewRecorder()
+	h.ServeHTTP(recDel, auth(httptest.NewRequest(http.MethodDelete, "/api/assistant/memory/facts/"+updRes.Fact.FactID, nil)))
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("delete fact failed: %d body=%s", recDel.Code, recDel.Body.String())
+	}
+
+	// 8. Living prose narrative memory endpoints (GET -> PUT -> synthesize).
+	recNarr1 := httptest.NewRecorder()
+	h.ServeHTTP(recNarr1, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/memory/narrative?locale=zh-CN", nil)))
+	if recNarr1.Code != http.StatusOK || !strings.Contains(recNarr1.Body.String(), `"narrative"`) {
+		t.Fatalf("get narrative failed: %d body=%s", recNarr1.Code, recNarr1.Body.String())
+	}
+	recNarrSave := httptest.NewRecorder()
+	h.ServeHTTP(recNarrSave, auth(httptest.NewRequest(http.MethodPut, "/api/assistant/memory/narrative", bytes.NewBufferString(`{"content":"你偏好简洁自然的段落式记忆，不喜欢零散条目。"}`))))
+	if recNarrSave.Code != http.StatusOK || !strings.Contains(recNarrSave.Body.String(), "段落式记忆") {
+		t.Fatalf("save narrative failed: %d body=%s", recNarrSave.Code, recNarrSave.Body.String())
+	}
+	recNarrSynth := httptest.NewRecorder()
+	h.ServeHTTP(recNarrSynth, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/memory/narrative/synthesize", bytes.NewBufferString(`{"locale":"zh-CN"}`))))
+	if recNarrSynth.Code != http.StatusOK || !strings.Contains(recNarrSynth.Body.String(), `"narrative"`) {
+		t.Fatalf("synthesize narrative failed: %d body=%s", recNarrSynth.Code, recNarrSynth.Body.String())
+	}
+
+	// 9. Living Mind + 10-year fractal compaction + external Obsidian vault sync endpoints.
+	extVault := filepath.Join(tmp, "obsidian-ext")
+	if err := os.MkdirAll(extVault, 0o755); err != nil {
+		t.Fatalf("mkdir extVault: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extVault, "architecture.md"), []byte("---\ntags: [agent, local]\n---\n# 端侧认知引擎笔记\n保持零 CGO 与本地优先架构。\n"), 0o644); err != nil {
+		t.Fatalf("write extVault note: %v", err)
+	}
+	cfg.Assistant.VaultMounts = []config.VaultMountConfig{
+		{Path: extVault, Mode: "read_only", Label: "ObsidianExt"},
+	}
+
+	recVaultSync := httptest.NewRecorder()
+	h.ServeHTTP(recVaultSync, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/vault/sync", nil)))
+	if recVaultSync.Code != http.StatusOK || !strings.Contains(recVaultSync.Body.String(), `"synced":1`) {
+		t.Fatalf("POST vault/sync failed: %d body=%s", recVaultSync.Code, recVaultSync.Body.String())
+	}
+
+	recFractal := httptest.NewRecorder()
+	h.ServeHTTP(recFractal, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/fractal/compact", nil)))
+	if recFractal.Code != http.StatusOK || !strings.Contains(recFractal.Body.String(), `"report"`) {
+		t.Fatalf("POST fractal/compact failed: %d body=%s", recFractal.Code, recFractal.Body.String())
+	}
+
+	recMind := httptest.NewRecorder()
+	h.ServeHTTP(recMind, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/mind", nil)))
+	if recMind.Code != http.StatusOK || !strings.Contains(recMind.Body.String(), `"chain_ok":true`) || !strings.Contains(recMind.Body.String(), `"fractal_counts"`) {
+		t.Fatalf("GET mind failed: %d body=%s", recMind.Code, recMind.Body.String())
+	}
+
+	// 10. Review-hardening endpoints: preference conflicts, weekly idea rating, blind eval, and protected relationships.
+	recConf := httptest.NewRecorder()
+	h.ServeHTTP(recConf, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/preferences/conflicts", nil)))
+	if recConf.Code != http.StatusOK || !strings.Contains(recConf.Body.String(), `"conflicts"`) {
+		t.Fatalf("GET preferences/conflicts failed: %d body=%s", recConf.Code, recConf.Body.String())
+	}
+	recRate := httptest.NewRecorder()
+	h.ServeHTTP(recRate, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/ideas/rate", bytes.NewBufferString(`{"card_id":"c1","valuable":true,"novelty_rating":4}`))))
+	if recRate.Code != http.StatusOK || !strings.Contains(recRate.Body.String(), `"expression_bar"`) {
+		t.Fatalf("POST ideas/rate failed: %d body=%s", recRate.Code, recRate.Body.String())
+	}
+	recBlindPost := httptest.NewRecorder()
+	h.ServeHTTP(recBlindPost, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/eval/blind", bytes.NewBufferString(`{"task_summary":"refactor auth","winner":"engine","notes":"kept project style"}`))))
+	if recBlindPost.Code != http.StatusOK {
+		t.Fatalf("POST eval/blind failed: %d body=%s", recBlindPost.Code, recBlindPost.Body.String())
+	}
+	recBlindGet := httptest.NewRecorder()
+	h.ServeHTTP(recBlindGet, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/eval/blind", nil)))
+	if recBlindGet.Code != http.StatusOK || !strings.Contains(recBlindGet.Body.String(), `"engine_wins":1`) {
+		t.Fatalf("GET eval/blind failed: %d body=%s", recBlindGet.Code, recBlindGet.Body.String())
+	}
+	recRel := httptest.NewRecorder()
+	h.ServeHTTP(recRel, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/relationships", nil)))
+	if recRel.Code != http.StatusOK || !strings.Contains(recRel.Body.String(), `"relationships"`) {
+		t.Fatalf("GET relationships failed: %d body=%s", recRel.Code, recRel.Body.String())
+	}
+}
+
+func TestAssistantBrainCrossSubnetEndpointsAndScopedHMACAuth(t *testing.T) {
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	cfg := &config.Config{}
+	cfg.Node.Name = "primary-vps"
+	cfg.Network.SharedSecret = "shared-mesh-secret-for-panel"
+	cfg.Storage.DBPath = filepath.Join(tmp, "openpanda.db")
+	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+
+	meshSyncCalls := 0
+	h := New(Deps{
+		Store: core.NewTaskStore(db, nil),
+		DB:    db,
+		Cfg:   cfg,
+		Token: "ephemeral-panel-token",
+		OnMeshSync: func(context.Context) int {
+			meshSyncCalls++
+			return 2
+		},
+	})
+
+	// Seed one event on primary.
+	_, err := memory.NewLongTermStore(db).AppendEvent(context.Background(), "quick_capture", "user", "user_direct", `{"text":"panel replicate test"}`)
+	if err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	// 1. X-Panda-Mesh-Auth grants access to /api/assistant/brain/replicate/pull without Bearer token.
+	pullBody := []byte(`{"requester_node":"laptop","after_seq":0,"include_hmac_key":true}`)
+	reqPull := httptest.NewRequest(http.MethodPost, "/api/assistant/brain/replicate/pull", bytes.NewReader(pullBody))
+	core.SignBrainHTTPRequest(reqPull, pullBody, cfg.Network.SharedSecret, time.Now())
+	recPull := httptest.NewRecorder()
+	h.ServeHTTP(recPull, reqPull)
+	if recPull.Code != http.StatusOK || !strings.Contains(recPull.Body.String(), "panel replicate test") {
+		t.Fatalf("HMAC-authenticated replicate/pull failed: %d body=%s", recPull.Code, recPull.Body.String())
+	}
+
+	// 2. X-Panda-Mesh-Auth MUST NOT unlock non-brain endpoints like /api/tasks.
+	reqTasks := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	core.SignBrainHTTPRequest(reqTasks, nil, cfg.Network.SharedSecret, time.Now())
+	recTasks := httptest.NewRecorder()
+	h.ServeHTTP(recTasks, reqTasks)
+	if recTasks.Code != http.StatusUnauthorized {
+		t.Fatalf("X-Panda-Mesh-Auth must not authorize /api/tasks, got %d", recTasks.Code)
+	}
+
+	// 3. POST /api/assistant/brain/sync-now invokes OnMeshSync and returns sync_summary.
+	reqSync := httptest.NewRequest(http.MethodPost, "/api/assistant/brain/sync-now", bytes.NewBufferString(`{}`))
+	reqSync.Header.Set("Authorization", "Bearer ephemeral-panel-token")
+	recSync := httptest.NewRecorder()
+	h.ServeHTTP(recSync, reqSync)
+	if recSync.Code != http.StatusOK || meshSyncCalls != 1 || !strings.Contains(recSync.Body.String(), `"mesh_peers_triggered":2`) {
+		t.Fatalf("sync-now failed: code=%d calls=%d body=%s", recSync.Code, meshSyncCalls, recSync.Body.String())
+	}
+
+	// 4. On a read-only replica (lease owned by a different node), /api/assistant/capture queues
+	//    into memory_sync_outbox instead of creating a split-brain local memory_events write.
+	_, _, _ = core.NewBrainLeaseManager(db).SyncFromPeer(context.Background(), core.BrainLease{
+		OwnerNode:       "other-primary",
+		Epoch:           5,
+		FailoverMode:    core.FailoverModeManual,
+		LastHeartbeatAt: time.Now().Unix(),
+	})
+	reqCap := httptest.NewRequest(http.MethodPost, "/api/assistant/capture", bytes.NewBufferString(`{"text":"offline replica note"}`))
+	reqCap.Header.Set("Authorization", "Bearer ephemeral-panel-token")
+	recCap := httptest.NewRecorder()
+	h.ServeHTTP(recCap, reqCap)
+	if recCap.Code != http.StatusOK || !strings.Contains(recCap.Body.String(), `"queued_for_primary":true`) {
+		t.Fatalf("replica capture should queue into outbox: code=%d body=%s", recCap.Code, recCap.Body.String())
+	}
+	if memory.NewReplicator(db, "", nil).PendingOutboxCount(context.Background()) != 1 {
+		t.Fatalf("expected 1 pending outbox item on replica")
 	}
 }

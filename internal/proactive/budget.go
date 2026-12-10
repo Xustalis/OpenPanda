@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/defense"
 )
 
 const (
@@ -21,15 +23,24 @@ const (
 
 	DefaultOrganizeDailyTokens int64 = 50_000
 	DefaultWorkDailyTokens     int64 = 100_000
-	Default429SilenceDuration        = 24 * time.Hour
+
+	// exponential 429 backoff bounds (15m -> 30m -> 1h -> ... -> 24h cap).
+	Initial429Backoff         = 15 * time.Minute
+	Max429Backoff             = 24 * time.Hour
+	Default429SilenceDuration = Initial429Backoff
+
+	FailureKindRateLimit429   = "rate_limit_429"
+	FailureKindAuthInvalid    = "auth_invalid"
+	FailureKindProviderOutage = "provider_outage"
 )
 
 var (
 	ErrBudgetExhausted = errors.New("proactive: daily token budget exhausted")
-	ErrBucketPaused    = errors.New("proactive: background bucket paused by foreground 429 circuit breaker")
+	ErrBucketPaused    = errors.New("proactive: background bucket paused by foreground 429 backoff")
 )
 
-// BucketStatus reports current daily usage and pause state for diagnostics and UI.
+// BucketStatus reports current daily usage, backoff step, provider failure
+// classification, and pause state for diagnostics and UI.
 type BucketStatus struct {
 	Bucket           string `json:"bucket"`
 	DailyLimitTokens int64  `json:"daily_limit_tokens"`
@@ -37,13 +48,19 @@ type BucketStatus struct {
 	WindowDay        string `json:"window_day"`
 	PausedUntil      int64  `json:"paused_until"`
 	PauseReason      string `json:"pause_reason,omitempty"`
+	BackoffStep      int    `json:"backoff_step,omitempty"`
+	LastFailureKind  string `json:"last_failure_kind,omitempty"`
+	LastProbeAt      int64  `json:"last_probe_at,omitempty"`
+	Epoch            int64  `json:"epoch,omitempty"`
 }
 
-// BudgetManager enforces three independent token buckets backed by SQLite.
+// BudgetManager enforces three independent token buckets backed by SQLite
+// with epoch fencing and exponential 429 backoff.
 type BudgetManager struct {
 	db     *sql.DB
 	now    func() time.Time
 	limits map[string]int64
+	epoch  int64
 }
 
 func NewBudgetManager(db *sql.DB) *BudgetManager {
@@ -56,6 +73,12 @@ func NewBudgetManager(db *sql.DB) *BudgetManager {
 			BucketWork:       DefaultWorkDailyTokens,
 		},
 	}
+}
+
+// WithEpoch pins budget mutations to the monotonic Brain epoch fence.
+func (m *BudgetManager) WithEpoch(epoch int64) *BudgetManager {
+	m.epoch = epoch
+	return m
 }
 
 // SetDailyLimit overrides the daily token ceiling for a bucket.
@@ -88,10 +111,14 @@ func (m *BudgetManager) CanSpend(ctx context.Context, bucket string, tokens int6
 	return nil
 }
 
-// Consume atomically checks and debits tokens from the specified bucket.
+// Consume atomically checks epoch fence, pause/quota state, and debits tokens.
 func (m *BudgetManager) Consume(ctx context.Context, bucket string, tokens int64) error {
 	if tokens < 0 {
 		tokens = 0
+	}
+	effEpoch, err := defense.CheckBrainEpochFence(ctx, m.db, m.epoch)
+	if err != nil {
+		return err
 	}
 	if err := m.CanSpend(ctx, bucket, tokens); err != nil {
 		return err
@@ -103,37 +130,102 @@ func (m *BudgetManager) Consume(ctx context.Context, bucket string, tokens int64
 	now := m.now()
 	day := now.UTC().Format("2006-01-02")
 	_, err = m.db.ExecContext(ctx,
-		`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, epoch, backoff_step, last_failure_kind, last_probe_at, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(bucket) DO UPDATE SET
 		   daily_limit_tokens = excluded.daily_limit_tokens,
 		   used_today_tokens = excluded.used_today_tokens,
 		   window_day = excluded.window_day,
+		   epoch = excluded.epoch,
 		   updated_at = excluded.updated_at`,
-		bucket, st.DailyLimitTokens, st.UsedTodayTokens+tokens, day, st.PausedUntil, st.PauseReason, now.Unix(),
+		bucket, st.DailyLimitTokens, st.UsedTodayTokens+tokens, day, st.PausedUntil, st.PauseReason, effEpoch, st.BackoffStep, st.LastFailureKind, st.LastProbeAt, now.Unix(),
 	)
 	return err
 }
 
-// TriggerForeground429 immediately silences background organize & work buckets
-// for 24 hours so foreground work is never starved.
+// Compute429Backoff returns the exponential backoff duration for step >= 1:
+// 15m -> 30m -> 1h -> 2h -> 4h -> 8h -> 16h -> capped at 24h.
+func Compute429Backoff(step int) time.Duration {
+	if step <= 1 {
+		return Initial429Backoff
+	}
+	d := Initial429Backoff
+	for i := 1; i < step; i++ {
+		d *= 2
+		if d >= Max429Backoff {
+			return Max429Backoff
+		}
+	}
+	return d
+}
+
+// TriggerForeground429 pauses background organize & work buckets using // exponential backoff (15 minutes up to 24 hours cap) instead of fixed 24h silence.
 func (m *BudgetManager) TriggerForeground429(ctx context.Context, reason string) error {
+	effEpoch, err := defense.CheckBrainEpochFence(ctx, m.db, m.epoch)
+	if err != nil {
+		return err
+	}
 	now := m.now()
-	until := now.Add(Default429SilenceDuration).Unix()
 	day := now.UTC().Format("2006-01-02")
 	if strings.TrimSpace(reason) == "" {
 		reason = "foreground_429_rate_limit"
 	}
 	for _, b := range []string{BucketOrganize, BucketWork} {
+		st, _ := m.Status(ctx, b)
+		nextStep := st.BackoffStep + 1
+		dur := Compute429Backoff(nextStep)
+		until := now.Add(dur).Unix()
 		lim := m.limits[b]
 		if _, err := m.db.ExecContext(ctx,
-			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, updated_at)
-			 VALUES(?, ?, 0, ?, ?, ?, ?)
+			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, epoch, backoff_step, last_failure_kind, last_probe_at, updated_at)
+			 VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(bucket) DO UPDATE SET
 			   paused_until = excluded.paused_until,
 			   pause_reason = excluded.pause_reason,
+			   epoch = excluded.epoch,
+			   backoff_step = excluded.backoff_step,
+			   last_failure_kind = excluded.last_failure_kind,
 			   updated_at = excluded.updated_at`,
-			b, lim, day, until, reason, now.Unix(),
+			b, lim, day, until, reason, effEpoch, nextStep, FailureKindRateLimit429, st.LastProbeAt, now.Unix(),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordProbeSuccess marks a successful provider probe / foreground recovery,
+// immediately lifting any 429 backoff silence and resetting backoff_step to 0.
+func (m *BudgetManager) RecordProbeSuccess(ctx context.Context) error {
+	now := m.now().Unix()
+	_, err := m.db.ExecContext(ctx,
+		`UPDATE budget_buckets
+		 SET paused_until = 0, pause_reason = '', backoff_step = 0, last_failure_kind = '', last_probe_at = ?, updated_at = ?
+		 WHERE bucket IN (?, ?)`,
+		now, now, BucketOrganize, BucketWork,
+	)
+	return err
+}
+
+// RecordProviderFailure records non-quota failures (auth_invalid 401/403 or
+// provider_outage 5xx/network) for diagnostics WITHOUT entering 429 quota silence.
+func (m *BudgetManager) RecordProviderFailure(ctx context.Context, kind, reason string) error {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind != FailureKindAuthInvalid && kind != FailureKindProviderOutage {
+		kind = FailureKindProviderOutage
+	}
+	now := m.now()
+	day := now.UTC().Format("2006-01-02")
+	for _, b := range []string{BucketOrganize, BucketWork} {
+		lim := m.limits[b]
+		if _, err := m.db.ExecContext(ctx,
+			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, last_failure_kind, updated_at)
+			 VALUES(?, ?, 0, ?, 0, ?, ?, ?)
+			 ON CONFLICT(bucket) DO UPDATE SET
+			   pause_reason = excluded.pause_reason,
+			   last_failure_kind = excluded.last_failure_kind,
+			   updated_at = excluded.updated_at`,
+			b, lim, day, strings.TrimSpace(reason), kind, now.Unix(),
 		); err != nil {
 			return err
 		}
@@ -149,12 +241,13 @@ func (m *BudgetManager) Status(ctx context.Context, bucket string) (BucketStatus
 		DailyLimitTokens: m.limits[bucket],
 		WindowDay:        today,
 	}
-	var dbLimit, used, pausedUntil int64
-	var winDay, reason string
+	var dbLimit, used, pausedUntil, lastProbe, epoch int64
+	var backoffStep int
+	var winDay, reason, failKind string
 	err := m.db.QueryRowContext(ctx,
-		`SELECT daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason
+		`SELECT daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, backoff_step, last_failure_kind, last_probe_at, epoch
 		 FROM budget_buckets WHERE bucket = ?`, bucket,
-	).Scan(&dbLimit, &used, &winDay, &pausedUntil, &reason)
+	).Scan(&dbLimit, &used, &winDay, &pausedUntil, &reason, &backoffStep, &failKind, &lastProbe, &epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, nil
 	}
@@ -169,6 +262,10 @@ func (m *BudgetManager) Status(ctx context.Context, bucket string) (BucketStatus
 	}
 	st.PausedUntil = pausedUntil
 	st.PauseReason = reason
+	st.BackoffStep = backoffStep
+	st.LastFailureKind = failKind
+	st.LastProbeAt = lastProbe
+	st.Epoch = epoch
 	return st, nil
 }
 

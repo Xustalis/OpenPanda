@@ -58,8 +58,24 @@ func toolCallIntroducesTaint(call *entry.ToolCall, result string) bool {
 	}
 	name := strings.ToLower(strings.TrimSpace(call.Tool))
 	switch name {
-	case "ego_browser_inspect", "web_fetch", "web_search", "browser_open", "browser_snapshot":
+	case "ego_browser_inspect", "web_fetch", "web_fetch_extract", "web_search", "browser_open", "browser_snapshot", "document_read":
 		return true
+	case "workspace_workbench":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "analyze_table", "search_documents":
+			return true
+		}
+	case "obsidian_vault":
+		act, _ := call.Arguments["action"].(string)
+		if strings.EqualFold(strings.TrimSpace(act), "sync") {
+			return true
+		}
+	case "assistant_manage":
+		act, _ := call.Arguments["action"].(string)
+		if strings.EqualFold(strings.TrimSpace(act), "preview_draft") {
+			return true
+		}
 	}
 	if strings.HasPrefix(name, "mcp_") || strings.HasPrefix(name, "web_") || strings.HasPrefix(name, "imap_") {
 		return true
@@ -199,6 +215,79 @@ func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bo
 			return eval.ProposedOperation{
 				ActionClass:          "memory.write_event",
 				Target:               "decision_weights",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "assistant_manage":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "accept_draft", "dismiss_draft", "adjust_proactive", "calibrate_style", "missed_opportunity":
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "assistant_" + strings.ToLower(strings.TrimSpace(act)),
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "ego_browser_inspect":
+		if interactive, _ := call.Arguments["interactive"].(bool); interactive {
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "ego_browser_interactive",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "calendar_manage":
+		act, _ := call.Arguments["action"].(string)
+		if strings.EqualFold(strings.TrimSpace(act), "create_event") {
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "calendar_ics",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "workspace_workbench":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "organize_apply", "organize_undo":
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "workspace_organize",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "obsidian_vault":
+		act, _ := call.Arguments["action"].(string)
+		if strings.EqualFold(strings.TrimSpace(act), "write_note") {
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "obsidian_vault",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "skill_manage":
+		act, _ := call.Arguments["action"].(string)
+		if strings.EqualFold(strings.TrimSpace(act), "save") {
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "skill_library",
 				Payload:              payload,
 				WritesProtectedStore: true,
 			}, true

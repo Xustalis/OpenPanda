@@ -40,9 +40,10 @@ var allowedInputVerbs = map[string]bool{
 //     (never persisted to memory_events, memory_facts, or long-term artifacts).
 //   - Explicit Tier-2 grant requirement and verb allowlisting for panda-input.
 type ComputerUseController struct {
-	ScreenBin string
-	InputBin  string
-	Timeout   time.Duration
+	ScreenBin   string
+	InputBin    string
+	Timeout     time.Duration
+	InspectFunc func(ctx context.Context, appName string, maxElements int) (UISnapshot, error) // optional override for tests
 }
 
 // NewComputerUseController locates panda-screen and panda-input under driversDir

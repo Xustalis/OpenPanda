@@ -5,10 +5,13 @@ package proactive
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/google/uuid"
 )
 
@@ -192,6 +195,153 @@ func (s *LoopStore) RecordImplicitFeedback(ctx context.Context, key, dimension s
 		key, dimension, next, samples+1, s.now().Unix(),
 	)
 	return err
+}
+
+// PolicyWeight returns the current bounded weight in [0.1, 0.9] for a policy key
+// (defaulting to 0.5 when no samples exist yet).
+func (s *LoopStore) PolicyWeight(ctx context.Context, key string) float64 {
+	var w float64 = 0.5
+	_ = s.db.QueryRowContext(ctx, `SELECT weight FROM proactive_policy WHERE policy_key = ?`, strings.TrimSpace(key)).Scan(&w)
+	return w
+}
+
+// DraftEditOutcome summarizes the implicit learning derived from comparing an
+// original speculative draft against the user's edited version.
+type DraftEditOutcome struct {
+	CardID          string  `json:"card_id"`
+	EditRatio       float64 `json:"edit_ratio"` // 0.0 (verbatim) .. 1.0 (completely rewritten)
+	Classification  string  `json:"classification"`
+	EpisodeRecorded bool    `json:"episode_recorded"`
+}
+
+// RecordDraftEditFeedback implements implicit-first learning from real draft
+// edits (diffing original speculative prose vs. user-edited text).
+// Asymmetric red line: ONLY adjusts presentation/restraint weights and logs an
+// L1 memory calibration episode; NEVER widens or creates any ActionClass Grant.
+func (s *LoopStore) RecordDraftEditFeedback(ctx context.Context, cardID, originalText, editedText string) (DraftEditOutcome, error) {
+	ratio := computeTextEditRatio(originalText, editedText)
+	out := DraftEditOutcome{
+		CardID:    strings.TrimSpace(cardID),
+		EditRatio: ratio,
+	}
+
+	var kind, title string
+	_ = s.db.QueryRowContext(ctx, `SELECT kind, title FROM proactive_cards WHERE card_id = ?`, out.CardID).Scan(&kind, &title)
+	if kind == "" {
+		kind = "speculative_draft"
+	}
+
+	switch {
+	case ratio < 0.15:
+		out.Classification = "adopted_verbatim"
+		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", 0.06)
+		_ = s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", 0.05)
+	case ratio <= 0.55:
+		out.Classification = "moderately_edited"
+		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", 0.02)
+		_ = s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", -0.02)
+	default:
+		out.Classification = "heavily_rewritten"
+		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", -0.07)
+		_ = s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", -0.08)
+	}
+
+	// Record an L1 calibration episode when the user made meaningful edits,
+	// strictly dropping S0 secrets so sensitive edits never leak into episodes.
+	if ratio >= 0.15 && security.ClassifySensitivity(editedText) != security.SensitivityS0 {
+		lt := memory.NewLongTermStore(s.db)
+		summary := fmt.Sprintf("[隐式草稿改写学习] 卡片「%s」用户改写幅度 %.0f%%（%s）。偏好校准摘录：%s",
+			strings.TrimSpace(title), ratio*100, out.Classification, truncateUTF8(strings.TrimSpace(editedText), 240))
+		if _, err := lt.RecordEpisode(ctx, memory.Episode{
+			Granularity: "capture",
+			Valence:     -ratio,
+			Summary:     summary,
+		}); err == nil {
+			out.EpisodeRecorded = true
+		}
+	}
+	return out, nil
+}
+
+// RecordMissedOpportunity captures a missed proactive cue (漏报检测) — e.g. when
+// the user had to manually handle or remind OpenPanda about an event or deadline
+// that passive sensing failed to surface in time.
+// Asymmetric red line: gently lifts perception sensitivity in proactive_policy
+// ONLY; NEVER modifies ActionClass Grants.
+func (s *LoopStore) RecordMissedOpportunity(ctx context.Context, topic, kind string) error {
+	topic = strings.TrimSpace(topic)
+	if topic == "" {
+		return nil
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		kind = "general"
+	}
+	if err := s.RecordImplicitFeedback(ctx, "perception:"+kind, "perception", 0.06); err != nil {
+		return err
+	}
+	if security.ClassifySensitivity(topic) != security.SensitivityS0 {
+		lt := memory.NewLongTermStore(s.db)
+		_, _ = lt.RecordEpisode(ctx, memory.Episode{
+			Granularity: "capture",
+			Valence:     -0.4,
+			Summary:     fmt.Sprintf("[漏报信号校准:%s] 主动感知未能提前捕捉：%s", kind, truncateUTF8(topic, 220)),
+		})
+	}
+	return nil
+}
+
+// computeTextEditRatio computes a fast, Unicode/CJK-safe multiset rune-bigram
+// Dice distance in [0.0, 1.0].
+func computeTextEditRatio(a, b string) float64 {
+	na := strings.Join(strings.Fields(strings.TrimSpace(a)), " ")
+	nb := strings.Join(strings.Fields(strings.TrimSpace(b)), " ")
+	if na == nb {
+		return 0.0
+	}
+	if na == "" || nb == "" {
+		return 1.0
+	}
+	ga := runeBigramCounts([]rune(na))
+	gb := runeBigramCounts([]rune(nb))
+	totalA, totalB, shared := 0, 0, 0
+	for k, ca := range ga {
+		totalA += ca
+		if cb, ok := gb[k]; ok {
+			if ca < cb {
+				shared += ca
+			} else {
+				shared += cb
+			}
+		}
+	}
+	for _, cb := range gb {
+		totalB += cb
+	}
+	if totalA+totalB == 0 {
+		return 0.0
+	}
+	sim := (2.0 * float64(shared)) / float64(totalA+totalB)
+	dist := 1.0 - sim
+	if dist < 0 {
+		return 0
+	}
+	if dist > 1 {
+		return 1
+	}
+	return dist
+}
+
+func runeBigramCounts(r []rune) map[string]int {
+	m := make(map[string]int)
+	if len(r) == 1 {
+		m[string(r)] = 1
+		return m
+	}
+	for i := 0; i+1 < len(r); i++ {
+		m[string(r[i:i+2])]++
+	}
+	return m
 }
 
 // ApplyNLCorrection parses a low-friction 1-line user correction (e.g.

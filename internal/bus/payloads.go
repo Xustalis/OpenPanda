@@ -174,6 +174,14 @@ type HeartbeatPayload struct {
 	// a node carrying forty edges is a worse redundancy pick than one
 	// carrying four. Absent on old nodes; receivers treat it as unknown.
 	EdgeLoad int `json:"edge_load,omitempty"`
+	// v0.2.0 single-brain memory & Open Vault replication hints: zero extra
+	// frames flow when converged; any epoch/seq/hash/vault_digest mismatch
+	// triggers a mesh-tier memory_sync_pull automatically.
+	BrainEpoch  int64  `json:"brain_epoch,omitempty"`
+	BrainOwner  string `json:"brain_owner,omitempty"`
+	BrainSeq    int64  `json:"brain_seq,omitempty"`
+	BrainHash   string `json:"brain_hash,omitempty"`
+	VaultDigest string `json:"vault_digest,omitempty"`
 }
 
 // LinkMetric is the wire form of one measured edge weight (docs/protocol.md): the round-
@@ -1205,4 +1213,18 @@ type PairSecretPayload struct {
 type PairRejectPayload struct {
 	Session string `json:"session"`
 	Reason  string `json:"reason"`
+}
+
+// MemorySyncPullPayload carries an opaque JSON-encoded memory.SyncPullRequest
+// from a replica to its trusted mesh primary Brain so internal/bus stays
+// decoupled from internal/memory.
+type MemorySyncPullPayload struct {
+	Continuation bool            `json:"continuation,omitempty"`
+	Data         json.RawMessage `json:"data"`
+}
+
+// MemorySyncPushPayload carries an opaque JSON-encoded memory.SyncPushBundle
+// from the primary Brain back to a trusted mesh replica.
+type MemorySyncPushPayload struct {
+	Data json.RawMessage `json:"data"`
 }

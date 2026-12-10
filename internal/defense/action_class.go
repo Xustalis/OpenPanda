@@ -37,6 +37,30 @@ var BuiltinActionClasses = map[string]ActionClass{
 // ErrGrantSourceRejected is returned if a non-user-confirmed caller tries to mint a Grant.
 var ErrGrantSourceRejected = errors.New("defense: grants may only be created via user_confirmed source")
 
+// ErrStaleEpoch is returned when a Brain write carries an epoch strictly behind
+// the current primary brain_lease epoch (epoch fencing).
+var ErrStaleEpoch = errors.New("defense: stale brain epoch rejected")
+
+// CheckBrainEpochFence verifies claimedEpoch against brain_lease (if initialized).
+// A claimedEpoch of 0 bypasses caller-side pinning and returns the current lease epoch.
+func CheckBrainEpochFence(ctx context.Context, db *sql.DB, claimedEpoch int64) (int64, error) {
+	if db == nil {
+		return claimedEpoch, nil
+	}
+	var curEpoch int64
+	err := db.QueryRowContext(ctx, `SELECT epoch FROM brain_lease WHERE lease_id = 'primary'`).Scan(&curEpoch)
+	if errors.Is(err, sql.ErrNoRows) || err != nil {
+		return claimedEpoch, nil
+	}
+	if claimedEpoch > 0 && claimedEpoch < curEpoch {
+		return curEpoch, ErrStaleEpoch
+	}
+	if claimedEpoch == 0 {
+		return curEpoch, nil
+	}
+	return claimedEpoch, nil
+}
+
 // Grant is an auditable, time-bounded, revocable permission record.
 type Grant struct {
 	GrantID     string `json:"grant_id"`
@@ -45,22 +69,34 @@ type Grant struct {
 	ExpiresAt   int64  `json:"expires_at"`
 	RevokedAt   int64  `json:"revoked_at"`
 	Source      string `json:"source"`
+	Epoch       int64  `json:"epoch,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
 }
 
 // GrantStore manages user-confirmed action_grants rows in SQLite.
 type GrantStore struct {
-	db  *sql.DB
-	now func() time.Time
+	db    *sql.DB
+	now   func() time.Time
+	epoch int64
 }
 
 func NewGrantStore(db *sql.DB) *GrantStore {
 	return &GrantStore{db: db, now: time.Now}
 }
 
+// WithEpoch pins writes on this store handle to a brain lease epoch fence.
+func (s *GrantStore) WithEpoch(epoch int64) *GrantStore {
+	s.epoch = epoch
+	return s
+}
+
 func (s *GrantStore) CreateUserGrant(ctx context.Context, actionClass, scopeJSON string, ttl time.Duration, source string) (Grant, error) {
 	if source != "user_confirmed" {
 		return Grant{}, ErrGrantSourceRejected
+	}
+	effEpoch, err := CheckBrainEpochFence(ctx, s.db, s.epoch)
+	if err != nil {
+		return Grant{}, err
 	}
 	if strings.TrimSpace(scopeJSON) == "" {
 		scopeJSON = "{}"
@@ -76,17 +112,21 @@ func (s *GrantStore) CreateUserGrant(ctx context.Context, actionClass, scopeJSON
 		ScopeJSON:   scopeJSON,
 		ExpiresAt:   exp,
 		Source:      source,
+		Epoch:       effEpoch,
 		CreatedAt:   now,
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO action_grants(grant_id, action_class, scope_json, expires_at, revoked_at, source, created_at)
-		 VALUES(?, ?, ?, ?, 0, ?, ?)`,
-		g.GrantID, g.ActionClass, g.ScopeJSON, g.ExpiresAt, g.Source, g.CreatedAt,
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO action_grants(grant_id, action_class, scope_json, expires_at, revoked_at, source, epoch, created_at)
+		 VALUES(?, ?, ?, ?, 0, ?, ?, ?)`,
+		g.GrantID, g.ActionClass, g.ScopeJSON, g.ExpiresAt, g.Source, g.Epoch, g.CreatedAt,
 	)
 	return g, err
 }
 
 func (s *GrantStore) Revoke(ctx context.Context, grantID string) error {
+	if _, err := CheckBrainEpochFence(ctx, s.db, s.epoch); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE action_grants SET revoked_at = ? WHERE grant_id = ?`, s.now().Unix(), grantID)
 	return err
 }
@@ -133,21 +173,33 @@ type Commitment struct {
 	GrantID      string `json:"grant_id,omitempty"`
 	Status       string `json:"status"` // "draft" | "confirmed" | "cancelled" | "fulfilled"
 	DueAt        int64  `json:"due_at,omitempty"`
+	Epoch        int64  `json:"epoch,omitempty"`
 	CreatedAt    int64  `json:"created_at"`
 	UpdatedAt    int64  `json:"updated_at"`
 }
 
 // CommitmentLedger tracks external commitments so nothing binds the user silently.
 type CommitmentLedger struct {
-	db  *sql.DB
-	now func() time.Time
+	db    *sql.DB
+	now   func() time.Time
+	epoch int64
 }
 
 func NewCommitmentLedger(db *sql.DB) *CommitmentLedger {
 	return &CommitmentLedger{db: db, now: time.Now}
 }
 
+// WithEpoch pins writes on this ledger handle to a brain lease epoch fence.
+func (l *CommitmentLedger) WithEpoch(epoch int64) *CommitmentLedger {
+	l.epoch = epoch
+	return l
+}
+
 func (l *CommitmentLedger) RecordDraft(ctx context.Context, counterparty, summary, actionClass string, dueAt int64) (Commitment, error) {
+	effEpoch, err := CheckBrainEpochFence(ctx, l.db, l.epoch)
+	if err != nil {
+		return Commitment{}, err
+	}
 	now := l.now().Unix()
 	c := Commitment{
 		CommitmentID: uuid.NewString(),
@@ -156,18 +208,22 @@ func (l *CommitmentLedger) RecordDraft(ctx context.Context, counterparty, summar
 		ActionClass:  strings.TrimSpace(actionClass),
 		Status:       "draft",
 		DueAt:        dueAt,
+		Epoch:        effEpoch,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	_, err := l.db.ExecContext(ctx,
-		`INSERT INTO commitment_ledger(commitment_id, counterparty, summary, action_class, grant_id, status, due_at, created_at, updated_at)
-		 VALUES(?, ?, ?, ?, '', ?, ?, ?, ?)`,
-		c.CommitmentID, c.Counterparty, c.Summary, c.ActionClass, c.Status, c.DueAt, c.CreatedAt, c.UpdatedAt,
+	_, err = l.db.ExecContext(ctx,
+		`INSERT INTO commitment_ledger(commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, '', ?, ?, ?, ?, ?)`,
+		c.CommitmentID, c.Counterparty, c.Summary, c.ActionClass, c.Status, c.DueAt, c.Epoch, c.CreatedAt, c.UpdatedAt,
 	)
 	return c, err
 }
 
 func (l *CommitmentLedger) Confirm(ctx context.Context, commitmentID, grantID string) error {
+	if _, err := CheckBrainEpochFence(ctx, l.db, l.epoch); err != nil {
+		return err
+	}
 	_, err := l.db.ExecContext(ctx,
 		`UPDATE commitment_ledger SET status = 'confirmed', grant_id = ?, updated_at = ? WHERE commitment_id = ?`,
 		grantID, l.now().Unix(), commitmentID,
@@ -176,6 +232,9 @@ func (l *CommitmentLedger) Confirm(ctx context.Context, commitmentID, grantID st
 }
 
 func (l *CommitmentLedger) UpdateStatus(ctx context.Context, commitmentID, status string) error {
+	if _, err := CheckBrainEpochFence(ctx, l.db, l.epoch); err != nil {
+		return err
+	}
 	status = strings.ToLower(strings.TrimSpace(status))
 	switch status {
 	case "draft", "confirmed", "cancelled", "fulfilled":

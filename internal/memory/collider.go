@@ -28,12 +28,15 @@ const (
 
 // CollisionResult is the output of one cheap model collision call.
 // Silence is the default state: a genuine insight must clear MinConfidence and
-// set Silent=false.
+// set Silent=false. Per , surfaced thoughts carry trigger basis, counterexample,
+// confidence, and what happens if wrong.
 type CollisionResult struct {
 	Silent          bool
 	UnresolvedID    string
 	TriggerFragment string
 	InsightMD       string
+	Counterexample  string
+	IfWrongImpact   string
 	Confidence      float64
 }
 
@@ -103,11 +106,33 @@ func NewCollider(db *sql.DB, unresolved *UnresolvedStore, model ColliderModel, o
 	}
 }
 
+// SetMinConfidence adjusts ONLY the expression threshold (e.g. raised by the
+// weekly idea quality gate ) without touching Collider inputs or UNRESOLVED.
+func (c *Collider) SetMinConfidence(minConf float64) {
+	if minConf >= 0.5 && minConf <= 0.99 {
+		c.minConfidence = minConf
+	}
+}
+
 // RunWindow executes at most one collision evaluation if the 24h budget cap
 // has not been reached and both UNRESOLVED.md and fragments are non-empty.
+// Enforces ("macro veto"): strips any user-profile blocks so World-Side
+// Collider thinking NEVER reads USER.md or RELATIONSHIP.md.
 // Returns (proposal, spoke, err).
 func (c *Collider) RunWindow(ctx context.Context, unfilteredFragments []string) (*ColliderProposal, bool, error) {
 	if c.model == nil || c.unresolved == nil || len(unfilteredFragments) == 0 {
+		return nil, false, nil
+	}
+	// strict separation: drop any fragment accidentally carrying user-profile markers.
+	cleanFragments := make([]string, 0, len(unfilteredFragments))
+	for _, f := range unfilteredFragments {
+		low := strings.ToLower(f)
+		if strings.Contains(low, "user.md") || strings.Contains(low, "relationship.md") || strings.Contains(low, "<living_inner_mind") {
+			continue
+		}
+		cleanFragments = append(cleanFragments, f)
+	}
+	if len(cleanFragments) == 0 {
 		return nil, false, nil
 	}
 	since := c.now().Add(-24 * time.Hour).Unix()
@@ -126,17 +151,24 @@ func (c *Collider) RunWindow(ctx context.Context, unfilteredFragments []string) 
 		return nil, false, err
 	}
 
-	res, err := c.model.Collide(ctx, items, unfilteredFragments)
+	res, err := c.model.Collide(ctx, items, cleanFragments)
 	if err != nil {
 		return nil, false, err
 	}
 
 	now := c.now().Unix()
+	insight := strings.TrimSpace(res.InsightMD)
+	if ce := strings.TrimSpace(res.Counterexample); ce != "" && !strings.Contains(insight, ce) {
+		insight += "\n\n**反例 / 边界**：" + ce
+	}
+	if iw := strings.TrimSpace(res.IfWrongImpact); iw != "" && !strings.Contains(insight, iw) {
+		insight += "\n\n**如果错了会怎样**：" + iw
+	}
 	prop := ColliderProposal{
 		ProposalID:      "col_" + uuid.NewString()[:8],
 		UnresolvedID:    strings.TrimSpace(res.UnresolvedID),
 		TriggerFragment: strings.TrimSpace(res.TriggerFragment),
-		InsightMD:       strings.TrimSpace(res.InsightMD),
+		InsightMD:       insight,
 		Confidence:      res.Confidence,
 		Status:          ColliderStatusSilent,
 		CreatedAt:       now,

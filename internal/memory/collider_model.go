@@ -31,10 +31,11 @@ func NewLLMColliderModel(resolve func() PromptCompleter) *LLMColliderModel {
 	return &LLMColliderModel{resolve: resolve}
 }
 
-const colliderSystemPrompt = `You are OpenPanda's background presence collider.
-Your job is to inspect a small list of unresolved long-term questions (UNRESOLVED.md) alongside recent unfiltered daily fragments.
+const colliderSystemPrompt = `You are OpenPanda's world-side background presence collider.
+Your job is to inspect a small list of unresolved long-term questions (UNRESOLVED.md) alongside recent unfiltered fragments — strictly WITHOUT relying on user-profile personal preferences.
 Silence is the default state (at least 65% of windows should remain silent).
-Only set "silent": false when a recent fragment genuinely illuminates, challenges, or unlocks one of the unresolved questions with a concrete, non-obvious connection.
+Only set "silent": false when a fragment genuinely illuminates, challenges, or unlocks one of the unresolved questions with a concrete, non-obvious, cross-domain connection.
+Every non-silent insight MUST include a counterexample and what happens if wrong.
 Never invent facts, never flatter, and never propose autonomous external actions.
 
 Respond with a single JSON object ONLY (no prose outside JSON):
@@ -43,6 +44,8 @@ Respond with a single JSON object ONLY (no prose outside JSON):
   "unresolved_id": "",
   "trigger_fragment": "",
   "insight_md": "",
+  "counterexample": "",
+  "if_wrong_impact": "",
   "confidence": 0.0
 }`
 
@@ -51,6 +54,8 @@ type colliderWireResponse struct {
 	UnresolvedID    string  `json:"unresolved_id"`
 	TriggerFragment string  `json:"trigger_fragment"`
 	InsightMD       string  `json:"insight_md"`
+	Counterexample  string  `json:"counterexample"`
+	IfWrongImpact   string  `json:"if_wrong_impact"`
 	Confidence      float64 `json:"confidence"`
 }
 
@@ -120,6 +125,8 @@ func parseColliderJSON(raw string) CollisionResult {
 		UnresolvedID:    strings.TrimSpace(w.UnresolvedID),
 		TriggerFragment: strings.TrimSpace(w.TriggerFragment),
 		InsightMD:       strings.TrimSpace(w.InsightMD),
+		Counterexample:  strings.TrimSpace(w.Counterexample),
+		IfWrongImpact:   strings.TrimSpace(w.IfWrongImpact),
 		Confidence:      w.Confidence,
 	}
 }

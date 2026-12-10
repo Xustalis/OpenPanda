@@ -11,6 +11,7 @@ import { ExecutionSteps, ReplyActivity } from '../../components/execution-steps-
 import { taskSteps } from '../../components/execution-steps'
 import { isActiveState } from '../../components/task-activity'
 import { Icon } from '../../components/icons'
+import { TurnMemoryNotes } from '../../components/memory-notes-view'
 import { UserFiles } from '../../components/msg-files'
 import { splitReportHead } from '../../components/report-head'
 import { clockStamp, clockTime } from '../../format/time'
@@ -476,6 +477,7 @@ function ChatBubble(props: {
             activities={activityTurn?.activities}
             scope={'reply:' + (activityTurn?.operation_id || msg.operation_id || msg.k)}
           />
+          {!msg.streaming && <TurnMemoryNotes activities={activityTurn?.activities} />}
         </div>
 
         {/* The reply is copied as the Markdown it was written in, the way

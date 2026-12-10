@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -56,30 +57,93 @@ func runMemoryExport(args []string) {
 func runMemoryImport(args []string) {
 	fs := flag.NewFlagSet("memory import", flag.ExitOnError)
 	configPath := fs.String("config", cliConfigPath, "path to config.yaml")
-	inPath := fs.String("file", "", "input JSON bundle path (defaults to stdin)")
+	format := fs.String("format", "openpanda", "import format: openpanda | hermes | chatgpt | claude")
+	inPath := fs.String("file", "", "input JSON file (or Hermes memory dir for --format hermes); defaults to stdin for JSON")
 	fs.Parse(reorderFlags(fs, args))
 
-	st, closeDB := openLongTermMemoryStore(*configPath)
-	defer closeDB()
-
-	var r io.Reader = os.Stdin
-	if *inPath != "" {
-		f, err := os.Open(*inPath)
-		if err != nil {
-			fatal("open import file", err)
-		}
-		defer f.Close()
-		r = f
-	}
-	nf, ne, err := st.ImportJSON(context.Background(), r)
+	cfg, err := config.Load(*configPath)
 	if err != nil {
-		fatal("import memory", err)
+		fatal("load config", err)
 	}
-	if jsonOutput {
-		emitJSON(map[string]int{"imported_facts": nf, "imported_episodes": ne})
-		return
+	db, err := storage.Open(cfg.Storage.DBPath)
+	if err != nil {
+		fatal("open db", err)
 	}
-	fmt.Printf("imported %d facts and %d episodes\n", nf, ne)
+	defer db.Close()
+	if err := storage.Migrate(db); err != nil {
+		fatal("migrate db", err)
+	}
+	st := memory.NewLongTermStore(db)
+	ctx := context.Background()
+
+	switch strings.ToLower(strings.TrimSpace(*format)) {
+	case "", "openpanda":
+		var r io.Reader = os.Stdin
+		if *inPath != "" {
+			f, err := os.Open(*inPath)
+			if err != nil {
+				fatal("open import file", err)
+			}
+			defer f.Close()
+			r = f
+		}
+		nf, ne, err := st.ImportJSON(ctx, r)
+		if err != nil {
+			fatal("import memory", err)
+		}
+		if jsonOutput {
+			emitJSON(map[string]int{"imported_facts": nf, "imported_episodes": ne})
+			return
+		}
+		fmt.Printf("imported %d facts and %d episodes\n", nf, ne)
+
+	case "hermes":
+		dir := strings.TrimSpace(*inPath)
+		if dir == "" {
+			dir = cfg.Storage.MemoryPath
+		}
+		if dir == "" {
+			fatal("import hermes", fmt.Errorf("specify --file <hermes-memory-dir> or configure storage.memory_path"))
+		}
+		rep, err := st.ImportHermes(ctx, dir)
+		if err != nil {
+			fatal("import hermes memory", err)
+		}
+		if jsonOutput {
+			emitJSON(rep)
+			return
+		}
+		fmt.Printf("imported %d facts from Hermes (%s), skipped %d secrets\n", rep.ImportedFacts, dir, rep.SkippedSecrets)
+
+	case "chatgpt", "claude":
+		var r io.Reader = os.Stdin
+		if *inPath != "" {
+			f, err := os.Open(*inPath)
+			if err != nil {
+				fatal("open import file", err)
+			}
+			defer f.Close()
+			r = f
+		}
+		var rep memory.ImportReport
+		if strings.ToLower(strings.TrimSpace(*format)) == "chatgpt" {
+			rep, err = st.ImportChatGPTJSON(ctx, r)
+		} else {
+			rep, err = st.ImportClaudeJSON(ctx, r)
+		}
+		if err != nil {
+			fatal("import "+*format+" history", err)
+		}
+		if jsonOutput {
+			emitJSON(rep)
+			return
+		}
+		fmt.Printf("imported %d episodes from %s (skipped %d duplicates, %d secrets)\n",
+			rep.ImportedEpisodes, rep.Format, rep.SkippedDuplicates, rep.SkippedSecrets)
+
+	default:
+		failUsage(2, fmt.Sprintf("unknown --format %q (expected openpanda, hermes, chatgpt, or claude)", *format), memoryUsage)
+	}
 }
 
 func runMemoryForget(args []string) {
@@ -91,17 +155,39 @@ func runMemoryForget(args []string) {
 	}
 	eventID := fs.Arg(0)
 
-	st, closeDB := openLongTermMemoryStore(*configPath)
-	defer closeDB()
-
-	if err := st.ForgetEvent(context.Background(), eventID); err != nil {
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fatal("load config", err)
+	}
+	db, err := storage.Open(cfg.Storage.DBPath)
+	if err != nil {
+		fatal("open db", err)
+	}
+	defer db.Close()
+	if err := storage.Migrate(db); err != nil {
+		fatal("migrate db", err)
+	}
+	st := memory.NewLongTermStore(db)
+	var vault *memory.Vault
+	if strings.TrimSpace(cfg.Storage.MemoryPath) != "" {
+		vault = memory.NewVault(cfg.Storage.MemoryPath + "/../vault")
+	}
+	var mounts []memory.VaultMount
+	for _, vm := range cfg.Assistant.VaultMounts {
+		if strings.TrimSpace(vm.Path) != "" {
+			mounts = append(mounts, memory.VaultMount{Path: vm.Path, Mode: vm.Mode, Label: vm.Label})
+		}
+	}
+	receipt, err := st.ForgetEventCascade(context.Background(), eventID, vault, mounts)
+	if err != nil {
 		fatal("forget memory event", err)
 	}
 	if jsonOutput {
-		emitJSON(map[string]any{"event_id": eventID, "tombstoned": true})
+		emitJSON(receipt)
 		return
 	}
-	fmt.Printf("tombstoned and wiped event %s (hash chain preserved)\n", eventID)
+	fmt.Printf("tombstoned and cascaded deletion for %s (receipt=%s, episodes=%d, vectors=%d, rebuilt=%d, hash chain preserved)\n",
+		eventID, receipt.ReceiptID, receipt.DeletedEpisodes, receipt.DeletedVectors, len(receipt.RebuiltPeriods))
 }
 
 func runMemoryVerify(args []string) {

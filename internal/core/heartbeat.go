@@ -91,6 +91,7 @@ func (c *Core) broadcastHeartbeat(ctx context.Context) {
 	// a single mismatch costs one dir_pull exchange, converging both sides.
 	c.refreshSelfDirRow(ctx)
 	dirDigest := c.dirDigest(ctx)
+	brainEpoch, brainOwner, brainSeq, brainHash, vaultDigest := c.brainSyncHeartbeatMeta(ctx)
 	msgID, err := newUUID()
 	if err != nil {
 		c.logger.Warn("mint heartbeat id", "err", err)
@@ -103,6 +104,8 @@ func (c *Core) broadcastHeartbeat(ctx context.Context) {
 		Contacts: c.wireContacts(), Projects: projects,
 		Ver: version.Version, Prov: wireProvenance(),
 		DirDigest: dirDigest, EdgeLoad: len(conns),
+		BrainEpoch: brainEpoch, BrainOwner: brainOwner,
+		BrainSeq: brainSeq, BrainHash: brainHash, VaultDigest: vaultDigest,
 	})
 	if err != nil {
 		c.logger.Warn("build heartbeat", "err", err)
@@ -306,6 +309,8 @@ func (c *Core) handleHeartbeat(ctx context.Context, env bus.Envelope) {
 	// so the digest compare runs after every write above — a mismatch then
 	// reflects the post-apply state, not a stale snapshot.
 	c.maybeDirPull(ctx, env.From, p.DirDigest)
+	// v0.2.0 cross-subnet personal memory & Open Vault replication check (mesh-tier only).
+	c.maybeMemorySyncPull(ctx, env.From, p)
 }
 
 // summary reduces this node's capability card to the compact profile it

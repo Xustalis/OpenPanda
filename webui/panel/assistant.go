@@ -3,6 +3,9 @@
 package panel
 
 import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +21,9 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/decision"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/eval"
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
+	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/proactive"
@@ -46,6 +51,69 @@ func (h *handler) vaultRoot() string {
 		return filepath.Join(filepath.Dir(h.cfg.Storage.MemoryPath), "vault")
 	}
 	return filepath.Join(".", "vault")
+}
+
+func (h *handler) sharedSecret() string {
+	var secret string
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			secret = strings.TrimSpace(c.Network.SharedSecret)
+		}
+	})
+	return secret
+}
+
+func (h *handler) localNodeName() string {
+	var name string
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			name = strings.TrimSpace(c.Node.Name)
+		}
+	})
+	return name
+}
+
+func (h *handler) vaultMounts() []memory.VaultMount {
+	var mounts []memory.VaultMount
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		for _, vm := range c.Assistant.VaultMounts {
+			if strings.TrimSpace(vm.Path) != "" {
+				mounts = append(mounts, memory.VaultMount{
+					Path:  vm.Path,
+					Mode:  vm.Mode,
+					Label: vm.Label,
+					Sync:  vm.Sync,
+				})
+			}
+		}
+	})
+	return mounts
+}
+
+func (h *handler) brainLoopConfig() core.BrainLeaseLoopConfig {
+	cfg := core.BrainLeaseLoopConfig{
+		NodeName:         h.localNodeName(),
+		OfflineThreshold: core.DefaultBrainOfflineAfter,
+		VaultRoot:        h.vaultRoot(),
+		VaultMounts:      h.vaultMounts(),
+		SharedSecret:     h.sharedSecret(),
+	}
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		for _, p := range c.Assistant.EffectiveBrainPeers() {
+			cfg.PeerTargets = append(cfg.PeerTargets, core.BrainPeerTarget{
+				Name:  p.Name,
+				URL:   p.URL,
+				Token: p.Token,
+			})
+		}
+	})
+	return cfg
 }
 
 // assistantPulse serves GET /api/assistant/pulse — the unified Today's Pulse
@@ -150,6 +218,31 @@ func (h *handler) assistantCapture(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	// Single-brain writer guard: if this node is currently a read-only replica
+	// for another active Brain, queue the capture into the idempotent sync outbox
+	// so it flushes cleanly to the primary without creating a split-brain fork.
+	localNode := h.localNodeName()
+	if localNode != "" {
+		if lease, ok, lerr := core.NewBrainLeaseManager(h.db).Status(ctx); lerr == nil && ok && lease.OwnerNode != "" && lease.OwnerNode != localNode {
+			rep := memory.NewReplicator(h.db, h.vaultRoot(), h.vaultMounts())
+			if qerr := rep.EnqueueOutboxCapture(ctx, "", text); qerr != nil {
+				if errors.Is(qerr, security.ErrS0Blocked) {
+					writeErr(w, http.StatusUnprocessableEntity, qerr)
+					return
+				}
+				writeErr(w, http.StatusInternalServerError, qerr)
+				return
+			}
+			writeJSON(w, map[string]any{
+				"ok":                 true,
+				"queued_for_primary": true,
+				"primary_owner":      lease.OwnerNode,
+				"pending_outbox":     rep.PendingOutboxCount(ctx),
+			})
+			return
+		}
+	}
+
 	lt := memory.NewLongTermStore(h.db)
 	payloadJSON, _ := json.Marshal(map[string]string{"text": text})
 	ev, err := lt.AppendEvent(ctx, "quick_capture", "user", "user_direct", string(payloadJSON))
@@ -238,6 +331,355 @@ func (h *handler) assistantMemorySearch(w http.ResponseWriter, r *http.Request) 
 		hits = []memory.SearchHit{}
 	}
 	writeJSON(w, map[string]any{"query": q, "hits": hits})
+}
+
+type factResponse struct {
+	memory.LongTermFact
+	Category string `json:"category"`
+}
+
+// assistantListFacts serves GET /api/assistant/memory/facts — returns all active
+// organized long-term facts (with computed category) plus recent episodes so the
+// unified Memory view renders one clean, editable source of truth.
+func (h *handler) assistantListFacts(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	ctx := r.Context()
+	lt := memory.NewLongTermStore(h.db)
+	facts, err := lt.ListActiveFacts(ctx, "", 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	out := make([]factResponse, 0, len(facts))
+	for _, f := range facts {
+		out = append(out, factResponse{
+			LongTermFact: f,
+			Category:     memory.FactCategory(f.Scope, f.AttrKey),
+		})
+	}
+	episodes, err := lt.RecentEpisodes(ctx, 40)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if episodes == nil {
+		episodes = []memory.Episode{}
+	}
+	writeJSON(w, map[string]any{"facts": out, "episodes": episodes})
+}
+
+// assistantCreateFact serves POST /api/assistant/memory/facts.
+func (h *handler) assistantCreateFact(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		Content  string `json:"content"`
+		Category string `json:"category"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	content := strings.TrimSpace(body.Content)
+	if content == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("content is required"))
+		return
+	}
+	prefix := "user.note."
+	shareable := false
+	switch strings.ToLower(strings.TrimSpace(body.Category)) {
+	case "preferences":
+		prefix = "preference.note."
+		shareable = true
+	case "projects":
+		prefix = "project.note."
+		shareable = true
+	case "events":
+		prefix = "event.note."
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(content)))
+	attrKey := prefix + hex.EncodeToString(sum[:4])
+	if fact, err := memory.ClassifyFact(content, "", ""); err == nil {
+		attrKey = fact.ID()
+	}
+	saved, err := memory.NewLongTermStore(h.db).UpsertFact(r.Context(), memory.LongTermFact{
+		Scope:             "user",
+		AttrKey:           attrKey,
+		Content:           content,
+		Confidence:        0.95,
+		ProvenanceTier:    "user_direct",
+		ShareableToAgents: shareable,
+	})
+	if err != nil {
+		if errors.Is(err, security.ErrS0Blocked) {
+			writeErr(w, http.StatusUnprocessableEntity, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok": true,
+		"fact": factResponse{
+			LongTermFact: saved,
+			Category:     memory.FactCategory(saved.Scope, saved.AttrKey),
+		},
+	})
+}
+
+// assistantUpdateFact serves PUT /api/assistant/memory/facts/{id}.
+func (h *handler) assistantUpdateFact(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	updated, err := memory.NewLongTermStore(h.db).UpdateFactContent(r.Context(), id, body.Content)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, security.ErrS0Blocked) {
+			writeErr(w, http.StatusUnprocessableEntity, err)
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok": true,
+		"fact": factResponse{
+			LongTermFact: updated,
+			Category:     memory.FactCategory(updated.Scope, updated.AttrKey),
+		},
+	})
+}
+
+// assistantDeleteFact serves DELETE /api/assistant/memory/facts/{id}.
+func (h *handler) assistantDeleteFact(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := memory.NewLongTermStore(h.db).ForgetFact(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "deleted": id})
+}
+
+// assistantDeleteEpisode serves DELETE /api/assistant/memory/episodes/{id}.
+func (h *handler) assistantDeleteEpisode(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := memory.NewLongTermStore(h.db).ForgetEpisode(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "deleted": id})
+}
+
+func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs {
+	var in memory.NarrativeInputs
+	ctx := r.Context()
+
+	if hermes := h.memoryHermes(); hermes != nil {
+		if u, err := hermes.LoadUser(); err == nil {
+			for _, e := range u.Entries {
+				if fact, ferr := memory.ClassifyFact(e, "", ""); ferr == nil && (fact.Category == "preference" || fact.Category == "convention") {
+					in.Preferences = append(in.Preferences, fact.Text)
+				} else {
+					in.About = append(in.About, e)
+				}
+			}
+		}
+		if m, err := hermes.LoadMemory(); err == nil {
+			for _, e := range m.Entries {
+				if fact, ferr := memory.ClassifyFact(e, "", ""); ferr == nil && (fact.Category == "project" || fact.Category == "environment") {
+					in.Projects = append(in.Projects, fact.Text)
+				} else {
+					in.Preferences = append(in.Preferences, e)
+				}
+			}
+		}
+		if names, err := hermes.ListTopics(); err == nil {
+			for _, name := range names {
+				if tp, err := hermes.LoadTopic(name); err == nil {
+					for _, e := range tp.Entries {
+						in.Projects = append(in.Projects, e)
+					}
+				}
+			}
+		}
+	}
+
+	if h.db != nil {
+		lt := memory.NewLongTermStore(h.db)
+		if facts, err := lt.ListActiveFacts(ctx, "", 200); err == nil {
+			for _, f := range facts {
+				switch memory.FactCategory(f.Scope, f.AttrKey) {
+				case "about":
+					in.About = append(in.About, f.Content)
+				case "preferences":
+					in.Preferences = append(in.Preferences, f.Content)
+				case "projects":
+					in.Projects = append(in.Projects, f.Content)
+				default:
+					in.Recent = append(in.Recent, f.Content)
+				}
+			}
+		}
+		if eps, err := lt.RecentEpisodes(ctx, 20); err == nil {
+			for _, ep := range eps {
+				in.Recent = append(in.Recent, ep.Summary)
+			}
+		}
+		if intents, err := intent.NewStore(h.db).List(ctx, "", 12); err == nil {
+			for _, it := range intents {
+				if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing) {
+					in.Campaigns = append(in.Campaigns, it.Title)
+				}
+			}
+		}
+	}
+	return in
+}
+
+// assistantGetNarrative serves GET /api/assistant/memory/narrative — returns
+// the user's living prose memory portrait (paragraphs rather than raw rows).
+func (h *handler) assistantGetNarrative(w http.ResponseWriter, r *http.Request) {
+	v := memory.NewVault(h.vaultRoot())
+	doc, err := v.ReadNarrative()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	in := h.collectNarrativeInputs(r)
+	sourceHash := in.ComputeSourceHash()
+	locale := strings.TrimSpace(r.URL.Query().Get("locale"))
+
+	if strings.TrimSpace(doc.Content) == "" && in.HasMeaningfulContent() {
+		doc.Content = memory.ComposeFallbackNarrative(in, locale)
+		doc.GeneratedBy = "auto"
+		doc.SourceHash = sourceHash
+		doc.Stale = doc.Content != ""
+	} else {
+		doc.Stale = !doc.UserEdited && in.HasMeaningfulContent() && doc.SourceHash != sourceHash
+	}
+	writeJSON(w, map[string]any{
+		"narrative":    doc,
+		"has_material": in.HasMeaningfulContent(),
+	})
+}
+
+// assistantSaveNarrative serves PUT /api/assistant/memory/narrative — saves
+// direct paragraph edits by the user with SHA-256 CAS protection.
+func (h *handler) assistantSaveNarrative(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Content        string `json:"content"`
+		ExpectedSHA256 string `json:"expected_sha256"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	in := h.collectNarrativeInputs(r)
+	sourceHash := in.ComputeSourceHash()
+	v := memory.NewVault(h.vaultRoot())
+	doc, err := v.WriteNarrativeCAS(body.ExpectedSHA256, body.Content, sourceHash, "user", true)
+	if errors.Is(err, security.ErrS0Blocked) {
+		writeErr(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	if errors.Is(err, memory.ErrVaultConflict) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "conflict": true, "conflict_copy": filepath.Base(doc.Path)})
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "narrative": doc})
+}
+
+// assistantSynthesizeNarrative serves POST /api/assistant/memory/narrative/synthesize —
+// weaves accumulated memories into fresh, natural multi-paragraph prose using the
+// configured model when available (under BucketOrganize) or clean fallback prose.
+func (h *handler) assistantSynthesizeNarrative(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Locale string `json:"locale"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body)
+
+	v := memory.NewVault(h.vaultRoot())
+	existing, _ := v.ReadNarrative()
+	in := h.collectNarrativeInputs(r)
+	sourceHash := in.ComputeSourceHash()
+
+	var completer memory.PromptCompleter
+	var canBill bool
+	if h.db != nil {
+		if proactive.NewBudgetManager(h.db).CanSpend(r.Context(), proactive.BucketOrganize, 500) == nil {
+			canBill = true
+		}
+	} else {
+		canBill = true
+	}
+	if canBill {
+		h.readCfg(func(c *config.Config) {
+			if c != nil && strings.TrimSpace(c.Model.Model) != "" {
+				if cl, err := entry.NewClient(c.Model); err == nil {
+					completer = cl
+				}
+			}
+		})
+	}
+
+	keepProse := ""
+	if existing.UserEdited {
+		keepProse = existing.Content
+	}
+	prose, by, err := memory.SynthesizeNarrative(r.Context(), completer, in, keepProse, body.Locale)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if by == "llm" && h.db != nil {
+		_ = proactive.NewBudgetManager(h.db).Consume(r.Context(), proactive.BucketOrganize, int64(len(prose)/3+250))
+	}
+	saved, err := v.WriteNarrativeCAS("", prose, sourceHash, by, false)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "narrative": saved})
 }
 
 // assistantSetPaused serves POST /api/assistant/proactive/pause.
@@ -360,17 +802,27 @@ func (h *handler) assistantPreviewCard(w http.ResponseWriter, r *http.Request) {
 		Name    string `json:"name"`
 		Content string `json:"content"`
 		Size    int64  `json:"size"`
+		Binary  bool   `json:"binary,omitempty"`
 	}
 	files := []previewFile{}
 	specRoot, _ := h.speculativeAndWorkRoots()
 	if strings.TrimSpace(card.ArtifactPath) != "" && isConfinedUnder(card.ArtifactPath, specRoot) {
 		if ents, derr := os.ReadDir(card.ArtifactPath); derr == nil {
 			for _, ent := range ents {
-				if ent.IsDir() || len(files) >= 8 {
+				if ent.IsDir() || len(files) >= 12 {
 					continue
 				}
 				info, ierr := ent.Info()
 				if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				if isBinaryDeliverableExt(ent.Name()) {
+					files = append(files, previewFile{
+						Name:    ent.Name(),
+						Content: "[binary deliverable — click Accept to copy to deliverables folder]",
+						Size:    info.Size(),
+						Binary:  true,
+					})
 					continue
 				}
 				raw, rerr := os.ReadFile(filepath.Join(card.ArtifactPath, ent.Name()))
@@ -389,6 +841,66 @@ func (h *handler) assistantPreviewCard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, map[string]any{"ok": true, "card": card, "files": files})
+}
+
+func isBinaryDeliverableExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".docx", ".xlsx", ".pptx", ".pdf", ".zip", ".gz", ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		return true
+	default:
+		return false
+	}
+}
+
+// assistantEditCardDraft serves POST /api/assistant/cards/{id}/edit — saves a
+// user's edited draft text inside the confined speculative directory and feeds
+// the real edit-distance diff into LoopStore.RecordDraftEditFeedback (implicit
+// learning without rating spam; strictly never widens ActionClass Grants).
+func (h *handler) assistantEditCardDraft(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		Filename string `json:"filename"`
+		Content  string `json:"content"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	name := strings.TrimSpace(body.Filename)
+	if name == "" {
+		name = "PREP_DRAFT.md"
+	}
+	if filepath.Base(name) != name || name == "." || name == ".." || isBinaryDeliverableExt(name) {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid editable draft filename"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	loop := proactive.NewLoopStore(h.db)
+	card, err := loop.GetCard(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	specRoot, _ := h.speculativeAndWorkRoots()
+	if strings.TrimSpace(card.ArtifactPath) == "" || !isConfinedUnder(card.ArtifactPath, specRoot) {
+		writeErr(w, http.StatusForbidden, errors.New("card artifact path is outside speculative sandbox"))
+		return
+	}
+	target := filepath.Join(card.ArtifactPath, name)
+	origBytes, _ := os.ReadFile(target)
+	if err := os.WriteFile(target, []byte(body.Content), 0o600); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	outcome, err := loop.RecordDraftEditFeedback(r.Context(), id, string(origBytes), body.Content)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "filename": name, "feedback": outcome})
 }
 
 func (h *handler) speculativeAndWorkRoots() (specRoot, workRoot string) {
@@ -484,12 +996,26 @@ func (h *handler) assistantBrainStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 		return
 	}
-	lease, ok, err := core.NewBrainLeaseManager(h.db).Status(r.Context())
+	ctx := r.Context()
+	lease, ok, err := core.NewBrainLeaseManager(h.db).Status(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "initialized": ok, "lease": lease})
+	localNode := h.localNodeName()
+	isPrimary := !ok || lease.OwnerNode == "" || localNode == "" || lease.OwnerNode == localNode
+	rep := memory.NewReplicator(h.db, h.vaultRoot(), h.vaultMounts())
+	summary := rep.LocalSummary(ctx)
+	loopCfg := h.brainLoopConfig()
+	writeJSON(w, map[string]any{
+		"ok":               true,
+		"initialized":      ok,
+		"local_node":       localNode,
+		"is_primary":       isPrimary,
+		"lease":            lease,
+		"sync_summary":     summary,
+		"configured_peers": len(loopCfg.PeerTargets),
+	})
 }
 
 // assistantBrainSync serves POST /api/assistant/brain/sync to replicate higher-epoch peer leases.
@@ -509,6 +1035,145 @@ func (h *handler) assistantBrainSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "updated": updated, "lease": merged})
+}
+
+// assistantBrainReplicatePull serves POST /api/assistant/brain/replicate/pull —
+// streams one paged, hash-chain-verified incremental bundle of memory_events,
+// memory_facts, memory_episodes, cognitive state, cascaded deletion receipts,
+// tombstones, and Open Vault file diffs to an authenticated peer replica.
+func (h *handler) assistantBrainReplicatePull(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var req memory.SyncPullRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx := r.Context()
+	mgr := core.NewBrainLeaseManager(h.db)
+	lease, ok, err := mgr.Status(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		nodeName := h.localNodeName()
+		if nodeName == "" {
+			nodeName = "primary"
+		}
+		lease, err = mgr.AcquireOrHeartbeat(ctx, nodeName, 0, mgr.LocalSyncSeq(ctx))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if req.RequesterEpoch > lease.Epoch {
+		writeErr(w, http.StatusConflict, core.ErrStaleEpochDemoted)
+		return
+	}
+	rep := memory.NewReplicator(h.db, h.vaultRoot(), h.vaultMounts())
+	bundle, err := rep.ServePull(ctx, memory.SyncLeaseInfo{
+		LeaseID:         lease.LeaseID,
+		OwnerNode:       lease.OwnerNode,
+		Epoch:           lease.Epoch,
+		FailoverMode:    lease.FailoverMode,
+		LastHeartbeatAt: lease.LastHeartbeatAt,
+		LastSyncSeq:     lease.LastSyncSeq,
+		LastChainHash:   lease.LastChainHash,
+		UpdatedAt:       lease.UpdatedAt,
+	}, req, true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, bundle)
+}
+
+// assistantBrainReplicateOutbox serves POST /api/assistant/brain/replicate/outbox —
+// ingests idempotent offline captures queued on secondary devices while the primary
+// Brain was asleep or unreachable across subnets.
+func (h *handler) assistantBrainReplicateOutbox(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		Items []memory.SyncOutboxItem `json:"items"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	rep := memory.NewReplicator(h.db, h.vaultRoot(), h.vaultMounts())
+	acked := rep.ApplyOutboxOnPrimary(r.Context(), body.Items)
+	seq, hash := rep.LocalHead(r.Context())
+	writeJSON(w, map[string]any{
+		"ok":        true,
+		"acked":     acked,
+		"head_seq":  seq,
+		"head_hash": hash,
+	})
+}
+
+// assistantBrainSyncNow serves POST /api/assistant/brain/sync-now — triggers an
+// immediate cross-subnet personal memory & Open Vault sync against configured
+// HTTP peers (or an explicit peer_url in the request body) plus connected P2P mesh peers.
+func (h *handler) assistantBrainSyncNow(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		PeerURL   string `json:"peer_url"`
+		PeerToken string `json:"peer_token"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body)
+	}
+	ctx := r.Context()
+	loopCfg := h.brainLoopConfig()
+	if u := strings.TrimSpace(body.PeerURL); u != "" {
+		loopCfg.PeerTargets = append([]core.BrainPeerTarget{{URL: u, Token: strings.TrimSpace(body.PeerToken)}}, loopCfg.PeerTargets...)
+	}
+	results, syncErr := core.NewBrainLeaseManager(h.db).SyncNow(ctx, loopCfg)
+	if results == nil {
+		results = []memory.SyncApplyResult{}
+	}
+	meshTriggered := 0
+	if h.onMeshSync != nil {
+		meshTriggered = h.onMeshSync(ctx)
+	}
+	rep := memory.NewReplicator(h.db, h.vaultRoot(), h.vaultMounts())
+	resp := map[string]any{
+		"ok":                   syncErr == nil,
+		"results":              results,
+		"mesh_peers_triggered": meshTriggered,
+		"sync_summary":         rep.LocalSummary(ctx),
+	}
+	if syncErr != nil {
+		resp["error"] = syncErr.Error()
+	}
+	writeJSON(w, resp)
+}
+
+// assistantBrainOrphans serves GET /api/assistant/brain/orphans — returns
+// split-brain audit segments preserved without auto-merge.
+func (h *handler) assistantBrainOrphans(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	orphans, err := core.NewBrainLeaseManager(h.db).ListOrphanSegments(r.Context(), 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if orphans == nil {
+		orphans = []core.OrphanSegment{}
+	}
+	writeJSON(w, map[string]any{"ok": true, "orphans": orphans})
 }
 
 // assistantVault serves GET /api/assistant/vault (lists the 5 open Vault profiles).
@@ -612,6 +1277,8 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 	}
 	var watchDirs []string
 	var watchURLs []proactive.WatchURLTarget
+	var rssFeeds []intake.RSSFeedTarget
+	var vaultMounts []memory.VaultMount
 	var imapAccounts []proactive.IMAPTarget
 	var specRoot string
 	var calDir string
@@ -631,6 +1298,16 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		for _, u := range c.Assistant.WatchURLs {
 			if strings.TrimSpace(u.URL) != "" {
 				watchURLs = append(watchURLs, proactive.WatchURLTarget{URL: u.URL, Label: u.Label})
+			}
+		}
+		for _, rf := range c.Assistant.RSSFeeds {
+			if strings.TrimSpace(rf.URL) != "" {
+				rssFeeds = append(rssFeeds, intake.RSSFeedTarget{URL: rf.URL, Label: rf.Label, Topic: rf.Topic})
+			}
+		}
+		for _, vm := range c.Assistant.VaultMounts {
+			if strings.TrimSpace(vm.Path) != "" {
+				vaultMounts = append(vaultMounts, memory.VaultMount{Path: vm.Path, Mode: vm.Mode, Label: vm.Label})
 			}
 		}
 		for _, a := range c.Assistant.IMAPAccounts {
@@ -658,8 +1335,9 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 	if calDir == "" {
 		calDir = h.calendarsDir()
 	}
-	if vr := h.vaultRoot(); vr != "" {
-		watchDirs = append(watchDirs, vr)
+	vaultRoot := h.vaultRoot()
+	if vaultRoot != "" {
+		watchDirs = append(watchDirs, vaultRoot)
 	}
 	var browserDriver work.BrowserDriver
 	if ego, err := work.NewEgoDriver(""); err == nil {
@@ -668,6 +1346,9 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 	runner := proactive.NewSensoryRunner(h.db, proactive.SensoryRunnerConfig{
 		WatchDirs:       watchDirs,
 		WatchURLs:       watchURLs,
+		RSSFeeds:        rssFeeds,
+		VaultMounts:     vaultMounts,
+		Vault:           memory.NewVault(vaultRoot),
 		IMAPAccounts:    imapAccounts,
 		SpeculativeRoot: specRoot,
 		CalendarDir:     calDir,
@@ -682,4 +1363,237 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "cards_created": created})
+}
+
+// assistantMind serves GET /api/assistant/mind — returns the living inner mind
+// snapshot (worldview, taste, relationship stage & milestones), 10-year fractal
+// episode counts by granularity, and memory hash-chain verification health.
+func (h *handler) assistantMind(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	ctx := r.Context()
+	v := memory.NewVault(h.vaultRoot())
+	snap, err := innerlife.NewEvolver(h.db, v).Snapshot(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	fractalCounts := map[string]int{}
+	if rows, qerr := h.db.QueryContext(ctx, `SELECT granularity, COUNT(*) FROM memory_episodes GROUP BY granularity`); qerr == nil {
+		for rows.Next() {
+			var g string
+			var cnt int
+			if rows.Scan(&g, &cnt) == nil {
+				fractalCounts[g] = cnt
+			}
+		}
+		_ = rows.Close()
+	}
+
+	verified, verr := memory.NewLongTermStore(h.db).VerifyChain(ctx)
+	writeJSON(w, map[string]any{
+		"ok":              true,
+		"mind":            snap,
+		"fractal_counts":  fractalCounts,
+		"chain_ok":        verr == nil,
+		"events_verified": verified,
+	})
+}
+
+// assistantFractalCompact serves POST /api/assistant/fractal/compact — runs
+// on-demand 10-year fractal memory compaction (daily -> weekly -> monthly ->
+// yearly) and gzip archiving under BucketOrganize.
+func (h *handler) assistantFractalCompact(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	ctx := r.Context()
+	var completer memory.PromptCompleter
+	var modelTag string
+	if proactive.NewBudgetManager(h.db).CanSpend(ctx, proactive.BucketOrganize, 1000) == nil {
+		h.readCfg(func(c *config.Config) {
+			if c != nil && strings.TrimSpace(c.Model.Model) != "" {
+				if cl, err := entry.NewClient(c.Model); err == nil {
+					completer = cl
+					modelTag = c.Model.Model
+				}
+			}
+		})
+	}
+	fc := memory.NewFractalCompactor(h.db, memory.NewVault(h.vaultRoot()), completer, modelTag)
+	rep, err := fc.Compact(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "report": rep})
+}
+
+// assistantVaultSync serves POST /api/assistant/vault/sync — incrementally scans
+// configured external Obsidian vault mounts into FTS5 + semantic index.
+func (h *handler) assistantVaultSync(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var mounts []memory.VaultMount
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		for _, vm := range c.Assistant.VaultMounts {
+			if strings.TrimSpace(vm.Path) != "" {
+				mounts = append(mounts, memory.VaultMount{Path: vm.Path, Mode: vm.Mode, Label: vm.Label})
+			}
+		}
+	})
+	if len(mounts) == 0 {
+		writeJSON(w, map[string]any{"ok": true, "synced": 0, "notes": []string{}})
+		return
+	}
+	changes, err := memory.NewVaultSyncer(h.db, mounts).SyncOnce(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	titles := make([]string, 0, len(changes))
+	for _, c := range changes {
+		titles = append(titles, c.Title)
+	}
+	writeJSON(w, map[string]any{"ok": true, "synced": len(changes), "notes": titles})
+}
+
+// assistantPrefConflicts serves GET /api/assistant/preferences/conflicts.
+func (h *handler) assistantPrefConflicts(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	items, err := memory.NewPreferenceEngine(h.db).ListPendingConflicts(r.Context(), 30)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if items == nil {
+		items = []memory.PreferenceConflict{}
+	}
+	writeJSON(w, map[string]any{"ok": true, "conflicts": items})
+}
+
+// assistantResolvePrefConflict serves POST /api/assistant/preferences/conflicts/{id}/resolve.
+func (h *handler) assistantResolvePrefConflict(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		AcceptProposed bool `json:"accept_proposed"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := memory.NewPreferenceEngine(h.db).ResolveConflict(r.Context(), id, body.AcceptProposed); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "conflict_id": id, "accept_proposed": body.AcceptProposed})
+}
+
+// assistantRateIdea serves POST /api/assistant/ideas/rate (weekly idea quality gate).
+func (h *handler) assistantRateIdea(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		WeekKey       string `json:"week_key"`
+		CardID        string `json:"card_id"`
+		NoveltyRating int    `json:"novelty_rating"`
+		Valuable      bool   `json:"valuable"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	qg := proactive.NewIdeaQualityGate(h.db)
+	sample, err := qg.RecordRating(r.Context(), body.WeekKey, body.CardID, body.NoveltyRating, body.Valuable)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "sample": sample, "expression_bar": qg.CurrentExpressionThreshold(r.Context())})
+}
+
+// assistantBlindEvalSummary serves GET /api/assistant/eval/blind.
+func (h *handler) assistantBlindEvalSummary(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	sum, err := eval.NewBlindEvalStore(h.db).Summary(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "summary": sum})
+}
+
+// assistantRecordBlindEval serves POST /api/assistant/eval/blind.
+func (h *handler) assistantRecordBlindEval(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var body struct {
+		TaskSummary string `json:"task_summary"`
+		Winner      string `json:"winner"`
+		Notes       string `json:"notes"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	run, err := eval.NewBlindEvalStore(h.db).Record(r.Context(), body.TaskSummary, body.Winner, body.Notes)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "run": run})
+}
+
+// assistantProtectedRelationships serves GET /api/assistant/relationships.
+func (h *handler) assistantProtectedRelationships(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	items, err := decision.NewEngine(h.db).ListConfirmedProtectedRelationships(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if items == nil {
+		items = []decision.ProtectedRelationship{}
+	}
+	writeJSON(w, map[string]any{"ok": true, "relationships": items})
+}
+
+// assistantConfirmProtectedRelationship serves POST /api/assistant/relationships/{id}/confirm.
+func (h *handler) assistantConfirmProtectedRelationship(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := decision.NewEngine(h.db).ConfirmProtectedRelationship(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "person_id": id})
 }

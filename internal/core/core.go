@@ -240,6 +240,10 @@ type Core struct {
 	// bytes, directory rows exchanged, punch and dial_check outcomes.
 	mesh meshCounters
 
+	// memSync guards v0.2.0 cross-subnet personal memory and Open Vault
+	// replication state over the P2P mesh (memsync.go).
+	memSync memSyncState
+
 	// att holds the contact-point bindings for pair-over-transit (P4b):
 	// stable identity → unauthenticated joiner conn, in attclients.go.
 	att attState

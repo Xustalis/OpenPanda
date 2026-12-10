@@ -24,6 +24,14 @@ var ErrDomainNotAllowed = errors.New("work: target domain not in taskspace allow
 // ErrSpaceNotFound is returned when an operation references an unknown or closed TaskSpace.
 var ErrSpaceNotFound = errors.New("work: browser taskspace not found")
 
+// ErrReadOnlyTaskSpace is returned when a mutating browser action is attempted
+// inside a TaskSpace opened with ReadOnly=true.
+var ErrReadOnlyTaskSpace = errors.New("work: mutating browser action blocked in read-only taskspace")
+
+// ErrSensitiveActionRequiresHandOff is returned when a browser action targets a
+// login/password/payment/CAPTCHA/final-submission boundary that must be handed off to the human.
+var ErrSensitiveActionRequiresHandOff = errors.New("work: sensitive browser boundary requires human handOff")
+
 // BrowserCapabilities advertises what a BrowserDriver supports so planners and
 // `panda doctor` can reason about available work surfaces without guessing.
 type BrowserCapabilities struct {
@@ -71,6 +79,13 @@ type HandOffTicket struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// BrowserAction describes one interactive step inside a live TaskSpace.
+type BrowserAction struct {
+	Kind     string `json:"kind"`               // "click" | "fill" | "select" | "press" | "scroll" | "extract_links" | "snapshot"
+	Selector string `json:"selector,omitempty"` // CSS selector or Playwright locator / text selector
+	Value    string `json:"value,omitempty"`    // text value, option label, key name, or scroll direction ("down"|"up")
+}
+
 // BrowserDriver is the unified v0.2.0 browser surface contract implemented by
 // ego-browser ("ego"), headless Chrome ("chrome-cdp"), and headless stub ("none").
 type BrowserDriver interface {
@@ -80,6 +95,13 @@ type BrowserDriver interface {
 	NavigateAndSnapshot(ctx context.Context, spaceID, targetURL string) (PageSnapshot, error)
 	HandOff(ctx context.Context, spaceID, reason string) (HandOffTicket, error)
 	CloseTaskSpace(ctx context.Context, spaceID string) error
+}
+
+// InteractiveBrowserDriver extends BrowserDriver for drivers (like ego-browser)
+// that support safe co-browsing interactions inside an open TaskSpace.
+type InteractiveBrowserDriver interface {
+	BrowserDriver
+	PerformAction(ctx context.Context, spaceID string, act BrowserAction) (PageSnapshot, error)
 }
 
 // ValidateAllowedURL enforces fail-closed scheme and domain allowlist checks.

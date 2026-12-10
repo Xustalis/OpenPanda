@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 const (
@@ -161,6 +163,123 @@ console.log(%q + JSON.stringify({ url, title, tree: String(snap) }));
 		Tree:       resp.Tree,
 		CapturedAt: d.now(),
 	}, nil
+}
+
+// PerformAction executes a safe co-browsing action (click, fill, select, press,
+// scroll, extract_links, snapshot) inside an open ego-browser TaskSpace.
+// Enforces ReadOnly protection, S0 secret blocking, and mandatory human HandOff
+// at password/payment/CAPTCHA/final-submission boundaries.
+func (d *EgoDriver) PerformAction(ctx context.Context, spaceID string, act BrowserAction) (PageSnapshot, error) {
+	d.mu.Lock()
+	ts, ok := d.spaces[spaceID]
+	d.mu.Unlock()
+	if !ok {
+		return PageSnapshot{}, fmt.Errorf("%w: %s", ErrSpaceNotFound, spaceID)
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(act.Kind))
+	if kind == "" {
+		kind = "snapshot"
+	}
+	isMutating := kind == "click" || kind == "fill" || kind == "select" || kind == "press"
+	if isMutating {
+		if ts.ReadOnly {
+			return PageSnapshot{}, fmt.Errorf("%w: action %q denied", ErrReadOnlyTaskSpace, kind)
+		}
+		if security.ClassifySensitivity(act.Value) == security.SensitivityS0 {
+			return PageSnapshot{}, security.ErrS0Blocked
+		}
+		if isSensitiveBrowserBoundary(act.Selector, act.Value) {
+			return PageSnapshot{}, fmt.Errorf("%w: selector=%q", ErrSensitiveActionRequiresHandOff, act.Selector)
+		}
+	}
+
+	idExpr := jsSpaceIDExpr(spaceID)
+	selJSON, _ := json.Marshal(strings.TrimSpace(act.Selector))
+	valJSON, _ := json.Marshal(act.Value)
+
+	var opJS string
+	switch kind {
+	case "click":
+		if strings.TrimSpace(act.Selector) == "" {
+			return PageSnapshot{}, fmt.Errorf("work/ego: click requires selector")
+		}
+		opJS = fmt.Sprintf(`await page.locator(%s).first().click({ timeout: 10000 });`, string(selJSON))
+	case "fill":
+		if strings.TrimSpace(act.Selector) == "" {
+			return PageSnapshot{}, fmt.Errorf("work/ego: fill requires selector")
+		}
+		opJS = fmt.Sprintf(`await page.locator(%s).first().fill(%s, { timeout: 10000 });`, string(selJSON), string(valJSON))
+	case "select":
+		if strings.TrimSpace(act.Selector) == "" {
+			return PageSnapshot{}, fmt.Errorf("work/ego: select requires selector")
+		}
+		opJS = fmt.Sprintf(`await page.locator(%s).first().selectOption(%s, { timeout: 10000 });`, string(selJSON), string(valJSON))
+	case "press":
+		key := strings.TrimSpace(act.Value)
+		if key == "" {
+			key = "Enter"
+		}
+		keyJSON, _ := json.Marshal(key)
+		if strings.TrimSpace(act.Selector) != "" {
+			opJS = fmt.Sprintf(`await page.locator(%s).first().press(%s, { timeout: 10000 });`, string(selJSON), string(keyJSON))
+		} else {
+			opJS = fmt.Sprintf(`await page.keyboard.press(%s);`, string(keyJSON))
+		}
+	case "scroll":
+		dy := 700
+		if strings.EqualFold(strings.TrimSpace(act.Value), "up") {
+			dy = -700
+		}
+		opJS = fmt.Sprintf(`await page.evaluate((delta) => window.scrollBy(0, delta), %d);`, dy)
+	case "extract_links":
+		opJS = `const links = await page.evaluate(() => Array.from(document.querySelectorAll('a[href]')).slice(0, 40).map(a => (a.innerText || '').trim().slice(0, 80) + ' -> ' + a.href)); extraTree = links.join('\n');`
+	case "snapshot":
+		opJS = ""
+	default:
+		return PageSnapshot{}, fmt.Errorf("work/ego: unsupported browser action %q", act.Kind)
+	}
+
+	script := fmt.Sprintf(`
+const task = await taskSpace(%s);
+const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+let extraTree = "";
+%s
+const snap = extraTree || String(await page.snapshot());
+const url = await page.url();
+const title = await page.title();
+console.log(%q + JSON.stringify({ url, title, tree: snap }));
+`, idExpr, opJS, egoResultPrefix)
+
+	var resp struct {
+		URL   string `json:"url"`
+		Title string `json:"title"`
+		Tree  string `json:"tree"`
+	}
+	if err := d.runScript(ctx, script, &resp); err != nil {
+		return PageSnapshot{}, err
+	}
+	return PageSnapshot{
+		URL:        resp.URL,
+		Title:      resp.Title,
+		Tree:       resp.Tree,
+		CapturedAt: d.now(),
+	}, nil
+}
+
+func isSensitiveBrowserBoundary(selector, value string) bool {
+	combined := strings.ToLower(selector + " " + value)
+	for _, kw := range []string{
+		"password", "passwd", "cvv", "credit-card", "cardnumber", "otp", "2fa",
+		"captcha", "turnstile", "recaptcha", "hcaptcha",
+		"pay-now", "checkout", "confirm-payment", "place-order", "wire-transfer",
+		"付款", "支付", "验证码", "确认转账", "密码",
+	} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *EgoDriver) HandOff(ctx context.Context, spaceID, reason string) (HandOffTicket, error) {

@@ -24,17 +24,68 @@ const (
 	ModeTranslateAndEscalate InteractionMode = "translate_and_escalate"
 )
 
-// RouteInteraction implements F(domainFamiliarity, reversible, blastRadius).
+// InteractionLookupTable is the explicit deterministic 3x3x3 routing table:
+//
+//	[familiarityTier: 0=low(<0.45), 1=medium(0.45..0.75), 2=high(>0.75)]
+//	[reversibilityTier: 0=irreversible, 1=partially_reversible, 2=fully_reversible]
+//	[blastRadiusTier: 0=low, 1=medium, 2=high]
+var InteractionLookupTable = [3][3][3]InteractionMode{
+	// Familiarity = LOW (0): never turn into an Accept Machine; converge reversible work, translate irreversible/high-blast work.
+	{
+		{ModeTranslateAndEscalate, ModeTranslateAndEscalate, ModeTranslateAndEscalate}, // irreversible
+		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // partially reversible
+		{ModeConvergeAndProceed, ModeConvergeAndProceed, ModeTranslateAndEscalate},     // fully reversible
+	},
+	// Familiarity = MEDIUM (1)
+	{
+		{ModeTranslateAndEscalate, ModeTranslateAndEscalate, ModeTranslateAndEscalate}, // irreversible
+		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // partially reversible
+		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // fully reversible
+	},
+	// Familiarity = HIGH (2)
+	{
+		{ModeTranslateAndEscalate, ModeTranslateAndEscalate, ModeTranslateAndEscalate}, // irreversible
+		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // partially reversible
+		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // fully reversible
+	},
+}
+
+// RouteInteractionTable indexes the explicit 3x3x3 lookup table with safe bounds clamping.
+func RouteInteractionTable(familiarityTier, reversibilityTier, blastRadiusTier int) InteractionMode {
+	clamp := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		if v > 2 {
+			return 2
+		}
+		return v
+	}
+	return InteractionLookupTable[clamp(familiarityTier)][clamp(reversibilityTier)][clamp(blastRadiusTier)]
+}
+
+// RouteInteraction implements F(domainFamiliarity, reversible, blastRadius)
+// via the deterministic 3x3x3 InteractionLookupTable.
 // blastRadius is "low" | "medium" | "high".
 func RouteInteraction(domainFamiliarity float64, reversible bool, blastRadius string) InteractionMode {
-	radius := strings.ToLower(strings.TrimSpace(blastRadius))
-	if !reversible || radius == "high" {
-		return ModeTranslateAndEscalate
+	famTier := 1
+	if domainFamiliarity < 0.45 {
+		famTier = 0
+	} else if domainFamiliarity > 0.75 {
+		famTier = 2
 	}
-	if radius == "low" || domainFamiliarity < 0.45 {
-		return ModeConvergeAndProceed
+	revTier := 0
+	if reversible {
+		revTier = 2
 	}
-	return ModeRecommendSingle
+	radTier := 1
+	switch strings.ToLower(strings.TrimSpace(blastRadius)) {
+	case "low":
+		radTier = 0
+	case "high":
+		radTier = 2
+	}
+	return RouteInteractionTable(famTier, revTier, radTier)
 }
 
 // CritiqueCompleter abstracts a secondary LLM provider for cross-model review.

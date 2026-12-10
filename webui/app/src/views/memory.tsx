@@ -5,7 +5,12 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   api,
   ApiError,
-  type AssistantPersonalitySliders,
+  type AssistantBrainStatus,
+  type AssistantMemoryEpisode,
+  type AssistantMemoryFact,
+  type AssistantMemoryNarrative,
+  type AssistantMindResponse,
+  type AssistantPrefConflict,
   type AssistantPulse,
   type AssistantVaultDoc,
   type MemoryFiles,
@@ -15,26 +20,34 @@ import {
   type TopicFile,
 } from '../api/client'
 import { useAsync, useChangeSignal, useLocaleRerender } from '../hooks'
-import { t } from '../i18n'
+import { locale, t } from '../i18n'
 import { navigate } from '../nav'
+import { Markdown } from '../md/render'
 import { ErrorState, LoadingState } from '../components/page'
 import { Icon, type IconName } from '../components/icons'
 import { MemoryGraphView } from '../components/memory-graph'
 import { toast, toastError } from '../components/toast'
 import { confirmDialog } from '../components/confirm'
+import {
+  mergeSearchResults,
+  organizeMemories,
+  type OrganizedGroup,
+  type OrganizedItem,
+} from './memory-organize'
 
-type Tab = 'graph' | 'vault' | 'longterm' | 'egress' | 'user' | 'memory' | 'dreams' | 'topics' | 'daily' | 'projects'
+type Tab = 'overview' | 'graph' | 'vault' | 'egress' | 'user' | 'memory' | 'dreams' | 'topics' | 'daily' | 'projects'
 
 function memorySaveError(error: unknown) {
   if (error instanceof ApiError && error.status === 409) toast(t('memory.conflict'), 'error')
   else toastError(error)
 }
 
-const TABS: Tab[] = ['graph', 'vault', 'longterm', 'egress', 'user', 'memory', 'dreams', 'topics', 'daily', 'projects']
+const ALL_TABS: Tab[] = ['overview', 'graph', 'vault', 'topics', 'daily', 'projects', 'dreams', 'egress', 'user', 'memory']
+const ADVANCED_TABS: Tab[] = ['overview', 'graph', 'vault', 'topics', 'daily', 'projects', 'dreams', 'egress']
 const TAB_ICON: Record<Tab, IconName> = {
+  overview: 'sparkles',
   graph: 'orbit',
   vault: 'file-text',
-  longterm: 'search',
   egress: 'shield',
   user: 'user',
   memory: 'lightbulb',
@@ -44,41 +57,51 @@ const TAB_ICON: Record<Tab, IconName> = {
   projects: 'layout',
 }
 
+function normalizeInitialTab(raw?: string): Tab {
+  if (!raw || raw === 'longterm' || raw === 'overview') return 'overview'
+  return ALL_TABS.includes(raw as Tab) ? (raw as Tab) : 'overview'
+}
+
 /** Real file names, so a card always says which file it is editing. */
 const FILE_NAME: Record<'user' | 'memory', string> = { user: 'USER.md', memory: 'MEMORY.md' }
 
-/** The memory view (C2): every Hermes file is user-managed here. USER.md /
- *  MEMORY.md edit as § entries (entries promoted from the daily logs carry a
- *  [from:…] badge and can be fixed or dropped individually), DREAMS.md is
- *  the Dreamer's diary — open for editing behind a confirm — topics/*.md are
- *  the selective-load memory files (create / edit / delete), daily/*.md is a
- *  read-only browse of the warm-layer diary, and project memory is picked
- *  per project and edited in place. Caps come from the live config values.
- *
- *  Layout follows the console's one-line page header: the mark, the name, a
- *  one-line count summary and the node clock + refresh on the right — the two
- *  stat cards that used to hold the clock and a bare refresh button are gone.
- *  The surfaces are a single segmented strip with their entry counts, and
- *  every editable file is one card whose head carries the file name, the
- *  budget meter, the filter and the edit verb. */
+/** The memory view: by default, one calm auto-organized surface combining
+ *  everything the assistant remembers (Hermes + indexed long-term facts +
+ *  recent notes) with unified hybrid search, inline one-sentence editing, and
+ *  forgetting. Power-user surfaces (graph, raw profile files, diary, dreams,
+ *  privacy/runtime) open on demand via the Advanced toggle in the header. */
 export function MemoryView(props: { initialTab?: string }) {
   useLocaleRerender()
   const [tick, setTick] = useState(0)
   const { data, error } = useAsync(() => api.memory(), [], tick)
-  const [tab, setTab] = useState<Tab>(
-    TABS.includes(props.initialTab as Tab) ? (props.initialTab as Tab) : 'graph',
+  const { data: ltData } = useAsync(
+    () => api.assistantMemoryFacts().catch(() => ({ facts: [] as AssistantMemoryFact[], episodes: [] as AssistantMemoryEpisode[] })),
+    [],
+    tick,
   )
+  const { data: narrData } = useAsync(
+    () =>
+      api
+        .assistantMemoryNarrative(locale())
+        .catch(() => ({
+          narrative: { content: '', sha256: '', user_edited: false, generated_by: '', updated_at: 0, stale: false } as AssistantMemoryNarrative,
+          has_material: false,
+        })),
+    [],
+    tick,
+  )
+  const [tab, setTab] = useState<Tab>(() => normalizeInitialTab(props.initialTab))
   const [graphTarget, setGraphTarget] = useState<{ tab: Tab; name: string } | null>(null)
+  const [advanced, setAdvanced] = useState(() => normalizeInitialTab(props.initialTab) !== 'overview')
   useEffect(() => {
-    if (TABS.includes(props.initialTab as Tab)) setTab(props.initialTab as Tab)
+    if (!props.initialTab) return
+    const next = normalizeInitialTab(props.initialTab)
+    setTab(next)
+    if (next !== 'overview') setAdvanced(true)
   }, [props.initialTab])
 
   const reload = () => setTick((v) => v + 1)
 
-  // Entries seen so far this session, per file. A refresh then marks only the
-  // entries the agent actually added — the first paint marks none, because
-  // "everything is new" says nothing. The result is memoised per content
-  // snapshot: re-renders of the same data must not consume the highlight.
   const seenRef = useRef<Map<string, Map<string, number>>>(new Map())
   const freshRef = useRef<Map<string, { content: string; set: Set<string> }>>(new Map())
   const freshEntries = (file: string, content: string): Set<string> => {
@@ -103,6 +126,11 @@ export function MemoryView(props: { initialTab?: string }) {
     return fresh
   }
 
+  const organized = useMemo(
+    () => (data ? organizeMemories(data, ltData?.facts ?? [], ltData?.episodes ?? []) : []),
+    [data, ltData],
+  )
+
   if (error) {
     return (
       <section class="memory-page">
@@ -120,8 +148,6 @@ export function MemoryView(props: { initialTab?: string }) {
     )
   }
 
-  // Offset between the browser clock and the node clock, so the ticking
-  // display shows node time, not local time.
   const nodeOffset = data.time ? new Date(data.time).getTime() - Date.now() : 0
   const counts = {
     user: parseEntries(data.user).length,
@@ -129,62 +155,102 @@ export function MemoryView(props: { initialTab?: string }) {
     topics: data.topics.length,
     daily: data.daily.length,
   }
-  const summary = t('memory.headSummary', {
-    user: counts.user,
-    memory: counts.memory,
-    topics: counts.topics,
-    daily: counts.daily,
-  })
+  const narrative = narrData?.narrative ?? {
+    content: '',
+    sha256: '',
+    user_edited: false,
+    generated_by: '',
+    updated_at: 0,
+    stale: false,
+  }
+  const hasMaterial = !!narrData?.has_material
+  const paragraphCount = narrative.content.trim()
+    ? narrative.content.trim().split(/\n\s*\n/).filter((p) => p.trim()).length
+    : 0
+  const summary = paragraphCount > 0
+    ? t('memory.narrativeSummary', { n: paragraphCount })
+    : t('memory.unifiedEmptySummary')
+
+  // Include user/memory tabs in the strip if navigated from the graph.
+  const visibleTabs: Tab[] = tab === 'user' || tab === 'memory'
+    ? [...ADVANCED_TABS, tab]
+    : ADVANCED_TABS
 
   return (
     <section class="memory-page">
-      <MemoryHead summary={summary} nodeOffset={nodeOffset} onRefresh={reload} />
+      <MemoryHead
+        summary={summary}
+        nodeOffset={nodeOffset}
+        onRefresh={reload}
+        advanced={advanced}
+        onToggleAdvanced={() => {
+          setAdvanced((v) => {
+            if (v) {
+              setGraphTarget(null)
+              setTab('overview')
+            }
+            return !v
+          })
+        }}
+      />
 
-      <div class="segmented memory-tabs" role="tablist" aria-label={t('memory.title')}>
-        {TABS.map((k) => {
-          const n = tabCount(k, counts)
-          return (
-            <button
-              key={k}
-              role="tab"
-              id={`memory-tab-${k}`}
-              aria-controls="memory-panel"
-              aria-selected={tab === k}
-              tabIndex={tab === k ? 0 : -1}
-              class={`seg${tab === k ? ' on' : ''}`}
-              onClick={() => { setGraphTarget(null); setTab(k) }}
-              onKeyDown={(e) => {
-                const idx = TABS.indexOf(k)
-                let next: Tab | undefined
-                switch (e.key) {
-                  case 'ArrowRight': next = TABS[(idx + 1) % TABS.length]; break
-                  case 'ArrowLeft': next = TABS[(idx + TABS.length - 1) % TABS.length]; break
-                  case 'Home': next = TABS[0]; break
-                  case 'End': next = TABS[TABS.length - 1]; break
-                }
-                if (!next) return
-                e.preventDefault()
-                setGraphTarget(null)
-                setTab(next)
-                document.getElementById(`memory-tab-${next}`)?.focus()
-              }}
-            >
-              <Icon name={TAB_ICON[k]} size={14} />
-              {t(`memory.${k}`)}
-              {n != null && <span class="memory-tab-n mono">{n}</span>}
-            </button>
-          )
-        })}
-      </div>
-
-      <div id="memory-panel" role="tabpanel" aria-labelledby={`memory-tab-${tab}`} tabIndex={0}>
-        <div class="memory-context">
-          <span class="memory-context-mark"><Icon name={TAB_ICON[tab]} size={18} /></span>
-          <div><h2>{t(`memory.${tab}`)}</h2><p>{t(`memory.guide.${tab}`)}</p></div>
+      {advanced && (
+        <div class="segmented memory-tabs" role="tablist" aria-label={t('memory.title')}>
+          {visibleTabs.map((k) => {
+            const n = tabCount(k, counts)
+            return (
+              <button
+                key={k}
+                role="tab"
+                id={`memory-tab-${k}`}
+                aria-controls="memory-panel"
+                aria-selected={tab === k}
+                tabIndex={tab === k ? 0 : -1}
+                class={`seg${tab === k ? ' on' : ''}`}
+                onClick={() => { setGraphTarget(null); setTab(k) }}
+                onKeyDown={(e) => {
+                  const idx = visibleTabs.indexOf(k)
+                  let next: Tab | undefined
+                  switch (e.key) {
+                    case 'ArrowRight': next = visibleTabs[(idx + 1) % visibleTabs.length]; break
+                    case 'ArrowLeft': next = visibleTabs[(idx + visibleTabs.length - 1) % visibleTabs.length]; break
+                    case 'Home': next = visibleTabs[0]; break
+                    case 'End': next = visibleTabs[visibleTabs.length - 1]; break
+                  }
+                  if (!next) return
+                  e.preventDefault()
+                  setGraphTarget(null)
+                  setTab(next)
+                  document.getElementById(`memory-tab-${next}`)?.focus()
+                }}
+              >
+                <Icon name={TAB_ICON[k]} size={14} />
+                {t(`memory.${k}`)}
+                {n != null && <span class="memory-tab-n mono">{n}</span>}
+              </button>
+            )
+          })}
         </div>
-        {tab === 'graph' && <GraphTab refreshKey={tick} onOpen={(next, name) => { setGraphTarget({ tab: next, name }); setTab(next) }} />}
+      )}
+
+      <div id="memory-panel" role="tabpanel" aria-labelledby={advanced ? `memory-tab-${tab}` : undefined} tabIndex={0}>
+        {tab !== 'overview' && (
+          <div class="memory-context">
+            <span class="memory-context-mark"><Icon name={TAB_ICON[tab]} size={18} /></span>
+            <div><h2>{t(`memory.${tab}`)}</h2><p>{t(`memory.guide.${tab}`)}</p></div>
+          </div>
+        )}
+        {tab === 'overview' && (
+          <OverviewTab
+            data={data}
+            groups={organized}
+            narrative={narrative}
+            hasMaterial={hasMaterial}
+            reload={reload}
+          />
+        )}
+        {tab === 'graph' && <GraphTab refreshKey={tick} onOpen={(next, name) => { setAdvanced(true); setGraphTarget({ tab: next, name }); setTab(next) }} />}
         {tab === 'vault' && <OpenVaultTab refreshKey={tick} />}
-        {tab === 'longterm' && <LongTermSearchTab refreshKey={tick} />}
         {tab === 'egress' && <EgressLedgerTab refreshKey={tick} />}
         {tab === 'user' && (
           <MemoryFileView
@@ -215,8 +281,338 @@ export function MemoryView(props: { initialTab?: string }) {
   )
 }
 
-/** Which surfaces get a count in the tab strip. DREAMS.md is free-form prose
- *  and project memory is loaded lazily, so neither carries one here. */
+/** The living narrative memory page: one calm prose card (one or several
+ *  natural paragraphs the assistant weaves and the user can edit directly like
+ *  a note), unified search across prose and 10-year history, and a collapsed
+ *  raw-records drawer at the foot for cleanup when needed. */
+function OverviewTab({
+  data,
+  groups,
+  narrative,
+  hasMaterial,
+  reload,
+}: {
+  data: MemoryFiles
+  groups: OrganizedGroup[]
+  narrative: AssistantMemoryNarrative
+  hasMaterial: boolean
+  reload(): void
+}) {
+  const [query, setQuery] = useState('')
+  const [remoteHits, setRemoteHits] = useState<Array<{ doc_id: string; scope: string; content: string; score: number }>>([])
+  const [searching, setSearching] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [synthesizing, setSynthesizing] = useState(false)
+
+  useEffect(() => {
+    const q = query.trim()
+    if (!q) {
+      setRemoteHits([])
+      setSearching(false)
+      return
+    }
+    let alive = true
+    setSearching(true)
+    const timer = window.setTimeout(() => {
+      api
+        .assistantSearchMemory(q)
+        .then((res) => { if (alive) setRemoteHits(res.hits ?? []) })
+        .catch(() => { if (alive) setRemoteHits([]) })
+        .finally(() => { if (alive) setSearching(false) })
+    }, 220)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+    }
+  }, [query])
+
+  const allRawItems = useMemo(() => groups.flatMap((g) => g.items), [groups])
+
+  const matchingParagraphs = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q || !narrative.content.trim()) return []
+    return narrative.content
+      .trim()
+      .split(/\n\s*\n/)
+      .map((p) => p.trim())
+      .filter((p) => p && p.toLowerCase().includes(q))
+  }, [query, narrative.content])
+
+  const searchResults = useMemo(
+    () => (query.trim() ? mergeSearchResults(query, groups, remoteHits) : []),
+    [query, groups, remoteHits],
+  )
+
+  function openEditor() {
+    setDraft(narrative.content)
+    setEditing(true)
+  }
+
+  async function saveNarrative() {
+    if (saving) return
+    setSaving(true)
+    try {
+      await api.assistantSaveNarrative(draft, narrative.sha256)
+      toast(t('memory.saved'), 'success')
+      setEditing(false)
+      reload()
+    } catch (e) {
+      memorySaveError(e)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function refreshNarrative() {
+    if (synthesizing) return
+    setSynthesizing(true)
+    try {
+      await api.assistantSynthesizeNarrative(locale())
+      toast(t('memory.narrativeRefreshed'), 'success')
+      reload()
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setSynthesizing(false)
+    }
+  }
+
+  async function removeRawItem(item: OrganizedItem) {
+    const ok = await confirmDialog({
+      title: t('memory.entryDeleteTitle'),
+      message: t('memory.entryDeleteMsg'),
+    })
+    if (!ok) return
+    const src = item.source
+    try {
+      if (src.kind === 'fact') {
+        await api.assistantDeleteFact(src.factId)
+      } else if (src.kind === 'episode') {
+        await api.assistantDeleteEpisode(src.episodeId)
+      } else if (src.kind === 'hermes') {
+        const file = src.file
+        const entries = parseEntries(file === 'user' ? data.user : data.memory)
+        const next = entries.filter((_, idx) => idx !== src.index)
+        await api.saveMemory(file, next.join('\n§\n'), data.versions[file])
+        for (const fid of src.factIds) {
+          await api.assistantDeleteFact(fid).catch(() => {})
+        }
+      } else if (src.kind === 'topic') {
+        const tp = data.topics.find((x) => x.name === src.topic)
+        if (tp) {
+          const entries = parseEntries(tp.content).filter((_, idx) => idx !== src.index)
+          await api.saveMemoryTopic(tp.name, entries.join('\n§\n'), tp.version)
+        }
+        for (const fid of src.factIds) {
+          await api.assistantDeleteFact(fid).catch(() => {})
+        }
+      }
+      toast(t('memory.saved'), 'success')
+      reload()
+    } catch (e) {
+      memorySaveError(e)
+    }
+  }
+
+  const hasQuery = query.trim() !== ''
+  const hasProse = narrative.content.trim().length > 0
+
+  return (
+    <div class="memory-overview">
+      <div class="memory-search-bar">
+        <Icon name="search" size={15} />
+        <input
+          type="search"
+          value={query}
+          aria-label={t('assistant.memorySearchPlaceholder')}
+          placeholder={t('assistant.memorySearchPlaceholder')}
+          onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+        />
+        {hasQuery && (
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label={t('common.close')}
+            onClick={() => setQuery('')}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        )}
+      </div>
+
+      {hasQuery ? (
+        <div class="card memory-card">
+          <div class="memory-card-head">
+            <div class="memory-card-id">
+              <span class="memory-card-name">{t('memory.longterm')}</span>
+              <span class="memory-card-count">
+                {searching ? '…' : t('memory.entriesN', { n: matchingParagraphs.length + searchResults.length })}
+              </span>
+            </div>
+          </div>
+          {matchingParagraphs.length === 0 && searchResults.length === 0 && !searching ? (
+            <p class="dim memory-empty">{t('memory.noMatches')}</p>
+          ) : (
+            <div class="memory-search-results">
+              {matchingParagraphs.length > 0 && (
+                <div class="memory-prose memory-prose-hits">
+                  {matchingParagraphs.map((p, idx) => (
+                    <Markdown key={idx} text={p} />
+                  ))}
+                </div>
+              )}
+              {searchResults.length > 0 && (
+                <ul class="memory-entries">
+                  {searchResults.map((item) => (
+                    <li key={item.id} class="memory-entry">
+                      <div class="memory-entry-main">
+                        <span class="memory-entry-text">{item.text}</span>
+                        <div class="memory-org-meta">
+                          <span class="memory-fact-category">{t(`memory.group.${item.category}`)}</span>
+                          {item.badge && <span class="memory-fact-category">{item.badge}</span>}
+                        </div>
+                      </div>
+                      <span class="memory-entry-actions">
+                        <button
+                          type="button"
+                          class="icon-btn memory-entry-del"
+                          title={t('memory.entryDelete')}
+                          aria-label={t('memory.entryDelete')}
+                          onClick={() => void removeRawItem(item)}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <article class="card memory-card memory-narrative-card">
+            <div class="memory-card-head">
+              <div class="memory-card-id">
+                <Icon name="sparkles" size={15} />
+                <span class="memory-card-name">{t('memory.narrativeTitle')}</span>
+                {narrative.stale && hasMaterial && !editing && (
+                  <span class="memory-card-count">{t('memory.narrativeStale')}</span>
+                )}
+              </div>
+              <div class="memory-card-tools">
+                {editing ? (
+                  <>
+                    <button type="button" class="btn small ghost" disabled={saving} onClick={() => setEditing(false)}>
+                      {t('common.cancel')}
+                    </button>
+                    <button type="button" class="btn small primary" disabled={saving} onClick={() => void saveNarrative()}>
+                      {saving ? t('memory.saving') : t('common.save')}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {(hasMaterial || hasProse) && (
+                      <button
+                        type="button"
+                        class="btn small ghost"
+                        disabled={synthesizing}
+                        onClick={() => void refreshNarrative()}
+                      >
+                        <Icon name="sparkles" size={13} />
+                        {synthesizing ? t('memory.narrativeRefreshing') : t('memory.narrativeRefresh')}
+                      </button>
+                    )}
+                    {hasProse && (
+                      <button type="button" class="btn small" onClick={openEditor}>
+                        {t('memory.edit')}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {editing ? (
+              <textarea
+                class="input memory-prose-editor"
+                aria-label={t('memory.narrativeTitle')}
+                placeholder={t('memory.narrativePlaceholder')}
+                value={draft}
+                onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
+                rows={Math.min(18, Math.max(8, draft.split('\n').length + 3))}
+              />
+            ) : hasProse ? (
+              <div class="memory-prose">
+                <Markdown text={narrative.content} />
+              </div>
+            ) : (
+              <div class="memory-placeholder memory-narrative-empty">
+                <Icon name="sparkles" size={20} />
+                <p class="dim">{t('memory.overviewEmpty')}</p>
+                <div class="memory-narrative-empty-actions">
+                  {hasMaterial && (
+                    <button
+                      type="button"
+                      class="btn small primary"
+                      disabled={synthesizing}
+                      onClick={() => void refreshNarrative()}
+                    >
+                      {synthesizing ? t('memory.narrativeRefreshing') : t('memory.narrativeRefresh')}
+                    </button>
+                  )}
+                  <button type="button" class="btn small" onClick={openEditor}>
+                    {t('memory.narrativeWrite')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </article>
+
+          {allRawItems.length > 0 && (
+            <details class="memory-raw-drawer">
+              <summary class="dim">
+                <Icon name="chevron-right" size={14} class="memory-raw-chev" />
+                {t('memory.rawRecords', { n: allRawItems.length })}
+              </summary>
+              <div class="card memory-card">
+                <ul class="memory-entries">
+                  {allRawItems.map((item) => (
+                    <li key={item.id} class="memory-entry">
+                      <div class="memory-entry-main">
+                        <span class="memory-entry-text">{item.text}</span>
+                        <div class="memory-org-meta">
+                          <span class="memory-fact-category">{t(`memory.group.${item.category}`)}</span>
+                          {item.badge && <span class="memory-fact-category">{item.badge}</span>}
+                        </div>
+                      </div>
+                      <span class="memory-entry-actions">
+                        <button
+                          type="button"
+                          class="icon-btn memory-entry-del"
+                          title={t('memory.entryDelete')}
+                          aria-label={t('memory.entryDelete')}
+                          onClick={() => void removeRawItem(item)}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+/** Which surfaces get a count in the tab strip. */
 function tabCount(k: Tab, counts: { user: number; memory: number; topics: number; daily: number }): number | null {
   if (k === 'user') return counts.user
   if (k === 'memory') return counts.memory
@@ -225,16 +621,20 @@ function tabCount(k: Tab, counts: { user: number; memory: number; topics: number
   return null
 }
 
-/** One bar: the mark, the page name, the counts, then the node clock and the
- *  reload verb. Same shape as 工作空间 and 队列·任务·项目. */
+/** One bar: the mark, the page name, the counts, then the node clock, refresh,
+ *  and the quiet Advanced toggle. */
 function MemoryHead({
   summary,
   nodeOffset,
   onRefresh,
+  advanced,
+  onToggleAdvanced,
 }: {
   summary?: string
   nodeOffset?: number
   onRefresh?(): void
+  advanced?: boolean
+  onToggleAdvanced?(): void
 }) {
   return (
     <header class="memory-head">
@@ -250,6 +650,17 @@ function MemoryHead({
         {onRefresh && (
           <button class="icon-btn" title={t('memory.refresh')} aria-label={t('memory.refresh')} onClick={onRefresh}>
             <Icon name="refresh" />
+          </button>
+        )}
+        {onToggleAdvanced && (
+          <button
+            type="button"
+            class={`btn small ghost memory-adv-btn${advanced ? ' is-open' : ''}`}
+            aria-expanded={advanced}
+            onClick={onToggleAdvanced}
+          >
+            {t('memory.advanced')}
+            <Icon name={advanced ? 'chevron-down' : 'chevron-right'} size={13} />
           </button>
         )}
       </div>
@@ -1270,30 +1681,28 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
   const [selected, setSelected] = useState<AssistantVaultDoc | null>(null)
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
-  const [sliders, setSliders] = useState<AssistantPersonalitySliders>({
-    directness: 65,
-    warmth: 55,
-    humor: 40,
-    taste_strictness: 60,
-    proactive_freq: 50,
-  })
-  const [savingSliders, setSavingSliders] = useState(false)
+  const [busyAction, setBusyAction] = useState<'sync' | 'compact' | 'brain' | null>(null)
+  const [mind, setMind] = useState<AssistantMindResponse | null>(null)
+  const [brain, setBrain] = useState<AssistantBrainStatus | null>(null)
+  const [conflicts, setConflicts] = useState<AssistantPrefConflict[]>([])
 
   const load = async () => {
     try {
-      const [res, pers] = await Promise.all([
+      const [res, mindRes, confRes, brainRes] = await Promise.all([
         api.assistantVault(),
-        api.assistantPersonality().catch(() => null),
+        api.assistantMind().catch(() => null),
+        api.assistantPrefConflicts().catch(() => ({ ok: true, conflicts: [] as AssistantPrefConflict[] })),
+        api.assistantBrainStatus().catch(() => null),
       ])
       setRoot(res.root)
       setDocs(res.profiles ?? [])
+      if (mindRes) setMind(mindRes)
+      if (brainRes) setBrain(brainRes)
+      setConflicts(confRes.conflicts ?? [])
       const first = res.profiles?.[0]
       if (!selected && first) {
         setSelected(first)
         setDraft(first.content)
-      }
-      if (pers?.personality) {
-        setSliders(pers.personality)
       }
     } catch (err) {
       toastError(err)
@@ -1303,6 +1712,59 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
   useEffect(() => {
     void load()
   }, [refreshKey])
+
+  const onSyncVault = async () => {
+    if (busyAction) return
+    setBusyAction('sync')
+    try {
+      const r = await api.assistantVaultSync()
+      toast(t('assistant.vaultSynced', { n: r.synced }))
+      await load()
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const onCompactFractal = async () => {
+    if (busyAction) return
+    setBusyAction('compact')
+    try {
+      const r = await api.assistantFractalCompact()
+      toast(t('assistant.fractalCompacted', { d: r.report?.daily_created ?? 0, w: r.report?.weekly_created ?? 0 }))
+      await load()
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const onSyncBrain = async () => {
+    if (busyAction) return
+    setBusyAction('brain')
+    try {
+      const r = await api.assistantBrainSyncNow()
+      const ev = (r.results ?? []).reduce((acc, it) => acc + (it.events_applied ?? 0), 0)
+      const vf = (r.results ?? []).reduce((acc, it) => acc + (it.vault_files_applied ?? 0), 0)
+      toast(t('assistant.brainSynced', { ev, f: vf, m: r.mesh_peers_triggered ?? 0 }))
+      await load()
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const onResolveConflict = async (id: string, acceptProposed: boolean) => {
+    try {
+      await api.assistantResolvePrefConflict(id, acceptProposed)
+      await load()
+    } catch (err) {
+      toastError(err)
+    }
+  }
 
   const onSave = async () => {
     if (!selected || saving) return
@@ -1325,191 +1787,102 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
     }
   }
 
-  const onSaveSliders = async (next: AssistantPersonalitySliders) => {
-    if (savingSliders) return
-    setSavingSliders(true)
-    try {
-      const res = await api.assistantSavePersonality(next)
-      if (res.personality) setSliders(res.personality)
-      toast(t('assistant.personalitySaved'), 'success')
-    } catch (err) {
-      toastError(err)
-    } finally {
-      setSavingSliders(false)
-    }
-  }
-
-  const sliderRows: Array<{ key: keyof AssistantPersonalitySliders; label: string }> = [
-    { key: 'directness', label: t('assistant.personalityDirectness') },
-    { key: 'warmth', label: t('assistant.personalityWarmth') },
-    { key: 'humor', label: t('assistant.personalityHumor') },
-    { key: 'taste_strictness', label: t('assistant.personalityTaste') },
-    { key: 'proactive_freq', label: t('assistant.personalityProactive') },
-  ]
-
   return (
-    <div style={{ display: 'grid', gap: '12px' }}>
-      <div class="card" style={{ padding: '14px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px', flexWrap: 'wrap' }}>
-          <div style={{ fontWeight: 600 }}>{t('assistant.personalityHeading')}</div>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button
-              type="button"
-              class="btn small"
-              disabled={savingSliders}
-              onClick={() => {
-                const defaults: AssistantPersonalitySliders = {
-                  directness: 65,
-                  warmth: 55,
-                  humor: 40,
-                  taste_strictness: 60,
-                  proactive_freq: 50,
-                }
-                setSliders(defaults)
-                void onSaveSliders(defaults)
-              }}
-            >
-              {t('assistant.personalityReset')}
-            </button>
-            <button
-              type="button"
-              class="btn-primary small"
-              disabled={savingSliders}
-              onClick={() => void onSaveSliders(sliders)}
-            >
-              {t('assistant.personalitySave')}
-            </button>
-          </div>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px 18px' }}>
-          {sliderRows.map((row) => (
-            <label key={row.key} style={{ display: 'grid', gap: '4px', fontSize: '13px' }}>
-              <span style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>{row.label}</span>
-                <span class="mono" style={{ opacity: 0.75 }}>{sliders[row.key]}</span>
+    <div class="memory-split">
+      <MemoryRail
+        title={t('memory.vault')}
+        count={docs.length}
+        foot={
+          <div style="display:flex;flex-direction:column;gap:6px">
+            {mind && (
+              <span class="hint mono memory-rail-hint">
+                {mind.mind?.stage} · {t('assistant.mindChainOk', { n: mind.events_verified })}
               </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={sliders[row.key]}
-                onInput={(e) => {
-                  const val = Number((e.target as HTMLInputElement).value)
-                  setSliders((prev) => ({ ...prev, [row.key]: val }))
-                }}
-              />
-            </label>
-          ))}
-        </div>
-      </div>
-
-      <div class="card" style={{ padding: '14px' }}>
-        {root && <div class="mono" style={{ fontSize: '11px', opacity: 0.65, marginBottom: '10px' }}>{root}</div>}
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
-          {docs.map((d) => (
-            <button
-              key={d.name}
-              type="button"
-              class={`seg${selected?.name === d.name ? ' on' : ''}`}
-              onClick={() => { setSelected(d); setDraft(d.content) }}
-            >
-              {d.name}
-            </button>
-          ))}
-        </div>
-        {selected && (
-          <div>
-            <textarea
-              rows={14}
-              value={draft}
-              onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
-              style={{
-                width: '100%',
-                fontFamily: 'var(--font-mono, monospace)',
-                fontSize: '13px',
-                padding: '10px',
-                borderRadius: '8px',
-                border: '1px solid var(--line, rgba(128,128,128,0.25))',
-                background: 'transparent',
-                color: 'inherit',
-              }}
-            />
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '10px' }}>
-              <span class="mono" style={{ fontSize: '11px', opacity: 0.6 }}>sha256: {selected.sha256.slice(0, 12)}</span>
-              <button type="button" class="btn-primary" disabled={saving} onClick={onSave}>
-                {t('assistant.vaultSave')}
+            )}
+            {brain?.initialized && (
+              <span class="hint mono memory-rail-hint">
+                {brain.is_primary
+                  ? t('assistant.brainRolePrimary', { e: brain.lease.epoch })
+                  : t('assistant.brainRoleReplica', { owner: brain.lease.owner_node, e: brain.lease.epoch })}
+              </span>
+            )}
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn small" disabled={busyAction !== null} onClick={onSyncBrain}>
+                {t('assistant.syncBrain')}
               </button>
+              <button type="button" class="btn small" disabled={busyAction !== null} onClick={onSyncVault}>
+                {t('assistant.syncVault')}
+              </button>
+              <button type="button" class="btn small" disabled={busyAction !== null} onClick={onCompactFractal}>
+                {t('assistant.compactFractal')}
+              </button>
+            </div>
+            {root ? <p class="hint mono memory-rail-hint">{root}</p> : null}
+          </div>
+        }
+      >
+        <ul class="memory-file-list">
+          {docs.map((d) => (
+            <li key={d.name}>
+              <button
+                type="button"
+                class={`memory-file-item${selected?.name === d.name ? ' active' : ''}`}
+                onClick={() => { setSelected(d); setDraft(d.content) }}
+              >
+                <span class="memory-file-label">{d.name}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </MemoryRail>
+      <div class="memory-pane">
+        {conflicts.length > 0 && (
+          <div class="card memory-card" style="margin-bottom:12px">
+            <div class="memory-card-head">
+              <span class="memory-card-name">{t('assistant.prefConflictsTitle')} ({conflicts.length})</span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;padding:8px 0">
+              {conflicts.map((c) => (
+                <div key={c.conflict_id} style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+                  <div class="hint">
+                    <strong class="mono">{c.scope}/{c.attr_key}</strong>: {c.existing_content} → {c.proposed_content}
+                  </div>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="btn small primary" onClick={() => onResolveConflict(c.conflict_id, true)}>
+                      {t('assistant.adoptNew')}
+                    </button>
+                    <button type="button" class="btn small" onClick={() => onResolveConflict(c.conflict_id, false)}>
+                      {t('assistant.keepOld')}
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
+        {selected ? (
+          <div class="card memory-card memory-editor">
+            <div class="memory-card-head">
+              <span class="memory-card-name mono">{selected.name}</span>
+              <span class="memory-counter mono">{selected.sha256.slice(0, 10)}</span>
+              <div class="memory-card-tools">
+                <button type="button" class="btn small primary" disabled={saving} onClick={onSave}>
+                  {saving ? t('memory.saving') : t('common.save')}
+                </button>
+              </div>
+            </div>
+            <textarea
+              class="input memory-textarea mono"
+              rows={15}
+              value={draft}
+              onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
+              spellcheck={false}
+            />
+          </div>
+        ) : (
+          <MemoryPlaceholder icon="file-text" text={t('memory.empty')} />
+        )}
       </div>
-    </div>
-  )
-}
-
-function LongTermSearchTab({ refreshKey }: { refreshKey: number }) {
-  const [query, setQuery] = useState('')
-  const [hits, setHits] = useState<Array<{ doc_id: string; scope: string; content: string; score: number }>>([])
-  const [pulse, setPulse] = useState<AssistantPulse | null>(null)
-
-  useEffect(() => {
-    void api.assistantPulse().then(setPulse).catch(() => {})
-  }, [refreshKey])
-
-  const onSearch = async (e: Event) => {
-    e.preventDefault()
-    const q = query.trim()
-    if (!q) return
-    try {
-      const res = await api.assistantSearchMemory(q)
-      setHits(res.hits ?? [])
-    } catch (err) {
-      toastError(err)
-    }
-  }
-
-  return (
-    <div class="card" style={{ padding: '14px' }}>
-      <form onSubmit={onSearch} style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
-        <input
-          type="text"
-          value={query}
-          onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-          placeholder={t('assistant.memorySearchPlaceholder')}
-          style={{
-            flex: 1,
-            padding: '6px 10px',
-            borderRadius: '8px',
-            border: '1px solid var(--line, rgba(128,128,128,0.25))',
-            background: 'transparent',
-            color: 'inherit',
-          }}
-        />
-        <button type="submit" class="btn-primary" disabled={!query.trim()}>
-          {t('assistant.memorySearchAction')}
-        </button>
-      </form>
-      {hits.length > 0 && (
-        <div style={{ marginBottom: '16px' }}>
-          {hits.map((h) => (
-            <div key={h.doc_id} style={{ padding: '8px 0', borderBottom: '1px solid var(--line, rgba(128,128,128,0.15))' }}>
-              <span class="mono" style={{ fontSize: '11px', opacity: 0.65, marginRight: '8px' }}>[{h.scope}]</span>
-              <span>{h.content}</span>
-            </div>
-          ))}
-        </div>
-      )}
-      {pulse && pulse.recent_captures.length > 0 && (
-        <div>
-          <div style={{ fontWeight: 600, marginBottom: '6px', fontSize: '12px', opacity: 0.75 }}>{t('assistant.pulseTitle')}</div>
-          {pulse.recent_captures.map((c) => (
-            <div key={c.episode_id} style={{ padding: '4px 0', fontSize: '13px' }}>
-              <span class="mono" style={{ fontSize: '11px', opacity: 0.6, marginRight: '8px' }}>{c.period_key}</span>
-              <span>{c.summary}</span>
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   )
 }
@@ -1524,35 +1897,63 @@ function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
   if (!pulse) return <LoadingState title={t('memory.egress')} sub={t('memory.guide.egress')} />
 
   return (
-    <div style={{ display: 'grid', gap: '12px' }}>
-      <div class="card" style={{ padding: '14px' }}>
-        <div style={{ fontWeight: 600, marginBottom: '8px' }}>{t('memory.egress')}</div>
+    <div class="memory-overview">
+      <div class="card memory-card">
+        <div class="memory-card-head">
+          <span class="memory-card-name">{t('memory.egress')}</span>
+        </div>
         {pulse.egress_summary.length === 0 ? (
-          <div style={{ opacity: 0.65 }}>0 calls recorded in the last 30 days.</div>
+          <p class="dim memory-empty">{t('memory.egressEmpty')}</p>
         ) : (
-          pulse.egress_summary.map((e) => (
-            <div key={e.provider} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--line, rgba(128,128,128,0.12))' }}>
-              <span style={{ fontWeight: 600 }}>{e.provider}</span>
-              <span class="mono" style={{ fontSize: '12px' }}>
-                {e.calls} calls · {e.total_tokens} tok · {e.redacted_calls} redacted
-              </span>
-            </div>
-          ))
+          <ul class="memory-entries">
+            {pulse.egress_summary.map((e) => (
+              <li key={e.provider} class="memory-entry memory-kv-row">
+                <strong>{e.provider}</strong>
+                <span class="mono dim">
+                  {t('memory.egressRow', { calls: e.calls, tokens: e.total_tokens, redacted: e.redacted_calls })}
+                </span>
+              </li>
+            ))}
+          </ul>
         )}
       </div>
-      <div class="card" style={{ padding: '14px' }}>
-        <div style={{ fontWeight: 600, marginBottom: '8px' }}>{t('assistant.budgetsHeading')}</div>
-        {pulse.budgets.map((b) => (
-          <div key={b.bucket} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
-            <span>{b.bucket}</span>
-            <span class="mono">{b.used_today_tokens} / {b.daily_limit_tokens} tok</span>
-          </div>
-        ))}
-        {pulse.brain_initialized && pulse.brain_lease && (
-          <div class="mono" style={{ marginTop: '8px', fontSize: '12px', opacity: 0.8 }}>
-            Brain: {pulse.brain_lease.owner_node} · epoch {pulse.brain_lease.epoch} · failover={pulse.brain_lease.failover_mode}
-          </div>
-        )}
+      <div class="card memory-card">
+        <div class="memory-card-head">
+          <span class="memory-card-name">{t('assistant.budgetsHeading')}</span>
+        </div>
+        <ul class="memory-entries">
+          {pulse.budgets.map((b) => (
+            <li key={b.bucket} class="memory-entry memory-kv-row">
+              <span>{b.bucket}</span>
+              <span class="mono dim">{b.used_today_tokens} / {b.daily_limit_tokens} tok</span>
+            </li>
+          ))}
+          {pulse.brain_initialized && pulse.brain_lease && (
+            <li class="memory-entry memory-kv-row">
+              <span>{t('memory.brainNode')}</span>
+              <span class="mono dim">
+                {pulse.brain_lease.owner_node} · #{pulse.brain_lease.epoch} ({pulse.brain_lease.failover_mode})
+              </span>
+            </li>
+          )}
+          <li class="memory-entry">
+            <label class="memory-toggle-row">
+              <input
+                type="checkbox"
+                checked={pulse.innerlife?.[0]?.enabled ?? true}
+                onChange={async (e) => {
+                  try {
+                    await api.assistantToggleInnerLife((e.target as HTMLInputElement).checked)
+                    setPulse(await api.assistantPulse())
+                  } catch (err) {
+                    toastError(err)
+                  }
+                }}
+              />
+              <span>{t('assistant.innerlifeToggle')}</span>
+            </label>
+          </li>
+        </ul>
       </div>
     </div>
   )

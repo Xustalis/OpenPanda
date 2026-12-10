@@ -15,6 +15,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/defense"
+	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/proactive"
@@ -238,22 +239,106 @@ func runBrain(args []string) {
 		fs := flag.NewFlagSet("brain status", flag.ExitOnError)
 		cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
 		fs.Parse(reorderFlags(fs, rest))
-		_, db, closeDB := openV020DB(*cfgPath)
+		cfg, db, closeDB := openV020DB(*cfgPath)
 		defer closeDB()
-		lease, ok, err := core.NewBrainLeaseManager(db).Status(context.Background())
+		ctx := context.Background()
+		lease, ok, err := core.NewBrainLeaseManager(db).Status(ctx)
 		if err != nil {
 			fatal("brain status", err)
 		}
+		bcfg := brainLoopConfigFor(cfg)
+		summary := memory.NewReplicator(db, bcfg.VaultRoot, bcfg.VaultMounts).LocalSummary(ctx)
 		if jsonOutput {
-			emitJSON(map[string]any{"initialized": ok, "lease": lease})
+			emitJSON(map[string]any{
+				"initialized":      ok,
+				"local_node":       cfg.Node.Name,
+				"lease":            lease,
+				"sync_summary":     summary,
+				"configured_peers": len(bcfg.PeerTargets),
+			})
 			return
 		}
 		if !ok {
-			fmt.Println("brain lease not initialized yet")
+			fmt.Printf("brain lease not initialized yet (local_seq=%d vault_files=%d peers=%d)\n",
+				summary.LocalSeq, summary.VaultFileCount, len(bcfg.PeerTargets))
 			return
 		}
-		fmt.Printf("brain owner=%s epoch=%d failover=%s last_heartbeat=%s sync_seq=%d\n",
-			lease.OwnerNode, lease.Epoch, lease.FailoverMode, time.Unix(lease.LastHeartbeatAt, 0).Format(time.RFC3339), lease.LastSyncSeq)
+		role := "replica"
+		if lease.OwnerNode == cfg.Node.Name {
+			role = "primary"
+		}
+		fmt.Printf("brain role=%s owner=%s epoch=%d failover=%s last_heartbeat=%s sync_seq=%d local_seq=%d vault_files=%d outbox=%d orphans=%d\n",
+			role, lease.OwnerNode, lease.Epoch, lease.FailoverMode,
+			time.Unix(lease.LastHeartbeatAt, 0).Format(time.RFC3339),
+			lease.LastSyncSeq, summary.LocalSeq, summary.VaultFileCount, summary.PendingOutbox, summary.OrphanCount)
+		for _, c := range summary.Cursors {
+			ts := "never"
+			if c.LastSyncedAt > 0 {
+				ts = time.Unix(c.LastSyncedAt, 0).Format(time.RFC3339)
+			}
+			fmt.Printf("  peer=%s (%s) seq=%d epoch=%d synced_at=%s", c.PeerKey, c.Transport, c.LastSeq, c.LastEpoch, ts)
+			if c.LastError != "" {
+				fmt.Printf(" err=%s", c.LastError)
+			}
+			fmt.Println()
+		}
+	case "sync":
+		fs := flag.NewFlagSet("brain sync", flag.ExitOnError)
+		cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
+		peerURL := fs.String("peer", "", "optional peer panel base URL (e.g. https://panda.home.ts.net:7788)")
+		peerToken := fs.String("token", "", "optional Bearer token for --peer")
+		fs.Parse(reorderFlags(fs, rest))
+		cfg, db, closeDB := openV020DB(*cfgPath)
+		defer closeDB()
+		bcfg := brainLoopConfigFor(cfg)
+		if u := strings.TrimSpace(*peerURL); u != "" {
+			bcfg.PeerTargets = []core.BrainPeerTarget{{URL: u, Token: strings.TrimSpace(*peerToken)}}
+		}
+		if len(bcfg.PeerTargets) == 0 {
+			fatal("brain sync", fmt.Errorf("no brain_peers configured; pass --peer URL or configure assistant.brain_peers"))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		results, err := core.NewBrainLeaseManager(db).SyncNow(ctx, bcfg)
+		if jsonOutput {
+			emitJSON(map[string]any{"ok": err == nil, "results": results, "error": errString(err)})
+			if err != nil {
+				os.Exit(1)
+			}
+			return
+		}
+		if err != nil && len(results) == 0 {
+			fatal("brain sync", err)
+		}
+		for _, r := range results {
+			fmt.Printf("synced %s: events=%d facts=%d episodes=%d state=%d deletions=%d vault=%d conflicts=%d lag=%d\n",
+				r.PeerKey, r.EventsApplied, r.FactsApplied, r.EpisodesApplied, r.StateRowsApplied,
+				r.DeletionsApplied+r.TombstonesApplied, r.VaultFilesApplied, len(r.VaultConflicts), r.Lag)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+		}
+	case "orphans":
+		fs := flag.NewFlagSet("brain orphans", flag.ExitOnError)
+		cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
+		fs.Parse(reorderFlags(fs, rest))
+		_, db, closeDB := openV020DB(*cfgPath)
+		defer closeDB()
+		items, err := core.NewBrainLeaseManager(db).ListOrphanSegments(context.Background(), 50)
+		if err != nil {
+			fatal("brain orphans", err)
+		}
+		if jsonOutput {
+			emitJSON(items)
+			return
+		}
+		if len(items) == 0 {
+			fmt.Println("no split-brain orphan segments recorded")
+			return
+		}
+		for _, o := range items {
+			fmt.Printf("%s  epoch=%d  node=%s  seq=%d..%d  %s\n", o.OrphanID, o.Epoch, o.NodeName, o.StartSeq, o.EndSeq, o.Summary)
+		}
 	case "promote":
 		fs := flag.NewFlagSet("brain promote", flag.ExitOnError)
 		cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
@@ -293,7 +378,52 @@ func runBrain(args []string) {
 }
 
 func brainUsage() {
-	fmt.Fprintln(os.Stderr, "usage: panda brain <status|promote|mode> [args]")
+	fmt.Fprintln(os.Stderr, "usage: panda brain <status|sync|orphans|promote|mode> [args]")
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// brainLoopConfigFor builds a unified BrainLeaseLoopConfig for `panda daemon`,
+// `panda web`, and `panda brain sync`, carrying authenticated cross-subnet peer
+// targets, shared secret HMAC auth, Open Vault root, and opt-in sync mounts.
+func brainLoopConfigFor(cfg *config.Config) core.BrainLeaseLoopConfig {
+	vaultDir := ""
+	if mp := strings.TrimSpace(cfg.Storage.MemoryPath); mp != "" {
+		vaultDir = filepath.Join(filepath.Dir(mp), "vault")
+	}
+	var mounts []memory.VaultMount
+	for _, vm := range cfg.Assistant.VaultMounts {
+		if strings.TrimSpace(vm.Path) != "" {
+			mounts = append(mounts, memory.VaultMount{
+				Path:  vm.Path,
+				Mode:  vm.Mode,
+				Label: vm.Label,
+				Sync:  vm.Sync,
+			})
+		}
+	}
+	var targets []core.BrainPeerTarget
+	for _, p := range cfg.Assistant.EffectiveBrainPeers() {
+		targets = append(targets, core.BrainPeerTarget{
+			Name:  p.Name,
+			URL:   p.URL,
+			Token: p.Token,
+		})
+	}
+	return core.BrainLeaseLoopConfig{
+		NodeName:         cfg.Node.Name,
+		Interval:         30 * time.Second,
+		OfflineThreshold: core.DefaultBrainOfflineAfter,
+		PeerTargets:      targets,
+		SharedSecret:     cfg.Network.SharedSecret,
+		VaultRoot:        vaultDir,
+		VaultMounts:      mounts,
+	}
 }
 
 // sensoryRunnerConfigFor maps config.Config (including assistant.watch_urls,
@@ -332,9 +462,24 @@ func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptComp
 			})
 		}
 	}
+	var rssFeeds []intake.RSSFeedTarget
+	for _, rf := range cfg.Assistant.RSSFeeds {
+		if strings.TrimSpace(rf.URL) != "" {
+			rssFeeds = append(rssFeeds, intake.RSSFeedTarget{URL: rf.URL, Label: rf.Label, Topic: rf.Topic})
+		}
+	}
+	var vaultMounts []memory.VaultMount
+	for _, vm := range cfg.Assistant.VaultMounts {
+		if strings.TrimSpace(vm.Path) != "" {
+			vaultMounts = append(vaultMounts, memory.VaultMount{Path: vm.Path, Mode: vm.Mode, Label: vm.Label, Sync: vm.Sync})
+		}
+	}
 	return proactive.SensoryRunnerConfig{
 		WatchDirs:        watchDirs,
 		WatchURLs:        watchURLs,
+		RSSFeeds:         rssFeeds,
+		VaultMounts:      vaultMounts,
+		Vault:            memory.NewVault(vaultDir),
 		IMAPAccounts:     imapAccounts,
 		SpeculativeRoot:  specRoot,
 		CalendarDir:      calDir,

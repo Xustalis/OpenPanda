@@ -85,6 +85,7 @@ flowchart TB
 | [`sensory-work-and-proactive.md`](sensory-work-and-proactive.md) | 三层无缝能力栈与 `BriefCompiler`、全息被动信源总线、本地四维 Work Engine（代码算力、`BrowserDriver`/`ego-browser`、Computer Use、文档交付与每日排程）、认知分身、主动预制干活闭环与低摩擦双向反馈 |
 | [`security-brain-and-clients.md`](security-brain-and-clients.md) | 双域执行防注入、`ActionClass/Grant` 与承诺账本、云端模型必然参与下的三级隐私与出域账本、三独立预算桶与单模型兼容、单主脑租约与副本架构、多端体验与分层远程接入 |
 | [`self-evolution.md`](self-evolution.md) | 统一三层自进化体系：L1 认知记忆进化、L2 技能工作流进化（零编译）、L3 本体代码自修改（最小变更半径、防污染触发、安全宪法 `CriticalPathPrefixes` 扩展与 `panda.release` 永驻兜底） |
+| [`intelligence-and-verification.md`](intelligence-and-verification.md) | 智能侧机制与可证伪验证：偏好理解管线、决策回放校准、长程战役状态机、分身边界、想法质量门禁、盲评对照，以及故障转移/真删除/限流等工程修补（覆盖其他文档中的冲突条款） |
 | [`roadmap-and-eval.md`](roadmap-and-eval.md) | Phase 0（2 周验证）→ Phase 4 务实路线图、明确暂缓清单、Eval 工具箱与硬门禁、仓库代码/文档/迁移流程契约清单 |
 
 ## 5. 核心需求覆盖对账表
@@ -105,5 +106,5 @@ flowchart TB
 
 详见 [`adr-001-v0.2.0-north-star.md`](adr-001-v0.2.0-north-star.md)：
 
-1. **主脑故障转移默认策略（已拍板）**：默认采用**自动故障转移**（主脑离线超过阈值 `T` 且副本满足近期同步新鲜度门槛时，自动 `epoch + 1` 接管以保障 7×24 不断档；旧主脑重连发现 `epoch` 落后后自动降级为只读副本并回滚未确认草稿；设置中保留“仅手动确认切换”选项）。
+1. **主脑故障转移默认策略（已修订，见 [`intelligence-and-verification.md`](intelligence-and-verification.md) §8）**：默认改为**手动确认切换**，自动模式需显式开启且要求副本日志零落后；原方案为**自动故障转移**（主脑离线超过阈值 `T` 且副本满足近期同步新鲜度门槛时，自动 `epoch + 1` 接管以保障 7×24 不断档；旧主脑重连发现 `epoch` 落后后自动降级为只读副本并回滚未确认草稿；设置中保留“仅手动确认切换”选项）。
 2. **电脑端软件起步形态（已拍板）**：采用 **“PWA 安装 + 轻量原生托盘/全局热键 helper”** 起步，保持核心 `panda` 二进制零 CGO、最低维护成本与最快交付。

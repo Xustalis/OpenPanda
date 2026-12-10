@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
 type fileFingerprint struct {
@@ -21,6 +23,7 @@ type fileFingerprint struct {
 
 // WorkspaceWatcher incrementally scans local directories (e.g. active projects
 // or mounted Obsidian Vaults) using mtime+size fast-path and SHA-256 verification.
+// Supports plain text, source files, and zero-CGO Office/PDF documents (.docx, .xlsx, .pptx, .pdf).
 type WorkspaceWatcher struct {
 	roots []string
 	exts  map[string]bool
@@ -32,8 +35,21 @@ type WorkspaceWatcher struct {
 func NewWorkspaceWatcher(roots []string) *WorkspaceWatcher {
 	return &WorkspaceWatcher{
 		roots: roots,
-		exts:  map[string]bool{".md": true, ".txt": true, ".go": true, ".ts": true, ".tsx": true, ".py": true, ".yaml": true, ".yml": true},
+		exts: map[string]bool{
+			".md": true, ".txt": true, ".go": true, ".ts": true, ".tsx": true,
+			".py": true, ".yaml": true, ".yml": true, ".csv": true,
+			".docx": true, ".xlsx": true, ".pptx": true, ".pdf": true, ".html": true,
+		},
 		state: make(map[string]fileFingerprint),
+	}
+}
+
+func isStructuredBinaryDocExt(ext string) bool {
+	switch ext {
+	case ".docx", ".xlsx", ".pptx", ".pdf", ".html":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -56,11 +72,16 @@ func (w *WorkspaceWatcher) Scan(now time.Time) ([]SensorySignal, error) {
 				}
 				return nil
 			}
-			if !w.exts[strings.ToLower(filepath.Ext(path))] {
+			ext := strings.ToLower(filepath.Ext(path))
+			if !w.exts[ext] {
 				return nil
 			}
 			info, err := d.Info()
-			if err != nil || info.Size() > 2<<20 {
+			maxBytes := int64(2 << 20)
+			if isStructuredBinaryDocExt(ext) {
+				maxBytes = 10 << 20
+			}
+			if err != nil || info.Size() > maxBytes {
 				return nil
 			}
 			prev, known := w.state[path]
@@ -77,7 +98,16 @@ func (w *WorkspaceWatcher) Scan(now time.Time) ([]SensorySignal, error) {
 			if known && prev.sha256 == hashHex {
 				return nil
 			}
-			snippet := truncateUTF8Runes(strings.TrimSpace(string(raw)), 240)
+			var snippet string
+			if isStructuredBinaryDocExt(ext) {
+				extracted, exErr := work.ExtractDocumentSnippet(path, 240)
+				if exErr != nil || strings.TrimSpace(extracted) == "" {
+					return nil
+				}
+				snippet = extracted
+			} else {
+				snippet = truncateUTF8Runes(strings.TrimSpace(string(raw)), 240)
+			}
 			signals = append(signals, SensorySignal{
 				ID:         "ws-" + hashHex[:16],
 				Source:     "workspace_watch",

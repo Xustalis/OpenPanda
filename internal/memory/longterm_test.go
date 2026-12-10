@@ -130,3 +130,88 @@ func TestVaultScaffoldAndCASConflictPreservation(t *testing.T) {
 		t.Fatalf("human note was overwritten: %q", after.Content)
 	}
 }
+
+func TestLongTermFactCRUDCategoriesAndToolBridge(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+
+	if got := FactCategory("user", "identity:user.name"); got != "about" {
+		t.Fatalf("FactCategory(about) = %q", got)
+	}
+	if got := FactCategory("user", "style.verbosity"); got != "preferences" {
+		t.Fatalf("FactCategory(preferences) = %q", got)
+	}
+	if got := FactCategory("project:demo", "build.cmd"); got != "projects" {
+		t.Fatalf("FactCategory(projects) = %q", got)
+	}
+	if got := FactCategory("user", "misc.note"); got != "events" {
+		t.Fatalf("FactCategory(events) = %q", got)
+	}
+
+	// Tool bridge: memory_add mirrors into LongTermStore, detects superseding,
+	// and memory_remove forgets from both stores (including SQLite-only facts).
+	hermes := NewHermes(t.TempDir())
+	tool := NewTool(hermes, nil).WithLongTerm(st)
+
+	out1, err := tool.ExecuteCtx(ctx, ToolAdd, map[string]any{
+		"target":   "user",
+		"entry":    "我住在上海",
+		"category": "personal",
+		"key":      "user.location",
+	})
+	if err != nil || !strings.Contains(out1, "已记住") {
+		t.Fatalf("first add failed: out=%q err=%v", out1, err)
+	}
+	out2, err := tool.ExecuteCtx(ctx, ToolAdd, map[string]any{
+		"target":   "user",
+		"entry":    "我住在杭州",
+		"category": "personal",
+		"key":      "user.location",
+	})
+	if err != nil || !strings.Contains(out2, "替换了") || !strings.Contains(out2, "上海") {
+		t.Fatalf("supersede add should report prior value: out=%q err=%v", out2, err)
+	}
+
+	facts, err := st.ListActiveFacts(ctx, "", 20)
+	if err != nil || len(facts) != 1 || !strings.Contains(facts[0].Content, "杭州") {
+		t.Fatalf("expected 1 active mirrored fact (杭州), got %+v err=%v", facts, err)
+	}
+
+	// UpdateFactContent cleanly replaces content and refreshes search index.
+	updated, err := st.UpdateFactContent(ctx, facts[0].FactID, "我常住深圳")
+	if err != nil || updated.Content != "我常住深圳" {
+		t.Fatalf("UpdateFactContent: %+v err=%v", updated, err)
+	}
+	if hits, err := st.SearchHybrid(ctx, "深圳", nil, 5); err != nil || len(hits) == 0 {
+		t.Fatalf("updated fact not searchable: %+v err=%v", hits, err)
+	}
+	if hits, _ := st.SearchHybrid(ctx, "上海", nil, 5); len(hits) != 0 {
+		t.Fatalf("superseded fact should be purged from FTS index, got %+v", hits)
+	}
+
+	// SQLite-only distilled fact can be forgotten via memory_remove fallback.
+	if _, err := st.UpsertFact(ctx, LongTermFact{
+		Scope: "user", AttrKey: "style.coffee", Content: "只喝美式咖啡不加糖",
+	}); err != nil {
+		t.Fatalf("seed sqlite-only fact: %v", err)
+	}
+	if _, err := tool.ExecuteCtx(ctx, ToolRemove, map[string]any{"target": "user", "old": "美式咖啡"}); err != nil {
+		t.Fatalf("memory_remove fallback to LongTermStore failed: %v", err)
+	}
+	if hits, _ := st.SearchHybrid(ctx, "美式咖啡", nil, 5); len(hits) != 0 {
+		t.Fatalf("forgotten sqlite fact still returned: %+v", hits)
+	}
+
+	// Episode forget works cleanly.
+	ep, err := st.RecordEpisode(ctx, Episode{Summary: "临时记个测试灵感"})
+	if err != nil {
+		t.Fatalf("RecordEpisode: %v", err)
+	}
+	if err := st.ForgetEpisode(ctx, ep.EpisodeID); err != nil {
+		t.Fatalf("ForgetEpisode: %v", err)
+	}
+	if hits, _ := st.SearchHybrid(ctx, "临时记个测试灵感", nil, 5); len(hits) != 0 {
+		t.Fatalf("forgotten episode still returned: %+v", hits)
+	}
+}

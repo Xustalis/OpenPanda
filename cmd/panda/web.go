@@ -398,6 +398,12 @@ func runWeb(args []string) {
 			OnChannelReviewReady: func(fn func(core.Task)) {
 				notifyChannelReview = fn
 			},
+			OnMeshSync: func(sctx context.Context) int {
+				if eng := engines.Engine(); eng != nil {
+					return eng.SyncMemoryFromMesh(sctx)
+				}
+				return 0
+			},
 			CardPath: *cardPath,
 			Token:    token,
 			Updater:  updateMgr,
@@ -423,13 +429,7 @@ func runWeb(args []string) {
 	// and drafts isolated speculative artifacts even without `panda daemon`.
 	webBrain := core.NewBrainLeaseManager(db)
 	guard.Go(logger, "web: single-brain lease watchdog", nil, func() {
-		webBrain.RunLeaseLoop(ctx, core.BrainLeaseLoopConfig{
-			NodeName:         cfg.Node.Name,
-			Interval:         30 * time.Second,
-			OfflineThreshold: core.DefaultBrainOfflineAfter,
-			MaxSyncLag:       50,
-			PeerURLs:         cfg.Assistant.BrainPeerURLs,
-		})
+		webBrain.RunLeaseLoop(ctx, brainLoopConfigFor(cfg))
 	})
 	var webBrowser work.BrowserDriver
 	if ego, err := work.NewEgoDriver(""); err == nil {

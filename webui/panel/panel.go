@@ -7,12 +7,14 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"sort"
@@ -87,10 +89,13 @@ type Deps struct {
 	// OnChannelReviewReady, when set, receives a callback that forwards
 	// tasks entering review to the panel's live mobile IM channel gateway.
 	OnChannelReviewReady func(func(core.Task))
-	CardPath             string // where the card API reads/edits capabilities.yaml ("" = engine's card)
-	StaticDir            string
-	Token                string
-	Updater              *updater.Manager // nil disables the self-update endpoints
+	// OnMeshSync, when set, kicks an immediate cross-subnet memory & Vault pull
+	// across connected P2P mesh peers when triggered from /api/assistant/brain/sync-now.
+	OnMeshSync func(context.Context) int
+	CardPath   string // where the card API reads/edits capabilities.yaml ("" = engine's card)
+	StaticDir  string
+	Token      string
+	Updater    *updater.Manager // nil disables the self-update endpoints
 	// Sidecar marks the standalone panda-webui process. A self-merge
 	// approval swaps os.Executable(), and the sidecar's executable is the
 	// console binary — not the panda install target. The daemon and
@@ -144,6 +149,8 @@ func New(d Deps) http.Handler {
 		sidecar:            d.Sidecar,
 		preview:            d.Preview,
 		dev:                d.Dev,
+		onMeshSync:         d.OnMeshSync,
+		brainAuth:          core.NewBrainHTTPAuthVerifier(),
 		browseToken:        NewToken(),
 		activeAsks:         make(map[string]sessionOperation),
 		approvalOperations: make(map[string]approvalOperation),
@@ -463,16 +470,39 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/capture", h.assistantCapture)
 	mux.HandleFunc("POST /api/assistant/intents", h.assistantCreateIntent)
 	mux.HandleFunc("GET /api/assistant/memory/search", h.assistantMemorySearch)
+	mux.HandleFunc("GET /api/assistant/memory/facts", h.assistantListFacts)
+	mux.HandleFunc("POST /api/assistant/memory/facts", h.assistantCreateFact)
+	mux.HandleFunc("PUT /api/assistant/memory/facts/{id}", h.assistantUpdateFact)
+	mux.HandleFunc("DELETE /api/assistant/memory/facts/{id}", h.assistantDeleteFact)
+	mux.HandleFunc("DELETE /api/assistant/memory/episodes/{id}", h.assistantDeleteEpisode)
+	mux.HandleFunc("GET /api/assistant/memory/narrative", h.assistantGetNarrative)
+	mux.HandleFunc("PUT /api/assistant/memory/narrative", h.assistantSaveNarrative)
+	mux.HandleFunc("POST /api/assistant/memory/narrative/synthesize", h.assistantSynthesizeNarrative)
 	mux.HandleFunc("POST /api/assistant/proactive/pause", h.assistantSetPaused)
 	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
 	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)
+	mux.HandleFunc("POST /api/assistant/cards/{id}/edit", h.assistantEditCardDraft)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/accept", h.assistantResolveCard("accepted"))
 	mux.HandleFunc("POST /api/assistant/cards/{id}/dismiss", h.assistantResolveCard("dismissed"))
 	mux.HandleFunc("POST /api/assistant/decision/outcome", h.assistantDecisionOutcome)
 	mux.HandleFunc("GET /api/assistant/brain", h.assistantBrainStatus)
 	mux.HandleFunc("POST /api/assistant/brain/sync", h.assistantBrainSync)
+	mux.HandleFunc("POST /api/assistant/brain/replicate/pull", h.assistantBrainReplicatePull)
+	mux.HandleFunc("POST /api/assistant/brain/replicate/outbox", h.assistantBrainReplicateOutbox)
+	mux.HandleFunc("POST /api/assistant/brain/sync-now", h.assistantBrainSyncNow)
+	mux.HandleFunc("GET /api/assistant/brain/orphans", h.assistantBrainOrphans)
 	mux.HandleFunc("GET /api/assistant/vault", h.assistantVault)
 	mux.HandleFunc("POST /api/assistant/vault/{name}", h.assistantSaveVaultProfile)
+	mux.HandleFunc("POST /api/assistant/vault/sync", h.assistantVaultSync)
+	mux.HandleFunc("GET /api/assistant/mind", h.assistantMind)
+	mux.HandleFunc("POST /api/assistant/fractal/compact", h.assistantFractalCompact)
+	mux.HandleFunc("GET /api/assistant/preferences/conflicts", h.assistantPrefConflicts)
+	mux.HandleFunc("POST /api/assistant/preferences/conflicts/{id}/resolve", h.assistantResolvePrefConflict)
+	mux.HandleFunc("POST /api/assistant/ideas/rate", h.assistantRateIdea)
+	mux.HandleFunc("GET /api/assistant/eval/blind", h.assistantBlindEvalSummary)
+	mux.HandleFunc("POST /api/assistant/eval/blind", h.assistantRecordBlindEval)
+	mux.HandleFunc("GET /api/assistant/relationships", h.assistantProtectedRelationships)
+	mux.HandleFunc("POST /api/assistant/relationships/{id}/confirm", h.assistantConfirmProtectedRelationship)
 	mux.HandleFunc("POST /api/assistant/innerlife/toggle", h.assistantToggleInnerLife)
 	mux.HandleFunc("GET /api/assistant/personality", h.assistantGetPersonality)
 	mux.HandleFunc("POST /api/assistant/personality", h.assistantSetPersonality)
@@ -482,7 +512,7 @@ func New(d Deps) http.Handler {
 		d.OnChannelReviewReady(h.pushChannelApproval)
 	}
 	mux.Handle("/", staticHandler(d.StaticDir))
-	return h.securityHeaders(authMiddleware(d.Token, maxRequestBody(mux)))
+	return h.securityHeaders(authMiddlewareWithBrain(d.Token, h.sharedSecret, h.brainAuth, maxRequestBody(mux)))
 }
 
 // maxAPIBodyBytes bounds any mutating API request body. Every JSON decoder
@@ -604,7 +634,15 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 // brute force, it must never lock out a client holding valid credentials
 // (a reconnecting SSE stream with a stale token otherwise locks an IP out
 // with the panel left unusable).
+func isBrainSyncRoute(path string) bool {
+	return path == "/api/assistant/brain" || strings.HasPrefix(path, "/api/assistant/brain/")
+}
+
 func authMiddleware(token string, next http.Handler) http.Handler {
+	return authMiddlewareWithBrain(token, nil, nil, next)
+}
+
+func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAuth *core.BrainHTTPAuthVerifier, next http.Handler) http.Handler {
 	limiter := &authLimiter{failures: map[string]*authFailure{}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -631,6 +669,26 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 					limiter.reset(ip)
 					next.ServeHTTP(w, r)
 					return
+				}
+			}
+			// Scoped cross-subnet brain sync HMAC authentication using
+			// network.shared_secret: strictly limited to /api/assistant/brain*.
+			if isBrainSyncRoute(r.URL.Path) && brainAuth != nil && sharedSecretFn != nil && r.Header.Get(core.BrainAuthHeader) != "" {
+				if secret := strings.TrimSpace(sharedSecretFn()); secret != "" {
+					var body []byte
+					if r.Body != nil {
+						b, rerr := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes+1))
+						_ = r.Body.Close()
+						if rerr == nil && int64(len(b)) <= maxAPIBodyBytes {
+							body = b
+							r.Body = io.NopCloser(bytes.NewReader(body))
+						}
+					}
+					if brainAuth.Verify(r, body, secret) {
+						limiter.reset(ip)
+						next.ServeHTTP(w, r)
+						return
+					}
 				}
 			}
 			if limiter.locked(ip) {
@@ -779,7 +837,9 @@ type handler struct {
 	// answering 503.
 	preview *Preview
 	// dev is the project dev-server manager; nil leaves /api/dev answering 503.
-	dev *devserver.Manager
+	dev        *devserver.Manager
+	onMeshSync func(context.Context) int
+	brainAuth  *core.BrainHTTPAuthVerifier
 	// browseToken is the capability in the browser pane's frame URL. An iframe
 	// cannot send the Bearer header, so the pane's document has to carry its
 	// credential in the path — and it must not be the console's own token: a

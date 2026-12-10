@@ -116,6 +116,10 @@ func (c *Core) dispatch(ctx context.Context, conn *bus.Conn, env bus.Envelope) {
 		c.handleDirPull(ctx, env)
 	case bus.MsgDirRows:
 		c.handleDirRows(ctx, env)
+	case bus.MsgMemorySyncPull:
+		c.handleMemorySyncPull(ctx, env)
+	case bus.MsgMemorySyncPush:
+		c.handleMemorySyncPush(ctx, env)
 	case bus.MsgPunchOffer, bus.MsgPunchReady:
 		// Coordination envelopes are relayable: To names the node that must
 		// punch, and an intermediate hop forwards rather than handling. The

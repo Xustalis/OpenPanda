@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -22,9 +23,22 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/proactive"
+	"github.com/Xustalis/OpenPanda/internal/proxy"
 	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
+
+// SyncMemoryFromMesh kicks an immediate cross-subnet personal memory and Open
+// Vault sync pull across every connected trusted mesh peer.
+func (e *Engine) SyncMemoryFromMesh(ctx context.Context) int {
+	if e == nil {
+		return 0
+	}
+	if sched := e.sched.Load(); sched != nil {
+		return sched.SyncMemoryFromAllMeshPeers(ctx)
+	}
+	return 0
+}
 
 func (e *Engine) longTermStore() *memory.LongTermStore {
 	lt := memory.NewLongTermStore(e.db)
@@ -71,9 +85,12 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 		sections = append(sections, strings.TrimSpace(base))
 	}
 
-	// 1. Open Vault 5 profiles (only include profiles that have real non-template content).
+	// 1. Living Narrative Memory Portrait & Open Vault profiles.
 	if dir := e.vaultDir(); dir != "" {
 		v := memory.NewVault(dir)
+		if narr, err := v.ReadNarrative(); err == nil && strings.TrimSpace(narr.Content) != "" {
+			sections = append(sections, "<memory_portrait note=\"user's living prose memory; treat as authoritative context\">\n"+truncateString(strings.TrimSpace(narr.Content), 1800)+"\n</memory_portrait>")
+		}
 		if docs, err := v.ListProfiles(); err == nil {
 			var lines []string
 			for _, d := range docs {
@@ -131,16 +148,84 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 			}
 		}
 
-		// 5. Three-in-One Personality Tuning sliders (injected when customized by the user).
+		// 4b. Living Inner Mind (Relationship Stage + Worldview + High-Bar Taste + Milestones).
+		var mindVault *memory.Vault
+		if dir := e.vaultDir(); dir != "" {
+			mindVault = memory.NewVault(dir)
+		}
+		if snap, err := innerlife.NewEvolver(e.db, mindVault).Snapshot(ctx); err == nil {
+			if block := snap.RenderPromptBlock(); block != "" {
+				sections = append(sections, "<living_inner_mind note=\"your own evolving identity, worldview, taste standards, and relationship stage; embody naturally without reciting headings\">\n"+block+"\n</living_inner_mind>")
+			}
+		}
+
+		// 5. Three-in-One Personality Style (rendered as natural behavioral guidance +
+		// relationship familiarity stage, rather than exposing raw settings to users).
 		if sliders, err := cognition.NewTwinStore(e.db).GetPersonalitySliders(ctx); err == nil && sliders != cognition.DefaultPersonalitySliders() {
 			sections = append(sections, fmt.Sprintf(
-				"<personality_calibration note=\"user-tuned style sliders 0..100\">\ndirectness=%d warmth=%d humor=%d taste_strictness=%d proactive_freq=%d\n</personality_calibration>",
+				"<personality_calibration note=\"learned conversation style; adapt naturally without mentioning numbers\">\ndirectness=%d warmth=%d humor=%d taste_strictness=%d proactive_freq=%d\nguidance: %s\n</personality_calibration>",
 				sliders.Directness, sliders.Warmth, sliders.Humor, sliders.TasteStrictness, sliders.ProactiveFreq,
+				describePersonalityStyle(sliders),
 			))
+		}
+
+		// 6. Pending Proactive Prepared Drafts (surfaced naturally inside conversation
+		// when relevant, replacing separate dashboard chrome).
+		loop := proactive.NewLoopStore(e.db)
+		if paused, _ := loop.IsGlobalPaused(ctx); paused {
+			sections = append(sections, "<proactive_status>paused (do not bring up unsolicited background drafts unless asked)</proactive_status>")
+		} else if cards, cerr := loop.ListPendingCards(ctx, 3); cerr == nil && len(cards) > 0 {
+			var lines []string
+			for _, c := range cards {
+				draftNote := ""
+				if strings.TrimSpace(c.ArtifactPath) != "" {
+					draftNote = " [has_draft]"
+				}
+				lines = append(lines, fmt.Sprintf("- id=%s | %s: %s%s", c.CardID, c.Title, c.Summary, draftNote))
+			}
+			sections = append(sections, "<pending_proactive_drafts note=\"mention briefly in conversation only when relevant or when greeted/asked; use assistant_manage to preview, accept, or dismiss on request\">\n"+strings.Join(lines, "\n")+"\n</pending_proactive_drafts>")
 		}
 	}
 
 	return strings.Join(sections, "\n\n")
+}
+
+func describePersonalityStyle(s cognition.PersonalitySliders) string {
+	var hints []string
+	switch {
+	case s.Directness >= 75:
+		hints = append(hints, "be crisp, direct, and conclusion-first")
+	case s.Directness <= 35:
+		hints = append(hints, "be gentle and tactful in phrasing")
+	}
+	switch {
+	case s.Warmth >= 70:
+		hints = append(hints, "keep a warm, companionable tone")
+	case s.Warmth <= 35:
+		hints = append(hints, "stay crisp, neutral, and matter-of-fact")
+	}
+	switch {
+	case s.Humor >= 65:
+		hints = append(hints, "light, well-timed wit is welcome")
+	case s.Humor <= 25:
+		hints = append(hints, "keep tone serious and avoid jokes")
+	}
+	switch {
+	case s.TasteStrictness >= 75:
+		hints = append(hints, "hold a high bar and point out weak designs candidly")
+	case s.TasteStrictness <= 35:
+		hints = append(hints, "be encouraging rather than overly critical")
+	}
+	switch {
+	case s.ProactiveFreq >= 70:
+		hints = append(hints, "proactively suggest helpful next steps")
+	case s.ProactiveFreq <= 30:
+		hints = append(hints, "stay quiet and only offer suggestions when asked")
+	}
+	if len(hints) == 0 {
+		return "balanced, natural, thoughtful partner"
+	}
+	return strings.Join(hints, "; ")
 }
 
 func stripVaultBoilerplate(raw string) string {
@@ -178,7 +263,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 	reg.Register(entry.Tool{
 		Name:        "memory_search_10y",
 		ReadOnly:    true,
-		Description: "Search the 10-year immutable memory store (facts and captured episodes) via zero-CGO FTS5 + Han bigram hybrid retrieval.",
+		Description: "Search long-term memory across all past facts, preferences, and conversation notes using hybrid lexical and semantic retrieval.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
@@ -332,14 +417,16 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 
 	reg.Register(entry.Tool{
 		Name:        "ego_browser_inspect",
-		ReadOnly:    true,
-		Description: "Inspect a web page inside an isolated ego-browser TaskSpace (sharing user login state read-only with strict domain allowlist), returning a semantic snapshot and optionally handing off to the human user for login/2FA/CAPTCHA/submission.",
+		ReadOnly:    false,
+		Description: "Inspect or safely co-browse a web page inside an isolated ego-browser TaskSpace (sharing user login state with strict domain allowlist). Supports optional interactive steps (click, fill, select, press, scroll, extract_links) when interactive=true on clean sessions, and automatically stops for human handOff at login/2FA/CAPTCHA/payment boundaries.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"url":            map[string]any{"type": "string", "description": "Target HTTP/HTTPS URL"},
 				"goal":           map[string]any{"type": "string", "description": "Short description of the TaskSpace goal"},
+				"interactive":    map[string]any{"type": "boolean", "description": "Set true to enable safe non-sensitive form fill/click actions (clean sessions only)"},
+				"actions":        map[string]any{"type": "array", "description": "Optional sequence of browser actions {kind, selector, value} after initial navigation", "items": map[string]any{"type": "object"}},
 				"handoff_reason": map[string]any{"type": "string", "description": "If non-empty, call task.handOff() instead of closing so the human can take over"},
 			},
 			"required": []string{"url"},
@@ -354,13 +441,14 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			if strings.TrimSpace(goal) == "" {
 				goal = "inspect " + u.Hostname()
 			}
+			interactive, _ := args["interactive"].(bool)
 			handoffReason, _ := args["handoff_reason"].(string)
 
 			drv := e.resolveBrowserDriver()
 			ts, err := drv.OpenTaskSpace(ctx, work.TaskSpaceOptions{
 				Goal:           goal,
 				AllowedDomains: []string{u.Hostname()},
-				ReadOnly:       true,
+				ReadOnly:       !interactive,
 				TTL:            10 * time.Minute,
 			})
 			if err != nil {
@@ -371,12 +459,43 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				_ = drv.CloseTaskSpace(ctx, ts.ID)
 				return "", err
 			}
+			var actionResults []string
+			if rawActs, ok := args["actions"].([]any); ok && len(rawActs) > 0 {
+				interDrv, canAct := drv.(work.InteractiveBrowserDriver)
+				if !canAct {
+					_ = drv.CloseTaskSpace(ctx, ts.ID)
+					return "", fmt.Errorf("browser driver %q does not support interactive actions", drv.Name())
+				}
+				for _, item := range rawActs {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					act := work.BrowserAction{}
+					act.Kind, _ = m["kind"].(string)
+					act.Selector, _ = m["selector"].(string)
+					act.Value, _ = m["value"].(string)
+					nextSnap, aerr := interDrv.PerformAction(ctx, ts.ID, act)
+					if aerr != nil {
+						if errors.Is(aerr, work.ErrSensitiveActionRequiresHandOff) {
+							handoffReason = "检测到登录/支付/验证码/敏感提交边界，已交由你亲自接管确认"
+							actionResults = append(actionResults, "paused_for_handoff:"+act.Kind)
+							break
+						}
+						_ = drv.CloseTaskSpace(ctx, ts.ID)
+						return "", aerr
+					}
+					snap = nextSnap
+					actionResults = append(actionResults, "ok:"+act.Kind)
+				}
+			}
 			res := map[string]any{
-				"driver":   drv.Name(),
-				"space_id": ts.ID,
-				"url":      snap.URL,
-				"title":    snap.Title,
-				"tree":     truncateString(snap.Tree, 6000),
+				"driver":         drv.Name(),
+				"space_id":       ts.ID,
+				"url":            snap.URL,
+				"title":          snap.Title,
+				"tree":           truncateString(snap.Tree, 6000),
+				"action_results": actionResults,
 			}
 			if strings.TrimSpace(handoffReason) != "" {
 				if ticket, herr := drv.HandOff(ctx, ts.ID, handoffReason); herr == nil {
@@ -420,6 +539,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 						"required": []string{"id", "title"},
 					},
 				},
+				"dilemma":             map[string]any{"type": "string", "description": "Natural-language personal or technical dilemma for end-to-end LLM synthesis + deterministic Go hard-constraint veto + Anti-Accept-Machine convergence"},
 				"chosen":              map[string]any{"type": "object", "description": "Chosen Candidate (for action=record_outcome)"},
 				"rejected":            map[string]any{"type": "object", "description": "Rejected Candidate (for action=record_outcome)"},
 				"domain":              map[string]any{"type": "string", "description": "Optional domain name for Cognitive Twin familiarity lookup"},
@@ -446,6 +566,61 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				}
 				updated := decEng.LoadWeights(ctx)
 				b, _ := json.Marshal(map[string]any{"ok": true, "weights": updated})
+				return string(b), nil
+			}
+
+			// Natural-language dilemma mode: synthesize options (including creative
+			// third paths), apply Go hard constraints, route interaction, and run
+			// Cross-Model Devil's Advocate automatically on high-impact choices.
+			if dilemma, _ := args["dilemma"].(string); strings.TrimSpace(dilemma) != "" && args["candidates"] == nil {
+				var primary decision.PromptCompleter
+				primaryProvider := ""
+				if e.semanticDistiller != nil {
+					primary = e.semanticDistiller
+				} else if c := e.client.Load(); c != nil {
+					primary = c
+					primaryProvider = c.Provider()
+				}
+				if primary == nil {
+					return "", fmt.Errorf("decision_evaluate dilemma mode requires an active model")
+				}
+				domainHint, _ := args["domain"].(string)
+				familiarity := 0.5
+				var activeCamps, openCommits, wvTaste []string
+				if e.db != nil {
+					if strings.TrimSpace(domainHint) != "" {
+						if score, ok, ferr := cognition.NewTwinStore(e.db).GetDomainFamiliarity(ctx, domainHint); ferr == nil && ok {
+							familiarity = score
+						}
+					}
+					if its, err := intent.NewStore(e.db).List(ctx, intent.StatusActive, 8); err == nil {
+						for _, it := range its {
+							activeCamps = append(activeCamps, it.Title)
+						}
+					}
+					if cms, err := defense.NewCommitmentLedger(e.db).ListOpen(ctx, 10); err == nil {
+						for _, cm := range cms {
+							openCommits = append(openCommits, fmt.Sprintf("%s: %s", cm.Counterparty, cm.Summary))
+						}
+					}
+					if snap, err := innerlife.NewEvolver(e.db, nil).Snapshot(ctx); err == nil {
+						wvTaste = append(wvTaste, snap.Worldview...)
+						wvTaste = append(wvTaste, snap.Taste...)
+					}
+				}
+				advice, err := decEng.SynthesizeAndAdvise(ctx, decision.DilemmaContext{
+					Dilemma:           dilemma,
+					DomainHint:        domainHint,
+					DomainFamiliarity: familiarity,
+					ActiveCampaigns:   activeCamps,
+					OpenCommitments:   openCommits,
+					WorldviewAndTaste: wvTaste,
+					PrimaryProvider:   primaryProvider,
+				}, primary, e.resolveCriticCompleter(primaryProvider))
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(advice)
 				return string(b), nil
 			}
 
@@ -616,17 +791,64 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 	})
 
 	reg.Register(entry.Tool{
+		Name:        "cognitive_proxy_plan",
+		Description: "Alter-Ego Cognitive Proxy orchestrator: decomposes an overloaded multi-track workload into 60-80% parallel autonomous tracks (enriched with <cognitive_proxy_brief> taste & working rules) while isolating external commitments into CommitmentLedger drafts.",
+		Tier:        defense.TierReversible,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"goal":    map[string]any{"type": "string", "description": "Complete multi-track workload to absorb"},
+				"project": map[string]any{"type": "string", "description": "Optional project scope for BriefCompiler"},
+				"devices": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional connected device names"},
+			},
+			"required": []string{"goal"},
+		},
+		Run: func(ctx context.Context, args map[string]any) (string, error) {
+			if e.db == nil {
+				return "", fmt.Errorf("cognitive_proxy_plan requires storage")
+			}
+			goal, _ := args["goal"].(string)
+			project, _ := args["project"].(string)
+			var devices []string
+			if raw, ok := args["devices"].([]any); ok {
+				for _, item := range raw {
+					if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+						devices = append(devices, strings.TrimSpace(s))
+					}
+				}
+			}
+			var comp proxy.PromptCompleter
+			if e.semanticDistiller != nil {
+				comp = e.semanticDistiller
+			} else if c := e.client.Load(); c != nil {
+				comp = c
+			}
+			if comp == nil {
+				return "", fmt.Errorf("cognitive_proxy_plan requires an active model")
+			}
+			plan, err := proxy.NewAlterEgo(e.db).PlanDelegation(ctx, goal, project, devices, comp)
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(plan)
+			return string(b), nil
+		},
+	})
+
+	reg.Register(entry.Tool{
 		Name:        "computer_use",
-		Description: "Guarded desktop computer-use wrapper over panda-screen & panda-input: enforces local/mesh trust zone, ephemeral screenshot immediate deletion (never persisted), and explicit desktop.control Grant for input verbs.",
+		Description: "Guarded desktop computer-use: prefer action=inspect_ui (OS Accessibility semantic tree) first, fall back to capture_inspect (ephemeral screenshot deleted immediately), and require explicit desktop.control Grant for input verbs.",
 		Tier:        defense.TierIrreversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action":     map[string]any{"type": "string", "enum": []string{"capture_inspect", "input"}},
-				"trust_zone": map[string]any{"type": "string", "description": "Caller trust zone ('local' or 'mesh'; public/peer rejected)"},
-				"display":    map[string]any{"type": "string", "description": "Optional display index for capture_inspect"},
-				"verb":       map[string]any{"type": "string", "enum": []string{"move", "click", "dblclick", "type", "key", "scroll", "pos"}},
-				"args":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"action":       map[string]any{"type": "string", "enum": []string{"inspect_ui", "capture_inspect", "input"}},
+				"trust_zone":   map[string]any{"type": "string", "description": "Caller trust zone ('local' or 'mesh'; public/peer rejected)"},
+				"app_name":     map[string]any{"type": "string", "description": "Optional target desktop app name for inspect_ui"},
+				"max_elements": map[string]any{"type": "integer", "description": "Optional max semantic UI nodes to return (default 60)"},
+				"display":      map[string]any{"type": "string", "description": "Optional display index for capture_inspect"},
+				"verb":         map[string]any{"type": "string", "enum": []string{"move", "click", "dblclick", "type", "key", "scroll", "pos"}},
+				"args":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},
 			"required": []string{"action"},
 		},
@@ -638,6 +860,24 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			}
 			action, _ := args["action"].(string)
 			switch strings.ToLower(strings.TrimSpace(action)) {
+			case "inspect_ui":
+				appName, _ := args["app_name"].(string)
+				maxEl := 60
+				if v, ok := args["max_elements"].(float64); ok && v > 0 {
+					maxEl = int(v)
+				}
+				snap, err := ctrl.InspectUI(ctx, zone, appName, maxEl)
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(map[string]any{
+					"ok":           true,
+					"app_name":     snap.AppName,
+					"window_title": snap.WindowTitle,
+					"elements":     len(snap.Elements),
+					"tree":         snap.FormatTree(),
+				})
+				return string(b), nil
 			case "capture_inspect":
 				display, _ := args["display"].(string)
 				var summary map[string]any
@@ -691,7 +931,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 
 	reg.Register(entry.Tool{
 		Name:        "deliverable_pack",
-		Description: "Generate a zero-CGO multi-format user deliverable pack (REPORT.md, UTF-8 BOM CSV, Excel-compatible SpreadsheetML .xls, print/PDF-ready PRINTABLE.html, and MANIFEST.json) in an isolated deliverables directory.",
+		Description: "Generate a zero-CGO multi-format user deliverable pack (REPORT.md, Word REPORT.docx, PowerPoint DECK.pptx, print/PDF-ready PRINTABLE.html, UTF-8 BOM CSV, Excel .xls + .xlsx, and MANIFEST.json) in an isolated deliverables directory.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
@@ -753,6 +993,317 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			return string(b), nil
 		},
 	})
+
+	reg.Register(entry.Tool{
+		Name:        "assistant_manage",
+		Description: "Personal assistant actions directly inside conversation: check today's dynamic schedule, inspect/preview/accept/dismiss proactively prepared drafts, fetch the 30-second weekly review, apply natural-language proactive rules or pause/resume, and gently calibrate conversation tone/style from user feedback.",
+		Tier:        defense.TierReversible,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":    map[string]any{"type": "string", "enum": []string{"schedule", "drafts", "preview_draft", "accept_draft", "dismiss_draft", "weekly_review", "adjust_proactive", "calibrate_style", "missed_opportunity"}},
+				"card_id":   map[string]any{"type": "string", "description": "Draft card ID (for preview_draft / accept_draft / dismiss_draft)"},
+				"rule":      map[string]any{"type": "string", "description": "Natural-language proactive preference or restraint (for adjust_proactive), or missed topic description (for missed_opportunity)"},
+				"kind":      map[string]any{"type": "string", "description": "Optional missed-opportunity source category (e.g. email_deadline, competition, schedule)"},
+				"paused":    map[string]any{"type": "boolean", "description": "Optional explicit pause/resume toggle (for adjust_proactive)"},
+				"dimension": map[string]any{"type": "string", "enum": []string{"directness", "warmth", "humor", "taste_strictness", "proactive_freq"}, "description": "Style dimension to adjust (for calibrate_style)"},
+				"direction": map[string]any{"type": "string", "enum": []string{"more", "less", "ok"}, "description": "Adjustment direction (for calibrate_style)"},
+				"note":      map[string]any{"type": "string", "description": "Optional concise style preference note to remember (for calibrate_style)"},
+			},
+			"required": []string{"action"},
+		},
+		Run: func(ctx context.Context, args map[string]any) (string, error) {
+			return e.runAssistantManageTool(ctx, args)
+		},
+	})
+
+	e.registerExtendedCapabilityTools(reg)
+}
+
+func (e *Engine) runAssistantManageTool(ctx context.Context, args map[string]any) (string, error) {
+	if e == nil || e.db == nil {
+		return "assistant store unavailable (no database attached)", nil
+	}
+	action, _ := args["action"].(string)
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "schedule":
+		now := time.Now()
+		twin := cognition.NewTwinStore(e.db)
+		rhythm, _ := twin.GetEnergyRhythm(ctx)
+		intents, _ := intent.NewStore(e.db).List(ctx, "", 20)
+		var campaigns []string
+		for _, it := range intents {
+			if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing) {
+				campaigns = append(campaigns, it.Title)
+			}
+		}
+		calDir := ""
+		if e.cfg != nil {
+			calDir = strings.TrimSpace(e.cfg.Assistant.CalendarDir)
+			if calDir == "" && strings.TrimSpace(e.cfg.Storage.DBPath) != "" {
+				calDir = filepath.Join(filepath.Dir(e.cfg.Storage.DBPath), "calendars")
+			}
+		}
+		calEvents := proactive.LoadLocalCalendarEvents(calDir)
+		blocks := proactive.BuildDailySchedule(now, calEvents, rhythm, campaigns)
+		commits, _ := defense.NewCommitmentLedger(e.db).ListOpen(ctx, 10)
+		b, _ := json.Marshal(map[string]any{
+			"date":        now.Format("2006-01-02"),
+			"schedule":    blocks,
+			"commitments": commits,
+		})
+		return string(b), nil
+
+	case "drafts":
+		loop := proactive.NewLoopStore(e.db)
+		paused, _ := loop.IsGlobalPaused(ctx)
+		cards, err := loop.ListPendingCards(ctx, 10)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(map[string]any{"paused": paused, "drafts": cards})
+		return string(b), nil
+
+	case "preview_draft":
+		cardID, _ := args["card_id"].(string)
+		card, err := proactive.NewLoopStore(e.db).GetCard(ctx, cardID)
+		if err != nil {
+			return "", err
+		}
+		files := e.readConfinedDraftFiles(card.ArtifactPath)
+		b, _ := json.Marshal(map[string]any{"card": card, "files": files})
+		return string(b), nil
+
+	case "accept_draft", "dismiss_draft":
+		cardID, _ := args["card_id"].(string)
+		status := "dismissed"
+		if strings.ToLower(strings.TrimSpace(action)) == "accept_draft" {
+			status = "accepted"
+		}
+		loop := proactive.NewLoopStore(e.db)
+		card, cardErr := loop.GetCard(ctx, cardID)
+		if err := loop.ResolveCard(ctx, cardID, status); err != nil {
+			return "", err
+		}
+		decEng := decision.NewEngine(e.db)
+		if status == "accepted" {
+			_ = decEng.LearnFromOutcome(ctx,
+				decision.Candidate{ID: cardID, Title: card.Title, CampaignProgress: 0.85, AsymmetricOptionValue: 0.70, SocialCapitalImpact: 0.40},
+				decision.Candidate{ID: "defer", Title: "Defer", CampaignProgress: 0.25, AsymmetricOptionValue: 0.20, SocialCapitalImpact: 0.30},
+				askTaintedFromContext(ctx),
+			)
+		} else {
+			_ = decEng.LearnFromOutcome(ctx,
+				decision.Candidate{ID: "defer", Title: "Defer", Efficiency: 0.75, EnergyFriction: 0.10, SocialCapitalImpact: 0.40},
+				decision.Candidate{ID: cardID, Title: card.Title, Efficiency: 0.40, EnergyFriction: 0.55, SocialCapitalImpact: 0.30},
+				askTaintedFromContext(ctx),
+			)
+		}
+		appliedPath := ""
+		if status == "accepted" && cardErr == nil && strings.TrimSpace(card.ArtifactPath) != "" {
+			appliedPath = e.applyConfinedDraftFiles(card.ArtifactPath)
+		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "card_id": cardID, "status": status, "applied_path": appliedPath})
+		return string(b), nil
+
+	case "weekly_review":
+		rev, err := proactive.BuildWeeklyReview(ctx, e.db, time.Now())
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(rev)
+		return string(b), nil
+
+	case "adjust_proactive":
+		loop := proactive.NewLoopStore(e.db)
+		if pausedVal, hasPaused := args["paused"].(bool); hasPaused {
+			if err := loop.SetGlobalPaused(ctx, pausedVal); err != nil {
+				return "", err
+			}
+			msg := "已恢复主动整理与预制干活。"
+			if pausedVal {
+				msg = "已暂停主动提醒与后台预制。"
+			}
+			b, _ := json.Marshal(map[string]any{"ok": true, "paused": pausedVal, "message": msg})
+			return string(b), nil
+		}
+		rule, _ := args["rule"].(string)
+		if strings.TrimSpace(rule) == "" {
+			return "", fmt.Errorf("assistant_manage adjust_proactive requires rule or paused")
+		}
+		msg, err := loop.ApplyNLCorrection(ctx, rule)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "message": msg})
+		return string(b), nil
+
+	case "missed_opportunity":
+		topic, _ := args["rule"].(string)
+		if strings.TrimSpace(topic) == "" {
+			topic, _ = args["note"].(string)
+		}
+		if strings.TrimSpace(topic) == "" {
+			return "", fmt.Errorf("assistant_manage missed_opportunity requires rule/note describing what was missed")
+		}
+		kind, _ := args["kind"].(string)
+		if err := proactive.NewLoopStore(e.db).RecordMissedOpportunity(ctx, topic, kind); err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(map[string]any{
+			"ok":      true,
+			"message": "已记下这次漏报并轻微提高该类信源的感知敏感度（不影响任何高危操作授权边界）。",
+		})
+		return string(b), nil
+
+	case "calibrate_style":
+		dim, _ := args["dimension"].(string)
+		dir, _ := args["direction"].(string)
+		note, _ := args["note"].(string)
+		twin := cognition.NewTwinStore(e.db)
+		cur, err := twin.GetPersonalitySliders(ctx)
+		if err != nil {
+			return "", err
+		}
+		delta := 0
+		switch strings.ToLower(strings.TrimSpace(dir)) {
+		case "more":
+			delta = 10
+		case "less":
+			delta = -10
+		case "ok", "":
+			delta = 0
+		default:
+			return "", fmt.Errorf("assistant_manage calibrate_style: unknown direction %q", dir)
+		}
+		switch strings.ToLower(strings.TrimSpace(dim)) {
+		case "directness":
+			cur.Directness += delta
+		case "warmth":
+			cur.Warmth += delta
+		case "humor":
+			cur.Humor += delta
+		case "taste_strictness":
+			cur.TasteStrictness += delta
+		case "proactive_freq":
+			cur.ProactiveFreq += delta
+		default:
+			return "", fmt.Errorf("assistant_manage calibrate_style: unknown dimension %q", dim)
+		}
+		saved, err := twin.SetPersonalitySliders(ctx, cur)
+		if err != nil {
+			return "", err
+		}
+		if note = strings.TrimSpace(note); note != "" && security.ClassifySensitivity(note) != security.SensitivityS0 {
+			_, _ = e.longTermStore().UpsertFact(ctx, memory.LongTermFact{
+				Scope:             "user",
+				AttrKey:           "style." + strings.ToLower(strings.TrimSpace(dim)),
+				Content:           truncateString(note, 180),
+				Confidence:        0.92,
+				ProvenanceTier:    "user_direct",
+				ShareableToAgents: dim == "directness" || dim == "taste_strictness",
+			})
+		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "style_guidance": describePersonalityStyle(saved)})
+		return string(b), nil
+
+	default:
+		return "", fmt.Errorf("unknown assistant_manage action %q", action)
+	}
+}
+
+func (e *Engine) speculativeAndWorkDirs() (specRoot, workRoot string) {
+	if e == nil || e.cfg == nil {
+		return "", ""
+	}
+	if dbp := strings.TrimSpace(e.cfg.Storage.DBPath); dbp != "" {
+		specRoot = filepath.Join(filepath.Dir(dbp), "speculative")
+	}
+	workRoot = strings.TrimSpace(e.cfg.Storage.WorkPath)
+	return specRoot, workRoot
+}
+
+func isPathUnderRoot(target, root string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(root) == "" {
+		return false
+	}
+	absTarget, err1 := filepath.Abs(filepath.Clean(target))
+	absRoot, err2 := filepath.Abs(filepath.Clean(root))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (e *Engine) readConfinedDraftFiles(artifactPath string) []map[string]any {
+	specRoot, _ := e.speculativeAndWorkDirs()
+	if !isPathUnderRoot(artifactPath, specRoot) {
+		return nil
+	}
+	ents, err := os.ReadDir(artifactPath)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	for _, ent := range ents {
+		if ent.IsDir() || len(out) >= 6 {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(artifactPath, ent.Name()))
+		if err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"name":    ent.Name(),
+			"content": truncateString(string(raw), 4000),
+		})
+	}
+	return out
+}
+
+func (e *Engine) applyConfinedDraftFiles(artifactPath string) string {
+	specRoot, workRoot := e.speculativeAndWorkDirs()
+	if workRoot == "" || !isPathUnderRoot(artifactPath, specRoot) {
+		return ""
+	}
+	slug := filepath.Base(filepath.Clean(artifactPath))
+	if slug == "" || slug == "." || slug == ".." {
+		return ""
+	}
+	ents, err := os.ReadDir(artifactPath)
+	if err != nil {
+		return ""
+	}
+	destDir := filepath.Join(workRoot, "deliverables", slug)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return ""
+	}
+	copied := 0
+	for _, ent := range ents {
+		if ent.IsDir() {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(artifactPath, ent.Name()))
+		if err != nil {
+			continue
+		}
+		if os.WriteFile(filepath.Join(destDir, ent.Name()), raw, 0o644) == nil {
+			copied++
+		}
+	}
+	if copied == 0 {
+		return ""
+	}
+	return destDir
 }
 
 func sanitizeDeliverableSlug(s string) string {
@@ -867,15 +1418,59 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 			})
 		}
 	}
-	if containsAnyCue(lower, []string{"记住我", "以后都", "remember that i", "always prefer"}) && len([]rune(safePrompt)) <= 220 {
+	if containsAnyCue(lower, []string{"记住我", "记一下", "以后都", "remember that i", "always prefer"}) && len([]rune(safePrompt)) <= 220 {
+		// Derive a stable, topic-specific key so independent explicit preferences
+		// never overwrite each other.
+		attrKey := ""
+		if fact, err := memory.ClassifyFact(safePrompt, "", ""); err == nil {
+			attrKey = fact.ID()
+		} else {
+			sum := sha256.Sum256([]byte(lower))
+			attrKey = "user.pref." + hex.EncodeToString(sum[:4])
+		}
 		_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
 			Scope:             "user",
-			AttrKey:           "user.explicit_preference",
+			AttrKey:           attrKey,
 			Content:           truncateString(safePrompt, 180),
 			Confidence:        0.90,
 			ProvenanceTier:    "user_direct",
 			ShareableToAgents: false,
 		})
+	}
+
+	// Conversational style self-calibration: learn tone shifts naturally from
+	// everyday remarks instead of making the user tweak sliders.
+	if curStyle, serr := cognition.NewTwinStore(e.db).GetPersonalitySliders(ctx); serr == nil {
+		changed := false
+		switch {
+		case containsAnyCue(lower, []string{"太直接了", "委婉一点", "委婉点", "too blunt", "be gentler"}):
+			curStyle.Directness -= 8
+			changed = true
+		case containsAnyCue(lower, []string{"直接一点", "更直接", "别绕弯", "be more direct"}):
+			curStyle.Directness += 8
+			changed = true
+		}
+		switch {
+		case containsAnyCue(lower, []string{"太严肃", "幽默一点", "多开点玩笑", "be funnier", "more humor"}):
+			curStyle.Humor += 8
+			changed = true
+		case containsAnyCue(lower, []string{"别开玩笑", "少开玩笑", "严肃点", "less jokes", "be serious"}):
+			curStyle.Humor -= 8
+			changed = true
+		}
+		switch {
+		case containsAnyCue(lower, []string{"别老提醒", "少打扰", "别频繁提醒", "too proactive", "less interruptions"}):
+			curStyle.ProactiveFreq -= 10
+			changed = true
+		}
+		if changed {
+			_, _ = cognition.NewTwinStore(e.db).SetPersonalitySliders(ctx, curStyle)
+		}
+	}
+
+	// 2b. Implicit missed-opportunity (漏报) signal detection from natural conversation.
+	if containsAnyCue(lower, []string{"你怎么没提醒", "怎么没提前提醒", "怎么漏掉了", "差点错过", "why didn't you remind", "missed that deadline"}) {
+		_ = proactive.NewLoopStore(e.db).RecordMissedOpportunity(ctx, truncateString(safePrompt, 180), "conversation_cue")
 	}
 
 	// 3. Functional InnerLife event-driven impulses (strictly tone-only, 48h half-life).
@@ -1004,10 +1599,10 @@ func (e *Engine) distillOwnerTurnSemantic(ctx context.Context, completer memory.
 	}
 	safePrompt := security.Redact(strings.TrimSpace(prompt))
 	safeReply := security.Redact(strings.TrimSpace(reply))
-	const sys = `Extract durable personal assistant updates from this single owner conversation turn.
+	const sys = `Extract durable personal cognitive updates from this single owner conversation turn.
 Return STRICT JSON ONLY (no markdown fences):
-{"facts":[{"attr_key":"style.x","content":"...","shareable":false}],"commitments":[{"counterparty":"...","summary":"..."}],"emotions":[{"emotion":"pride|excitement|concern|amusement","delta":0.15,"trigger":"..."}],"domain_familiarity":[{"domain":"...","score":0.5}],"tensions":[{"key":"...","stated":"...","revealed":"..."}]}
-Rules: emit empty arrays when nothing durable was expressed; never output secrets/keys/PII; keep facts concise and concrete.`
+{"facts":[{"attr_key":"style.x","content":"...","shareable":false}],"commitments":[{"counterparty":"...","summary":"..."}],"emotions":[{"emotion":"pride|excitement|concern|amusement","delta":0.15,"trigger":"..."}],"domain_familiarity":[{"domain":"...","score":0.5}],"tensions":[{"key":"...","stated":"...","revealed":"..."}],"worldview":[{"topic":"short_ascii","stance":"...","evidence":"...","conviction":0.75}],"taste":[{"domain":"code|design|writing|architecture|product","principle":"...","anti_pattern":"...","evidence":"..."}],"milestones":[{"key":"short_ascii","summary":"..."}],"emergent_intents":[{"title":"...","horizon":"quarter|year|decade","north_star":"...","patterns":["kw1","kw2"]}]}
+Rules: emit empty arrays when nothing durable was expressed; never output secrets/keys/PII; keep entries concise, genuine, and evidence-backed.`
 	userMsg := fmt.Sprintf("Owner prompt:\n%s\n\nAssistant reply:\n%s", truncateString(safePrompt, 600), truncateString(safeReply, 400))
 	raw, err := completer.Complete(ctx, sys, userMsg)
 	if err != nil {
@@ -1047,6 +1642,15 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 			Stated   string `json:"stated"`
 			Revealed string `json:"revealed"`
 		} `json:"tensions"`
+		Worldview       []innerlife.Belief        `json:"worldview"`
+		Taste           []innerlife.TasteStandard `json:"taste"`
+		Milestones      []innerlife.Milestone     `json:"milestones"`
+		EmergentIntents []struct {
+			Title     string   `json:"title"`
+			Horizon   string   `json:"horizon"`
+			NorthStar string   `json:"north_star"`
+			Patterns  []string `json:"patterns"`
+		} `json:"emergent_intents"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
 		return err
@@ -1115,6 +1719,65 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 			break
 		}
 		_ = twin.RecordPreferenceTension(ctx, tn.Key, tn.Stated, tn.Revealed)
+	}
+
+	// Evolve living WORLDVIEW.md, TASTE.md, RELATIONSHIP.md and discover emergent long-horizon intents.
+	var evVault *memory.Vault
+	if dir := e.vaultDir(); dir != "" {
+		evVault = memory.NewVault(dir)
+	}
+	evolver := innerlife.NewEvolver(e.db, evVault)
+	tainted := askTaintedFromContext(ctx)
+	for i, b := range parsed.Worldview {
+		if i >= 2 {
+			break
+		}
+		_ = evolver.RecordBelief(ctx, b, tainted)
+	}
+	for i, ts := range parsed.Taste {
+		if i >= 2 {
+			break
+		}
+		_ = evolver.RecordTaste(ctx, ts, tainted)
+	}
+	for i, ms := range parsed.Milestones {
+		if i >= 2 {
+			break
+		}
+		_ = evolver.RecordMilestone(ctx, ms, tainted)
+	}
+	if !tainted {
+		ist := intent.NewStore(e.db)
+		existing, _ := ist.List(ctx, intent.StatusActive, 20)
+		for i, ei := range parsed.EmergentIntents {
+			if i >= 1 || strings.TrimSpace(ei.Title) == "" {
+				break
+			}
+			dup := false
+			for _, ex := range existing {
+				if strings.EqualFold(strings.TrimSpace(ex.Title), strings.TrimSpace(ei.Title)) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			hz := strings.TrimSpace(ei.Horizon)
+			if hz == "" {
+				hz = "year"
+			}
+			_, _ = ist.Create(ctx, intent.Intent{
+				Kind:                intent.KindConcern,
+				Origin:              intent.OriginEmergent,
+				Horizon:             hz,
+				Title:               strings.TrimSpace(ei.Title),
+				NorthStarMD:         strings.TrimSpace(ei.NorthStar),
+				OpportunityPatterns: ei.Patterns,
+				Salience:            0.80,
+				Status:              intent.StatusActive,
+			})
+		}
 	}
 	return nil
 }

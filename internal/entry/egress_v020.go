@@ -126,6 +126,9 @@ func (c *Client) recordEgressCall(delta Usage, meta egressMeta) {
 			bucket = proactive.BucketForeground
 		}
 		_ = h.Budgets.Consume(ctx, bucket, total)
+		if bucket == proactive.BucketForeground {
+			_ = h.Budgets.RecordProbeSuccess(ctx)
+		}
 	}
 }
 
@@ -137,22 +140,28 @@ func (c *Client) checkRateLimitError(ctx context.Context, err error) {
 	if h == nil || h.Budgets == nil {
 		return
 	}
-	is429 := false
+	status := 0
 	var re *retryableError
-	if errors.As(err, &re) && re.status == http.StatusTooManyRequests {
-		is429 = true
+	if errors.As(err, &re) {
+		status = re.status
 	}
 	var se *statusError
-	if errors.As(err, &se) && se.status == http.StatusTooManyRequests {
-		is429 = true
-	}
-	if !is429 {
-		return
+	if status == 0 && errors.As(err, &se) {
+		status = se.status
 	}
 	bucket := h.Bucket
-	if bucket == "" || bucket == proactive.BucketForeground {
-		bctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
+	if bucket != "" && bucket != proactive.BucketForeground {
+		return
+	}
+	bctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	switch {
+	case status == http.StatusTooManyRequests:
 		_ = h.Budgets.TriggerForeground429(bctx, "http_429")
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		_ = h.Budgets.RecordProviderFailure(bctx, proactive.FailureKindAuthInvalid, "http_auth_error")
+	case status >= 500:
+		_ = h.Budgets.RecordProviderFailure(bctx, proactive.FailureKindProviderOutage, "http_5xx_outage")
 	}
 }

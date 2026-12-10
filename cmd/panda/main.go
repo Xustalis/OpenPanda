@@ -651,24 +651,20 @@ func runDaemon(args []string) {
 	dreamSched.OnError = func(err error) { logger.Warn("dreaming sweep", "err", err) }
 
 	// Presence Collider & Single-Brain Lease Watchdog (v0.2.0):
-	// continuous heartbeat + auto-failover loop (30s tick) + background
+	// continuous heartbeat + cross-subnet memory/vault sync loop (30s tick) + background
 	// SensoryRunner (WorkspaceWatcher + WebWatcher + read-only IMAP + ICS + TTL GC).
+	brainCfg := brainLoopConfigFor(cfg)
+	coreNode.SetVaultSyncConfig(brainCfg.VaultRoot, brainCfg.VaultMounts)
+	brainCfg.OnRoleChange = func(isPrimary bool, epoch int64) {
+		if isPrimary {
+			logger.Info("brain lease active", "owner", cfg.Node.Name, "epoch", epoch)
+		} else {
+			logger.Warn("brain lease demoted to read-only replica", "node", cfg.Node.Name, "epoch", epoch)
+		}
+	}
 	brainMgr := core.NewBrainLeaseManager(db)
 	guard.Go(logger, "daemon: single-brain lease watchdog", nil, func() {
-		brainMgr.RunLeaseLoop(ctx, core.BrainLeaseLoopConfig{
-			NodeName:         cfg.Node.Name,
-			Interval:         30 * time.Second,
-			OfflineThreshold: core.DefaultBrainOfflineAfter,
-			MaxSyncLag:       50,
-			PeerURLs:         cfg.Assistant.BrainPeerURLs,
-			OnRoleChange: func(isPrimary bool, epoch int64) {
-				if isPrimary {
-					logger.Info("brain lease active", "owner", cfg.Node.Name, "epoch", epoch)
-				} else {
-					logger.Warn("brain lease demoted to read-only replica", "node", cfg.Node.Name, "epoch", epoch)
-				}
-			},
-		})
+		brainMgr.RunLeaseLoop(ctx, brainCfg)
 	})
 	budgets := proactive.NewBudgetManager(db)
 	var sensoryBrowser work.BrowserDriver

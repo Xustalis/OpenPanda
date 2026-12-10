@@ -122,3 +122,185 @@
   .memory-tabs .seg { flex: none; }
   .memory-tabs .seg:nth-child(n) { margin-inline-start: 0; }
 }
+
+/* ---- Unified organized memory overview ---------------------------------- */
+.memory-adv-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: 4px;
+  color: var(--text-secondary);
+}
+.memory-adv-btn.is-open {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.memory-overview {
+  display: grid;
+  gap: var(--sp-4);
+}
+
+.memory-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 var(--sp-4);
+  height: 42px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  color: var(--text-tertiary);
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.memory-search-bar:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  color: var(--text-secondary);
+}
+.memory-search-bar input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-md);
+}
+.memory-search-bar input::placeholder { color: var(--text-tertiary); }
+.memory-search-bar .icon-btn { width: 26px; height: 26px; }
+
+.memory-org-toggle {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.memory-org-toggle[aria-expanded="false"] { border-bottom-color: transparent; }
+.memory-org-toggle:hover { background: var(--bg-hover); }
+.memory-org-chev { margin-inline-start: auto; color: var(--text-tertiary); }
+
+.memory-org-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.memory-org-meta:empty { display: none; }
+
+.memory-org-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.memory-org-select {
+  flex: none;
+  width: auto;
+  height: 30px;
+  padding: 0 8px;
+  font-size: var(--text-sm);
+}
+.memory-org-add input.input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  font-size: var(--text-sm);
+}
+.memory-org-empty-add {
+  width: min(560px, 100%);
+  margin-top: 8px;
+}
+
+.memory-kv-row {
+  justify-content: space-between;
+  align-items: center;
+}
+.memory-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+/* ---- Living prose narrative memory card --------------------------------- */
+.memory-prose {
+  padding: var(--sp-5) var(--sp-6);
+  max-width: 72ch;
+  font-size: 15px;
+  line-height: 1.85;
+  color: var(--text);
+}
+.memory-prose p {
+  margin: 0 0 1.05em;
+}
+.memory-prose p:last-child {
+  margin-bottom: 0;
+}
+.memory-prose-hits {
+  border-bottom: 1px solid var(--border-soft);
+}
+.memory-card .memory-prose-editor {
+  display: block;
+  width: 100%;
+  min-height: 240px;
+  padding: var(--sp-5) var(--sp-6);
+  border: none;
+  border-radius: 0;
+  background: var(--bg-raised);
+  resize: vertical;
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1.85;
+  color: var(--text);
+}
+.memory-card .memory-prose-editor:focus {
+  outline: none;
+  border: none;
+  box-shadow: none;
+}
+.memory-narrative-empty {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+.memory-narrative-empty-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.memory-raw-drawer > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px;
+  font-size: var(--text-xs);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.memory-raw-drawer > summary::-webkit-details-marker { display: none; }
+.memory-raw-drawer > summary:hover { color: var(--text); }
+.memory-raw-drawer .memory-raw-chev {
+  transition: transform var(--dur-fast) var(--ease);
+}
+.memory-raw-drawer[open] .memory-raw-chev {
+  transform: rotate(90deg);
+}
+.memory-raw-drawer > .card {
+  margin-top: var(--sp-2);
+}
+
+@media (max-width: 640px) {
+  .memory-prose,
+  .memory-card .memory-prose-editor {
+    padding: var(--sp-4);
+  }
+  .memory-org-add { flex-wrap: wrap; }
+  .memory-org-select { width: 100%; }
+}

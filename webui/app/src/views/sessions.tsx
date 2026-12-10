@@ -23,7 +23,7 @@ import { Dock, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH, type DockEnv, type DockTab } from
 import { DockBrowser, type BrowserArtifact, type BrowserPageRequest } from '../components/dock-browser'
 import { DockFiles } from '../components/dock-files'
 import { DockChanges } from '../components/dock-changes'
-import { AssistantPulseBar } from '../components/assistant-pulse'
+import { PersonaAsk } from '../components/persona-ask'
 import { SideChat } from '../components/side-chat'
 import { FileViewContext, type FileOpener, type FileRef } from '../components/file-link'
 import { ComposerContext } from '../components/composer-context'
@@ -3106,8 +3106,6 @@ export function SessionsView({
           </div>
         </header>
 
-        <AssistantPulseBar />
-
         <div
           class="chat-log"
           ref={scroller}
@@ -3155,6 +3153,19 @@ export function SessionsView({
             </div>
           ))}
           {roundRows(undefined)}
+          {!busy && msgs.length >= 2 && msgs.at(-1)?.role === 'assistant' && !msgs.at(-1)?.streaming && (() => {
+            const last = msgs.at(-1)!
+            const prevUser = [...msgs].reverse().find((m) => m.role === 'user')
+            return (
+              <PersonaAsk
+                replyKey={last.k}
+                userText={prevUser?.text ?? ''}
+                replyText={last.text ?? ''}
+                toolNames={last.activities?.map((a) => a.name)}
+                isError={last.kind === 'error'}
+              />
+            )
+          })()}
           {liveIds.filter(id => !projection.assigned.has(id)).map((id) => {
             const task = tasksById.get(id)
             return task ? <TaskProgress key={id} task={task} /> : null

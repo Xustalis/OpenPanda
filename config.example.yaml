@@ -785,3 +785,38 @@ channels:
   telegram:
     enabled: false
     bot_token: ""    # or OPENPANDA_TELEGRAM_BOT_TOKEN
+
+# Personal Cognitive & Action Engine (v0.2.0):
+# Passive sensing, external Obsidian vault mounts, macro worldview RSS feeds,
+# read-only web/IMAP watchers, and single-brain peer sync endpoints.
+# assistant:
+#   watch_dirs:
+#     - "~/Documents/Projects"
+#   calendar_dir: "./data/calendars"   # drop read-only *.ics files here
+#   vault_mounts:
+#     - path: "~/Documents/ObsidianVault"
+#       mode: "read_only"              # read_only (default) | read_write
+#       label: "MainVault"
+#       sync: false                    # set true on both devices (with mode: read_write + matching label) to cross-sync
+#   rss_feeds:
+#     - url: "https://arxiv.org/rss/cs.AI"
+#       label: "arXiv AI"
+#       topic: "ai_research"
+#   watch_urls:
+#     - url: "https://go.dev/doc/devel/release"
+#       label: "Go Releases"
+#   imap_accounts:
+#     - host: "imap.example.com"
+#       port: 993
+#       username: "you@example.com"
+#       password_env: "OPENPANDA_IMAP_PASS"   # env var name only, never plaintext
+#   semantic_distillation: true
+#   # Cross-subnet memory & Open Vault replication peers (Tailscale/WireGuard/HTTPS/LAN).
+#   # Paired P2P mesh peers also sync automatically over WS/UDP/Blind Relay when trust tier is "mesh".
+#   brain_peers:
+#     - name: "home-server"
+#       url: "https://panda.home.ts.net:7788"
+#       token_env: "OPENPANDA_PEER_TOKEN"     # optional if nodes already share network.shared_secret
+#   brain_peer_urls: []
+#   brain_sync_token_env: ""                  # optional fallback Bearer token env for brain_peer_urls
+

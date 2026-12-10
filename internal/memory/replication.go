@@ -1,0 +1,1515 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
+)
+
+const (
+	// DefaultSyncMaxEvents caps memory_events rows shipped per replication page.
+	DefaultSyncMaxEvents = 128
+	// DefaultSyncMaxBytes keeps each replication page safely below P2P transitMaxInner (2 MiB).
+	DefaultSyncMaxBytes = 512 * 1024
+	// DefaultSyncMaxStateRows caps secondary table rows per page.
+	DefaultSyncMaxStateRows = 200
+	// vaultPathWirePrefix makes episode vault_path portable across OSes.
+	vaultPathWirePrefix = "@vault/"
+)
+
+var (
+	// ErrStaleSyncEpoch indicates a sync bundle came from a lower epoch than the local lease.
+	ErrStaleSyncEpoch = errors.New("memory/replication: incoming sync bundle has stale epoch")
+	// ErrSameEpochFork indicates two nodes diverged at the exact same epoch without failover.
+	ErrSameEpochFork = errors.New("memory/replication: hash chain fork detected at identical epoch")
+	// ErrInvalidSyncChain indicates an incoming event failed hash-chain or HMAC verification.
+	ErrInvalidSyncChain = errors.New("memory/replication: incoming event failed chain verification")
+)
+
+// SyncLeaseInfo mirrors core.BrainLease on the replication wire without creating
+// a circular import between internal/memory and internal/core.
+type SyncLeaseInfo struct {
+	LeaseID         string `json:"lease_id,omitempty"`
+	OwnerNode       string `json:"owner_node"`
+	Epoch           int64  `json:"epoch"`
+	FailoverMode    string `json:"failover_mode,omitempty"`
+	LastHeartbeatAt int64  `json:"last_heartbeat_at"`
+	LastSyncSeq     int64  `json:"last_sync_seq"`
+	LastChainHash   string `json:"last_chain_hash,omitempty"`
+	UpdatedAt       int64  `json:"updated_at,omitempty"`
+}
+
+// SeqHashAnchor identifies one historical checkpoint in a node's memory_events
+// chain so the primary can locate the exact common ancestor on a split-brain fork.
+type SeqHashAnchor struct {
+	Seq       int64  `json:"seq"`
+	ChainHash string `json:"chain_hash"`
+}
+
+// SyncOutboxItem is one idempotent offline write (e.g. quick capture recorded
+// on a secondary/mobile replica while the primary Brain was unreachable).
+type SyncOutboxItem struct {
+	IdempotencyKey string `json:"idempotency_key"`
+	OpKind         string `json:"op_kind"` // "quick_capture" | "upsert_fact"
+	PayloadJSON    string `json:"payload_json"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
+// SyncTombstone propagates explicit deletions of facts, episodes, or vault files.
+type SyncTombstone struct {
+	Kind      string `json:"kind"` // "fact" | "episode" | "vault_file"
+	ItemID    string `json:"item_id"`
+	DeletedAt int64  `json:"deleted_at"`
+}
+
+// SyncPullRequest asks the primary Brain for all memory, cognitive state,
+// deletion receipts, tombstones, and Open Vault diffs past the requester's cursor.
+type SyncPullRequest struct {
+	RequesterNode   string            `json:"requester_node"`
+	RequesterEpoch  int64             `json:"requester_epoch"`
+	AfterSeq        int64             `json:"after_seq"`
+	KnownChainHash  string            `json:"known_chain_hash,omitempty"`
+	AnchorHashes    []SeqHashAnchor   `json:"anchor_hashes,omitempty"`
+	FactsSince      int64             `json:"facts_since"`
+	AfterFactID     string            `json:"after_fact_id,omitempty"`
+	EpisodesSince   int64             `json:"episodes_since"`
+	AfterEpisodeID  string            `json:"after_episode_id,omitempty"`
+	StateSince      int64             `json:"state_since"`
+	TombstonesSince int64             `json:"tombstones_since"`
+	DeletionsSince  int64             `json:"deletions_since"`
+	VaultStamps     map[string]string `json:"vault_stamps,omitempty"`
+	VaultCursor     string            `json:"vault_cursor,omitempty"`
+	IncludeHMACKey  bool              `json:"include_hmac_key,omitempty"`
+	MaxEvents       int               `json:"max_events,omitempty"`
+	MaxBytes        int               `json:"max_bytes,omitempty"`
+	Outbox          []SyncOutboxItem  `json:"outbox,omitempty"`
+}
+
+type SyncIntentRow struct {
+	IntentID            string  `json:"intent_id"`
+	Kind                string  `json:"kind"`
+	Origin              string  `json:"origin"`
+	Horizon             string  `json:"horizon"`
+	Title               string  `json:"title"`
+	NorthStarMD         string  `json:"north_star_md"`
+	DoneCriteria        string  `json:"done_criteria"`
+	Owner               string  `json:"owner"`
+	CurrentPhase        string  `json:"current_phase"`
+	KeyBottleneck       string  `json:"key_bottleneck"`
+	OpportunityPatterns string  `json:"opportunity_patterns"`
+	DomainSafety        string  `json:"domain_safety"`
+	Salience            float64 `json:"salience"`
+	StagnationDays      int     `json:"stagnation_days"`
+	NextReviewAt        int64   `json:"next_review_at"`
+	Status              string  `json:"status"`
+	LinkedGoalID        string  `json:"linked_goal_id"`
+	CreatedAt           int64   `json:"created_at"`
+	UpdatedAt           int64   `json:"updated_at"`
+}
+
+type SyncTwinRow struct {
+	Aspect     string  `json:"aspect"`
+	Key        string  `json:"key"`
+	ValueJSON  string  `json:"value_json"`
+	Confidence float64 `json:"confidence"`
+	UpdatedAt  int64   `json:"updated_at"`
+}
+
+type SyncInnerLifeRow struct {
+	Emotion     string  `json:"emotion"`
+	Level       float64 `json:"level"`
+	LastTrigger string  `json:"last_trigger"`
+	Enabled     int     `json:"enabled"`
+	UpdatedAt   int64   `json:"updated_at"`
+}
+
+type SyncProtectedRelRow struct {
+	PersonID  string `json:"person_id"`
+	Name      string `json:"name"`
+	Relation  string `json:"relation"`
+	Status    string `json:"status"`
+	Note      string `json:"note"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type SyncPrefConflictRow struct {
+	ConflictID      string `json:"conflict_id"`
+	Scope           string `json:"scope"`
+	AttrKey         string `json:"attr_key"`
+	ExistingFactID  string `json:"existing_fact_id"`
+	ExistingContent string `json:"existing_content"`
+	ProposedContent string `json:"proposed_content"`
+	Status          string `json:"status"`
+	CreatedAt       int64  `json:"created_at"`
+	ResolvedAt      int64  `json:"resolved_at"`
+}
+
+type SyncDecisionWeightRow struct {
+	Dimension string  `json:"dimension"`
+	Weight    float64 `json:"weight"`
+	Samples   int     `json:"samples"`
+	UpdatedAt int64   `json:"updated_at"`
+}
+
+type SyncPolicyRow struct {
+	PolicyKey   string  `json:"policy_key"`
+	Dimension   string  `json:"dimension"`
+	ValueJSON   string  `json:"value_json"`
+	Weight      float64 `json:"weight"`
+	SampleCount int     `json:"sample_count"`
+	Paused      int     `json:"paused"`
+	UpdatedAt   int64   `json:"updated_at"`
+}
+
+type SyncGrantRow struct {
+	GrantID     string `json:"grant_id"`
+	ActionClass string `json:"action_class"`
+	ScopeJSON   string `json:"scope_json"`
+	ExpiresAt   int64  `json:"expires_at"`
+	RevokedAt   int64  `json:"revoked_at"`
+	Source      string `json:"source"`
+	Epoch       int64  `json:"epoch"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type SyncCommitmentRow struct {
+	CommitmentID string `json:"commitment_id"`
+	Counterparty string `json:"counterparty"`
+	Summary      string `json:"summary"`
+	ActionClass  string `json:"action_class"`
+	GrantID      string `json:"grant_id"`
+	Status       string `json:"status"`
+	DueAt        int64  `json:"due_at"`
+	Epoch        int64  `json:"epoch"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+// SyncPushBundle is one paged incremental replication payload returned by the primary Brain.
+type SyncPushBundle struct {
+	Lease                  SyncLeaseInfo           `json:"lease"`
+	ChainHMACKey           string                  `json:"chain_hmac_key,omitempty"`
+	ForkDetected           bool                    `json:"fork_detected,omitempty"`
+	CommonAncestorSeq      int64                   `json:"common_ancestor_seq,omitempty"`
+	PrimaryHeadSeq         int64                   `json:"primary_head_seq"`
+	PrimaryHeadHash        string                  `json:"primary_head_hash,omitempty"`
+	Events                 []MemoryEvent           `json:"events,omitempty"`
+	Facts                  []LongTermFact          `json:"facts,omitempty"`
+	Episodes               []Episode               `json:"episodes,omitempty"`
+	Intents                []SyncIntentRow         `json:"intents,omitempty"`
+	CognitiveTwin          []SyncTwinRow           `json:"cognitive_twin,omitempty"`
+	InnerLife              []SyncInnerLifeRow      `json:"innerlife,omitempty"`
+	ProtectedRelationships []SyncProtectedRelRow   `json:"protected_relationships,omitempty"`
+	PrefConflicts          []SyncPrefConflictRow   `json:"pref_conflicts,omitempty"`
+	DecisionWeights        []SyncDecisionWeightRow `json:"decision_weights,omitempty"`
+	ProactivePolicies      []SyncPolicyRow         `json:"proactive_policies,omitempty"`
+	ActionGrants           []SyncGrantRow          `json:"action_grants,omitempty"`
+	Commitments            []SyncCommitmentRow     `json:"commitments,omitempty"`
+	DeletionReceipts       []DeletionReceipt       `json:"deletion_receipts,omitempty"`
+	Tombstones             []SyncTombstone         `json:"tombstones,omitempty"`
+	VaultDigest            string                  `json:"vault_digest,omitempty"`
+	VaultFiles             []VaultFilePayload      `json:"vault_files,omitempty"`
+	VaultCursor            string                  `json:"vault_cursor,omitempty"`
+	NextFactID             string                  `json:"next_fact_id,omitempty"`
+	NextEpisodeID          string                  `json:"next_episode_id,omitempty"`
+	HasMore                bool                    `json:"has_more,omitempty"`
+	AckedOutboxKeys        []string                `json:"acked_outbox_keys,omitempty"`
+}
+
+// SyncApplyResult summarizes one applied replication bundle on a replica.
+type SyncApplyResult struct {
+	PeerKey           string   `json:"peer_key"`
+	PeerName          string   `json:"peer_name,omitempty"`
+	Transport         string   `json:"transport,omitempty"`
+	EventsApplied     int      `json:"events_applied"`
+	FactsApplied      int      `json:"facts_applied"`
+	EpisodesApplied   int      `json:"episodes_applied"`
+	StateRowsApplied  int      `json:"state_rows_applied"`
+	DeletionsApplied  int      `json:"deletions_applied"`
+	TombstonesApplied int      `json:"tombstones_applied"`
+	VaultFilesApplied int      `json:"vault_files_applied"`
+	VaultFilesDeleted int      `json:"vault_files_deleted"`
+	VaultConflicts    []string `json:"vault_conflicts,omitempty"`
+	OrphanArchived    bool     `json:"orphan_archived,omitempty"`
+	OrphanID          string   `json:"orphan_id,omitempty"`
+	LocalHeadSeq      int64    `json:"local_head_seq"`
+	LocalHeadHash     string   `json:"local_head_hash,omitempty"`
+	PrimaryHeadSeq    int64    `json:"primary_head_seq"`
+	Lag               int64    `json:"lag"`
+	HasMore           bool     `json:"has_more"`
+	NextVaultCursor   string   `json:"next_vault_cursor,omitempty"`
+	NextFactID        string   `json:"next_fact_id,omitempty"`
+	NextEpisodeID     string   `json:"next_episode_id,omitempty"`
+	AckedOutboxKeys   []string `json:"acked_outbox_keys,omitempty"`
+}
+
+// SyncCursorRecord persists per-peer incremental replication state in SQLite.
+type SyncCursorRecord struct {
+	PeerKey         string `json:"peer_key"`
+	PeerName        string `json:"peer_name"`
+	Transport       string `json:"transport"`
+	LastEpoch       int64  `json:"last_epoch"`
+	LastSeq         int64  `json:"last_seq"`
+	LastChainHash   string `json:"last_chain_hash"`
+	FactsSince      int64  `json:"facts_since"`
+	EpisodesSince   int64  `json:"episodes_since"`
+	StateSince      int64  `json:"state_since"`
+	TombstonesSince int64  `json:"tombstones_since"`
+	DeletionsSince  int64  `json:"deletions_since"`
+	LastVaultDigest string `json:"last_vault_digest"`
+	LastSyncedAt    int64  `json:"last_synced_at"`
+	LastError       string `json:"last_error,omitempty"`
+}
+
+// LocalSyncSummary provides lightweight observability for status/CLI/WebUI/heartbeats.
+type LocalSyncSummary struct {
+	LocalSeq       int64              `json:"local_seq"`
+	LocalChainHash string             `json:"local_chain_hash"`
+	VaultDigest    string             `json:"vault_digest"`
+	VaultFileCount int                `json:"vault_file_count"`
+	PendingOutbox  int                `json:"pending_outbox"`
+	OrphanCount    int                `json:"orphan_count"`
+	Cursors        []SyncCursorRecord `json:"cursors,omitempty"`
+}
+
+// Replicator orchestrates incremental, hash-chain-verified, S0-safe, conflict-preserving
+// replication of personal long-term memory and the Open Vault across subnets.
+type Replicator struct {
+	db        *sql.DB
+	vaultRoot string
+	mounts    []VaultMount
+	store     *LongTermStore
+	now       func() time.Time
+}
+
+func NewReplicator(db *sql.DB, vaultRoot string, mounts []VaultMount) *Replicator {
+	return &Replicator{
+		db:        db,
+		vaultRoot: strings.TrimSpace(vaultRoot),
+		mounts:    mounts,
+		store:     NewLongTermStore(db),
+		now:       time.Now,
+	}
+}
+
+// LocalHead returns the local memory_events head sequence and chain hash.
+func (r *Replicator) LocalHead(ctx context.Context) (seq int64, chainHash string) {
+	if r == nil || r.db == nil {
+		return 0, ""
+	}
+	_ = r.db.QueryRowContext(ctx, `SELECT seq, chain_hash FROM memory_events ORDER BY seq DESC LIMIT 1`).Scan(&seq, &chainHash)
+	return seq, strings.TrimSpace(chainHash)
+}
+
+// VaultDigest computes the current folded SHA-256 digest of the local Open Vault.
+func (r *Replicator) VaultDigest() string {
+	digest, _, err := ScanVaultManifest(r.vaultRoot, r.mounts)
+	if err != nil {
+		return ""
+	}
+	return digest
+}
+
+// LocalSummary returns current sync telemetry (local seq, head hash, vault digest,
+// pending offline outbox items, orphan audit segments, and peer cursors).
+func (r *Replicator) LocalSummary(ctx context.Context) LocalSyncSummary {
+	seq, hash := r.LocalHead(ctx)
+	digest, stamps, _ := ScanVaultManifest(r.vaultRoot, r.mounts)
+	cursors, _ := r.ListCursors(ctx)
+	var orphans int
+	if r.db != nil {
+		_ = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM brain_orphan_segments`).Scan(&orphans)
+	}
+	return LocalSyncSummary{
+		LocalSeq:       seq,
+		LocalChainHash: hash,
+		VaultDigest:    digest,
+		VaultFileCount: len(stamps),
+		PendingOutbox:  r.PendingOutboxCount(ctx),
+		OrphanCount:    orphans,
+		Cursors:        cursors,
+	}
+}
+
+// LocalAnchorHashes builds a compact logarithmic list of recent (seq, chain_hash)
+// checkpoints so a primary can locate the exact common ancestor on a split-brain fork.
+func (r *Replicator) LocalAnchorHashes(ctx context.Context) []SeqHashAnchor {
+	headSeq, _ := r.LocalHead(ctx)
+	if headSeq <= 0 || r.db == nil {
+		return nil
+	}
+	wantSeqs := make([]int64, 0, 24)
+	seen := make(map[int64]bool)
+	addSeq := func(s int64) {
+		if s >= 1 && s <= headSeq && !seen[s] {
+			seen[s] = true
+			wantSeqs = append(wantSeqs, s)
+		}
+	}
+	// Exact last 12 entries + exponential backoff checkpoints back to seq 1.
+	for i := int64(0); i < 12; i++ {
+		addSeq(headSeq - i)
+	}
+	for step := int64(16); headSeq-step >= 1; step *= 2 {
+		addSeq(headSeq - step)
+	}
+	addSeq(1)
+
+	anchors := make([]SeqHashAnchor, 0, len(wantSeqs))
+	for _, s := range wantSeqs {
+		var h string
+		if err := r.db.QueryRowContext(ctx, `SELECT chain_hash FROM memory_events WHERE seq = ?`, s).Scan(&h); err == nil && h != "" {
+			anchors = append(anchors, SeqHashAnchor{Seq: s, ChainHash: h})
+		}
+	}
+	return anchors
+}
+
+// BuildPullRequest constructs a pull request from this node's persisted cursor
+// for peerKey, local hash-chain anchors, current vault stamps, and pending outbox items.
+func (r *Replicator) BuildPullRequest(ctx context.Context, peerKey string, localLease SyncLeaseInfo, vaultCursor string) (SyncPullRequest, error) {
+	localSeq, localHash := r.LocalHead(ctx)
+	cur := r.LoadCursor(ctx, peerKey)
+
+	_, stamps, err := ScanVaultManifest(r.vaultRoot, r.mounts)
+	if err != nil {
+		return SyncPullRequest{}, err
+	}
+	flatStamps := make(map[string]string, len(stamps))
+	for k, st := range stamps {
+		flatStamps[k] = st.SHA256
+	}
+	outbox, _ := r.ListPendingOutbox(ctx, 32)
+
+	return SyncPullRequest{
+		RequesterNode:   localLease.OwnerNode,
+		RequesterEpoch:  localLease.Epoch,
+		AfterSeq:        localSeq,
+		KnownChainHash:  localHash,
+		AnchorHashes:    r.LocalAnchorHashes(ctx),
+		FactsSince:      cur.FactsSince,
+		EpisodesSince:   cur.EpisodesSince,
+		StateSince:      cur.StateSince,
+		TombstonesSince: cur.TombstonesSince,
+		DeletionsSince:  cur.DeletionsSince,
+		VaultStamps:     flatStamps,
+		VaultCursor:     vaultCursor,
+		IncludeHMACKey:  localSeq == 0,
+		MaxEvents:       DefaultSyncMaxEvents,
+		MaxBytes:        DefaultSyncMaxBytes,
+		Outbox:          outbox,
+	}, nil
+}
+
+// ServePull serves one bounded incremental SyncPushBundle from this node (as Primary).
+// If req.Outbox contains idempotent offline captures from a replica, they are applied
+// first so the returned event slice immediately reflects them.
+func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, req SyncPullRequest, allowHMACKey bool) (SyncPushBundle, error) {
+	if r == nil || r.db == nil {
+		return SyncPushBundle{}, errors.New("memory/replication: database not initialized")
+	}
+	maxEvents := req.MaxEvents
+	if maxEvents <= 0 || maxEvents > DefaultSyncMaxEvents {
+		maxEvents = DefaultSyncMaxEvents
+	}
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 || maxBytes > DefaultSyncMaxBytes {
+		maxBytes = DefaultSyncMaxBytes
+	}
+
+	// 1. Apply any idempotent replica outbox captures on primary first.
+	var acked []string
+	if len(req.Outbox) > 0 {
+		acked = r.ApplyOutboxOnPrimary(ctx, req.Outbox)
+	}
+
+	headSeq, headHash := r.LocalHead(ctx)
+	localLease.LastSyncSeq = headSeq
+	localLease.LastChainHash = headHash
+
+	bundle := SyncPushBundle{
+		Lease:           localLease,
+		PrimaryHeadSeq:  headSeq,
+		PrimaryHeadHash: headHash,
+		AckedOutboxKeys: acked,
+	}
+
+	// 2. Detect hash-chain divergence / split-brain fork against requester's head.
+	afterSeq := req.AfterSeq
+	if afterSeq > 0 {
+		if afterSeq > headSeq {
+			bundle.ForkDetected = true
+			bundle.CommonAncestorSeq = r.findCommonAncestor(ctx, req.AnchorHashes)
+			afterSeq = bundle.CommonAncestorSeq
+		} else if req.KnownChainHash != "" {
+			var primaryHashAtSeq string
+			if err := r.db.QueryRowContext(ctx, `SELECT chain_hash FROM memory_events WHERE seq = ?`, afterSeq).Scan(&primaryHashAtSeq); err == nil {
+				if strings.TrimSpace(primaryHashAtSeq) != strings.TrimSpace(req.KnownChainHash) {
+					bundle.ForkDetected = true
+					bundle.CommonAncestorSeq = r.findCommonAncestor(ctx, req.AnchorHashes)
+					afterSeq = bundle.CommonAncestorSeq
+				}
+			}
+		}
+	}
+
+	if allowHMACKey && (req.IncludeHMACKey || (bundle.ForkDetected && bundle.CommonAncestorSeq == 0)) {
+		if keyHex, err := r.store.ChainHMACKeyHex(ctx); err == nil {
+			bundle.ChainHMACKey = keyHex
+		}
+	}
+
+	// 3. Page memory_events strictly past afterSeq, bounded by maxEvents and maxBytes.
+	usedBytes := 0
+	evRows, err := r.db.QueryContext(ctx,
+		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at
+		 FROM memory_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+		afterSeq, maxEvents+1,
+	)
+	if err != nil {
+		return SyncPushBundle{}, err
+	}
+	for evRows.Next() {
+		var ev MemoryEvent
+		if scanErr := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash,
+			&ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt); scanErr != nil {
+			_ = evRows.Close()
+			return SyncPushBundle{}, scanErr
+		}
+		if ev.DeletedAt == 0 && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
+			continue
+		}
+		rowSize := len(ev.PayloadJSON) + 256
+		if len(bundle.Events) >= maxEvents || (len(bundle.Events) > 0 && usedBytes+rowSize > maxBytes/2) {
+			bundle.HasMore = true
+			break
+		}
+		bundle.Events = append(bundle.Events, ev)
+		usedBytes += rowSize
+	}
+	_ = evRows.Close()
+
+	// 4. Incremental facts with keyset pagination (updated_at, fact_id), S0-filtered.
+	if fRows, ferr := r.db.QueryContext(ctx,
+		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at
+		 FROM memory_facts
+		 WHERE (updated_at > ? OR (updated_at = ? AND fact_id > ?))
+		 ORDER BY updated_at ASC, fact_id ASC LIMIT ?`,
+		req.FactsSince, req.FactsSince, req.AfterFactID, DefaultSyncMaxStateRows+1,
+	); ferr == nil {
+		for fRows.Next() {
+			var f LongTermFact
+			var sh int
+			if fRows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &f.UpdatedAt) != nil {
+				continue
+			}
+			f.ShareableToAgents = sh != 0
+			if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+				continue
+			}
+			if len(bundle.Facts) >= DefaultSyncMaxStateRows {
+				bundle.HasMore = true
+				bundle.NextFactID = bundle.Facts[len(bundle.Facts)-1].FactID
+				break
+			}
+			bundle.Facts = append(bundle.Facts, f)
+			usedBytes += len(f.Content) + 160
+		}
+		_ = fRows.Close()
+	}
+
+	// 5. Incremental episodes with keyset pagination (created_at, episode_id), portable vault_path, S0-filtered.
+	if epRows, eerr := r.db.QueryContext(ctx,
+		`SELECT episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, created_at
+		 FROM memory_episodes
+		 WHERE (created_at > ? OR (created_at = ? AND episode_id > ?))
+		 ORDER BY created_at ASC, episode_id ASC LIMIT ?`,
+		req.EpisodesSince, req.EpisodesSince, req.AfterEpisodeID, DefaultSyncMaxStateRows+1,
+	); eerr == nil {
+		for epRows.Next() {
+			var ep Episode
+			if epRows.Scan(&ep.EpisodeID, &ep.Granularity, &ep.PeriodKey, &ep.VaultPath, &ep.Valence, &ep.LinkedIntentIDs, &ep.Summary, &ep.SourceEventIDs, &ep.GeneratorModel, &ep.CreatedAt) != nil {
+				continue
+			}
+			if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
+				continue
+			}
+			if len(bundle.Episodes) >= DefaultSyncMaxStateRows {
+				bundle.HasMore = true
+				bundle.NextEpisodeID = bundle.Episodes[len(bundle.Episodes)-1].EpisodeID
+				break
+			}
+			ep.VaultPath = r.encodeWireVaultPath(ep.VaultPath)
+			bundle.Episodes = append(bundle.Episodes, ep)
+			usedBytes += len(ep.Summary) + 160
+		}
+		_ = epRows.Close()
+	}
+
+	// 6. Cognitive & governance state tables (>= StateSince).
+	r.collectCognitiveState(ctx, req.StateSince, &bundle)
+
+	// 7. Deletion receipts (>= DeletionsSince) and tombstones (>= TombstonesSince).
+	if dRows, derr := r.db.QueryContext(ctx,
+		`SELECT receipt_id, event_id, deleted_facts, deleted_episodes, deleted_vectors, rebuilt_periods, deleted_vault_files, created_at
+		 FROM memory_deletion_receipts WHERE created_at >= ? ORDER BY created_at ASC LIMIT 200`,
+		req.DeletionsSince,
+	); derr == nil {
+		for dRows.Next() {
+			var dr DeletionReceipt
+			var rebuiltJSON, filesJSON string
+			if dRows.Scan(&dr.ReceiptID, &dr.EventID, &dr.DeletedFacts, &dr.DeletedEpisodes, &dr.DeletedVectors, &rebuiltJSON, &filesJSON, &dr.CreatedAt) == nil {
+				_ = json.Unmarshal([]byte(rebuiltJSON), &dr.RebuiltPeriods)
+				_ = json.Unmarshal([]byte(filesJSON), &dr.DeletedVaultFiles)
+				bundle.DeletionReceipts = append(bundle.DeletionReceipts, dr)
+			}
+		}
+		_ = dRows.Close()
+	}
+
+	if tRows, terr := r.db.QueryContext(ctx,
+		`SELECT kind, item_id, deleted_at FROM memory_sync_tombstones WHERE deleted_at >= ? ORDER BY deleted_at ASC LIMIT 500`,
+		req.TombstonesSince,
+	); terr == nil {
+		for tRows.Next() {
+			var ts SyncTombstone
+			if tRows.Scan(&ts.Kind, &ts.ItemID, &ts.DeletedAt) == nil {
+				bundle.Tombstones = append(bundle.Tombstones, ts)
+			}
+		}
+		_ = tRows.Close()
+	}
+
+	// 8. Open Vault (+ opt-in sync mounts) incremental diff bounded to remaining byte budget.
+	vaultBudget := maxBytes - usedBytes
+	if vaultBudget < 64*1024 {
+		vaultBudget = 64 * 1024
+	}
+	vDigest, vFiles, vCursor, vMore, verr := DiffVaultFiles(r.vaultRoot, r.mounts, req.VaultStamps, req.VaultCursor, DefaultVaultSyncBatchFiles, vaultBudget)
+	if verr == nil {
+		bundle.VaultDigest = vDigest
+		bundle.VaultFiles = vFiles
+		bundle.VaultCursor = vCursor
+		if vMore {
+			bundle.HasMore = true
+		}
+	}
+
+	return bundle, nil
+}
+
+func (r *Replicator) findCommonAncestor(ctx context.Context, anchors []SeqHashAnchor) int64 {
+	var best int64
+	for _, a := range anchors {
+		if a.Seq <= best || strings.TrimSpace(a.ChainHash) == "" {
+			continue
+		}
+		var h string
+		if err := r.db.QueryRowContext(ctx, `SELECT chain_hash FROM memory_events WHERE seq = ?`, a.Seq).Scan(&h); err == nil {
+			if strings.TrimSpace(h) == strings.TrimSpace(a.ChainHash) {
+				best = a.Seq
+			}
+		}
+	}
+	return best
+}
+
+func (r *Replicator) encodeWireVaultPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || r.vaultRoot == "" {
+		return ""
+	}
+	if !isPathConfined(p, r.vaultRoot) {
+		return ""
+	}
+	rel, err := filepath.Rel(filepath.Clean(r.vaultRoot), filepath.Clean(p))
+	if err != nil {
+		return ""
+	}
+	return vaultPathWirePrefix + filepath.ToSlash(rel)
+}
+
+func (r *Replicator) decodeWireVaultPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || r.vaultRoot == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, vaultPathWirePrefix) {
+		return ""
+	}
+	rel := strings.TrimPrefix(p, vaultPathWirePrefix)
+	clean, err := validateVaultRelPath(rel)
+	if err != nil {
+		return ""
+	}
+	target := filepath.Join(filepath.Clean(r.vaultRoot), filepath.FromSlash(clean))
+	if !isPathConfined(target, r.vaultRoot) {
+		return ""
+	}
+	return target
+}
+
+func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *SyncPushBundle) {
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT intent_id, kind, origin, horizon, title, north_star_md, done_criteria, owner, current_phase, key_bottleneck,
+		        opportunity_patterns, domain_safety, salience, stagnation_days, next_review_at, status, linked_goal_id, created_at, updated_at
+		 FROM intents WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200`, since); err == nil {
+		for rows.Next() {
+			var it SyncIntentRow
+			if rows.Scan(&it.IntentID, &it.Kind, &it.Origin, &it.Horizon, &it.Title, &it.NorthStarMD, &it.DoneCriteria,
+				&it.Owner, &it.CurrentPhase, &it.KeyBottleneck, &it.OpportunityPatterns, &it.DomainSafety,
+				&it.Salience, &it.StagnationDays, &it.NextReviewAt, &it.Status, &it.LinkedGoalID, &it.CreatedAt, &it.UpdatedAt) == nil {
+				if security.ClassifySensitivity(it.Title+" "+it.NorthStarMD) != security.SensitivityS0 {
+					b.Intents = append(b.Intents, it)
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT aspect, key, value_json, confidence, updated_at FROM cognitive_twin WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200`, since); err == nil {
+		for rows.Next() {
+			var row SyncTwinRow
+			if rows.Scan(&row.Aspect, &row.Key, &row.ValueJSON, &row.Confidence, &row.UpdatedAt) == nil {
+				if security.ClassifySensitivity(row.ValueJSON) != security.SensitivityS0 {
+					b.CognitiveTwin = append(b.CognitiveTwin, row)
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT emotion, level, last_trigger, enabled, updated_at FROM innerlife_state WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 64`, since); err == nil {
+		for rows.Next() {
+			var row SyncInnerLifeRow
+			if rows.Scan(&row.Emotion, &row.Level, &row.LastTrigger, &row.Enabled, &row.UpdatedAt) == nil {
+				b.InnerLife = append(b.InnerLife, row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT person_id, name, relation, status, note, updated_at FROM protected_relationships WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200`, since); err == nil {
+		for rows.Next() {
+			var row SyncProtectedRelRow
+			if rows.Scan(&row.PersonID, &row.Name, &row.Relation, &row.Status, &row.Note, &row.UpdatedAt) == nil {
+				b.ProtectedRelationships = append(b.ProtectedRelationships, row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT conflict_id, scope, attr_key, existing_fact_id, existing_content, proposed_content, status, created_at, resolved_at
+		 FROM preference_conflicts WHERE created_at >= ? OR resolved_at >= ? ORDER BY created_at ASC LIMIT 200`, since, since); err == nil {
+		for rows.Next() {
+			var row SyncPrefConflictRow
+			if rows.Scan(&row.ConflictID, &row.Scope, &row.AttrKey, &row.ExistingFactID, &row.ExistingContent, &row.ProposedContent, &row.Status, &row.CreatedAt, &row.ResolvedAt) == nil {
+				b.PrefConflicts = append(b.PrefConflicts, row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT dimension, weight, samples, updated_at FROM decision_weights WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 64`, since); err == nil {
+		for rows.Next() {
+			var row SyncDecisionWeightRow
+			if rows.Scan(&row.Dimension, &row.Weight, &row.Samples, &row.UpdatedAt) == nil {
+				b.DecisionWeights = append(b.DecisionWeights, row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT policy_key, dimension, value_json, weight, sample_count, paused, updated_at
+		 FROM proactive_policy WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200`, since); err == nil {
+		for rows.Next() {
+			var row SyncPolicyRow
+			if rows.Scan(&row.PolicyKey, &row.Dimension, &row.ValueJSON, &row.Weight, &row.SampleCount, &row.Paused, &row.UpdatedAt) == nil {
+				b.ProactivePolicies = append(b.ProactivePolicies, row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT grant_id, action_class, scope_json, expires_at, revoked_at, source, epoch, created_at
+		 FROM action_grants WHERE created_at >= ? OR revoked_at >= ? ORDER BY created_at ASC LIMIT 200`, since, since); err == nil {
+		for rows.Next() {
+			var row SyncGrantRow
+			if rows.Scan(&row.GrantID, &row.ActionClass, &row.ScopeJSON, &row.ExpiresAt, &row.RevokedAt, &row.Source, &row.Epoch, &row.CreatedAt) == nil {
+				b.ActionGrants = append(b.ActionGrants, row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.db.QueryContext(ctx,
+		`SELECT commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at
+		 FROM commitment_ledger WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT 200`, since); err == nil {
+		for rows.Next() {
+			var row SyncCommitmentRow
+			if rows.Scan(&row.CommitmentID, &row.Counterparty, &row.Summary, &row.ActionClass, &row.GrantID, &row.Status, &row.DueAt, &row.Epoch, &row.CreatedAt, &row.UpdatedAt) == nil {
+				b.Commitments = append(b.Commitments, row)
+			}
+		}
+		_ = rows.Close()
+	}
+}
+
+// ApplyPush validates and applies one SyncPushBundle on a replica node:
+//   - Enforces monotonic epoch authority
+//   - Quarantines lower-epoch split-brain divergent segments into brain_orphan_segments (never auto-merged)
+//   - Verifies hash chain and HMAC integrity on every incoming memory_events row
+//   - Rebuilds local FTS5 and S2-only int8 semantic vectors (never vectorizing S1 PII)
+//   - Propagates cascaded true deletions and tombstones
+//   - Applies Open Vault updates with conflict-safe CAS preservation
+func (r *Replicator) ApplyPush(
+	ctx context.Context,
+	peerKey, peerName, transport string,
+	localLease SyncLeaseInfo,
+	bundle SyncPushBundle,
+) (SyncApplyResult, error) {
+	if r == nil || r.db == nil {
+		return SyncApplyResult{}, errors.New("memory/replication: database not initialized")
+	}
+	res := SyncApplyResult{
+		PeerKey:         peerKey,
+		PeerName:        peerName,
+		Transport:       transport,
+		PrimaryHeadSeq:  bundle.PrimaryHeadSeq,
+		HasMore:         bundle.HasMore,
+		NextVaultCursor: bundle.VaultCursor,
+		NextFactID:      bundle.NextFactID,
+		NextEpisodeID:   bundle.NextEpisodeID,
+		AckedOutboxKeys: bundle.AckedOutboxKeys,
+	}
+	if bundle.Lease.Epoch > 0 && localLease.Epoch > 0 && bundle.Lease.Epoch < localLease.Epoch {
+		return res, ErrStaleSyncEpoch
+	}
+
+	now := r.now().UTC()
+	nowUnix := now.Unix()
+
+	// 1. Handle split-brain fork quarantine when a higher-epoch primary supersedes local divergent events.
+	if bundle.ForkDetected {
+		if localLease.Epoch > 0 && bundle.Lease.Epoch <= localLease.Epoch {
+			return res, ErrSameEpochFork
+		}
+		orphanID, archived, oerr := r.quarantineDivergentTail(ctx, localLease, bundle.CommonAncestorSeq, nowUnix)
+		if oerr != nil {
+			return res, oerr
+		}
+		res.OrphanArchived = archived
+		res.OrphanID = orphanID
+	}
+
+	// 2. Adopt primary's HMAC verification key when replica chain is empty (brand-new or post-quarantine to seq 0).
+	if bundle.ChainHMACKey != "" {
+		if err := r.store.AdoptChainHMACKeyHex(ctx, bundle.ChainHMACKey); err != nil {
+			return res, err
+		}
+	}
+
+	// 3. Apply and verify incoming immutable memory_events strictly in seq order.
+	secret, _ := r.store.deviceHMACSecret(ctx)
+	for _, ev := range bundle.Events {
+		if ev.DeletedAt == 0 && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
+			return res, fmt.Errorf("%w: S0 secret rejected in seq %d", security.ErrS0Blocked, ev.Seq)
+		}
+		expectedPrev := "genesis"
+		if ev.Seq > 1 {
+			var prevChain string
+			err := r.db.QueryRowContext(ctx, `SELECT chain_hash FROM memory_events WHERE seq = ?`, ev.Seq-1).Scan(&prevChain)
+			if err != nil {
+				return res, fmt.Errorf("%w: missing parent seq %d before seq %d", ErrInvalidSyncChain, ev.Seq-1, ev.Seq)
+			}
+			expectedPrev = prevChain
+		}
+		if ev.PrevHash != expectedPrev {
+			return res, fmt.Errorf("%w: seq %d prev_hash mismatch", ErrInvalidSyncChain, ev.Seq)
+		}
+		if computeChainHash(ev.EventID, ev.PrevHash, ev.PayloadHash, ev.CreatedAt) != ev.ChainHash {
+			return res, fmt.Errorf("%w: seq %d chain_hash mismatch", ErrInvalidSyncChain, ev.Seq)
+		}
+		if ev.DeletedAt == 0 {
+			if strings.HasPrefix(ev.PayloadHash, "hmac:") {
+				if len(secret) > 0 && computeHMACPayloadHash(secret, ev.PayloadJSON) != ev.PayloadHash {
+					return res, fmt.Errorf("%w: seq %d hmac payload verification failed", ErrInvalidSyncChain, ev.Seq)
+				}
+			} else if computePayloadHash(ev.PayloadJSON) != ev.PayloadHash {
+				return res, fmt.Errorf("%w: seq %d sha256 payload verification failed", ErrInvalidSyncChain, ev.Seq)
+			}
+		}
+
+		// Idempotent insert or tombstone propagation.
+		var existingDeleted int64
+		err := r.db.QueryRowContext(ctx, `SELECT deleted_at FROM memory_events WHERE event_id = ?`, ev.EventID).Scan(&existingDeleted)
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, ierr := r.db.ExecContext(ctx,
+				`INSERT INTO memory_events(event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				ev.EventID, ev.Seq, ev.PrevHash, ev.PayloadHash, ev.ChainHash,
+				ev.Kind, ev.Scope, ev.ProvenanceTier, ev.PayloadJSON, ev.DeletedAt, ev.CreatedAt,
+			); ierr != nil {
+				return res, ierr
+			}
+			res.EventsApplied++
+		} else if err == nil && ev.DeletedAt > 0 && existingDeleted == 0 {
+			_, _ = r.db.ExecContext(ctx, `UPDATE memory_events SET payload_json = '', deleted_at = ? WHERE event_id = ?`, ev.DeletedAt, ev.EventID)
+			res.DeletionsApplied++
+		}
+	}
+
+	// 4. Apply facts and rebuild local FTS5 + S2-only int8 vectors.
+	cur := r.LoadCursor(ctx, peerKey)
+	maxFactsAt := cur.FactsSince
+	for _, f := range bundle.Facts {
+		if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+			continue
+		}
+		if err := r.applyReplicatedFact(ctx, f); err != nil {
+			return res, err
+		}
+		res.FactsApplied++
+		if f.UpdatedAt > maxFactsAt {
+			maxFactsAt = f.UpdatedAt
+		}
+	}
+
+	// 5. Apply episodes and rebuild local FTS5 + S2-only int8 vectors.
+	maxEpisodesAt := cur.EpisodesSince
+	for _, ep := range bundle.Episodes {
+		if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
+			continue
+		}
+		ep.VaultPath = r.decodeWireVaultPath(ep.VaultPath)
+		if err := r.applyReplicatedEpisode(ctx, ep); err != nil {
+			return res, err
+		}
+		res.EpisodesApplied++
+		if ep.CreatedAt > maxEpisodesAt {
+			maxEpisodesAt = ep.CreatedAt
+		}
+	}
+
+	// 6. Apply cognitive and governance state rows.
+	stateApplied, maxStateAt := r.applyCognitiveState(ctx, bundle, cur.StateSince)
+	res.StateRowsApplied = stateApplied
+
+	// 7. Propagate cascaded true deletions from primary deletion receipts.
+	var vault *Vault
+	if r.vaultRoot != "" {
+		vault = NewVault(r.vaultRoot)
+	}
+	maxDeletionsAt := cur.DeletionsSince
+	for _, dr := range bundle.DeletionReceipts {
+		var evDeleted int64
+		err := r.db.QueryRowContext(ctx, `SELECT deleted_at FROM memory_events WHERE event_id = ?`, dr.EventID).Scan(&evDeleted)
+		if err == nil && evDeleted == 0 {
+			if _, ferr := r.store.ForgetEventCascade(ctx, dr.EventID, vault, r.mounts); ferr == nil {
+				res.DeletionsApplied++
+			}
+		} else {
+			rebuiltJSON, _ := json.Marshal(dr.RebuiltPeriods)
+			filesJSON, _ := json.Marshal(dr.DeletedVaultFiles)
+			_, _ = r.db.ExecContext(ctx,
+				`INSERT OR IGNORE INTO memory_deletion_receipts(receipt_id, event_id, deleted_facts, deleted_episodes, deleted_vectors, rebuilt_periods, deleted_vault_files, created_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				dr.ReceiptID, dr.EventID, dr.DeletedFacts, dr.DeletedEpisodes, dr.DeletedVectors,
+				string(rebuiltJSON), string(filesJSON), dr.CreatedAt,
+			)
+		}
+		if dr.CreatedAt > maxDeletionsAt {
+			maxDeletionsAt = dr.CreatedAt
+		}
+	}
+
+	// 8. Propagate explicit tombstones (facts, episodes, vault files).
+	maxTombstonesAt := cur.TombstonesSince
+	var deletedVaultPaths []string
+	for _, ts := range bundle.Tombstones {
+		switch ts.Kind {
+		case "fact":
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_facts WHERE fact_id = ?`, ts.ItemID)
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ts.ItemID)
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, ts.ItemID)
+			res.TombstonesApplied++
+		case "episode":
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_episodes WHERE episode_id = ?`, ts.ItemID)
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ts.ItemID)
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, ts.ItemID)
+			res.TombstonesApplied++
+		case "vault_file":
+			deletedVaultPaths = append(deletedVaultPaths, ts.ItemID)
+		}
+		_, _ = r.db.ExecContext(ctx,
+			`INSERT INTO memory_sync_tombstones(kind, item_id, deleted_at) VALUES(?, ?, ?)
+			 ON CONFLICT(kind, item_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)`,
+			ts.Kind, ts.ItemID, ts.DeletedAt,
+		)
+		if ts.DeletedAt > maxTombstonesAt {
+			maxTombstonesAt = ts.DeletedAt
+		}
+	}
+
+	// 9. Apply Open Vault (+ opt-in sync mounts) file updates with CAS conflict preservation.
+	if len(bundle.VaultFiles) > 0 || len(deletedVaultPaths) > 0 {
+		vApplied, vConflicts, vDeleted, verr := ApplyVaultFilesCAS(ctx, r.db, r.vaultRoot, r.mounts, bundle.Lease.Epoch, bundle.VaultFiles, deletedVaultPaths, now)
+		if verr != nil {
+			return res, verr
+		}
+		res.VaultFilesApplied = vApplied
+		res.VaultConflicts = vConflicts
+		res.VaultFilesDeleted = vDeleted
+	}
+
+	// 10. Mark acked offline outbox items as flushed.
+	if len(bundle.AckedOutboxKeys) > 0 {
+		r.MarkOutboxFlushed(ctx, bundle.AckedOutboxKeys, nowUnix)
+	}
+
+	// 11. Compute updated local head, lag, and persist peer cursor.
+	localSeq, localHash := r.LocalHead(ctx)
+	res.LocalHeadSeq = localSeq
+	res.LocalHeadHash = localHash
+	if bundle.PrimaryHeadSeq > localSeq {
+		res.Lag = bundle.PrimaryHeadSeq - localSeq
+	}
+
+	if strings.TrimSpace(peerKey) != "" {
+		r.SaveCursor(ctx, SyncCursorRecord{
+			PeerKey:         peerKey,
+			PeerName:        peerName,
+			Transport:       transport,
+			LastEpoch:       bundle.Lease.Epoch,
+			LastSeq:         localSeq,
+			LastChainHash:   localHash,
+			FactsSince:      maxFactsAt,
+			EpisodesSince:   maxEpisodesAt,
+			StateSince:      maxStateAt,
+			TombstonesSince: maxTombstonesAt,
+			DeletionsSince:  maxDeletionsAt,
+			LastVaultDigest: r.VaultDigest(),
+			LastSyncedAt:    nowUnix,
+			LastError:       "",
+		})
+	}
+	return res, nil
+}
+
+func (r *Replicator) quarantineDivergentTail(ctx context.Context, localLease SyncLeaseInfo, commonAncestor int64, nowUnix int64) (string, bool, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT event_id, seq, chain_hash, kind, created_at FROM memory_events WHERE seq > ? ORDER BY seq ASC`,
+		commonAncestor,
+	)
+	if err != nil {
+		return "", false, err
+	}
+	var startSeq, endSeq, firstCreated int64
+	var lastHash string
+	var kinds []string
+	var evIDs []string
+	for rows.Next() {
+		var id, hash, kind string
+		var seq, created int64
+		if rows.Scan(&id, &seq, &hash, &kind, &created) == nil {
+			if startSeq == 0 {
+				startSeq = seq
+				firstCreated = created
+			}
+			endSeq = seq
+			lastHash = hash
+			evIDs = append(evIDs, id)
+			if len(kinds) < 6 {
+				kinds = append(kinds, kind)
+			}
+		}
+	}
+	_ = rows.Close()
+	if len(evIDs) == 0 {
+		return "", false, nil
+	}
+
+	orphanID := fmt.Sprintf("orphan-ep%d-seq%d-%d-%d", localLease.Epoch, startSeq, endSeq, nowUnix)
+	summary := fmt.Sprintf("divergent lower-epoch segment (%d events: %s)", len(evIDs), strings.Join(kinds, ","))
+	_, err = r.db.ExecContext(ctx,
+		`INSERT INTO brain_orphan_segments(orphan_id, epoch, node_name, start_seq, end_seq, chain_hash, summary, recorded_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		orphanID, localLease.Epoch, strings.TrimSpace(localLease.OwnerNode), startSeq, endSeq, lastHash, summary, nowUnix,
+	)
+	if err != nil {
+		return "", false, err
+	}
+
+	// If any external commitments were recorded during the stale lower-epoch fork,
+	// add an explicit draft reconciliation item in commitment_ledger for human review.
+	var extCount int
+	_ = r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM commitment_ledger WHERE epoch <= ? AND created_at >= ? AND status != 'draft'`,
+		localLease.Epoch, firstCreated,
+	).Scan(&extCount)
+	if extCount > 0 {
+		_, _ = r.db.ExecContext(ctx,
+			`INSERT OR IGNORE INTO commitment_ledger(commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at)
+			 VALUES(?, 'split_brain_audit', ?, 'commitment.accept', '', 'draft', 0, ?, ?, ?)`,
+			"orphan-review-"+orphanID,
+			fmt.Sprintf("[分叉孤儿段人工核对 epoch=%d node=%s] %d external commitment(s) executed during lower-epoch partition", localLease.Epoch, localLease.OwnerNode, extCount),
+			localLease.Epoch, nowUnix, nowUnix,
+		)
+	}
+
+	// Remove ONLY the archived lower-epoch divergent events and unconfirmed pending
+	// speculative cards minted during the stale partition; never auto-merge them.
+	if _, err := r.db.ExecContext(ctx, `DELETE FROM memory_events WHERE seq > ?`, commonAncestor); err != nil {
+		return orphanID, true, err
+	}
+	for _, id := range evIDs {
+		_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id)
+		_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
+	}
+	if firstCreated > 0 {
+		_, _ = r.db.ExecContext(ctx, `DELETE FROM proactive_cards WHERE status = 'pending' AND created_at >= ?`, firstCreated)
+	}
+	return orphanID, true, nil
+}
+
+func (r *Replicator) applyReplicatedFact(ctx context.Context, f LongTermFact) error {
+	shareable := 0
+	if f.ShareableToAgents {
+		shareable = 1
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO memory_facts(fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(fact_id) DO UPDATE SET
+		   scope = excluded.scope, attr_key = excluded.attr_key, content = excluded.content,
+		   confidence = excluded.confidence, valid_from = excluded.valid_from, valid_to = excluded.valid_to,
+		   superseded_by = excluded.superseded_by, provenance_tier = excluded.provenance_tier,
+		   shareable_to_agents = excluded.shareable_to_agents, updated_at = excluded.updated_at
+		 WHERE excluded.updated_at >= memory_facts.updated_at`,
+		f.FactID, f.Scope, f.AttrKey, f.Content, f.Confidence, f.ValidFrom, f.ValidTo,
+		f.SupersededBy, f.ProvenanceTier, shareable, f.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	// Rebuild derived local FTS5 & S2-only vector index cleanly.
+	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, f.FactID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, f.FactID)
+	if f.ValidTo == 0 {
+		_, _ = tx.ExecContext(ctx,
+			`INSERT INTO memory_fts(doc_id, scope, tokens) VALUES(?, ?, ?)`,
+			f.FactID, f.Scope, PreTokenizeFTS(f.AttrKey+" "+f.Content),
+		)
+		if r.store.embedder != nil && security.ClassifySensitivity(f.Content) == security.SensitivityS2 {
+			if vec, verr := r.store.embedder.EmbedInt8(ctx, f.AttrKey+" "+f.Content); verr == nil && len(vec) > 0 {
+				_, _ = tx.ExecContext(ctx,
+					`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+					 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+					f.FactID, r.store.embedder.ModelTag(), len(vec), vec, f.UpdatedAt,
+				)
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (r *Replicator) applyReplicatedEpisode(ctx context.Context, ep Episode) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO memory_episodes(episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(episode_id) DO UPDATE SET
+		   granularity = excluded.granularity, period_key = excluded.period_key, vault_path = excluded.vault_path,
+		   valence = excluded.valence, linked_intent_ids = excluded.linked_intent_ids, summary = excluded.summary,
+		   source_event_ids = excluded.source_event_ids, generator_model = excluded.generator_model`,
+		ep.EpisodeID, ep.Granularity, ep.PeriodKey, ep.VaultPath, ep.Valence,
+		ep.LinkedIntentIDs, ep.Summary, ep.SourceEventIDs, ep.GeneratorModel, ep.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ep.EpisodeID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, ep.EpisodeID)
+	_, _ = tx.ExecContext(ctx,
+		`INSERT INTO memory_fts(doc_id, scope, tokens) VALUES(?, 'episode', ?)`,
+		ep.EpisodeID, PreTokenizeFTS(ep.Summary),
+	)
+	if r.store.embedder != nil && security.ClassifySensitivity(ep.Summary) == security.SensitivityS2 {
+		if vec, verr := r.store.embedder.EmbedInt8(ctx, ep.Summary); verr == nil && len(vec) > 0 {
+			_, _ = tx.ExecContext(ctx,
+				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+				ep.EpisodeID, r.store.embedder.ModelTag(), len(vec), vec, ep.CreatedAt,
+			)
+		}
+	}
+	return tx.Commit()
+}
+
+func (r *Replicator) applyCognitiveState(ctx context.Context, b SyncPushBundle, prevSince int64) (applied int, maxAt int64) {
+	maxAt = prevSince
+	bump := func(ts int64) {
+		if ts > maxAt {
+			maxAt = ts
+		}
+	}
+	for _, it := range b.Intents {
+		if security.ClassifySensitivity(it.Title+" "+it.NorthStarMD) == security.SensitivityS0 {
+			continue
+		}
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO intents(intent_id, kind, origin, horizon, title, north_star_md, done_criteria, owner, current_phase, key_bottleneck,
+			                     opportunity_patterns, domain_safety, salience, stagnation_days, next_review_at, status, linked_goal_id, created_at, updated_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(intent_id) DO UPDATE SET
+			   kind=excluded.kind, origin=excluded.origin, horizon=excluded.horizon, title=excluded.title,
+			   north_star_md=excluded.north_star_md, done_criteria=excluded.done_criteria, owner=excluded.owner,
+			   current_phase=excluded.current_phase, key_bottleneck=excluded.key_bottleneck,
+			   opportunity_patterns=excluded.opportunity_patterns, domain_safety=excluded.domain_safety,
+			   salience=excluded.salience, stagnation_days=excluded.stagnation_days, next_review_at=excluded.next_review_at,
+			   status=excluded.status, linked_goal_id=excluded.linked_goal_id, updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= intents.updated_at`,
+			it.IntentID, it.Kind, it.Origin, it.Horizon, it.Title, it.NorthStarMD, it.DoneCriteria, it.Owner,
+			it.CurrentPhase, it.KeyBottleneck, it.OpportunityPatterns, it.DomainSafety, it.Salience,
+			it.StagnationDays, it.NextReviewAt, it.Status, it.LinkedGoalID, it.CreatedAt, it.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(it.UpdatedAt)
+		}
+	}
+	for _, row := range b.CognitiveTwin {
+		if security.ClassifySensitivity(row.ValueJSON) == security.SensitivityS0 {
+			continue
+		}
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO cognitive_twin(aspect, key, value_json, confidence, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(aspect, key) DO UPDATE SET value_json=excluded.value_json, confidence=excluded.confidence, updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= cognitive_twin.updated_at`,
+			row.Aspect, row.Key, row.ValueJSON, row.Confidence, row.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(row.UpdatedAt)
+		}
+	}
+	for _, row := range b.InnerLife {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO innerlife_state(emotion, level, last_trigger, enabled, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(emotion) DO UPDATE SET level=excluded.level, last_trigger=excluded.last_trigger, enabled=excluded.enabled, updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= innerlife_state.updated_at`,
+			row.Emotion, row.Level, row.LastTrigger, row.Enabled, row.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(row.UpdatedAt)
+		}
+	}
+	for _, row := range b.ProtectedRelationships {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO protected_relationships(person_id, name, relation, status, note, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(person_id) DO UPDATE SET name=excluded.name, relation=excluded.relation, status=excluded.status, note=excluded.note, updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= protected_relationships.updated_at`,
+			row.PersonID, row.Name, row.Relation, row.Status, row.Note, row.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(row.UpdatedAt)
+		}
+	}
+	for _, row := range b.PrefConflicts {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO preference_conflicts(conflict_id, scope, attr_key, existing_fact_id, existing_content, proposed_content, status, created_at, resolved_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(conflict_id) DO UPDATE SET status=excluded.status, resolved_at=excluded.resolved_at
+			 WHERE excluded.resolved_at >= preference_conflicts.resolved_at`,
+			row.ConflictID, row.Scope, row.AttrKey, row.ExistingFactID, row.ExistingContent, row.ProposedContent, row.Status, row.CreatedAt, row.ResolvedAt,
+		); err == nil {
+			applied++
+			bump(row.CreatedAt)
+			bump(row.ResolvedAt)
+		}
+	}
+	for _, row := range b.DecisionWeights {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO decision_weights(dimension, weight, samples, updated_at) VALUES(?, ?, ?, ?)
+			 ON CONFLICT(dimension) DO UPDATE SET weight=excluded.weight, samples=excluded.samples, updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= decision_weights.updated_at`,
+			row.Dimension, row.Weight, row.Samples, row.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(row.UpdatedAt)
+		}
+	}
+	for _, row := range b.ProactivePolicies {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO proactive_policy(policy_key, dimension, value_json, weight, sample_count, paused, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(policy_key) DO UPDATE SET dimension=excluded.dimension, value_json=excluded.value_json, weight=excluded.weight,
+			   sample_count=excluded.sample_count, paused=excluded.paused, updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= proactive_policy.updated_at`,
+			row.PolicyKey, row.Dimension, row.ValueJSON, row.Weight, row.SampleCount, row.Paused, row.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(row.UpdatedAt)
+		}
+	}
+	for _, row := range b.ActionGrants {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO action_grants(grant_id, action_class, scope_json, expires_at, revoked_at, source, epoch, created_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(grant_id) DO UPDATE SET revoked_at=MAX(action_grants.revoked_at, excluded.revoked_at), epoch=MAX(action_grants.epoch, excluded.epoch)`,
+			row.GrantID, row.ActionClass, row.ScopeJSON, row.ExpiresAt, row.RevokedAt, row.Source, row.Epoch, row.CreatedAt,
+		); err == nil {
+			applied++
+			bump(row.CreatedAt)
+			bump(row.RevokedAt)
+		}
+	}
+	for _, row := range b.Commitments {
+		if _, err := r.db.ExecContext(ctx,
+			`INSERT INTO commitment_ledger(commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(commitment_id) DO UPDATE SET status=excluded.status, due_at=excluded.due_at, epoch=MAX(commitment_ledger.epoch, excluded.epoch), updated_at=excluded.updated_at
+			 WHERE excluded.updated_at >= commitment_ledger.updated_at`,
+			row.CommitmentID, row.Counterparty, row.Summary, row.ActionClass, row.GrantID, row.Status, row.DueAt, row.Epoch, row.CreatedAt, row.UpdatedAt,
+		); err == nil {
+			applied++
+			bump(row.UpdatedAt)
+		}
+	}
+	return applied, maxAt
+}
+
+// EnqueueOutboxCapture queues an offline/replica capture with an idempotency key
+// so secondary devices never lose user thoughts while the primary Brain is asleep or unreachable.
+func (r *Replicator) EnqueueOutboxCapture(ctx context.Context, idempotencyKey, text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return errors.New("memory/replication: capture text must not be empty")
+	}
+	if security.ClassifySensitivity(text) == security.SensitivityS0 {
+		return security.ErrS0Blocked
+	}
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if idempotencyKey == "" {
+		idempotencyKey = fmt.Sprintf("cap-%d-%s", r.now().UTC().UnixNano(), sha256Hex([]byte(text))[:8])
+	}
+	payload, _ := json.Marshal(map[string]string{"text": text})
+	_, err := r.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO memory_sync_outbox(idempotency_key, op_kind, payload_json, created_at, flushed_at)
+		 VALUES(?, 'quick_capture', ?, ?, 0)`,
+		idempotencyKey, string(payload), r.now().UTC().Unix(),
+	)
+	return err
+}
+
+// ListPendingOutbox returns queued replica writes not yet acknowledged by the primary.
+func (r *Replicator) ListPendingOutbox(ctx context.Context, limit int) ([]SyncOutboxItem, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 32
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT idempotency_key, op_kind, payload_json, created_at
+		 FROM memory_sync_outbox WHERE flushed_at = 0 ORDER BY created_at ASC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SyncOutboxItem
+	for rows.Next() {
+		var it SyncOutboxItem
+		if rows.Scan(&it.IdempotencyKey, &it.OpKind, &it.PayloadJSON, &it.CreatedAt) == nil {
+			out = append(out, it)
+		}
+	}
+	return out, rows.Err()
+}
+
+// PendingOutboxCount returns how many replica writes are still awaiting flush to primary.
+func (r *Replicator) PendingOutboxCount(ctx context.Context) int {
+	if r == nil || r.db == nil {
+		return 0
+	}
+	var n int
+	_ = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_sync_outbox WHERE flushed_at = 0`).Scan(&n)
+	return n
+}
+
+// MarkOutboxFlushed retires replica outbox items acknowledged by the primary Brain.
+func (r *Replicator) MarkOutboxFlushed(ctx context.Context, keys []string, nowUnix int64) {
+	if r == nil || r.db == nil || len(keys) == 0 {
+		return
+	}
+	if nowUnix <= 0 {
+		nowUnix = r.now().UTC().Unix()
+	}
+	for _, k := range keys {
+		_, _ = r.db.ExecContext(ctx, `UPDATE memory_sync_outbox SET flushed_at = ? WHERE idempotency_key = ?`, nowUnix, k)
+	}
+}
+
+// ApplyOutboxOnPrimary ingests idempotent replica captures into the primary Brain's
+// immutable memory_events + memory_episodes log without duplicating retried keys.
+func (r *Replicator) ApplyOutboxOnPrimary(ctx context.Context, items []SyncOutboxItem) []string {
+	if r == nil || r.db == nil || len(items) == 0 {
+		return nil
+	}
+	acked := make([]string, 0, len(items))
+	nowUnix := r.now().UTC().Unix()
+	for _, it := range items {
+		key := strings.TrimSpace(it.IdempotencyKey)
+		if key == "" {
+			continue
+		}
+		if security.ClassifySensitivity(it.PayloadJSON) == security.SensitivityS0 {
+			acked = append(acked, key) // permanently drop S0 secret item
+			continue
+		}
+		// Deduplicate via memory_meta / intake_seen idempotence key.
+		res, err := r.db.ExecContext(ctx,
+			`INSERT OR IGNORE INTO memory_sync_outbox(idempotency_key, op_kind, payload_json, created_at, flushed_at)
+			 VALUES(?, ?, ?, ?, ?)`,
+			key, it.OpKind, it.PayloadJSON, it.CreatedAt, nowUnix,
+		)
+		if err != nil {
+			continue
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			// Already applied on an earlier retry; ack idempotently.
+			acked = append(acked, key)
+			continue
+		}
+		switch it.OpKind {
+		case "quick_capture":
+			var body struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal([]byte(it.PayloadJSON), &body) == nil && strings.TrimSpace(body.Text) != "" {
+				if ev, aerr := r.store.AppendEvent(ctx, "quick_capture", "user", "user_direct", it.PayloadJSON); aerr == nil {
+					_, _ = r.store.RecordEpisode(ctx, Episode{
+						Granularity:    "capture",
+						Summary:        strings.TrimSpace(body.Text),
+						SourceEventIDs: `["` + ev.EventID + `"]`,
+						CreatedAt:      it.CreatedAt,
+					})
+				}
+			}
+		case "upsert_fact":
+			var f LongTermFact
+			if json.Unmarshal([]byte(it.PayloadJSON), &f) == nil && strings.TrimSpace(f.Content) != "" {
+				_, _ = r.store.UpsertFact(ctx, f)
+			}
+		}
+		acked = append(acked, key)
+	}
+	return acked
+}
+
+// LoadCursor reads the persisted incremental replication cursor for peerKey.
+func (r *Replicator) LoadCursor(ctx context.Context, peerKey string) SyncCursorRecord {
+	var cur SyncCursorRecord
+	if r == nil || r.db == nil || strings.TrimSpace(peerKey) == "" {
+		return cur
+	}
+	_ = r.db.QueryRowContext(ctx,
+		`SELECT peer_key, peer_name, transport, last_epoch, last_seq, last_chain_hash,
+		        facts_since, episodes_since, state_since, tombstones_since, deletions_since,
+		        last_vault_digest, last_synced_at, last_error
+		 FROM memory_sync_cursors WHERE peer_key = ?`, peerKey,
+	).Scan(&cur.PeerKey, &cur.PeerName, &cur.Transport, &cur.LastEpoch, &cur.LastSeq, &cur.LastChainHash,
+		&cur.FactsSince, &cur.EpisodesSince, &cur.StateSince, &cur.TombstonesSince, &cur.DeletionsSince,
+		&cur.LastVaultDigest, &cur.LastSyncedAt, &cur.LastError)
+	return cur
+}
+
+// SaveCursor persists a peer's incremental sync progress.
+func (r *Replicator) SaveCursor(ctx context.Context, cur SyncCursorRecord) {
+	if r == nil || r.db == nil || strings.TrimSpace(cur.PeerKey) == "" {
+		return
+	}
+	_, _ = r.db.ExecContext(ctx,
+		`INSERT INTO memory_sync_cursors(peer_key, peer_name, transport, last_epoch, last_seq, last_chain_hash,
+		                                 facts_since, episodes_since, state_since, tombstones_since, deletions_since,
+		                                 last_vault_digest, last_synced_at, last_error)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(peer_key) DO UPDATE SET
+		   peer_name=excluded.peer_name, transport=excluded.transport, last_epoch=excluded.last_epoch,
+		   last_seq=excluded.last_seq, last_chain_hash=excluded.last_chain_hash,
+		   facts_since=excluded.facts_since, episodes_since=excluded.episodes_since, state_since=excluded.state_since,
+		   tombstones_since=excluded.tombstones_since, deletions_since=excluded.deletions_since,
+		   last_vault_digest=excluded.last_vault_digest, last_synced_at=excluded.last_synced_at, last_error=excluded.last_error`,
+		cur.PeerKey, cur.PeerName, cur.Transport, cur.LastEpoch, cur.LastSeq, cur.LastChainHash,
+		cur.FactsSince, cur.EpisodesSince, cur.StateSince, cur.TombstonesSince, cur.DeletionsSince,
+		cur.LastVaultDigest, cur.LastSyncedAt, cur.LastError,
+	)
+}
+
+// RecordCursorError records the latest non-fatal sync error for observability without resetting cursors.
+func (r *Replicator) RecordCursorError(ctx context.Context, peerKey, peerName, transport, errMsg string) {
+	if r == nil || r.db == nil || strings.TrimSpace(peerKey) == "" {
+		return
+	}
+	cur := r.LoadCursor(ctx, peerKey)
+	cur.PeerKey = peerKey
+	if peerName != "" {
+		cur.PeerName = peerName
+	}
+	if transport != "" {
+		cur.Transport = transport
+	}
+	cur.LastError = strings.TrimSpace(errMsg)
+	r.SaveCursor(ctx, cur)
+}
+
+// ListCursors returns all tracked replication peers ordered by most recent sync.
+func (r *Replicator) ListCursors(ctx context.Context) ([]SyncCursorRecord, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT peer_key, peer_name, transport, last_epoch, last_seq, last_chain_hash,
+		        facts_since, episodes_since, state_since, tombstones_since, deletions_since,
+		        last_vault_digest, last_synced_at, last_error
+		 FROM memory_sync_cursors ORDER BY last_synced_at DESC LIMIT 32`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SyncCursorRecord
+	for rows.Next() {
+		var cur SyncCursorRecord
+		if rows.Scan(&cur.PeerKey, &cur.PeerName, &cur.Transport, &cur.LastEpoch, &cur.LastSeq, &cur.LastChainHash,
+			&cur.FactsSince, &cur.EpisodesSince, &cur.StateSince, &cur.TombstonesSince, &cur.DeletionsSince,
+			&cur.LastVaultDigest, &cur.LastSyncedAt, &cur.LastError) == nil {
+			out = append(out, cur)
+		}
+	}
+	return out, rows.Err()
+}

@@ -104,6 +104,11 @@ func TestSensoryRunnerEndToEndBeyondXiaodouLoop(t *testing.T) {
 	if err != nil || !strings.Contains(string(snapBytes), "提交截止日期：2026-12-20") {
 		t.Fatalf("expected SOURCE_SNAPSHOT.txt from browser, err=%v body=%q", err, string(snapBytes))
 	}
+	for _, fname := range []string{"REPORT.docx", "PRINTABLE.html", "REPORT.md", "MANIFEST.json"} {
+		if _, err := os.Stat(filepath.Join(cards[0].ArtifactPath, fname)); err != nil {
+			t.Fatalf("expected real multi-format deliverable %s in speculative draft dir: %v", fname, err)
+		}
+	}
 
 	// Verify BucketWork was debited.
 	wSt, _ := NewBudgetManager(db).Status(ctx, BucketWork)
@@ -221,4 +226,144 @@ func TestSensoryRunnerPollsWebWatcherAndReadOnlyIMAP(t *testing.T) {
 	if err != nil || created2 != 0 {
 		t.Fatalf("expected 0 duplicate cards on unchanged second sweep, got %d err=%v", created2, err)
 	}
+}
+
+func TestSensoryRunnerDeliverablePackDynamicWatchPavingAndNarrative(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+	watchDir := filepath.Join(tmp, "notes")
+	specDir := filepath.Join(tmp, "speculative")
+	vaultDir := filepath.Join(tmp, "vault")
+	_ = os.MkdirAll(watchDir, 0o700)
+	vault := memory.NewVault(vaultDir)
+
+	// 1. Seed a fact so living narrative has meaningful content to auto-refresh.
+	lt := memory.NewLongTermStore(db)
+	if _, err := lt.UpsertFact(ctx, memory.LongTermFact{
+		Scope:          "personal",
+		AttrKey:        "identity.role",
+		Content:        "用户是一名长期深耕端侧智能体与机器人的全栈工程师",
+		ProvenanceTier: "user_stated",
+	}); err != nil {
+		t.Fatalf("UpsertFact: %v", err)
+	}
+
+	// 2. Seed a Campaign that will be 10 days stale under the simulated clock.
+	camp, err := intent.NewStore(db).Create(ctx, intent.Intent{
+		Kind:          intent.KindCampaign,
+		Horizon:       "year",
+		Title:         "开源机械臂固件v2重构",
+		NorthStarMD:   "完成零抖动实时控制闭环并开源发布",
+		DoneCriteria:  "通过 1000 次连续抓取稳定性测试",
+		KeyBottleneck: "PID 参数自动标定脚本尚未收尾",
+		Status:        intent.StatusActive,
+	})
+	if err != nil {
+		t.Fatalf("Create campaign: %v", err)
+	}
+
+	// 3. Drop an unmatched note to trigger emergent discovery + suggested_watch_url.
+	_ = os.WriteFile(filepath.Join(watchDir, "new-idea.md"),
+		[]byte("# 新想法\n计划报名 2026 国际开源硬件峰会，官网 https://oshw.example.org/cfp 正在征稿。"), 0o600)
+
+	// Stub LLM: returns emergent JSON for ThoughtFrame and normal prose for paving/narrative.
+	comp := stubThoughtFunc(func(sys, user string) string {
+		if strings.Contains(sys, "Thought Frame") {
+			return `{"action":"discover_concern","title":"2026国际开源硬件峰会投稿","horizon":"quarter","north_star":"提交演讲议题并通过评审","opportunity_patterns":["开源硬件峰会","征稿"],"suggested_watch_url":"https://oshw.example.org/cfp","confidence":0.91}`
+		}
+		if strings.Contains(sys, "path-paver") {
+			return "# 15分钟破冰一步\n今天先给 PID 标定脚本补上一组固定随机种子的回放基准。"
+		}
+		return "用户是一名长期深耕端侧智能体与机器人的全栈工程师，目前正推进开源机械臂固件重构。"
+	})
+
+	baseTime := time.Now().Add(10 * 24 * time.Hour)
+	runner := NewSensoryRunner(db, SensoryRunnerConfig{
+		WatchDirs:        []string{watchDir},
+		SpeculativeRoot:  specDir,
+		Vault:            vault,
+		ResolveCompleter: func() memory.PromptCompleter { return comp },
+	})
+	runner.now = func() time.Time { return baseTime }
+
+	// SSRF guard checks on AddWatchURL.
+	if runner.AddWatchURL("http://insecure.example.org", "bad") {
+		t.Fatal("expected non-HTTPS watch URL rejected")
+	}
+	if runner.AddWatchURL("https://127.0.0.1/admin", "loopback") || runner.AddWatchURL("https://localhost/secret", "localhost") {
+		t.Fatal("expected loopback/localhost watch URL rejected")
+	}
+
+	created, err := runner.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if created < 2 {
+		t.Fatalf("expected >= 2 cards (emergent discovery + stagnant campaign pave), got %d", created)
+	}
+
+	// Verify suggested_watch_url was dynamically registered for 0-token WebWatcher polling.
+	watches := runner.ActiveWatchURLs()
+	foundWatch := false
+	for _, w := range watches {
+		if w.URL == "https://oshw.example.org/cfp" {
+			foundWatch = true
+		}
+	}
+	if !foundWatch {
+		t.Fatalf("expected suggested_watch_url auto-registered, got %+v", watches)
+	}
+
+	// Verify stagnant campaign pave card + real .docx deliverable pack on disk.
+	cards, err := NewLoopStore(db).ListPendingCards(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListPendingCards: %v", err)
+	}
+	var paveCard *ProactiveCard
+	for i := range cards {
+		if cards[i].Kind == "campaign_pave" && strings.Contains(cards[i].WhyJSON, camp.ID) {
+			paveCard = &cards[i]
+			break
+		}
+	}
+	if paveCard == nil {
+		t.Fatalf("expected campaign_pave card for stagnant campaign %s, got %+v", camp.ID, cards)
+	}
+	for _, fname := range []string{"PAVE_NEXT_STEP.md", "REPORT.docx", "PRINTABLE.html", "MANIFEST.json"} {
+		if _, err := os.Stat(filepath.Join(paveCard.ArtifactPath, fname)); err != nil {
+			t.Fatalf("expected deliverable file %s in %s: %v", fname, paveCard.ArtifactPath, err)
+		}
+	}
+
+	// Verify background living narrative MEMORY.md was auto-refreshed.
+	nar, err := vault.ReadNarrative()
+	if err != nil || !strings.Contains(nar.Content, "机器人") || nar.UserEdited {
+		t.Fatalf("expected auto-refreshed MEMORY.md narrative, err=%v nar=%+v", err, nar)
+	}
+
+	// Verify hand-edited MEMORY.md is strictly protected from background overwrite.
+	if _, err := vault.WriteNarrativeCAS(nar.SHA256, "这是我亲手写的个人记忆，背景任务不得覆盖。", nar.SourceHash, "user", true); err != nil {
+		t.Fatalf("WriteNarrativeCAS user edit: %v", err)
+	}
+	// Advance clock by 25h so periodic maintenance runs again; user prose must remain intact,
+	// and stagnant campaign cooldown (14d) must prevent duplicate pave cards!
+	runner.now = func() time.Time { return baseTime.Add(25 * time.Hour) }
+	createdAgain, err := runner.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce second day: %v", err)
+	}
+	if createdAgain != 0 {
+		t.Fatalf("expected 0 duplicate pave cards under 14-day cooldown, got %d", createdAgain)
+	}
+	narAfter, err := vault.ReadNarrative()
+	if err != nil || !strings.Contains(narAfter.Content, "亲手写的个人记忆") || !narAfter.UserEdited {
+		t.Fatalf("user-edited MEMORY.md was overwritten: %+v", narAfter)
+	}
+}
+
+type stubThoughtFunc func(sys, user string) string
+
+func (f stubThoughtFunc) Complete(_ context.Context, sys, user string) (string, error) {
+	return f(sys, user), nil
 }
