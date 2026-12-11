@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Entry is one line of a curated Vault file (design
+// docs/design/v0.2.0/memory-and-autonomy-redesign.md §5.3). The file is the
+// authority; this struct is what the SQLite index stores for it.
+type Entry struct {
+	EntryID string
+	File    string
+	LineNo  int
+
+	Subject  string
+	Category string
+	AttrKey  string
+	Content  string
+	Status   string
+
+	ObservedAt   int64
+	SupersededBy string
+	Importance   int
+
+	Triggers    []string
+	ProjectKeys []string
+	SourceIDs   []string
+
+	OriginClass string
+	SessionKind string
+
+	ContentSHA256 string
+	Confidence    float64
+	Shareable     bool
+	ValidFrom     int64
+	ValidTo       int64
+	Asserted      bool
+
+	RecallCount    int
+	LastRecalledAt int64
+	UpdatedAt      int64
+}
+
+// EntryStatusActive and EntryStatusSuperseded are the only two statuses a
+// curated entry carries. A superseded entry stays in the file so the history
+// is inspectable; it never ranks or injects.
+const (
+	EntryStatusActive     = "active"
+	EntryStatusSuperseded = "superseded"
+)
+
+// ValidSubject reports whether s names one of the four memory subjects:
+// user, self, world, or project:<non-empty id>.
+func ValidSubject(s string) bool {
+	switch s {
+	case "user", "self", "world":
+		return true
+	}
+	return strings.HasPrefix(s, "project:") && len(s) > len("project:")
+}
+
+// annotationKeys are the only keys ParseEntryLine reads; anything else in the
+// comment is ignored so a hand-written note never breaks the index.
+var annotationKeys = map[string]bool{
+	"subject": true, "category": true, "key": true, "status": true,
+	"observed": true, "importance": true, "trigger": true, "source": true,
+	"project": true,
+}
+
+// ParseEntryLine parses one curated entry line. The content is everything
+// before the first HTML comment; annotations are `key:value` pairs inside the
+// comments, where a value may contain spaces (a new annotation starts at the
+// next `key:` token). Missing annotations are neutral: no subject, no key,
+// status active, importance 0.
+func ParseEntryLine(line string) (Entry, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "- ") {
+		return Entry{}, false
+	}
+	body := trimmed[2:]
+	content := body
+	if idx := strings.Index(body, "<!--"); idx >= 0 {
+		content = body[:idx]
+	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return Entry{}, false
+	}
+	e := Entry{Content: content, Status: EntryStatusActive}
+	for _, comment := range htmlComments(body) {
+		applyAnnotations(&e, comment)
+	}
+	if e.Subject != "" && !ValidSubject(e.Subject) {
+		return Entry{}, false
+	}
+	if e.Importance < 0 || e.Importance > 10 {
+		return Entry{}, false
+	}
+	return e, true
+}
+
+// htmlComments returns the text of every complete HTML comment in s.
+func htmlComments(s string) []string {
+	var out []string
+	for {
+		start := strings.Index(s, "<!--")
+		if start < 0 {
+			return out
+		}
+		s = s[start+len("<!--"):]
+		end := strings.Index(s, "-->")
+		if end < 0 {
+			return out
+		}
+		out = append(out, s[:end])
+		s = s[end+len("-->"):]
+	}
+}
+
+// applyAnnotations reads `key:value` pairs from one comment body. A value
+// runs until the next token that starts a known annotation key, so trigger
+// phrases such as "make gate" survive.
+func applyAnnotations(e *Entry, comment string) {
+	var current string
+	var value []string
+	flush := func() {
+		if current == "" {
+			return
+		}
+		joined := strings.TrimSpace(strings.Join(value, " "))
+		switch current {
+		case "subject":
+			e.Subject = joined
+		case "category":
+			e.Category = joined
+		case "key":
+			e.AttrKey = joined
+		case "status":
+			if joined != "" {
+				e.Status = joined
+			}
+		case "observed":
+			if t, err := time.Parse("2006-01-02", joined); err == nil {
+				e.ObservedAt = t.UTC().Unix()
+			}
+		case "importance":
+			if n, err := strconv.Atoi(joined); err == nil {
+				e.Importance = n
+			}
+		case "trigger":
+			e.Triggers = splitList(joined, ",")
+		case "source":
+			e.SourceIDs = splitList(joined, ",")
+		case "project":
+			e.ProjectKeys = splitList(joined, ";")
+		}
+	}
+	for _, tok := range strings.Fields(comment) {
+		name, rest, found := strings.Cut(tok, ":")
+		if found && annotationKeys[name] {
+			flush()
+			current, value = name, []string{rest}
+			continue
+		}
+		if current != "" {
+			value = append(value, tok)
+		}
+	}
+	flush()
+}
+
+func splitList(s, sep string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, sep)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FormatEntryLine renders an entry as one curated line. Empty fields are
+// omitted; subject, key and status are always written so a later parse and a
+// hand edit agree on what the line is.
+func FormatEntryLine(e Entry) string {
+	var b strings.Builder
+	b.WriteString("- ")
+	b.WriteString(strings.TrimSpace(e.Content))
+	b.WriteString(" <!--")
+	b.WriteString(" subject:" + e.Subject)
+	if e.Category != "" {
+		b.WriteString(" category:" + e.Category)
+	}
+	b.WriteString(" key:" + e.AttrKey)
+	status := e.Status
+	if status == "" {
+		status = EntryStatusActive
+	}
+	b.WriteString(" status:" + status)
+	if e.ObservedAt > 0 {
+		b.WriteString(" observed:" + time.Unix(e.ObservedAt, 0).UTC().Format("2006-01-02"))
+	}
+	if e.Importance > 0 {
+		b.WriteString(fmt.Sprintf(" importance:%d", e.Importance))
+	}
+	if len(e.Triggers) > 0 {
+		b.WriteString(" trigger:" + strings.Join(e.Triggers, ","))
+	}
+	if len(e.SourceIDs) > 0 {
+		b.WriteString(" source:" + strings.Join(e.SourceIDs, ","))
+	}
+	if len(e.ProjectKeys) > 0 {
+		b.WriteString(" project:" + strings.Join(e.ProjectKeys, ";"))
+	}
+	b.WriteString(" -->")
+	return b.String()
+}
