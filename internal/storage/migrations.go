@@ -126,6 +126,7 @@ var migrations = []Migration{
 	{Version: 89, Name: "v020_intents_decision_brain_lease", Apply: migrateV89},
 	{Version: 90, Name: "v020_review_hardening_and_verification", Apply: migrateV90},
 	{Version: 91, Name: "v020_cross_subnet_memory_and_vault_sync", Apply: migrateV91},
+	{Version: 92, Name: "v020_memory_tiers", Apply: migrateV92},
 }
 
 func migrateV83(tx MigrationExec) error {
