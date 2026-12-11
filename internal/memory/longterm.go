@@ -227,9 +227,60 @@ func computeChainHash(eventID, prevHash, payloadHash string, createdAt int64) st
 	return hex.EncodeToString(sum[:])
 }
 
+// EventInput describes one episodic event with explicit provenance.
+type EventInput struct {
+	Kind           string
+	Scope          string
+	Subject        string
+	ProvenanceTier string
+	Origin         OriginClass
+	Session        SessionKind
+	Payload        map[string]any
+}
+
 // AppendEvent appends an immutable hash-chained event using HMAC(device_secret, payload)
 // so tombstoned payload hashes cannot be dictionary-reversed. S0 secrets are rejected.
+// The origin is inferred from the kind: quick captures and conversation turns carry
+// the owner's own words; everything else is agent-derived.
 func (s *LongTermStore) AppendEvent(ctx context.Context, kind, scope, provenanceTier, payloadJSON string) (MemoryEvent, error) {
+	origin := OriginAgent
+	switch kind {
+	case "quick_capture", "conversation.turn":
+		origin = OriginOwner
+	}
+	return s.appendEvent(ctx, kind, scope, "", provenanceTier, origin, SessionInteractive, payloadJSON)
+}
+
+// AppendEventWithOrigin appends an event whose provenance the caller states.
+// Origin, session kind and subject are written into the payload JSON, so the
+// HMAC payload hash and therefore the whole hash chain cover them, and are
+// also stored as columns for the promotion gate and retrieval.
+func (s *LongTermStore) AppendEventWithOrigin(ctx context.Context, in EventInput) (MemoryEvent, error) {
+	payload := make(map[string]any, len(in.Payload)+3)
+	for k, v := range in.Payload {
+		payload[k] = v
+	}
+	origin := in.Origin
+	if origin == "" {
+		origin = OriginAgent
+	}
+	session := in.Session
+	if session == "" {
+		session = SessionInteractive
+	}
+	payload["origin_class"] = string(origin)
+	payload["session_kind"] = string(session)
+	if strings.TrimSpace(in.Subject) != "" {
+		payload["subject"] = in.Subject
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return MemoryEvent{}, err
+	}
+	return s.appendEvent(ctx, in.Kind, in.Scope, in.Subject, in.ProvenanceTier, origin, session, string(raw))
+}
+
+func (s *LongTermStore) appendEvent(ctx context.Context, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string) (MemoryEvent, error) {
 	if security.ClassifySensitivity(payloadJSON) == security.SensitivityS0 {
 		return MemoryEvent{}, security.ErrS0Blocked
 	}
@@ -275,12 +326,29 @@ func (s *LongTermStore) AppendEvent(ctx context.Context, kind, scope, provenance
 	ev.ChainHash = computeChainHash(ev.EventID, ev.PrevHash, ev.PayloadHash, ev.CreatedAt)
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO memory_events(event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+		`INSERT INTO memory_events(event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, origin_class, session_kind, subject)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
 		ev.EventID, ev.Seq, ev.PrevHash, ev.PayloadHash, ev.ChainHash,
 		ev.Kind, ev.Scope, ev.ProvenanceTier, ev.PayloadJSON, ev.CreatedAt,
+		string(origin), string(session), subject,
 	); err != nil {
 		return MemoryEvent{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'event', ?, ?)`,
+		ev.EventID, ev.Scope, PreTokenizeFTS(payloadJSON),
+	); err != nil {
+		return MemoryEvent{}, err
+	}
+	// privacy boundary: only S2 event payloads are vectorized.
+	if s.embedder != nil && security.ClassifySensitivity(payloadJSON) == security.SensitivityS2 {
+		if vec, verr := s.embedder.EmbedInt8(ctx, truncateRunes(payloadJSON, 2000)); verr == nil && len(vec) > 0 {
+			_, _ = tx.ExecContext(ctx,
+				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+				ev.EventID, s.embedder.ModelTag(), len(vec), vec, now,
+			)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return MemoryEvent{}, err
@@ -824,6 +892,40 @@ func (s *LongTermStore) lookupDocScope(ctx context.Context, docID string) string
 }
 
 func (s *LongTermStore) lookupDocContentAndTime(ctx context.Context, docID string) (string, int64) {
+	// Since V92 the FTS index says what kind of document an id names; before
+	// that every row was a fact or an episode, so the prefix and fact-first
+	// fallback below still covers legacy indexes.
+	var kind string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind FROM memory_fts WHERE doc_id = ? LIMIT 1`, docID).Scan(&kind); err == nil {
+		switch kind {
+		case "event":
+			var content string
+			var ts int64
+			_ = s.db.QueryRowContext(ctx,
+				`SELECT payload_json, created_at FROM memory_events WHERE event_id = ? AND deleted_at = 0`, docID).Scan(&content, &ts)
+			return content, ts
+		case "entry":
+			var content string
+			var observed, updated int64
+			_ = s.db.QueryRowContext(ctx,
+				`SELECT content, observed_at, updated_at FROM memory_entries WHERE entry_id = ? AND status = 'active'`, docID).Scan(&content, &observed, &updated)
+			if observed == 0 {
+				observed = updated
+			}
+			return content, observed
+		case "episode":
+			var content string
+			var ts int64
+			_ = s.db.QueryRowContext(ctx, `SELECT summary, created_at FROM memory_episodes WHERE episode_id = ?`, docID).Scan(&content, &ts)
+			return content, ts
+		case "fact":
+			var content string
+			var ts int64
+			_ = s.db.QueryRowContext(ctx, `SELECT content, updated_at FROM memory_facts WHERE fact_id = ? AND valid_to = 0`, docID).Scan(&content, &ts)
+			return content, ts
+		}
+	}
+
 	var content string
 	var ts int64
 	if strings.HasPrefix(docID, "ep-") {
