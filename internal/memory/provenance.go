@@ -2,6 +2,8 @@
 
 package memory
 
+import "strings"
+
 // Source records where a memory candidate came from (OpenClaw provenance,
 // docs/memory-lifecycle.md). A Trusted source is the agent's own daily log; untrusted or
 // system sources are excluded from promotion by the provenance gate.
@@ -26,6 +28,72 @@ func (s Sources) Trusted() bool {
 		if !src.Trusted {
 			return false
 		}
+	}
+	return true
+}
+
+// OriginClass is the closed set of content origins every memory candidate
+// carries (design §6.1). It is stored as a column the model cannot write
+// through prose, and the promotion gate is structural: untrusted and system
+// content never reaches the curated tier, whatever its score.
+type OriginClass string
+
+const (
+	// OriginOwner is content the user typed in a trusted channel.
+	OriginOwner OriginClass = "owner"
+	// OriginAgent is content the assistant derived from owner content or its own work.
+	OriginAgent OriginClass = "agent"
+	// OriginUntrusted is content derived from external sources: web pages, mail,
+	// tool output, non-owner participants in a group chat.
+	OriginUntrusted OriginClass = "untrusted"
+	// OriginSystem is runtime instruction: heartbeat prompts, cron preambles, tool schemas.
+	OriginSystem OriginClass = "system"
+)
+
+// SessionKind records what kind of run produced the content.
+type SessionKind string
+
+const (
+	SessionInteractive SessionKind = "interactive"
+	SessionBackground  SessionKind = "background"
+	SessionSubagent    SessionKind = "subagent"
+	SessionHeartbeat   SessionKind = "heartbeat"
+	SessionCron        SessionKind = "cron"
+)
+
+// ClassifyOrigin resolves the origin of one piece of content. Classification
+// is conservative: anything derived from external content, and anything in a
+// tainted turn, is untrusted; runtime instruction is system; the rest is agent
+// unless the caller can prove the user typed it. An unknown hint never
+// defaults to owner.
+func ClassifyOrigin(hint string, tainted, external bool) OriginClass {
+	if external {
+		return OriginUntrusted
+	}
+	switch strings.ToLower(strings.TrimSpace(hint)) {
+	case string(OriginSystem):
+		return OriginSystem
+	}
+	if tainted {
+		return OriginUntrusted
+	}
+	if strings.EqualFold(strings.TrimSpace(hint), string(OriginOwner)) {
+		return OriginOwner
+	}
+	return OriginAgent
+}
+
+// Promotable is the structural half of the promotion gate: untrusted and
+// system origins can never be promoted, and heartbeat and cron runs produce no
+// durable candidates at all (they only restate runtime instructions).
+func Promotable(o OriginClass, k SessionKind) bool {
+	switch o {
+	case OriginUntrusted, OriginSystem:
+		return false
+	}
+	switch k {
+	case SessionHeartbeat, SessionCron:
+		return false
 	}
 	return true
 }
