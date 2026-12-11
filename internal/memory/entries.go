@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/google/uuid"
+)
+
+// EntryFilter selects curated entries. An empty Status means active only.
+type EntryFilter struct {
+	Subjects   []string
+	Status     string
+	ProjectKey string
+	Shareable  *bool
+	Limit      int
+}
+
+// entryLineHash is the content hash the index keeps for one curated line. It
+// is what SyncEntriesFromVault compares to decide whether a file line changed.
+func entryLineHash(e Entry) string {
+	sum := sha256.Sum256([]byte(FormatEntryLine(e)))
+	return hex.EncodeToString(sum[:])
+}
+
+// UpsertEntry indexes one curated entry. When the entry carries a stable key,
+// every active entry with the same (subject, key) is superseded rather than
+// overwritten, so preference history stays inspectable. S0 content is refused;
+// S1 content is indexed for FTS5 but never vectorized.
+func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error) {
+	if strings.TrimSpace(e.Content) == "" {
+		return Entry{}, errors.New("memory: entry content must not be empty")
+	}
+	if !ValidSubject(e.Subject) {
+		return Entry{}, fmt.Errorf("memory: invalid entry subject %q", e.Subject)
+	}
+	if security.ClassifySensitivity(e.Content) == security.SensitivityS0 {
+		return Entry{}, security.ErrS0Blocked
+	}
+	now := s.now().Unix()
+	if e.EntryID == "" {
+		e.EntryID = "ent-" + uuid.NewString()
+	}
+	if e.Status == "" {
+		e.Status = EntryStatusActive
+	}
+	if e.Confidence <= 0 {
+		e.Confidence = 0.85
+	}
+	if e.ValidFrom == 0 {
+		e.ValidFrom = now
+	}
+	if e.OriginClass == "" {
+		e.OriginClass = "agent"
+	}
+	if e.SessionKind == "" {
+		e.SessionKind = "interactive"
+	}
+	e.UpdatedAt = now
+	e.ContentSHA256 = entryLineHash(e)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer tx.Rollback()
+
+	if e.AttrKey != "" {
+		var staleIDs []string
+		rows, qerr := tx.QueryContext(ctx,
+			`SELECT entry_id FROM memory_entries WHERE subject = ? AND attr_key = ? AND status = 'active' AND entry_id != ?`,
+			e.Subject, e.AttrKey, e.EntryID)
+		if qerr != nil {
+			return Entry{}, qerr
+		}
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				staleIDs = append(staleIDs, id)
+			}
+		}
+		_ = rows.Close()
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE memory_entries SET status = 'superseded', superseded_by = ?, valid_to = ?, updated_at = ?
+			 WHERE subject = ? AND attr_key = ? AND status = 'active' AND entry_id != ?`,
+			e.EntryID, now, now, e.Subject, e.AttrKey, e.EntryID); err != nil {
+			return Entry{}, err
+		}
+		for _, id := range staleIDs {
+			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
+		}
+	}
+
+	triggers, _ := json.Marshal(nonNilStrings(e.Triggers))
+	projects, _ := json.Marshal(nonNilStrings(e.ProjectKeys))
+	sources, _ := json.Marshal(nonNilStrings(e.SourceIDs))
+	shareable := 0
+	if e.Shareable {
+		shareable = 1
+	}
+	asserted := 0
+	if e.Asserted {
+		asserted = 1
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO memory_entries(entry_id, file, line_no, subject, category, attr_key, content, status,
+			observed_at, superseded_by, importance, triggers, project_keys, origin_class, session_kind,
+			source_ids, content_sha256, confidence, shareable, valid_from, valid_to, asserted,
+			recall_count, last_recalled_at, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.EntryID, e.File, e.LineNo, e.Subject, e.Category, e.AttrKey, e.Content, e.Status,
+		e.ObservedAt, e.SupersededBy, e.Importance, string(triggers), string(projects), e.OriginClass, e.SessionKind,
+		string(sources), e.ContentSHA256, e.Confidence, shareable, e.ValidFrom, e.ValidTo, asserted,
+		e.RecallCount, e.LastRecalledAt, e.UpdatedAt); err != nil {
+		return Entry{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'entry', ?, ?)`,
+		e.EntryID, e.Subject, PreTokenizeFTS(e.AttrKey+" "+e.Content)); err != nil {
+		return Entry{}, err
+	}
+	// privacy boundary: only S2 content is vectorized; S1 PII stays local.
+	if s.embedder != nil && security.ClassifySensitivity(e.Content) == security.SensitivityS2 {
+		if vec, verr := s.embedder.EmbedInt8(ctx, e.AttrKey+" "+e.Content); verr == nil && len(vec) > 0 {
+			_, _ = tx.ExecContext(ctx,
+				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+				e.EntryID, s.embedder.ModelTag(), len(vec), vec, now)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Entry{}, err
+	}
+	return e, nil
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+const entryColumns = `entry_id, file, line_no, subject, category, attr_key, content, status,
+	observed_at, superseded_by, importance, triggers, project_keys, origin_class, session_kind,
+	source_ids, content_sha256, confidence, shareable, valid_from, valid_to, asserted,
+	recall_count, last_recalled_at, updated_at`
+
+func scanEntry(rows interface{ Scan(...any) error }) (Entry, error) {
+	var e Entry
+	var triggers, projects, sources string
+	var shareable, asserted int
+	if err := rows.Scan(&e.EntryID, &e.File, &e.LineNo, &e.Subject, &e.Category, &e.AttrKey, &e.Content, &e.Status,
+		&e.ObservedAt, &e.SupersededBy, &e.Importance, &triggers, &projects, &e.OriginClass, &e.SessionKind,
+		&sources, &e.ContentSHA256, &e.Confidence, &shareable, &e.ValidFrom, &e.ValidTo, &asserted,
+		&e.RecallCount, &e.LastRecalledAt, &e.UpdatedAt); err != nil {
+		return Entry{}, err
+	}
+	e.Triggers = decodeStringList(triggers)
+	e.ProjectKeys = decodeStringList(projects)
+	e.SourceIDs = decodeStringList(sources)
+	e.Shareable = shareable != 0
+	e.Asserted = asserted != 0
+	return e, nil
+}
+
+func decodeStringList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// ListEntries returns curated entries matching the filter, most important and
+// most recently updated first.
+func (s *LongTermStore) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, error) {
+	status := f.Status
+	if status == "" {
+		status = EntryStatusActive
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	query := `SELECT ` + entryColumns + ` FROM memory_entries WHERE status = ?`
+	args := []any{status}
+	if len(f.Subjects) > 0 {
+		query += ` AND subject IN (` + strings.TrimSuffix(strings.Repeat("?,", len(f.Subjects)), ",") + `)`
+		for _, sub := range f.Subjects {
+			args = append(args, sub)
+		}
+	}
+	if f.ProjectKey != "" {
+		query += ` AND project_keys LIKE ?`
+		args = append(args, `%"`+f.ProjectKey+`"%`)
+	}
+	if f.Shareable != nil {
+		v := 0
+		if *f.Shareable {
+			v = 1
+		}
+		query += ` AND shareable = ?`
+		args = append(args, v)
+	}
+	query += ` ORDER BY importance DESC, updated_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		e, serr := scanEntry(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// GetEntry fetches one curated entry by id, whatever its status.
+func (s *LongTermStore) GetEntry(ctx context.Context, entryID string) (Entry, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+entryColumns+` FROM memory_entries WHERE entry_id = ?`, strings.TrimSpace(entryID))
+	e, err := scanEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Entry{}, sql.ErrNoRows
+	}
+	return e, err
+}
+
+// AppendEntryToVault writes one curated entry into the Vault file that owns its
+// subject, then indexes it. An active line with the same (subject, key) is
+// replaced in place; otherwise the line is appended.
+func (s *LongTermStore) AppendEntryToVault(ctx context.Context, v *Vault, e Entry) (Entry, error) {
+	return s.AppendEntryToVaultCAS(ctx, v, e, "")
+}
+
+// AppendEntryToVaultCAS is AppendEntryToVault with a content-hash guard: when
+// expectedFileSHA256 is non-empty and the file changed underneath (an Obsidian
+// edit, another writer), nothing is written to the live file and the entry is
+// parked as a *.conflict-<ts>.md sibling instead.
+func (s *LongTermStore) AppendEntryToVaultCAS(ctx context.Context, v *Vault, e Entry, expectedFileSHA256 string) (Entry, error) {
+	if v == nil {
+		return Entry{}, errors.New("memory: nil vault")
+	}
+	if security.ClassifySensitivity(e.Content) == security.SensitivityS0 {
+		return Entry{}, security.ErrS0Blocked
+	}
+	path, err := v.CuratedPath(e.Subject, e.Category)
+	if err != nil {
+		return Entry{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return Entry{}, err
+	}
+	existing, rerr := os.ReadFile(path)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return Entry{}, rerr
+	}
+	if expectedFileSHA256 != "" && rerr == nil && sha256Hex(existing) != expectedFileSHA256 {
+		conflict := strings.TrimSuffix(path, ".md") + ".conflict-" + v.now().UTC().Format("20060102T150405Z") + ".md"
+		_ = os.WriteFile(conflict, []byte(FormatEntryLine(e)+"\n"), 0o600)
+		return Entry{}, ErrVaultConflict
+	}
+
+	body := string(existing)
+	lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
+	if body == "" {
+		lines = nil
+	}
+	rendered := FormatEntryLine(e)
+	lineNo := 0
+	if e.AttrKey != "" {
+		for i, line := range lines {
+			parsed, ok := ParseEntryLine(line)
+			if !ok || parsed.Status != EntryStatusActive {
+				continue
+			}
+			if parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey {
+				lines[i] = rendered
+				lineNo = i + 1
+				break
+			}
+		}
+	}
+	if lineNo == 0 {
+		lines = append(lines, rendered)
+		lineNo = len(lines)
+	}
+	next := strings.Join(lines, "\n") + "\n"
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(next), 0o600); err != nil {
+		return Entry{}, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return Entry{}, err
+	}
+
+	if rel, rerr := filepath.Rel(v.Root(), path); rerr == nil {
+		e.File = filepath.ToSlash(rel)
+	}
+	e.LineNo = lineNo
+	return s.UpsertEntry(ctx, e)
+}
+
+// SyncEntriesFromVault re-indexes the curated files. A line whose hash differs
+// from the indexed row is upserted; an indexed active entry whose line no
+// longer exists in any file is retired (superseded), never silently dropped.
+func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int, error) {
+	if v == nil {
+		return 0, errors.New("memory: nil vault")
+	}
+	if err := v.EnsureScaffold(); err != nil {
+		return 0, err
+	}
+	files, err := v.CuratedFiles()
+	if err != nil {
+		return 0, err
+	}
+	changed := 0
+	seen := map[string]bool{}
+	for _, rel := range files {
+		raw, rerr := os.ReadFile(filepath.Join(v.Root(), filepath.FromSlash(rel)))
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return changed, rerr
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			parsed, ok := ParseEntryLine(line)
+			if !ok || parsed.Status != EntryStatusActive {
+				continue
+			}
+			parsed.File = rel
+			parsed.LineNo = i + 1
+			hash := entryLineHash(parsed)
+			existing, ferr := s.findActiveForLine(ctx, parsed, hash)
+			if ferr != nil {
+				return changed, ferr
+			}
+			if existing != nil {
+				seen[existing.EntryID] = true
+				continue
+			}
+			stored, uerr := s.UpsertEntry(ctx, parsed)
+			if uerr != nil {
+				return changed, uerr
+			}
+			seen[stored.EntryID] = true
+			changed++
+		}
+	}
+	active, err := s.ListEntries(ctx, EntryFilter{Status: EntryStatusActive, Limit: 10000})
+	if err != nil {
+		return changed, err
+	}
+	now := s.now().Unix()
+	for _, a := range active {
+		if seen[a.EntryID] {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE memory_entries SET status = 'superseded', valid_to = ?, updated_at = ? WHERE entry_id = ?`,
+			now, now, a.EntryID); err != nil {
+			return changed, err
+		}
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, a.EntryID)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, a.EntryID)
+		changed++
+	}
+	return changed, nil
+}
+
+// findActiveForLine returns the indexed active entry that already represents
+// this file line: same key and same line hash, or for a keyless line the same
+// file and hash.
+func (s *LongTermStore) findActiveForLine(ctx context.Context, parsed Entry, hash string) (*Entry, error) {
+	var row *sql.Row
+	if parsed.AttrKey != "" {
+		row = s.db.QueryRowContext(ctx,
+			`SELECT `+entryColumns+` FROM memory_entries WHERE subject = ? AND attr_key = ? AND status = 'active' AND content_sha256 = ? LIMIT 1`,
+			parsed.Subject, parsed.AttrKey, hash)
+	} else {
+		row = s.db.QueryRowContext(ctx,
+			`SELECT `+entryColumns+` FROM memory_entries WHERE file = ? AND status = 'active' AND content_sha256 = ? LIMIT 1`,
+			parsed.File, hash)
+	}
+	e, err := scanEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// RebuildFTS repopulates memory_fts from the active entries, the legacy
+// time-aware facts and the episodes. The V92 migration drops the index to add
+// the kind column; this is what fills it again.
+func (s *LongTermStore) RebuildFTS(ctx context.Context) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts`); err != nil {
+		return 0, err
+	}
+	count := 0
+	insert := func(docID, kind, scope, tokens string) error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, ?, ?, ?)`,
+			docID, kind, scope, PreTokenizeFTS(tokens)); err != nil {
+			return err
+		}
+		count++
+		return nil
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT entry_id, subject, attr_key, content FROM memory_entries WHERE status = 'active'`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var id, subject, key, content string
+		if err := rows.Scan(&id, &subject, &key, &content); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if err := insert(id, "entry", subject, key+" "+content); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	rows, err = tx.QueryContext(ctx, `SELECT fact_id, scope, attr_key, content FROM memory_facts WHERE valid_to = 0`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var id, scope, key, content string
+		if err := rows.Scan(&id, &scope, &key, &content); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if err := insert(id, "fact", scope, key+" "+content); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	rows, err = tx.QueryContext(ctx, `SELECT episode_id, summary FROM memory_episodes`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var id, summary string
+		if err := rows.Scan(&id, &summary); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if err := insert(id, "episode", "episode", summary); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
