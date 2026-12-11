@@ -17,6 +17,22 @@ import (
 // (e.g. via Obsidian) and preserves the incoming draft in a *.conflict-<ts>.md sibling.
 var ErrVaultConflict = errors.New("memory/vault: concurrent edit detected; preserved conflict copy")
 
+// scaffoldDefaults returns the stock starter bodies keyed by their path
+// relative to the Vault root. EnsureScaffold writes them, and Vault
+// replication reads the same map to tell an untouched starter file from a
+// human edit, so the two can never drift apart.
+func scaffoldDefaults() map[string]string {
+	return map[string]string{
+		"profile/USER.md":         "---\nkind: profile/user\n---\n# USER\n\n<!-- Habits, rhythm, preferences, and long-term goals -->\n",
+		"profile/SOUL.md":         "---\nkind: profile/soul\n---\n# SOUL\n\n<!-- Voice, thinking style, humor, and independent perspective -->\n",
+		"profile/WORLDVIEW.md":    "---\nkind: profile/worldview\n---\n# WORLDVIEW\n\n<!-- Evidence-backed perspectives on technology, product, and macro trends -->\n",
+		"profile/TASTE.md":        "---\nkind: profile/taste\n---\n# TASTE\n\n<!-- Shared standards for code, design, writing, and execution -->\n",
+		"profile/RELATIONSHIP.md": "---\nkind: profile/relationship\n---\n# RELATIONSHIP\n\n<!-- Shared milestones, shorthand, and interaction boundaries -->\n",
+		"profile/NARRATIVE.md":    "---\nkind: memory/narrative\n---\n# NARRATIVE\n\n<!-- Living prose portrait; the engine refreshes it unless you edit it -->\n",
+		"MEMORY.md":               "---\nkind: curated/world\n---\n# MEMORY\n\n<!-- Environment facts, conventions, and reusable world knowledge -->\n",
+	}
+}
+
 // ProfileFiles lists the five canonical open Vault identity/relationship documents.
 var ProfileFiles = []string{
 	"USER.md",
@@ -48,11 +64,15 @@ func NewVault(root string) *Vault {
 func (v *Vault) Root() string { return v.root }
 
 // EnsureScaffold creates the standard v0.2.0 open Vault directory layout and
-// starter profile files if they do not already exist.
+// starter profile files if they do not already exist. A pre-V92 narrative at
+// <vault>/MEMORY.md is moved to profile/NARRATIVE.md first so the root
+// MEMORY.md can become the curated world tier.
 func (v *Vault) EnsureScaffold() error {
+	if err := MigrateVaultLayout(v.root); err != nil {
+		return err
+	}
 	dirs := []string{
 		filepath.Join(v.root, "profile"),
-		filepath.Join(v.root, "facts"),
 		filepath.Join(v.root, "episodes", "daily"),
 		filepath.Join(v.root, "episodes", "weekly"),
 		filepath.Join(v.root, "episodes", "monthly"),
@@ -65,15 +85,9 @@ func (v *Vault) EnsureScaffold() error {
 			return err
 		}
 	}
-	defaults := map[string]string{
-		"USER.md":         "---\nkind: profile/user\n---\n# USER\n\n<!-- Habits, rhythm, preferences, and long-term goals -->\n",
-		"SOUL.md":         "---\nkind: profile/soul\n---\n# SOUL\n\n<!-- Voice, thinking style, humor, and independent perspective -->\n",
-		"WORLDVIEW.md":    "---\nkind: profile/worldview\n---\n# WORLDVIEW\n\n<!-- Evidence-backed perspectives on technology, product, and macro trends -->\n",
-		"TASTE.md":        "---\nkind: profile/taste\n---\n# TASTE\n\n<!-- Shared standards for code, design, writing, and execution -->\n",
-		"RELATIONSHIP.md": "---\nkind: profile/relationship\n---\n# RELATIONSHIP\n\n<!-- Shared milestones, shorthand, and interaction boundaries -->\n",
-	}
-	for name, body := range defaults {
-		p := filepath.Join(v.root, "profile", name)
+	defaults := scaffoldDefaults()
+	for rel, body := range defaults {
+		p := filepath.Join(v.root, filepath.FromSlash(rel))
 		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 				return err

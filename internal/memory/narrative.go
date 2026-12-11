@@ -18,7 +18,9 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
-const narrativeFileName = "MEMORY.md"
+// narrativeFileName is the living portrait's path inside the Vault. The root
+// MEMORY.md belongs to the curated world tier since V92.
+const narrativeFileName = narrativeFile
 
 // NarrativeDoc represents the human-readable, paragraph-based living memory
 // portrait stored at <vault>/MEMORY.md (directly readable in Obsidian and the
@@ -374,7 +376,8 @@ func renderNarrativeFile(body, sourceHash, generatedBy string, userEdited bool, 
 	return b.String()
 }
 
-// ReadNarrative reads the living prose memory from <vault>/MEMORY.md.
+// ReadNarrative reads the living prose memory from <vault>/profile/NARRATIVE.md,
+// falling back to a pre-V92 narrative still at <vault>/MEMORY.md.
 // Missing files return an empty NarrativeDoc without error.
 func (v *Vault) ReadNarrative() (NarrativeDoc, error) {
 	if err := v.EnsureScaffold(); err != nil {
@@ -383,7 +386,12 @@ func (v *Vault) ReadNarrative() (NarrativeDoc, error) {
 	p := v.narrativePath()
 	raw, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
-		return NarrativeDoc{Path: p}, nil
+		legacy := filepath.Join(v.root, legacyNarrative)
+		if lr, lerr := os.ReadFile(legacy); lerr == nil && looksLikeNarrative(lr) {
+			p, raw, err = legacy, lr, nil
+		} else {
+			return NarrativeDoc{Path: p}, nil
+		}
 	}
 	if err != nil {
 		return NarrativeDoc{}, err
@@ -405,9 +413,9 @@ func (v *Vault) ReadNarrative() (NarrativeDoc, error) {
 	}, nil
 }
 
-// WriteNarrativeCAS atomically updates <vault>/MEMORY.md with SHA-256 optimistic
-// locking (preserving concurrent external edits as MEMORY.conflict-<ts>.md) and
-// hard S0 secret blocking.
+// WriteNarrativeCAS atomically updates <vault>/profile/NARRATIVE.md with
+// SHA-256 optimistic locking (preserving concurrent external edits as a
+// NARRATIVE.conflict-<ts>.md sibling) and hard S0 secret blocking.
 func (v *Vault) WriteNarrativeCAS(expectedSHA256, content, sourceHash, generatedBy string, userEdited bool) (NarrativeDoc, error) {
 	if security.ClassifySensitivity(content) == security.SensitivityS0 {
 		return NarrativeDoc{}, security.ErrS0Blocked
@@ -428,7 +436,7 @@ func (v *Vault) WriteNarrativeCAS(expectedSHA256, content, sourceHash, generated
 	rendered := renderNarrativeFile(content, sourceHash, generatedBy, userEdited, now)
 	if expectedSHA256 != "" && curHash != "" && expectedSHA256 != curHash {
 		ts := v.now().UTC().Format("20060102T150405Z")
-		conflictPath := filepath.Join(v.root, fmt.Sprintf("MEMORY.conflict-%s.md", ts))
+		conflictPath := strings.TrimSuffix(p, ".md") + ".conflict-" + ts + ".md"
 		_ = os.WriteFile(conflictPath, []byte(rendered), 0o600)
 		return NarrativeDoc{
 			Path:        conflictPath,

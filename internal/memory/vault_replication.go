@@ -470,21 +470,12 @@ func ApplyVaultFilesCAS(
 	return applied, conflicts, deleted, nil
 }
 
-// isDefaultScaffoldProfile reports whether an un-synced profile file on a brand-new
-// replica still contains only the stock empty starter scaffold from EnsureScaffold,
-// so initial replication from the primary can cleanly fast-forward it without a false conflict.
+// isDefaultScaffoldProfile reports whether an un-synced file on a brand-new
+// replica still contains only the stock empty starter scaffold from
+// EnsureScaffold, so initial replication from the primary can cleanly
+// fast-forward it without a false conflict.
 func isDefaultScaffoldProfile(relPath, content string) bool {
-	if !strings.HasPrefix(relPath, "profile/") {
-		return false
-	}
-	defaults := map[string]string{
-		"profile/USER.md":         "---\nkind: profile/user\n---\n# USER\n\n<!-- Habits, rhythm, preferences, and long-term goals -->\n",
-		"profile/SOUL.md":         "---\nkind: profile/soul\n---\n# SOUL\n\n<!-- Voice, thinking style, humor, and independent perspective -->\n",
-		"profile/WORLDVIEW.md":    "---\nkind: profile/worldview\n---\n# WORLDVIEW\n\n<!-- Evidence-backed perspectives on technology, product, and macro trends -->\n",
-		"profile/TASTE.md":        "---\nkind: profile/taste\n---\n# TASTE\n\n<!-- Shared standards for code, design, writing, and execution -->\n",
-		"profile/RELATIONSHIP.md": "---\nkind: profile/relationship\n---\n# RELATIONSHIP\n\n<!-- Shared milestones, shorthand, and interaction boundaries -->\n",
-	}
-	stock, ok := defaults[relPath]
+	stock, ok := scaffoldDefaults()[relPath]
 	return ok && content == stock
 }
 
