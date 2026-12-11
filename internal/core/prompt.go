@@ -685,26 +685,15 @@ func withSkills(c *Core, intent, project, query string, budget int, loc ...i18n.
 	return b.String() + suffix + intent, used
 }
 
-// logTask appends one daily-log line recording a task outcome. The daily log is
-// operational warm layer. External task history never opens a promotion gate.
+// logTask records a task outcome in the episodic event log. The observation is
+// untrusted (the task title is external text), so it can never be promoted
+// into curated memory.
 func (c *Core) logTask(title string, ok bool, loc ...i18n.Locale) {
 	c.logProjectTask(title, ok, "", loc...)
 }
 
 func (c *Core) logProjectTask(title string, ok bool, project string, loc ...i18n.Locale) {
-	daily := c.daily
-	if project != "" {
-		if c.projectsRoot == "" {
-			return
-		}
-		var err error
-		daily, err = memory.NewProjects(c.projectsRoot).Daily(project)
-		if err != nil {
-			c.logger.Warn("project daily log", "err", err)
-			return
-		}
-	}
-	if daily == nil {
+	if c.db == nil {
 		return
 	}
 	targetLoc := i18n.ChineseSimp
@@ -716,8 +705,14 @@ func (c *Core) logProjectTask(title string, ok bool, project string, loc ...i18n
 		status = i18n.T(targetLoc, "prompt.task.status.fail")
 	}
 	line := i18n.Tf(targetLoc, "prompt.task.log_format", "title", title, "status", status)
-	if err := daily.AppendExternal(time.Now(), security.Redact(line)); err != nil {
-		c.logger.Warn("append daily log", "err", err)
+	if _, err := memory.NewLongTermStore(c.db).AppendWorkObservation(context.Background(), memory.WorkObservation{
+		Project: project,
+		Text:    security.Redact(line),
+		Kind:    "task.outcome",
+		Origin:  memory.OriginUntrusted,
+		Session: memory.SessionBackground,
+	}); err != nil {
+		c.logger.Warn("append task observation", "err", err)
 	}
 	if ok && project != "" && c.db != nil {
 		// Post-task distillation (v0.2.0): write reusable project continuity strictly

@@ -4700,32 +4700,24 @@ func (e *Engine) noteTaskDailyObservation(ctx context.Context, taskID, text stri
 	e.noteDailyObservation(memory.WithScopeProject(ctx, task.Project), text)
 }
 
-// noteDailyObservation records redacted operational history. A model-generated
-// summary is not an independent observation of a lasting user fact and must
-// never open the Dreamer's trusted-provenance gate.
+// noteDailyObservation records redacted operational history in the episodic
+// event log. A model-generated summary is not an independent observation of a
+// lasting user fact: it is agent-derived, and a tainted turn makes it untrusted.
 func (e *Engine) noteDailyObservation(ctx context.Context, text string) {
-	if strings.TrimSpace(text) == "" {
+	if strings.TrimSpace(text) == "" || e.db == nil {
 		return
 	}
-	daily := e.daily
-	if project, _ := memory.ScopeProject(ctx); project != "" {
-		if e.projects == nil {
-			return
-		}
-		var err error
-		daily, err = e.projects.Daily(project)
-		if err != nil {
-			if e.logger != nil {
-				e.logger.Warn("project daily log", "err", err)
-			}
-			return
-		}
+	project, _ := memory.ScopeProject(ctx)
+	origin := memory.OriginAgent
+	if askTaintedFromContext(ctx) {
+		origin = memory.OriginUntrusted
 	}
-	if daily == nil {
-		return
-	}
-	text = security.Redact(text)
-	if err := daily.AppendExternal(time.Now(), text); err != nil && e.logger != nil {
+	if _, err := memory.NewLongTermStore(e.db).AppendWorkObservation(ctx, memory.WorkObservation{
+		Project: project,
+		Text:    security.Redact(text),
+		Origin:  origin,
+		Session: memory.SessionInteractive,
+	}); err != nil && e.logger != nil {
 		e.logger.Warn("append daily observation", "err", err)
 	}
 }
