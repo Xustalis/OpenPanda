@@ -396,7 +396,7 @@ func TestDreamsEditIncludesBeyond64KiBAndRejectsConcurrentAppend(t *testing.T) {
 	}
 	version := snapshot["versions"].(map[string]any)["dreams"].(string)
 	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
-	if err := diary.Append(memory.Report{}, time.Now()); err != nil {
+	if err := diary.Append(memory.ConsolidationReport{}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	code, _ := doJSON(t, h, authedReq(http.MethodPut, "/api/memory/dreams", memoryBody(t, large+"edit", version)))

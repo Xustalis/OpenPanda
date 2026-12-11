@@ -202,7 +202,7 @@ func TestMemoryGraphReceiptRequiresRetainedFact(t *testing.T) {
 		t.Fatal(err)
 	}
 	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
-	if err := diary.Append(memory.Report{Promoted: []string{fact.Entry(), "task completed"}}, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)); err != nil {
+	if err := diary.Append(memory.ConsolidationReport{Promoted: []string{fact.Entry(), "task completed"}}, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	_, out := doJSON(t, h, authedReq(http.MethodGet, "/api/memory/graph", nil))
@@ -252,7 +252,7 @@ func TestMemoryGraphReceiptUsesSelectedCanonicalSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
-	if err := diary.Append(memory.Report{Promoted: []string{old, current}}, time.Now()); err != nil {
+	if err := diary.Append(memory.ConsolidationReport{Promoted: []string{old, current}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	status, out := doJSON(t, h, authedReq(http.MethodGet, "/api/memory/graph", nil))
