@@ -613,38 +613,25 @@ func runDaemon(args []string) {
 	// production wiring of daily.Prune, once per day, independently of the
 	// dream cadence). Promotions land in the audit log (EvMemoryPromotion) so
 	// the Web console can show — and correct or delete — what was memorized.
-	dreamer := memory.NewDreamer(hermes)
-	dreamer.BlockExternalPromotion = cfg.Memory.BlockExternalPromotion
+	vaultRoot := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
+	vault := memory.NewVault(vaultRoot)
+	consolidator := memory.NewConsolidator(db, vault, memory.NewLazyCompleter(func() memory.PromptCompleter {
+		if client := coreNode.BusinessModel(); client != nil {
+			return client
+		}
+		return nil
+	}), "primary")
 	audit := security.NewAudit(db)
-	// P2-9: the dreamer's audit records carry the same attestation as the
+	// P2-9: the consolidation audit records carry the same attestation as the
 	// kernel's. Install the signer before the scheduler goroutine starts —
 	// an unsigned row written between goroutine launch and signing would
 	// fail VerifyChain's "no unsigned rows after signed" rule.
 	if pub, priv, ok := core.LoadNodeKey(db); ok {
 		audit.SetSigner(pub, priv)
 	}
-	dreamer.OnPromotion = func(entry string, viaWhitelist bool) {
-		channel := "threshold"
-		if viaWhitelist {
-			channel = "whitelist"
-		}
-		target := "MEMORY.md"
-		if fact, err := memory.ClassifyFact(entry, "", ""); err == nil && fact.Target() == "user" {
-			target = "USER.md"
-		}
-		if err := audit.Record(ctx, security.Entry{
-			Who:    cfg.Node.Name,
-			What:   core.EvMemoryPromotion,
-			Target: target,
-			Result: "ok",
-			Detail: channel + ": " + entry,
-		}); err != nil {
-			logger.Warn("record memory promotion", "err", err)
-		}
-	}
 	dreamSched := memory.NewScheduler(
-		dreamer,
-		memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")),
+		consolidator,
+		memory.NewDreamDiary(filepath.Join(vaultRoot, "DREAMS.md")),
 		func() bool { return coreNode.Idle(ctx) },
 		5*time.Minute,
 	).WithDaily(daily).WithProjects(projects)
@@ -687,12 +674,23 @@ func runDaemon(args []string) {
 		return nil
 	})
 	collider := memory.NewCollider(db, unresolved, colliderModel, memory.ColliderOptions{})
-	dreamSched.OnDream = func(_ memory.Report) {
+	dreamSched.OnDream = func(rep memory.ConsolidationReport) {
+		for _, key := range rep.Promoted {
+			if err := audit.Record(ctx, security.Entry{
+				Who:    cfg.Node.Name,
+				What:   core.EvMemoryPromotion,
+				Target: key,
+				Result: "ok",
+				Detail: "consolidation",
+			}); err != nil {
+				logger.Warn("record memory promotion", "err", err)
+			}
+		}
 		if err := budgets.CanSpend(ctx, proactive.BucketOrganize, 600); err != nil {
 			logger.Info("collider skipped by organize budget/429 guard", "reason", err)
 			return
 		}
-		frags := memory.RecentDailyFragments(daily, time.Now(), 3, 24)
+		frags := memory.RecentEventFragments(db, time.Now(), 3, 24)
 		if len(frags) == 0 {
 			return
 		}

@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// maxCuratedFileBytes bounds one curated file. A rewrite that exceeds it is
+	// refused; the sweep falls back to appending so memory never grows unbounded.
+	maxCuratedFileBytes = 32 << 10
+	// minRetainedFraction is the retention floor for a whole-file rewrite: a
+	// rewrite that loses more than half of the active entries is rejected.
+	minRetainedFraction = 0.5
+	// consolidationCursorKey names the memory_meta row holding the highest event
+	// seq a sweep has already considered.
+	consolidationCursorKey = "consolidation_cursor"
+	consolidationMinCount  = 3
+	consolidationMinDays   = 3
+	consolidationMinScore  = 0.8
+	recallLoopJaccard      = 0.9
+	recallLoopWindow       = 30 * 24 * time.Hour
+)
+
+// candidateKinds are the event kinds the consolidator reads. Raw conversation
+// turns are evidence for the semantic distiller, not consolidation input.
+var candidateKinds = []string{"work.observation", "distill.candidate"}
+
+// ConsolidationReport summarizes one sweep for the scheduler, the diary and the
+// console.
+type ConsolidationReport struct {
+	Candidates int
+	Promoted   []string
+	Rejected   map[string]string
+	Rewritten  []string
+	Appended   []string
+	Themes     map[string]int
+}
+
+// Consolidator is the only regular writer of the curated tier. It reads the
+// episodic event log, applies two gates in sequence, and rewrites the Vault
+// files under a content-hash guard.
+type Consolidator struct {
+	db        *sql.DB
+	vault     *Vault
+	completer PromptCompleter
+	modelTag  string
+	diary     *DreamDiary
+	now       func() time.Time
+}
+
+// lazyCompleter resolves the model at call time, so a node that starts before
+// its model is configured (or hot-swaps it later) still consolidates once one
+// is available.
+type lazyCompleter struct {
+	resolve func() PromptCompleter
+}
+
+// NewLazyCompleter wraps a resolver into a PromptCompleter. A resolver that
+// returns nil fails the call with an error instead of panicking.
+func NewLazyCompleter(resolve func() PromptCompleter) PromptCompleter {
+	return lazyCompleter{resolve: resolve}
+}
+
+func (l lazyCompleter) Complete(ctx context.Context, system, user string) (string, error) {
+	if l.resolve == nil {
+		return "", errors.New("memory: no model resolver configured")
+	}
+	c := l.resolve()
+	if c == nil {
+		return "", errors.New("memory: no model configured")
+	}
+	return c.Complete(ctx, system, user)
+}
+
+// NewConsolidator builds a consolidator. A nil completer disables promotion:
+// the sweep still advances its cursor and reports every eligible candidate as
+// rejected for lack of a model.
+func NewConsolidator(db *sql.DB, vault *Vault, completer PromptCompleter, modelTag string) *Consolidator {
+	return &Consolidator{db: db, vault: vault, completer: completer, modelTag: modelTag, now: time.Now}
+}
+
+// WithDiary attaches the DREAMS.md diary so an accepted sweep records itself.
+func (c *Consolidator) WithDiary(d *DreamDiary) *Consolidator {
+	c.diary = d
+	return c
+}
+
+// StateDir is where the consolidator keeps pre-images and its lock.
+func (c *Consolidator) StateDir() string {
+	if c.vault == nil {
+		return ""
+	}
+	return filepath.Join(c.vault.Root(), ".dreams")
+}
+
+type candidate struct {
+	Text      string
+	Count     int
+	Days      map[string]bool
+	First     time.Time
+	Last      time.Time
+	Origins   map[OriginClass]bool
+	Sessions  map[SessionKind]bool
+	SourceIDs []string
+	MaxSeq    int64
+}
+
+type fileSnapshot struct {
+	rel         string
+	content     string
+	hash        string
+	activeCount int
+	activeKeys  map[string]bool
+}
+
+// Sweep runs one Light → REM → Deep consolidation pass.
+func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
+	rep := ConsolidationReport{Rejected: map[string]string{}, Themes: map[string]int{}}
+	if c.db == nil || c.vault == nil {
+		return rep, errors.New("memory: consolidator needs a database and a vault")
+	}
+	if err := c.vault.EnsureScaffold(); err != nil {
+		return rep, err
+	}
+	cursor := c.cursor(ctx)
+	cands, maxSeq, err := c.light(ctx, cursor)
+	if err != nil {
+		return rep, err
+	}
+	rep.Candidates = len(cands)
+
+	recalled, err := c.recentlyRecalled(ctx)
+	if err != nil {
+		return rep, err
+	}
+	existing, err := c.activeEntryTexts(ctx)
+	if err != nil {
+		return rep, err
+	}
+
+	var eligible []*candidate
+	for _, cand := range cands {
+		rep.Themes[dominantTheme(cand.Text)]++
+		if reason := c.gateOne(cand, recalled, existing); reason != "" {
+			rep.Rejected[cand.Text] = reason
+			continue
+		}
+		eligible = append(eligible, cand)
+	}
+	if len(eligible) == 0 {
+		return rep, c.saveCursor(ctx, maxSeq)
+	}
+	if c.completer == nil {
+		for _, cand := range eligible {
+			rep.Rejected[cand.Text] = "no_model"
+		}
+		return rep, c.saveCursor(ctx, maxSeq)
+	}
+
+	snapshot, err := c.snapshot()
+	if err != nil {
+		return rep, err
+	}
+	sys, user := consolidationPrompt(snapshot, eligible)
+	raw, err := c.completer.Complete(ctx, sys, user)
+	if err != nil {
+		return rep, err
+	}
+	plan, err := parseConsolidationPlan(raw)
+	if err != nil {
+		for _, cand := range eligible {
+			rep.Rejected[cand.Text] = "rewrite_unparseable"
+		}
+		return rep, c.saveCursor(ctx, maxSeq)
+	}
+
+	for _, f := range plan.Files {
+		rel := filepath.ToSlash(strings.TrimSpace(f.Path))
+		snap, ok := snapshot[rel]
+		if !ok {
+			rep.Rejected["file:"+rel] = "unknown_path"
+			continue
+		}
+		newActive := activeEntriesIn(f.Content)
+		retained := 0
+		for _, e := range newActive {
+			if snap.activeKeys[entryKey(e)] {
+				retained++
+			}
+		}
+		if len(f.Content) > maxCuratedFileBytes || float64(retained) < float64(snap.activeCount)*minRetainedFraction {
+			c.appendFallback(snap, newActive, &rep)
+			continue
+		}
+		path := filepath.Join(c.vault.Root(), filepath.FromSlash(rel))
+		if cur, rerr := os.ReadFile(path); rerr == nil && sha256Hex(cur) != snap.hash {
+			// Someone edited the file while the model was thinking: never
+			// overwrite it; append the new entries instead.
+			c.appendFallback(snap, newActive, &rep)
+			continue
+		}
+		c.writePreimage(snap)
+		if err := writeFileAtomic(path, []byte(f.Content), 0o600); err != nil {
+			return rep, err
+		}
+		rep.Rewritten = append(rep.Rewritten, rel)
+		for _, e := range newActive {
+			if !snap.activeKeys[entryKey(e)] {
+				rep.Promoted = append(rep.Promoted, entryKey(e))
+			}
+		}
+	}
+
+	if _, err := NewLongTermStore(c.db).SyncEntriesFromVault(ctx, c.vault); err != nil {
+		return rep, err
+	}
+	if c.diary != nil {
+		_ = c.diary.AppendSweep(rep, c.now())
+	}
+	return rep, c.saveCursor(ctx, maxSeq)
+}
+
+// light reads the events after the cursor and dedupes them into candidates.
+func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, int64, error) {
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidateKinds)), ",")
+	args := make([]any, 0, len(candidateKinds)+1)
+	args = append(args, cursor)
+	for _, k := range candidateKinds {
+		args = append(args, k)
+	}
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT seq, origin_class, session_kind, payload_json, created_at FROM memory_events
+		 WHERE seq > ? AND deleted_at = 0 AND kind IN (`+placeholders+`) ORDER BY seq ASC`, args...)
+	if err != nil {
+		return nil, cursor, err
+	}
+	defer rows.Close()
+
+	byText := map[string]*candidate{}
+	var order []string
+	maxSeq := cursor
+	for rows.Next() {
+		var seq, createdAt int64
+		var origin, session, payload string
+		if err := rows.Scan(&seq, &origin, &session, &payload, &createdAt); err != nil {
+			return nil, cursor, err
+		}
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+		text := sanitizeEntry(observationText(payload))
+		if text == "" {
+			continue
+		}
+		cand := byText[text]
+		if cand == nil {
+			cand = &candidate{
+				Text:     text,
+				Days:     map[string]bool{},
+				Origins:  map[OriginClass]bool{},
+				Sessions: map[SessionKind]bool{},
+			}
+			byText[text] = cand
+			order = append(order, text)
+		}
+		day := time.Unix(createdAt, 0).UTC().Format("2006-01-02")
+		seen := time.Unix(createdAt, 0).UTC()
+		cand.Count++
+		cand.Days[day] = true
+		cand.SourceIDs = append(cand.SourceIDs, "ev-"+strconv.FormatInt(seq, 10))
+		if cand.Origins[OriginClass(origin)] {
+			// already recorded
+		} else {
+			cand.Origins[OriginClass(origin)] = true
+		}
+		cand.Sessions[SessionKind(session)] = true
+		if cand.Count == 1 || seen.Before(cand.First) {
+			cand.First = seen
+		}
+		if seen.After(cand.Last) {
+			cand.Last = seen
+		}
+		if seq > cand.MaxSeq {
+			cand.MaxSeq = seq
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, cursor, err
+	}
+
+	out := make([]*candidate, 0, len(order))
+	for _, text := range order {
+		out = append(out, byText[text])
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Count > out[j].Count })
+	return out, maxSeq, nil
+}
+
+// gateOne is the rule-based gate. It returns the rejection reason, or "" when
+// the candidate may go to the consolidation model. Untrusted and system origins
+// and heartbeat and cron runs are removed structurally, before any prompt is
+// built; they are not a score penalty.
+func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) string {
+	for origin := range cand.Origins {
+		if origin == "" {
+			continue
+		}
+		if origin == OriginUntrusted || origin == OriginSystem {
+			return "untrusted_origin"
+		}
+	}
+	for session := range cand.Sessions {
+		if session == SessionHeartbeat || session == SessionCron {
+			return "session_kind"
+		}
+	}
+	for _, r := range recalled {
+		if tokenJaccard(cand.Text, r) >= recallLoopJaccard {
+			return "recall_loop"
+		}
+	}
+	if cand.Count < consolidationMinCount || len(cand.Days) < consolidationMinDays {
+		return "insufficient_recurrence"
+	}
+	score := scoreCandidate(
+		noveltySignal(cand.Text, existing),
+		frequencySignal(cand.Count),
+		queryDiversitySignal(len(cand.Days)),
+		recencySignal(cand.Last, c.now()),
+		consolidationSignal(cand.First, cand.Last),
+		conceptualSignal(cand.Text),
+	)
+	if score < consolidationMinScore {
+		return "low_score"
+	}
+	return ""
+}
+
+func (c *Consolidator) cursor(ctx context.Context) int64 {
+	var raw string
+	if err := c.db.QueryRowContext(ctx, `SELECT meta_value FROM memory_meta WHERE meta_key = ?`, consolidationCursorKey).Scan(&raw); err != nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func (c *Consolidator) saveCursor(ctx context.Context, seq int64) error {
+	_, err := c.db.ExecContext(ctx,
+		`INSERT INTO memory_meta(meta_key, meta_value, updated_at) VALUES(?, ?, ?)
+		 ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at`,
+		consolidationCursorKey, strconv.FormatInt(seq, 10), c.now().Unix())
+	return err
+}
+
+func (c *Consolidator) recentlyRecalled(ctx context.Context) ([]string, error) {
+	since := c.now().Add(-recallLoopWindow).Unix()
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT content FROM memory_entries WHERE status = 'active' AND last_recalled_at >= ?`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			return nil, err
+		}
+		out = append(out, content)
+	}
+	return out, rows.Err()
+}
+
+func (c *Consolidator) activeEntryTexts(ctx context.Context) ([]string, error) {
+	rows, err := c.db.QueryContext(ctx, `SELECT content FROM memory_entries WHERE status = 'active'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			return nil, err
+		}
+		out = append(out, content)
+	}
+	return out, rows.Err()
+}
+
+func (c *Consolidator) snapshot() (map[string]fileSnapshot, error) {
+	files, err := c.vault.CuratedFiles()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]fileSnapshot, len(files))
+	for _, rel := range files {
+		raw, rerr := os.ReadFile(filepath.Join(c.vault.Root(), filepath.FromSlash(rel)))
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, rerr
+		}
+		active := activeEntriesIn(string(raw))
+		keys := make(map[string]bool, len(active))
+		for _, e := range active {
+			keys[entryKey(e)] = true
+		}
+		out[rel] = fileSnapshot{
+			rel:         rel,
+			content:     string(raw),
+			hash:        sha256Hex(raw),
+			activeCount: len(active),
+			activeKeys:  keys,
+		}
+	}
+	return out, nil
+}
+
+// appendFallback adds only the entries a rejected rewrite introduced, leaving
+// every existing line (including a concurrent human edit) untouched.
+func (c *Consolidator) appendFallback(snap fileSnapshot, entries []Entry, rep *ConsolidationReport) {
+	var fresh []Entry
+	for _, e := range entries {
+		if !snap.activeKeys[entryKey(e)] {
+			fresh = append(fresh, e)
+		}
+	}
+	if len(fresh) == 0 {
+		rep.Rejected["file:"+snap.rel] = "rewrite_invalid"
+		return
+	}
+	path := filepath.Join(c.vault.Root(), filepath.FromSlash(snap.rel))
+	raw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		rep.Rejected["file:"+snap.rel] = "append_failed"
+		return
+	}
+	body := strings.TrimRight(string(raw), "\n")
+	for _, e := range fresh {
+		body += "\n" + FormatEntryLine(e)
+		rep.Promoted = append(rep.Promoted, entryKey(e))
+	}
+	if err := writeFileAtomic(path, []byte(body+"\n"), 0o600); err != nil {
+		rep.Rejected["file:"+snap.rel] = "append_failed"
+		return
+	}
+	rep.Appended = append(rep.Appended, snap.rel)
+}
+
+func (c *Consolidator) writePreimage(snap fileSnapshot) {
+	dir := filepath.Join(c.StateDir(), "preimages")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	name := filepath.Base(snap.rel) + "." + strconv.FormatInt(c.now().Unix(), 10) + ".md"
+	_ = os.WriteFile(filepath.Join(dir, name), []byte(snap.content), 0o600)
+}
+
+// activeEntriesIn returns the active curated entries a file body contains.
+func activeEntriesIn(content string) []Entry {
+	var out []Entry
+	for _, line := range strings.Split(content, "\n") {
+		e, ok := ParseEntryLine(line)
+		if !ok || e.Status != EntryStatusActive {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func entryKey(e Entry) string {
+	return e.Subject + "/" + e.AttrKey
+}
+
+func tokenJaccard(a, b string) float64 {
+	ta, tb := tokenize(a), tokenize(b)
+	if len(ta) == 0 || len(tb) == 0 {
+		return 0
+	}
+	inter := 0
+	for w := range ta {
+		if _, ok := tb[w]; ok {
+			inter++
+		}
+	}
+	union := len(ta) + len(tb) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+type consolidationPlan struct {
+	Files []struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	} `json:"files"`
+}
+
+func parseConsolidationPlan(raw string) (consolidationPlan, error) {
+	var plan consolidationPlan
+	cleaned := strings.TrimSpace(raw)
+	start := strings.Index(cleaned, "{")
+	end := strings.LastIndex(cleaned, "}")
+	if start < 0 || end <= start {
+		return plan, errors.New("memory: consolidation output is not JSON")
+	}
+	if err := json.Unmarshal([]byte(cleaned[start:end+1]), &plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
+}
+
+func consolidationPrompt(snapshot map[string]fileSnapshot, eligible []*candidate) (string, string) {
+	const sys = `You are OpenPanda's memory consolidator. You receive the current curated memory files and a list of candidate observations that already passed the promotion gates. Produce a revised version of each file that needs to change.
+Rules:
+- Merge duplicates, retire superseded entries by key, keep entries compact, preserve source anchors.
+- Every entry is one line: "- <text> <!-- subject:user|self|world|project:<id> category:<c> key:<stable.key> status:active observed:YYYY-MM-DD importance:1-10 trigger:<a,b> source:<ids> -->".
+- Never invent facts beyond the candidates. Never drop more than half of the existing active entries.
+- Return STRICT JSON only: {"files":[{"path":"<one of the given paths>","content":"<full file content>"}]}.`
+
+	var b strings.Builder
+	b.WriteString("Current curated files:\n")
+	rels := make([]string, 0, len(snapshot))
+	for rel := range snapshot {
+		rels = append(rels, rel)
+	}
+	sort.Strings(rels)
+	for _, rel := range rels {
+		b.WriteString("\n=== " + rel + " ===\n")
+		b.WriteString(snapshot[rel].content)
+		if !strings.HasSuffix(snapshot[rel].content, "\n") {
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\nCandidates (each with its source event ids):\n")
+	for _, cand := range eligible {
+		b.WriteString("- " + cand.Text + " [source: " + strings.Join(cand.SourceIDs, ",") + "]\n")
+	}
+	return sys, b.String()
+}
+
+// dominantTheme returns a deterministic concept token to group a candidate
+// under, or the "general" bucket when it has none.
+func dominantTheme(text string) string {
+	best := ""
+	for w := range tokenize(text) {
+		if isConceptToken(w) && (best == "" || w < best) {
+			best = w
+		}
+	}
+	if best == "" {
+		return "general"
+	}
+	return best
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("memory: replace %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}

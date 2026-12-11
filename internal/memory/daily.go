@@ -19,6 +19,9 @@ const (
 	dailyArchiveDays = 30
 	dailyDeleteDays  = 90
 	dailyLayout      = "2006-01-02"
+	// maxDailyDreamBytes bounds one daily log: an oversized file fails visibly
+	// instead of being read into memory whole.
+	maxDailyDreamBytes = 2 << 20
 )
 
 // Daily appends to and prunes the warm-layer daily logs under memory/daily/.
@@ -153,6 +156,16 @@ func (d *Daily) append(now time.Time, entry string, external bool) error {
 // log line.
 func sanitizeEntry(entry string) string {
 	return strings.Join(strings.Fields(entry), " ")
+}
+
+// stripDailyPrefix removes the "- 15:04:05 " prefix Daily.Append writes.
+func stripDailyPrefix(line string) string {
+	s := strings.TrimSpace(line)
+	s = strings.TrimPrefix(s, "- ")
+	if len(s) >= 8 && s[2] == ':' && s[5] == ':' {
+		s = strings.TrimSpace(s[8:])
+	}
+	return s
 }
 
 // Prune enforces the retention windows at now: files older than deleteDays are

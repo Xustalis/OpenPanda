@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -131,8 +132,47 @@ func parseColliderJSON(raw string) CollisionResult {
 	}
 }
 
+// RecentEventFragments reads up to maxLines recent episodic observation texts
+// from the last N days to feed the Collider. The input is deliberately
+// unfiltered — whatever the assistant noticed, not what relates to the user —
+// and carries no user-profile content: only work observations and distillation
+// candidates are eligible, never raw conversation turns.
+func RecentEventFragments(db *sql.DB, now time.Time, days, maxLines int) []string {
+	if db == nil || days <= 0 || maxLines <= 0 {
+		return nil
+	}
+	since := now.AddDate(0, 0, -days).Unix()
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidateKinds)), ",")
+	args := make([]any, 0, len(candidateKinds)+2)
+	args = append(args, since, maxLines)
+	for _, k := range candidateKinds {
+		args = append(args, k)
+	}
+	rows, err := db.Query(
+		`SELECT payload_json FROM memory_events
+		 WHERE created_at >= ? AND deleted_at = 0 AND kind IN (`+placeholders+`)
+		 ORDER BY seq DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			break
+		}
+		if text := observationText(payload); text != "" {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
 // RecentDailyFragments reads up to maxLines non-empty lines from the last N
 // days of daily logs to feed the Collider without pre-filtering by topic.
+// Since V92 the daily logs are frozen; new installations should use
+// RecentEventFragments.
 func RecentDailyFragments(daily *Daily, now time.Time, days, maxLines int) []string {
 	if daily == nil || days <= 0 || maxLines <= 0 {
 		return nil

@@ -349,7 +349,9 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
 			parsed, ok := ParseEntryLine(line)
-			if !ok || parsed.Status != EntryStatusActive {
+			// A line without a subject annotation is free-form prose, not a
+			// curated entry: it is neither indexed nor allowed to retire one.
+			if !ok || parsed.Status != EntryStatusActive || parsed.Subject == "" {
 				continue
 			}
 			parsed.File = rel

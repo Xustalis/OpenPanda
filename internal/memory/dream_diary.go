@@ -31,7 +31,7 @@ const diaryThemeRows = 8
 
 // Append records one sweep as a dated section. It is append-only and creates
 // the file on first use.
-func (d *DreamDiary) Append(report Report, now time.Time) error {
+func (d *DreamDiary) Append(report ConsolidationReport, now time.Time) error {
 	section := diarySection(report, now)
 	dir := dirOf(d.path)
 	release, err := lockRoot(dir)
@@ -62,7 +62,7 @@ func (d *DreamDiary) Append(report Report, now time.Time) error {
 // duplicate its report, and a different sweep may still occur on the same day.
 // The atomic replacement keeps a marker and its human-readable section in the
 // same commit so a crash cannot leave a marker for a truncated receipt.
-func (d *DreamDiary) AppendSweep(report Report, now time.Time) error {
+func (d *DreamDiary) AppendSweep(report ConsolidationReport, now time.Time) error {
 	marker := fmt.Sprintf("<!-- openpanda:dream-sweep:%d -->", now.UnixNano())
 	dir := dirOf(d.path)
 	release, err := lockRoot(dir)
@@ -88,7 +88,7 @@ func (d *DreamDiary) AppendSweep(report Report, now time.Time) error {
 	return nil
 }
 
-func diarySection(report Report, now time.Time) string {
+func diarySection(report ConsolidationReport, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## %s\n", now.Format("2006-01-02"))
 	fmt.Fprintf(&b, "- Scanned %d candidates / 扫描候选：%d 条\n", report.Candidates, report.Candidates)
@@ -102,6 +102,15 @@ func diarySection(report Report, now time.Time) string {
 		}
 	} else {
 		b.WriteString("- Promoted to long-term memory / 提升到长期记忆：无 none\n")
+	}
+	if len(report.Rewritten) > 0 {
+		fmt.Fprintf(&b, "- Rewritten files / 重写文件：%s\n", strings.Join(report.Rewritten, "、"))
+	}
+	if len(report.Appended) > 0 {
+		fmt.Fprintf(&b, "- Appended (rewrite refused) / 追加（重写被拒）：%s\n", strings.Join(report.Appended, "、"))
+	}
+	if len(report.Rejected) > 0 {
+		fmt.Fprintf(&b, "- Rejected candidates / 拒绝候选：%d 条\n", len(report.Rejected))
 	}
 
 	return b.String()
