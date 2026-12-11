@@ -339,10 +339,6 @@ func sanitizeKey(s string) string {
 }
 
 func shortKeySlug(s string) string {
-	runes := []rune(strings.TrimSpace(s))
-	if len(runes) > 12 {
-		runes = runes[:12]
-	}
 	var h uint32 = 2166136261
 	for _, r := range s {
 		h ^= uint32(r)

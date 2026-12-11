@@ -624,24 +624,20 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware guards /api/* with a constant-time Bearer comparison. An empty
-// token fails closed (every /api/* request is rejected) so the panel can never
-// run open by accident; callers (cmd/panda, webui/cmd/panel) additionally
-// generate an ephemeral token when none is configured, so the panel always
-// runs with a credential. Static assets under / are always served. Failed
+func isBrainSyncRoute(path string) bool {
+	return path == "/api/assistant/brain" || strings.HasPrefix(path, "/api/assistant/brain/")
+}
+
+// authMiddlewareWithBrain guards /api/* with a constant-time Bearer comparison.
+// An empty token fails closed (every /api/* request is rejected) so the panel
+// can never run open by accident; callers (cmd/panda, webui/cmd/panel)
+// additionally generate an ephemeral token when none is configured, so the panel
+// always runs with a credential. Static assets under / are always served. Failed
 // attempts are rate-limited per client IP (L1), but a
 // correct token always passes and resets that budget — the lockout throttles
 // brute force, it must never lock out a client holding valid credentials
 // (a reconnecting SSE stream with a stale token otherwise locks an IP out
 // with the panel left unusable).
-func isBrainSyncRoute(path string) bool {
-	return path == "/api/assistant/brain" || strings.HasPrefix(path, "/api/assistant/brain/")
-}
-
-func authMiddleware(token string, next http.Handler) http.Handler {
-	return authMiddlewareWithBrain(token, nil, nil, next)
-}
-
 func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAuth *core.BrainHTTPAuthVerifier, next http.Handler) http.Handler {
 	limiter := &authLimiter{failures: map[string]*authFailure{}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

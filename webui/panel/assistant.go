@@ -530,9 +530,7 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 		if names, err := hermes.ListTopics(); err == nil {
 			for _, name := range names {
 				if tp, err := hermes.LoadTopic(name); err == nil {
-					for _, e := range tp.Entries {
-						in.Projects = append(in.Projects, e)
-					}
+					in.Projects = append(in.Projects, tp.Entries...)
 				}
 			}
 		}

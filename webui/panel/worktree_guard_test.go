@@ -18,6 +18,67 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
 
+// panelGitCommand builds a git command whose output is always in the C locale.
+// A localized git reports a merge conflict as 「冲突」 rather than CONFLICT, so
+// without this every assertion below fails on a non-English machine for a
+// reason that has nothing to do with the merge guard.
+func panelGitCommand(dir string, args ...string) *exec.Cmd {
+	full := args
+	if dir != "" {
+		full = append([]string{"-C", dir}, args...)
+	}
+	cmd := exec.Command("git", full...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	return cmd
+}
+
+// TestGitHelperForcesCLocale pins the locale contract every CONFLICT assertion
+// in this file depends on: git must report conflicts in English whatever the
+// machine's language is, or a localized git makes the guard tests fail for a
+// reason that has nothing to do with the guard.
+func TestGitHelperForcesCLocale(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	repo := newPanelGitRepo(t)
+	git := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := panelGitCommand(repo, append([]string{"-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	must := func(args ...string) {
+		t.Helper()
+		if out, err := git(args...); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, "conflict.txt"), []byte(body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("base")
+	must("add", "conflict.txt")
+	must("commit", "-m", "base")
+	must("checkout", "-q", "-b", "incoming")
+	write("incoming")
+	must("commit", "-am", "incoming")
+	must("checkout", "-q", "main")
+	write("main")
+	must("commit", "-am", "main")
+	out, err := git("merge", "incoming")
+	if err == nil {
+		t.Fatalf("expected a merge conflict, got a clean merge: %s", out)
+	}
+	if !strings.Contains(out, "CONFLICT") {
+		t.Fatalf("merge conflict output is not in the C locale: %q", out)
+	}
+}
+
 func TestSessionWorktreeRevertConflictLeavesCheckoutClean(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
@@ -29,7 +90,7 @@ func TestSessionWorktreeRevertConflictLeavesCheckoutClean(t *testing.T) {
 			repo := newPanelGitRepo(t)
 			git := func(args ...string) (string, error) {
 				t.Helper()
-				cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+				cmd := panelGitCommand(repo, append([]string{"-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
 				out, err := cmd.CombinedOutput()
 				return strings.TrimSpace(string(out)), err
 			}
@@ -136,7 +197,7 @@ func TestSessionMergePreservesAlreadyPendingManualMerge(t *testing.T) {
 			repo := newPanelGitRepo(t)
 			git := func(args ...string) (string, error) {
 				t.Helper()
-				cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+				cmd := panelGitCommand(repo, args...)
 				out, err := cmd.CombinedOutput()
 				return string(out), err
 			}
@@ -247,7 +308,7 @@ func TestSessionMergePreservesPausedGitOperations(t *testing.T) {
 				repo := newPanelGitRepo(t)
 				git := func(dir string, args ...string) (string, error) {
 					t.Helper()
-					cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+					cmd := panelGitCommand(dir, append([]string{"-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
 					out, err := cmd.CombinedOutput()
 					return strings.TrimSpace(string(out)), err
 				}
