@@ -34,8 +34,10 @@ const (
 )
 
 // candidateKinds are the event kinds the consolidator reads. Raw conversation
-// turns are evidence for the semantic distiller, not consolidation input.
-var candidateKinds = []string{"work.observation", "distill.candidate"}
+// turns are evidence for the semantic distiller, not consolidation input. A
+// card outcome is the user acting on unattended work, so it is both a
+// candidate and the evidence another candidate may need.
+var candidateKinds = []string{"work.observation", "distill.candidate", "work.card_outcome"}
 
 // ConsolidationReport summarizes one sweep for the scheduler, the diary and the
 // console.
@@ -124,6 +126,9 @@ type candidate struct {
 	Sessions  map[SessionKind]bool
 	SourceIDs []string
 	MaxSeq    int64
+	// UserActed is set when one of the candidate's events records the user
+	// acting on its result (accepted or edited a card).
+	UserActed bool
 }
 
 type fileSnapshot struct {
@@ -306,6 +311,9 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 			cand.Origins[OriginClass(origin)] = true
 		}
 		cand.Sessions[SessionKind(session)] = true
+		if payloadUserActed(payload) {
+			cand.UserActed = true
+		}
 		if cand.Count == 1 || seen.Before(cand.First) {
 			cand.First = seen
 		}
@@ -342,6 +350,31 @@ func structurallyExcluded(cand *candidate) bool {
 		}
 	}
 	return false
+}
+
+// onlyUnattended reports whether every run behind a candidate was one the
+// user took no part in.
+func onlyUnattended(sessions map[SessionKind]bool) bool {
+	if len(sessions) == 0 {
+		return false
+	}
+	for session := range sessions {
+		if session != SessionBackground && session != SessionSubagent {
+			return false
+		}
+	}
+	return true
+}
+
+// payloadUserActed reports whether an event payload records the user acting
+// on the result of unattended work.
+func payloadUserActed(payload string) bool {
+	var fields map[string]any
+	if json.Unmarshal([]byte(payload), &fields) != nil {
+		return false
+	}
+	acted, _ := fields["user_acted"].(bool)
+	return acted
 }
 
 // recordContradictions opens a question for every pair of active curated
@@ -400,6 +433,11 @@ func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) str
 		if session == SessionHeartbeat || session == SessionCron {
 			return "session_kind"
 		}
+	}
+	// Work done without the user present is not evidence of what the user
+	// wants; it needs an event showing the user acted on the result.
+	if !cand.UserActed && onlyUnattended(cand.Sessions) {
+		return "background_without_user_action"
 	}
 	for _, r := range recalled {
 		if tokenJaccard(cand.Text, r) >= recallLoopJaccard {

@@ -120,7 +120,44 @@ func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) erro
 		}
 		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", delta)
 	}
+	// The episodic write is best-effort, like the implicit feedback above: the
+	// card is already resolved, and a title that carries a secret must not make
+	// the resolution look failed.
+	_ = s.RecordCardOutcome(ctx, memory.NewLongTermStore(s.db), cardID, status)
 	return nil
+}
+
+// RecordCardOutcome writes what the user did with a card into the episodic
+// log as a self observation. accepted and edited carry user_acted=true: that
+// is the evidence the consolidator needs before experience from unattended
+// work may be considered for the curated tier. dismissed carries false.
+func (s *LoopStore) RecordCardOutcome(ctx context.Context, lt *memory.LongTermStore, cardID, outcome string) error {
+	outcome = strings.ToLower(strings.TrimSpace(outcome))
+	acted := false
+	switch outcome {
+	case "accepted", "edited":
+		acted = true
+	case "dismissed":
+	default:
+		return fmt.Errorf("proactive: unknown card outcome %q", outcome)
+	}
+	card, err := s.GetCard(ctx, cardID)
+	if err != nil {
+		return err
+	}
+	text := strings.TrimSpace(card.Title)
+	if summary := strings.TrimSpace(card.Summary); summary != "" {
+		text += "：" + summary
+	}
+	if text == "" {
+		text = card.Kind
+	}
+	_, err = lt.AppendEventWithOrigin(ctx, memory.EventInput{
+		Kind: "work.card_outcome", Scope: "user", Subject: "self",
+		ProvenanceTier: "agent_observed", Origin: memory.OriginAgent, Session: memory.SessionBackground,
+		Payload: map[string]any{"text": text, "user_acted": acted, "outcome": outcome, "card_id": card.CardID},
+	})
+	return err
 }
 
 // GCExpired archives expired speculative cards and removes their temporary
@@ -259,6 +296,9 @@ func (s *LoopStore) RecordDraftEditFeedback(ctx context.Context, cardID, origina
 		}); err == nil {
 			out.EpisodeRecorded = true
 		}
+		// An edit is the user acting on the draft: the same evidence an
+		// accepted card leaves.
+		_ = s.RecordCardOutcome(ctx, lt, out.CardID, "edited")
 	}
 	return out, nil
 }

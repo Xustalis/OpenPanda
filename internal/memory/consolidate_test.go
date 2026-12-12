@@ -272,3 +272,63 @@ func TestConsolidatorWritesPreimageAndDiary(t *testing.T) {
 		t.Fatalf("diary does not mention the rewrite:\n%s", diary)
 	}
 }
+
+// Work the assistant did on its own is not evidence of what the user wants:
+// a candidate whose every event comes from a background or subagent run needs
+// an event showing the user acted on its result.
+func TestConsolidatorRejectsBackgroundWithoutUserAction(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	seedRecurring(t, st, "后台起草了竞赛报名材料", OriginAgent, SessionBackground)
+
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		t.Fatal("the consolidation model must not be called for unacted background work")
+		return "", nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Rejected["后台起草了竞赛报名材料"] != "background_without_user_action" {
+		t.Fatalf("rejected = %v, want background_without_user_action", rep.Rejected)
+	}
+	if len(rep.Promoted) != 0 {
+		t.Fatalf("promoted = %v, want nothing", rep.Promoted)
+	}
+}
+
+func TestConsolidatorAcceptsBackgroundWithUserAction(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	seedRecurring(t, st, "后台起草了竞赛报名材料", OriginAgent, SessionBackground)
+
+	clock := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return clock }
+	if _, err := st.AppendEventWithOrigin(ctx, EventInput{
+		Kind: "work.card_outcome", Scope: "user", Subject: "self",
+		Origin: OriginAgent, Session: SessionBackground,
+		Payload: map[string]any{"text": "后台起草了竞赛报名材料", "user_acted": true, "outcome": "accepted"},
+	}); err != nil {
+		t.Fatalf("append card outcome: %v", err)
+	}
+	st.now = time.Now
+
+	rewritten := userFileWith(entryLine("user", "user.work.competition", "竞赛报名材料先核对红头文件再提交"))
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		return planJSON("profile/USER.md", rewritten), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(rep.Rejected) != 0 {
+		t.Fatalf("rejected = %v, want none", rep.Rejected)
+	}
+	if stub.calls != 1 || len(rep.Promoted) != 1 {
+		t.Fatalf("model calls = %d, promoted = %v", stub.calls, rep.Promoted)
+	}
+}
