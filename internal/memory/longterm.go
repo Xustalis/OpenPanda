@@ -15,9 +15,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
@@ -68,12 +68,21 @@ type Episode struct {
 	CreatedAt       int64   `json:"created_at"`
 }
 
-// SearchHit is one ranked retrieval result from FTS5 / int8 hybrid search.
+// SearchHit is one ranked retrieval result from the hybrid search.
 type SearchHit struct {
-	DocID   string  `json:"doc_id"`
-	Scope   string  `json:"scope"`
-	Content string  `json:"content"`
-	Score   float64 `json:"score"`
+	DocID      string  `json:"doc_id"`
+	Scope      string  `json:"scope"`
+	Content    string  `json:"content"`
+	Score      float64 `json:"score"`
+	Kind       string  `json:"kind,omitempty"`
+	Subject    string  `json:"subject,omitempty"`
+	Importance int     `json:"importance,omitempty"`
+	AgeDays    float64 `json:"age_days,omitempty"`
+	// Rel is relevance before decay and importance; Sem and KW are the
+	// semantic and normalized keyword components it was built from.
+	Rel float64 `json:"rel,omitempty"`
+	Sem float64 `json:"sem,omitempty"`
+	KW  float64 `json:"kw,omitempty"`
 }
 
 // ExportBundle is the open portable backup format for `panda memory export|import`.
@@ -103,6 +112,9 @@ type LongTermStore struct {
 	db       *sql.DB
 	now      func() time.Time
 	embedder Embedder
+
+	// vecCompares counts exact cosine comparisons for the latency budget tests.
+	vecCompares atomic.Int64
 
 	secretMu   sync.Mutex
 	hmacSecret []byte
@@ -607,7 +619,7 @@ func (s *LongTermStore) UpsertFact(ctx context.Context, f LongTermFact) (LongTer
 		return LongTermFact{}, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO memory_fts(doc_id, scope, tokens) VALUES(?, ?, ?)`,
+		`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'fact', ?, ?)`,
 		f.FactID, f.Scope, PreTokenizeFTS(f.AttrKey+" "+f.Content),
 	); err != nil {
 		return LongTermFact{}, err
@@ -669,7 +681,7 @@ func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode,
 		return Episode{}, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO memory_fts(doc_id, scope, tokens) VALUES(?, 'episode', ?)`,
+		`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'episode', 'episode', ?)`,
 		ep.EpisodeID, PreTokenizeFTS(ep.Summary),
 	); err != nil {
 		return Episode{}, err
@@ -758,190 +770,12 @@ func (s *LongTermStore) BackfillVectors(ctx context.Context) (int, error) {
 	return indexed, nil
 }
 
-// SearchHybrid executes true two-stage hybrid retrieval:
-//  1. FTS5 BM25 top-50 lexical recall
-//  2. Local int8 semantic vector cosine scan + Reciprocal Rank Fusion (RRF)
-//
-// When queryVec is nil, the store automatically computes it using its local
-// zero-CGO Embedder so every production caller benefits from semantic recall
-// even when literal keywords do not overlap.
+// SearchHybrid is the compatibility entry point for the v0.1.x call sites; it
+// forwards to Search, which owns ranking, decay and diversification.
 func (s *LongTermStore) SearchHybrid(ctx context.Context, query string, queryVec []byte, topK int) ([]SearchHit, error) {
-	if topK <= 0 {
-		topK = 5
-	}
-	if len(queryVec) == 0 && s.embedder != nil && strings.TrimSpace(query) != "" {
-		if v, err := s.embedder.EmbedInt8(ctx, query); err == nil && len(v) > 0 {
-			queryVec = v
-		}
-	}
-
-	type cand struct {
-		id      string
-		scope   string
-		ftsRank int
-		vecRank int
-		cosine  float64
-	}
-	byID := make(map[string]*cand)
-
-	// Stage 1: FTS5 lexical recall (top-50).
-	if ftsQ := BuildFTSQuery(query); ftsQ != "" {
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT doc_id, scope FROM memory_fts WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT 50`, ftsQ)
-		if err != nil {
-			return nil, err
-		}
-		rank := 0
-		for rows.Next() {
-			rank++
-			var id, scope string
-			if err := rows.Scan(&id, &scope); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			byID[id] = &cand{id: id, scope: scope, ftsRank: rank}
-		}
-		_ = rows.Close()
-	}
-
-	// Stage 2: int8 semantic vector cosine recall & reranking.
-	if len(queryVec) > 0 {
-		type vecHit struct {
-			id  string
-			cos float64
-		}
-		var vecHits []vecHit
-		vrows, err := s.db.QueryContext(ctx, `SELECT doc_id, vec FROM memory_vectors`)
-		if err == nil {
-			for vrows.Next() {
-				var id string
-				var blob []byte
-				if scanErr := vrows.Scan(&id, &blob); scanErr == nil && len(blob) == len(queryVec) {
-					cos := CosineInt8(queryVec, blob)
-					if c, exists := byID[id]; exists {
-						c.cosine = cos
-					}
-					if cos >= 0.30 {
-						vecHits = append(vecHits, vecHit{id: id, cos: cos})
-					}
-				}
-			}
-			_ = vrows.Close()
-		}
-		sort.Slice(vecHits, func(i, j int) bool { return vecHits[i].cos > vecHits[j].cos })
-		if len(vecHits) > 50 {
-			vecHits = vecHits[:50]
-		}
-		for idx, vh := range vecHits {
-			if c, exists := byID[vh.id]; exists {
-				c.vecRank = idx + 1
-				c.cosine = vh.cos
-			} else {
-				byID[vh.id] = &cand{
-					id:      vh.id,
-					scope:   s.lookupDocScope(ctx, vh.id),
-					vecRank: idx + 1,
-					cosine:  vh.cos,
-				}
-			}
-		}
-	}
-
-	if len(byID) == 0 {
-		return nil, nil
-	}
-
-	nowUnix := s.now().Unix()
-	hits := make([]SearchHit, 0, len(byID))
-	for _, c := range byID {
-		content, ts := s.lookupDocContentAndTime(ctx, c.id)
-		if content == "" {
-			continue
-		}
-		var score float64
-		if c.ftsRank > 0 {
-			score += 1.0 / float64(60+c.ftsRank)
-		}
-		if c.vecRank > 0 {
-			score += 0.85 / float64(60+c.vecRank)
-		}
-		if c.cosine > 0 {
-			score += 0.02 * c.cosine
-		}
-		if ts > 0 && nowUnix >= ts {
-			ageDays := float64(nowUnix-ts) / 86400.0
-			// Gentle recency tie-breaker: newest facts get up to +0.003 without
-			// ever overriding strong lexical or semantic matches from years ago.
-			score += 0.003 / (1.0 + ageDays/90.0)
-		}
-		hits = append(hits, SearchHit{DocID: c.id, Scope: c.scope, Content: content, Score: score})
-	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
-	if len(hits) > topK {
-		hits = hits[:topK]
-	}
-	return hits, nil
+	return s.Search(ctx, SearchOptions{Query: query, QueryVec: queryVec, TopK: topK})
 }
 
-func (s *LongTermStore) lookupDocScope(ctx context.Context, docID string) string {
-	var scope string
-	if err := s.db.QueryRowContext(ctx, `SELECT scope FROM memory_facts WHERE fact_id = ?`, docID).Scan(&scope); err == nil && scope != "" {
-		return scope
-	}
-	return "episode"
-}
-
-func (s *LongTermStore) lookupDocContentAndTime(ctx context.Context, docID string) (string, int64) {
-	// Since V92 the FTS index says what kind of document an id names; before
-	// that every row was a fact or an episode, so the prefix and fact-first
-	// fallback below still covers legacy indexes.
-	var kind string
-	if err := s.db.QueryRowContext(ctx, `SELECT kind FROM memory_fts WHERE doc_id = ? LIMIT 1`, docID).Scan(&kind); err == nil {
-		switch kind {
-		case "event":
-			var content string
-			var ts int64
-			_ = s.db.QueryRowContext(ctx,
-				`SELECT payload_json, created_at FROM memory_events WHERE event_id = ? AND deleted_at = 0`, docID).Scan(&content, &ts)
-			return content, ts
-		case "entry":
-			var content string
-			var observed, updated int64
-			_ = s.db.QueryRowContext(ctx,
-				`SELECT content, observed_at, updated_at FROM memory_entries WHERE entry_id = ? AND status = 'active'`, docID).Scan(&content, &observed, &updated)
-			if observed == 0 {
-				observed = updated
-			}
-			return content, observed
-		case "episode":
-			var content string
-			var ts int64
-			_ = s.db.QueryRowContext(ctx, `SELECT summary, created_at FROM memory_episodes WHERE episode_id = ?`, docID).Scan(&content, &ts)
-			return content, ts
-		case "fact":
-			var content string
-			var ts int64
-			_ = s.db.QueryRowContext(ctx, `SELECT content, updated_at FROM memory_facts WHERE fact_id = ? AND valid_to = 0`, docID).Scan(&content, &ts)
-			return content, ts
-		}
-	}
-
-	var content string
-	var ts int64
-	if strings.HasPrefix(docID, "ep-") {
-		_ = s.db.QueryRowContext(ctx, `SELECT summary, created_at FROM memory_episodes WHERE episode_id = ?`, docID).Scan(&content, &ts)
-		return content, ts
-	}
-	_ = s.db.QueryRowContext(ctx, `SELECT content, updated_at FROM memory_facts WHERE fact_id = ? AND valid_to = 0`, docID).Scan(&content, &ts)
-	if content == "" {
-		// Defensive fallback in case an episode ID did not carry the "ep-" prefix.
-		_ = s.db.QueryRowContext(ctx, `SELECT summary, created_at FROM memory_episodes WHERE episode_id = ?`, docID).Scan(&content, &ts)
-	}
-	return content, ts
-}
-
-// FactCategory maps any fact's scope and attribute key into one of the four
-// user-facing organized groups: "about", "preferences", "projects", or "events".
 func FactCategory(scope, attrKey string) string {
 	sc := strings.ToLower(strings.TrimSpace(scope))
 	ak := strings.ToLower(strings.TrimSpace(attrKey))

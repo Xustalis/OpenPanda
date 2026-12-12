@@ -1119,7 +1119,7 @@ func (r *Replicator) applyReplicatedFact(ctx context.Context, f LongTermFact) er
 	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, f.FactID)
 	if f.ValidTo == 0 {
 		_, _ = tx.ExecContext(ctx,
-			`INSERT INTO memory_fts(doc_id, scope, tokens) VALUES(?, ?, ?)`,
+			`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'fact', ?, ?)`,
 			f.FactID, f.Scope, PreTokenizeFTS(f.AttrKey+" "+f.Content),
 		)
 		if r.store.embedder != nil && security.ClassifySensitivity(f.Content) == security.SensitivityS2 {
@@ -1158,7 +1158,7 @@ func (r *Replicator) applyReplicatedEpisode(ctx context.Context, ep Episode) err
 	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ep.EpisodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, ep.EpisodeID)
 	_, _ = tx.ExecContext(ctx,
-		`INSERT INTO memory_fts(doc_id, scope, tokens) VALUES(?, 'episode', ?)`,
+		`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'episode', 'episode', ?)`,
 		ep.EpisodeID, PreTokenizeFTS(ep.Summary),
 	)
 	if r.store.embedder != nil && security.ClassifySensitivity(ep.Summary) == security.SensitivityS2 {
