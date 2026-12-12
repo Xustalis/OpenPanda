@@ -31,6 +31,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/configsync"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/executil"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
@@ -623,6 +624,17 @@ func runDaemon(args []string) {
 	}), "primary")
 	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
 	consolidator.WithUnresolved(unresolved)
+
+	// Autonomous work: every model call it makes goes through the router, so
+	// the schedule's hours, budgets and egress accounting cannot be bypassed.
+	autonomyRouter := newAutonomyModelRouter(cfg, db, coreNode)
+	if cfg.Assistant.Autonomy.Enabled {
+		for _, slot := range cfg.Assistant.Autonomy.Slots {
+			if _, _, ok := autonomyRouter.For(slot.Purpose); !ok {
+				logger.Info("autonomous slot is not available right now", "purpose", slot.Purpose)
+			}
+		}
+	}
 	audit := security.NewAudit(db)
 	// P2-9: the consolidation audit records carry the same attestation as the
 	// kernel's. Install the signer before the scheduler goroutine starts —
@@ -940,6 +952,36 @@ func memoryLimits(cfg *config.Config) memory.Limits {
 		Memory:  cfg.Memory.Limits.Memory,
 		Project: cfg.Memory.Limits.Project,
 	}
+}
+
+// newAutonomyModelRouter builds the router autonomous work calls models
+// through: one completer factory per registry row (by alias or model id) and
+// the primary model as the fallback for slots that name none.
+func newAutonomyModelRouter(cfg *config.Config, db *sql.DB, coreNode *core.Core) *proactive.ModelRouter {
+	models := map[string]func() memory.PromptCompleter{}
+	for _, m := range cfg.Models {
+		m := m
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = strings.TrimSpace(m.Model)
+		}
+		if name == "" {
+			continue
+		}
+		models[name] = func() memory.PromptCompleter {
+			client, err := entry.NewClient(m)
+			if err != nil {
+				return nil
+			}
+			return client
+		}
+	}
+	return proactive.NewModelRouter(db, cfg.Assistant.Autonomy, models, func() memory.PromptCompleter {
+		if client := coreNode.BusinessModel(); client != nil {
+			return client
+		}
+		return nil
+	}, time.Now)
 }
 
 func fatal(step string, err error) {
