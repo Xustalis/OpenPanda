@@ -92,6 +92,13 @@ func RenderManifest(files []FileSummary) string {
 	return fenceMemoryData(b.String())
 }
 
+// FenceData wraps memory text in the data boundary every memory block in a
+// prompt uses: the content is declared data, and a tag inside it cannot close
+// the fence. An empty body stays empty. Callers outside this package that
+// assemble their own memory block render it through here, so there is one
+// boundary format in the product.
+func FenceData(body string) string { return fenceMemoryData(body) }
+
 // joinSnapshot renders the two personal-memory layers as one prompt block,
 // labelled so the model can tell profile facts from environment facts. Empty
 // layers are omitted.
