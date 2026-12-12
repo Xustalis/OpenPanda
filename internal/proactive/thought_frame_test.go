@@ -76,9 +76,18 @@ func TestThoughtFrameEmergentDiscoveryAndStrategicHorizon(t *testing.T) {
 		t.Fatalf("expected strategic horizon action, acted=%v err=%v", acted, err)
 	}
 
+	// An external macro observation is staged as an untrusted candidate: it can
+	// be read as an observation, never promoted into the curated worldview.
+	var staged int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_events WHERE kind = 'distill.candidate' AND origin_class = 'untrusted' AND payload_json LIKE '%edge_agent_shift%'`).Scan(&staged); err != nil {
+		t.Fatal(err)
+	}
+	if staged != 1 {
+		t.Fatalf("expected one untrusted worldview candidate, got %d", staged)
+	}
 	wvDoc, err := vault.ReadProfile("WORLDVIEW.md")
-	if err != nil || !strings.Contains(wvDoc.Content, "edge_agent_shift") {
-		t.Fatalf("expected WORLDVIEW.md updated from macro feed, err=%v content=%s", err, wvDoc.Content)
+	if err != nil || strings.Contains(wvDoc.Content, "edge_agent_shift") {
+		t.Fatalf("WORLDVIEW.md must stay untouched until consolidation: err=%v content=%s", err, wvDoc.Content)
 	}
 	cards, err := NewLoopStore(db).ListPendingCards(ctx, 10)
 	if err != nil || len(cards) < 2 {

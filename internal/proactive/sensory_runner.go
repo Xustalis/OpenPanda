@@ -328,7 +328,7 @@ func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
 			continue
 		}
 
-		matched, err := intentStore.MatchOpportunity(ctx, sig.Title+" "+sig.Snippet)
+		matched, _, err := intentStore.MatchOpportunityHybrid(ctx, lt, sig.Title+" "+sig.Snippet, now)
 		if err != nil || len(matched) == 0 {
 			unmatchedSignals = append(unmatchedSignals, sig)
 			continue

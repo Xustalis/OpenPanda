@@ -157,24 +157,41 @@ func TestDistillOwnerTurnWriteBackLoopsAndDecisionEvaluate(t *testing.T) {
 	}
 
 	// 1. S0 secret must be hard-refused from distillation.
-	e.distillOwnerTurn(ctx, "记住我的私钥 -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----", "收到")
+	e.distillOwnerTurn(ctx, "记住我的私钥 -----BEGIN PRIVATE KEY-----", "收到")
 	lt := memory.NewLongTermStore(db)
 	if n, err := lt.VerifyChain(ctx); err != nil || n != 0 {
 		t.Fatalf("S0 turn must not append to memory_events: count=%d err=%v", n, err)
 	}
 
-	// 2. Normal owner turn triggers all 4 loops: immutable event, L1 preference fact, InnerLife pride, CognitiveTwin familiarity + tension.
-	e.distillOwnerTurn(ctx, "以后回答先给结论，别加客套！另外机器人系统终于上线搞定了！不过本来想早睡结果又熬夜调试了，我不懂税务报税顺便提醒我。", "好的，已记住先给结论，恭喜上线！")
-
+	// 2. A normal owner turn appends exactly one immutable event and decides
+	//    nothing else without a model.
+	e.distillOwnerTurn(ctx, "以后回答先给结论，别加客套！另外机器人系统终于上线搞定了！", "好的，已记住先给结论，恭喜上线！")
 	n, err := lt.VerifyChain(ctx)
 	if err != nil || n != 1 {
 		t.Fatalf("expected 1 verified memory_events row, got %d err=%v", n, err)
 	}
-	// Events are indexed too, so a single-term query is the honest probe for
-	// "the distilled fact and the turn that produced it both rank".
-	hits, err := lt.Search(ctx, memory.SearchOptions{Query: "客套", TopK: 5})
-	if err != nil || len(hits) < 2 {
-		t.Fatalf("expected the distilled style fact and its event in the index, got hits=%v err=%v", hits, err)
+	var facts int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_facts`).Scan(&facts)
+	if facts != 0 {
+		t.Fatalf("zero-token distillation wrote %d facts", facts)
+	}
+
+	// 2b. The semantic distiller turns the same turn into gated candidates and
+	//     the write-back loops it owns.
+	stub := stubSemanticCompleter{reply: `{"facts":[{"attr_key":"style.structure","content":"先给结论再给理由","shareable":true}],"commitments":[{"counterparty":"张教授","summary":"周四评审机器人论文"}],"emotions":[{"emotion":"pride","delta":0.22,"trigger":"上线"}],"domain_familiarity":[{"domain":"tax_legal","score":0.22}],"tensions":[{"key":"sleep_schedule","stated":"希望规律早睡","revealed":"又熬夜调试"}]}`}
+	if err := e.distillOwnerTurnSemantic(ctx, stub, "以后回答先给结论，别加客套！另外机器人系统终于上线搞定了！", "好的"); err != nil {
+		t.Fatalf("distillOwnerTurnSemantic: %v", err)
+	}
+	var candidates int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_events WHERE kind = 'distill.candidate'`).Scan(&candidates); err != nil {
+		t.Fatal(err)
+	}
+	if candidates != 1 {
+		t.Fatalf("distill.candidate events = %d, want 1", candidates)
+	}
+	open, err := defense.NewCommitmentLedger(db).ListOpen(ctx, 10)
+	if err != nil || len(open) != 1 || open[0].Counterparty != "张教授" {
+		t.Fatalf("expected one draft commitment, got %+v err=%v", open, err)
 	}
 	pride, err := innerlife.NewStore(db).Get(ctx, innerlife.EmotionPride)
 	if err != nil || pride.Level < 0.2 {
@@ -183,11 +200,11 @@ func TestDistillOwnerTurnWriteBackLoopsAndDecisionEvaluate(t *testing.T) {
 	twin := cognition.NewTwinStore(db)
 	taxFam, ok, err := twin.GetDomainFamiliarity(ctx, "tax_legal")
 	if err != nil || !ok || taxFam > 0.35 {
-		t.Fatalf("expected low tax_legal familiarity from '我不懂税务报税', got score=%.2f ok=%v err=%v", taxFam, ok, err)
+		t.Fatalf("expected low tax_legal familiarity, got score=%.2f ok=%v err=%v", taxFam, ok, err)
 	}
 	snap, err := twin.Snapshot(ctx)
 	if err != nil || len(snap.Tensions) == 0 {
-		t.Fatalf("expected sleep_schedule tension recorded, got snap=%+v err=%v", snap, err)
+		t.Fatalf("expected a recorded tension, got snap=%+v err=%v", snap, err)
 	}
 
 	// 3. Customized personality sliders inject <personality_calibration>.
@@ -497,24 +514,17 @@ func TestAssistantManageToolAndConversationalCalibration(t *testing.T) {
 		t.Fatalf("expected natural style guidance in enriched memory, got:\n%s", enriched)
 	}
 
-	// 8. Multiple explicit preferences in distillOwnerTurn do NOT overwrite each other.
-	e.distillOwnerTurn(ctx, "记住我不吃香菜", "好的")
-	e.distillOwnerTurn(ctx, "记住我喜欢凌晨写代码", "好的")
-	facts, err := e.longTermStore().ListActiveFacts(ctx, "user", 50)
-	if err != nil {
-		t.Fatalf("ListActiveFacts: %v", err)
+	// 8. Two explicit preferences extracted by the semantic distiller stay two
+	//    distinct candidates; nothing overwrites the other.
+	prefs := stubSemanticCompleter{reply: `{"facts":[{"attr_key":"user.food.avoid","content":"不吃香菜"},{"attr_key":"user.rhythm.coding","content":"喜欢凌晨写代码"}]}`}
+	if err := e.distillOwnerTurnSemantic(ctx, prefs, "记住我不吃香菜，另外我喜欢凌晨写代码", "好的"); err != nil {
+		t.Fatalf("distillOwnerTurnSemantic: %v", err)
 	}
-	var sawCilantro, sawNight bool
-	for _, f := range facts {
-		if strings.Contains(f.Content, "香菜") {
-			sawCilantro = true
-		}
-		if strings.Contains(f.Content, "凌晨写代码") {
-			sawNight = true
-		}
-	}
-	if !sawCilantro || !sawNight {
-		t.Fatalf("expected both explicit preferences preserved without overwrite, got %+v", facts)
+	var cilantro, night int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_events WHERE kind = 'distill.candidate' AND payload_json LIKE '%香菜%'`).Scan(&cilantro)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_events WHERE kind = 'distill.candidate' AND payload_json LIKE '%凌晨写代码%'`).Scan(&night)
+	if cilantro != 1 || night != 1 {
+		t.Fatalf("expected one candidate per preference, got cilantro=%d night=%d", cilantro, night)
 	}
 }
 
@@ -564,7 +574,33 @@ func TestNextGenCognitiveLoopMindDecisionProxyAndInspectUI(t *testing.T) {
 		t.Fatalf("distillOwnerTurnSemantic: %v", err)
 	}
 
-	// 2. Enriched system memory includes <living_inner_mind> with worldview, taste, and milestone.
+	// 1b. What the distiller extracted is staged as candidates, not written to
+	//     the curated tier.
+	var staged int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_events WHERE kind = 'distill.candidate'`).Scan(&staged); err != nil {
+		t.Fatal(err)
+	}
+	if staged < 3 {
+		t.Fatalf("distill.candidate events = %d, want the worldview, taste and milestone candidates", staged)
+	}
+	var directFacts int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_facts`).Scan(&directFacts)
+	if directFacts != 0 {
+		t.Fatalf("the distiller wrote %d curated facts directly", directFacts)
+	}
+
+	// 2. Once consolidation has promoted them, the enriched system memory
+	//    includes <living_inner_mind> with worldview, taste, and milestone.
+	vault := memory.NewVault(e.vaultDir())
+	for _, en := range []memory.Entry{
+		{Subject: "self", Category: "belief", AttrKey: "self.belief.local_cognitive_os", Content: "个人AI引擎必须扎根本地设备网络", Status: memory.EntryStatusActive},
+		{Subject: "self", Category: "taste", AttrKey: "self.taste.architecture", Content: "拒绝浅层壳子，坚持可验证的真实引擎能力", Status: memory.EntryStatusActive, Shareable: true},
+		{Subject: "self", Category: "milestone", AttrKey: "self.milestone.v020_upgrade", Content: "一起攻破了下一代认知与行动引擎", Status: memory.EntryStatusActive},
+	} {
+		if _, err := e.longTermStore().AppendEntryToVault(ctx, vault, en); err != nil {
+			t.Fatalf("append entry: %v", err)
+		}
+	}
 	enriched := e.enrichCognitiveMemory(ctx, "帮我看看这个架构设计怎么样", "")
 	if !strings.Contains(enriched, "<living_inner_mind") ||
 		!strings.Contains(enriched, "扎根本地设备网络") ||

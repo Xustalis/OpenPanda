@@ -265,7 +265,7 @@ func TestSensoryRunnerDeliverablePackDynamicWatchPavingAndNarrative(t *testing.T
 
 	// 3. Drop an unmatched note to trigger emergent discovery + suggested_watch_url.
 	_ = os.WriteFile(filepath.Join(watchDir, "new-idea.md"),
-		[]byte("# 新想法\n计划报名 2026 国际开源硬件峰会，官网 https://oshw.example.org/cfp 正在征稿。"), 0o600)
+		[]byte("# 新想法\n计划报名 2026 国际纪录片影展，官网 https://oshw.example.org/cfp 正在征稿。"), 0o600)
 
 	// Stub LLM: returns emergent JSON for ThoughtFrame and normal prose for paving/narrative.
 	comp := stubThoughtFunc(func(sys, user string) string {

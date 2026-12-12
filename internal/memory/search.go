@@ -358,6 +358,13 @@ func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMet
 		}
 		return docMeta{}, false
 	}
+	if fn, ok := s.externalResolver(kind); ok {
+		subject, content, ts, found := fn(ctx, id)
+		if !found {
+			return docMeta{}, false
+		}
+		return docMeta{kind: kind, subject: subject, content: content, ts: ts}, true
+	}
 	switch kind {
 	case "event":
 		var m docMeta

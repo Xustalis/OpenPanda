@@ -116,6 +116,9 @@ type LongTermStore struct {
 	// vecCompares counts exact cosine comparisons for the latency budget tests.
 	vecCompares atomic.Int64
 
+	externalMu        sync.RWMutex
+	externalResolvers map[string]ExternalResolver
+
 	secretMu   sync.Mutex
 	hmacSecret []byte
 }

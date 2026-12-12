@@ -142,7 +142,7 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 		}
 
 		// 3. 0-token Intent / Campaign opportunity wake-up.
-		if matched, err := intent.NewStore(e.db).MatchOpportunity(ctx, prompt); err == nil && len(matched) > 0 {
+		if matched, _, err := intent.NewStore(e.db).MatchOpportunityHybrid(ctx, lt, prompt, time.Now()); err == nil && len(matched) > 0 {
 			var lines []string
 			for _, m := range matched {
 				lines = append(lines, fmt.Sprintf("- [%s/%s/%s] %s (north_star: %s)", m.Kind, m.Horizon, m.Status, m.Title, m.NorthStarMD))
@@ -346,31 +346,38 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 
 	reg.Register(entry.Tool{
 		Name:        "vault_update",
-		Description: "Update one Open Vault profile document using SHA-256 CAS optimistic locking (preserves concurrent Obsidian edits as *.conflict-*.md).",
+		Description: "Propose an update to one Open Vault profile document. The proposal becomes a memory candidate; the consolidation pass decides what is written, so the curated tier never changes without its gates.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"name":            map[string]any{"type": "string", "enum": memory.ProfileFiles},
-				"expected_sha256": map[string]any{"type": "string", "description": "SHA-256 from vault_read"},
-				"content":         map[string]any{"type": "string", "description": "Full Markdown content"},
+				"name":    map[string]any{"type": "string", "enum": memory.ProfileFiles},
+				"content": map[string]any{"type": "string", "description": "Proposed Markdown content"},
 			},
-			"required": []string{"name", "expected_sha256", "content"},
+			"required": []string{"name", "content"},
 		},
-		Run: func(_ context.Context, args map[string]any) (string, error) {
-			dir := e.vaultDir()
-			if dir == "" {
-				return "", fmt.Errorf("vault directory not configured")
+		Run: func(ctx context.Context, args map[string]any) (string, error) {
+			if e.db == nil {
+				return "memory store unavailable", nil
 			}
 			name, _ := args["name"].(string)
-			sha, _ := args["expected_sha256"].(string)
 			content, _ := args["content"].(string)
-			doc, err := memory.NewVault(dir).WriteProfileCAS(name, sha, content)
-			if err != nil {
-				return fmt.Sprintf("conflict or error: %v (preserved %s)", err, doc.Name), err
+			if strings.TrimSpace(content) == "" {
+				return "", fmt.Errorf("vault_update: content must not be empty")
 			}
-			b, _ := json.Marshal(doc)
-			return string(b), nil
+			origin := memory.OriginAgent
+			if askTaintedFromContext(ctx) {
+				origin = memory.OriginUntrusted
+			}
+			if _, err := e.longTermStore().AppendWorkObservation(ctx, memory.WorkObservation{
+				Text:    fmt.Sprintf("画像更新候选[%s]：%s", name, truncateString(strings.TrimSpace(content), 600)),
+				Kind:    "distill.candidate",
+				Origin:  origin,
+				Session: memory.SessionInteractive,
+			}); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("已登记为记忆候选，整合通过后写入 %s", name), nil
 		},
 	})
 
@@ -406,7 +413,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				return string(b), nil
 			case "match":
 				text, _ := args["text"].(string)
-				hits, err := st.MatchOpportunity(ctx, text)
+				hits, _, err := st.MatchOpportunityHybrid(ctx, e.longTermStore(), text, time.Now())
 				if err != nil {
 					return "", err
 				}
@@ -665,19 +672,16 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			// Cross-check candidates against active CommitmentLedger promises (Anti-Cold-Pruning).
 			if e.db != nil {
 				if openCommits, cerr := defense.NewCommitmentLedger(e.db).ListOpen(ctx, 20); cerr == nil && len(openCommits) > 0 {
+					counterparties := make([]string, 0, len(openCommits))
+					for _, cm := range openCommits {
+						counterparties = append(counterparties, cm.Counterparty)
+					}
 					for i := range cands {
 						if cands[i].BreaksCommitmentOrRelationship {
 							continue
 						}
-						lowerTitle := strings.ToLower(cands[i].Title)
-						if containsAnyCue(lowerTitle, []string{"取消", "放鸽子", "爽约", "推掉", "拒绝出席", "cancel", "skip", "bail on"}) {
-							for _, cm := range openCommits {
-								cp := strings.ToLower(strings.TrimSpace(cm.Counterparty))
-								if cp != "" && strings.Contains(lowerTitle, cp) {
-									cands[i].BreaksCommitmentOrRelationship = true
-									break
-								}
-							}
+						if decision.FlagsCommitmentBreach(cands[i].Title, counterparties) {
+							cands[i].BreaksCommitmentOrRelationship = true
 						}
 					}
 				}
@@ -1362,12 +1366,12 @@ func (e *Engine) resolveCriticCompleter(primaryProvider string) decision.Critiqu
 	return nil
 }
 
-// distillOwnerTurn closes the v0.2.0 cognitive write-back loops after every
-// settled trusted owner turn (zero-token, local SQLite, strictly S0-guarded):
-//  1. Immutable hash-chained event append in memory_events.
-//  2. L1 gentle style/preference distillation into time-aware memory_facts.
-//  3. Bounded event-driven InnerLife functional emotional impulses.
-//  4. Cognitive Twin domain familiarity & preference tension updates.
+// distillOwnerTurn records one settled trusted owner turn. It is deterministic
+// and zero-token: the S0 and untrusted-fence checks, then one immutable
+// hash-chained event. Everything that needs judgment — preferences,
+// commitments, emotions, domain familiarity, tensions, missed opportunities —
+// is the semantic distiller's job, so no keyword table decides what a turn
+// means.
 func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 	if e == nil || e.db == nil {
 		return
@@ -1377,7 +1381,6 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 	if trimmedPrompt == "" || trimmedReply == "" {
 		return
 	}
-	// Hard privacy & anti-injection guard: never distill S0 secrets or fenced untrusted data.
 	if security.ClassifySensitivity(trimmedPrompt) == security.SensitivityS0 ||
 		strings.Contains(trimmedPrompt, "<untrusted_external_data") {
 		return
@@ -1387,163 +1390,18 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 	if security.ClassifySensitivity(safePrompt) == security.SensitivityS0 {
 		return
 	}
-
-	lt := e.longTermStore()
-
-	// 1. Append immutable turn event into the 10-year hash chain.
-	payloadBytes, _ := json.Marshal(map[string]any{
-		"prompt":        truncateString(safePrompt, 240),
-		"reply_preview": truncateString(safeReply, 240),
+	_, _ = e.longTermStore().AppendEventWithOrigin(ctx, memory.EventInput{
+		Kind:           "conversation.turn",
+		Scope:          "user",
+		Subject:        "user",
+		ProvenanceTier: "user_direct",
+		Origin:         memory.OriginOwner,
+		Session:        memory.SessionInteractive,
+		Payload: map[string]any{
+			"prompt":        truncateString(safePrompt, 240),
+			"reply_preview": truncateString(safeReply, 240),
+		},
 	})
-	_, _ = lt.AppendEvent(ctx, "conversation.turn", "user", "user_direct", string(payloadBytes))
-
-	lower := strings.ToLower(safePrompt)
-
-	// 2. L1 Gentle Distillation: capture explicit owner working/style preferences.
-	type prefRule struct {
-		cues      []string
-		attrKey   string
-		content   string
-		shareable bool
-	}
-	rules := []prefRule{
-		{
-			cues:      []string{"别加客套", "不要客套", "别寒暄", "不要寒暄", "no fluff", "skip pleasantries"},
-			attrKey:   "style.pleasantries",
-			content:   "用户偏好直接干练的交流，不要寒暄或客套话",
-			shareable: true,
-		},
-		{
-			cues:      []string{"先给结论", "结论先行", "先说结论", "bottom line first", "conclusion first", "tldr first"},
-			attrKey:   "style.structure",
-			content:   "用户偏好结论先行：先给核心结论，再附关键理由与证据",
-			shareable: true,
-		},
-		{
-			cues:      []string{"用表格", "表格对比", "comparison table"},
-			attrKey:   "style.format",
-			content:   "多方案比较时优先使用简洁的对比表格呈现",
-			shareable: true,
-		},
-		{
-			cues:      []string{"简洁一点", "简短一点", "少废话", "keep it concise", "be concise"},
-			attrKey:   "style.verbosity",
-			content:   "用户偏好高信息密度、简短扼要的表达",
-			shareable: true,
-		},
-	}
-	for _, r := range rules {
-		if containsAnyCue(lower, r.cues) {
-			_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
-				Scope:             "user",
-				AttrKey:           r.attrKey,
-				Content:           r.content,
-				Confidence:        0.92,
-				ProvenanceTier:    "user_direct",
-				ShareableToAgents: r.shareable,
-			})
-		}
-	}
-	if containsAnyCue(lower, []string{"记住我", "记一下", "以后都", "remember that i", "always prefer"}) && len([]rune(safePrompt)) <= 220 {
-		// Derive a stable, topic-specific key so independent explicit preferences
-		// never overwrite each other.
-		attrKey := ""
-		if fact, err := memory.ClassifyFact(safePrompt, "", ""); err == nil {
-			attrKey = fact.ID()
-		} else {
-			sum := sha256.Sum256([]byte(lower))
-			attrKey = "user.pref." + hex.EncodeToString(sum[:4])
-		}
-		_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
-			Scope:             "user",
-			AttrKey:           attrKey,
-			Content:           truncateString(safePrompt, 180),
-			Confidence:        0.90,
-			ProvenanceTier:    "user_direct",
-			ShareableToAgents: false,
-		})
-	}
-
-	// Conversational style self-calibration: learn tone shifts naturally from
-	// everyday remarks instead of making the user tweak sliders.
-	if curStyle, serr := cognition.NewTwinStore(e.db).GetPersonalitySliders(ctx); serr == nil {
-		changed := false
-		switch {
-		case containsAnyCue(lower, []string{"太直接了", "委婉一点", "委婉点", "too blunt", "be gentler"}):
-			curStyle.Directness -= 8
-			changed = true
-		case containsAnyCue(lower, []string{"直接一点", "更直接", "别绕弯", "be more direct"}):
-			curStyle.Directness += 8
-			changed = true
-		}
-		switch {
-		case containsAnyCue(lower, []string{"太严肃", "幽默一点", "多开点玩笑", "be funnier", "more humor"}):
-			curStyle.Humor += 8
-			changed = true
-		case containsAnyCue(lower, []string{"别开玩笑", "少开玩笑", "严肃点", "less jokes", "be serious"}):
-			curStyle.Humor -= 8
-			changed = true
-		}
-		switch {
-		case containsAnyCue(lower, []string{"别老提醒", "少打扰", "别频繁提醒", "too proactive", "less interruptions"}):
-			curStyle.ProactiveFreq -= 10
-			changed = true
-		}
-		if changed {
-			_, _ = cognition.NewTwinStore(e.db).SetPersonalitySliders(ctx, curStyle)
-		}
-	}
-
-	// 2b. Implicit missed-opportunity (漏报) signal detection from natural conversation.
-	if containsAnyCue(lower, []string{"你怎么没提醒", "怎么没提前提醒", "怎么漏掉了", "差点错过", "why didn't you remind", "missed that deadline"}) {
-		_ = proactive.NewLoopStore(e.db).RecordMissedOpportunity(ctx, truncateString(safePrompt, 180), "conversation_cue")
-	}
-
-	// 3. Functional InnerLife event-driven impulses (strictly tone-only, 48h half-life).
-	il := innerlife.NewStore(e.db)
-	trigger := truncateString(safePrompt, 80)
-	switch {
-	case containsAnyCue(lower, []string{"搞定了", "上线了", "通过了", "拿了一等奖", "成功了", "we did it", "shipped", "passed", "merged", "milestone"}):
-		_, _ = il.ApplyImpulse(ctx, innerlife.EmotionPride, 0.22, trigger)
-	case containsAnyCue(lower, []string{"太棒了", "好主意", "大突破", "兴奋", "exciting", "breakthrough", "awesome"}):
-		_, _ = il.ApplyImpulse(ctx, innerlife.EmotionExcitement, 0.20, trigger)
-	case containsAnyCue(lower, []string{"好累", "崩溃", "焦虑", "睡不着", "卡住了", "来不及", "burned out", "stressed", "overwhelmed"}):
-		_, _ = il.ApplyImpulse(ctx, innerlife.EmotionConcern, 0.22, trigger)
-	case containsAnyCue(lower, []string{"哈哈", "笑死", "太逗了", "haha", "lol", "hilarious"}):
-		_, _ = il.ApplyImpulse(ctx, innerlife.EmotionAmusement, 0.18, trigger)
-	}
-
-	// 4. Cognitive Twin updates: domain familiarity & gentle preference tensions.
-	twin := cognition.NewTwinStore(e.db)
-	unfamiliar := containsAnyCue(lower, []string{"我不懂", "不太懂", "不熟悉", "新手", "unfamiliar", "new to", "don't know much about"})
-	domainMap := map[string][]string{
-		"golang":     {"golang", "go语言", "goroutine", "go test"},
-		"rust":       {"rust", "cargo", "borrow checker"},
-		"kubernetes": {"kubernetes", "k8s", "kubectl"},
-		"robotics":   {"机器人", "ros2", "robotics", "嵌入式", "orangepi"},
-		"finance":    {"理财", "投资", "基金", "财报", "finance", "portfolio"},
-		"tax_legal":  {"税务", "报税", "合同", "法律", "tax", "legal", "contract"},
-		"ai_systems": {"大模型", "llm", "agent", "rag", "fts5", "embedding"},
-	}
-	for domain, cues := range domainMap {
-		if containsAnyCue(lower, cues) {
-			observed := 0.78
-			if unfamiliar {
-				observed = 0.22
-			}
-			_ = twin.BumpDomainFamiliarity(ctx, domain, observed)
-		}
-	}
-	if containsAnyCue(lower, []string{"又熬夜", "本来想早睡", "stayed up late again"}) {
-		_ = twin.RecordPreferenceTension(ctx, "sleep_schedule", "希望规律早睡恢复精力", truncateString(safePrompt, 120))
-	} else if containsAnyCue(lower, []string{"又拖延", "本来打算今天做", "procrastinat"}) {
-		_ = twin.RecordPreferenceTension(ctx, "task_initiation", "希望按计划及时推进重要事项", truncateString(safePrompt, 120))
-	}
-
-	// 5. Commitment cue capture (records as draft so nothing binds silently, while protecting Anti-Cold-Pruning).
-	if containsAnyCue(lower, []string{"我答应了", "答应给", "答应跟", "我承诺", "约好了", "i promised", "committed to"}) && len([]rune(safePrompt)) <= 220 {
-		_, _ = defense.NewCommitmentLedger(e.db).RecordDraft(ctx, "owner_stated", truncateString(safePrompt, 180), "commitment.accept", 0)
-	}
 }
 
 func (e *Engine) resolveComputerUseController() *work.ComputerUseController {
@@ -1609,8 +1467,11 @@ func (e *Engine) maybeDistillOwnerTurnSemanticAsync(ctx context.Context, client 
 }
 
 // distillOwnerTurnSemantic uses an LLM under BucketOrganize budget to extract
-// subtle semantic preferences, commitments, InnerLife impulses, and Cognitive
-// Twin updates that keyword heuristics cannot capture.
+// the durable updates a keyword table could never find: preferences,
+// commitments, emotions, domain familiarity, tensions, personality calibration,
+// missed opportunities and cancellations. Nothing it extracts reaches the
+// curated tier directly — preferences and corrections become episodic
+// candidates the consolidator gates; commitments stay drafts in the ledger.
 func (e *Engine) distillOwnerTurnSemantic(ctx context.Context, completer memory.PromptCompleter, prompt, reply string) error {
 	if e == nil || e.db == nil || completer == nil {
 		return nil
@@ -1627,8 +1488,8 @@ func (e *Engine) distillOwnerTurnSemantic(ctx context.Context, completer memory.
 	safeReply := security.Redact(strings.TrimSpace(reply))
 	const sys = `Extract durable personal cognitive updates from this single owner conversation turn.
 Return STRICT JSON ONLY (no markdown fences):
-{"facts":[{"attr_key":"style.x","content":"...","shareable":false}],"commitments":[{"counterparty":"...","summary":"..."}],"emotions":[{"emotion":"pride|excitement|concern|amusement","delta":0.15,"trigger":"..."}],"domain_familiarity":[{"domain":"...","score":0.5}],"tensions":[{"key":"...","stated":"...","revealed":"..."}],"worldview":[{"topic":"short_ascii","stance":"...","evidence":"...","conviction":0.75}],"taste":[{"domain":"code|design|writing|architecture|product","principle":"...","anti_pattern":"...","evidence":"..."}],"milestones":[{"key":"short_ascii","summary":"..."}],"emergent_intents":[{"title":"...","horizon":"quarter|year|decade","north_star":"...","patterns":["kw1","kw2"]}]}
-Rules: emit empty arrays when nothing durable was expressed; never output secrets/keys/PII; keep entries concise, genuine, and evidence-backed.`
+{"facts":[{"attr_key":"style.x","content":"...","shareable":false}],"commitments":[{"counterparty":"...","summary":"..."}],"emotions":[{"emotion":"pride|excitement|concern|amusement","delta":0.15,"trigger":"..."}],"domain_familiarity":[{"domain":"...","score":0.5}],"tensions":[{"key":"...","stated":"...","revealed":"..."}],"worldview":[{"topic":"short_ascii","stance":"...","evidence":"...","conviction":0.75}],"taste":[{"domain":"code|design|writing|architecture|product","principle":"...","anti_pattern":"...","evidence":"..."}],"milestones":[{"key":"short_ascii","summary":"..."}],"emergent_intents":[{"title":"...","horizon":"quarter|year|decade","north_star":"...","patterns":["kw1","kw2"]}],"personality":{"directness":0,"warmth":0,"humor":0,"taste_strictness":0,"proactive_freq":0},"missed_opportunity":"","cancel_commitment":"","corrections":[]}
+Rules: emit empty arrays, zero deltas and empty strings when nothing durable was expressed; never output secrets/keys/PII; keep entries concise, genuine, and evidence-backed. personality deltas are small integers in [-10,10]. missed_opportunity is set only when the user says they were not reminded of something they should have been. cancel_commitment names a counterparty or commitment the user is cancelling. corrections lists things the user told you to do differently.`
 	userMsg := fmt.Sprintf("Owner prompt:\n%s\n\nAssistant reply:\n%s", truncateString(safePrompt, 600), truncateString(safeReply, 400))
 	raw, err := completer.Complete(ctx, sys, userMsg)
 	if err != nil {
@@ -1677,11 +1538,25 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 			NorthStar string   `json:"north_star"`
 			Patterns  []string `json:"patterns"`
 		} `json:"emergent_intents"`
+		Personality struct {
+			Directness      int `json:"directness"`
+			Warmth          int `json:"warmth"`
+			Humor           int `json:"humor"`
+			TasteStrictness int `json:"taste_strictness"`
+			ProactiveFreq   int `json:"proactive_freq"`
+		} `json:"personality"`
+		MissedOpportunity string   `json:"missed_opportunity"`
+		CancelCommitment  string   `json:"cancel_commitment"`
+		Corrections       []string `json:"corrections"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
 		return err
 	}
 
+	origin := memory.OriginAgent
+	if askTaintedFromContext(ctx) {
+		origin = memory.OriginUntrusted
+	}
 	lt := e.longTermStore()
 	for i, f := range parsed.Facts {
 		if i >= 3 || strings.TrimSpace(f.Content) == "" {
@@ -1692,17 +1567,27 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 		}
 		key := strings.TrimSpace(f.AttrKey)
 		if key == "" {
-			key = "semantic.preference"
+			key = "user.note.semantic"
 		}
-		_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
-			Scope:             "user",
-			AttrKey:           key,
-			Content:           truncateString(strings.TrimSpace(f.Content), 220),
-			Confidence:        0.86,
-			ProvenanceTier:    "user_direct",
-			ShareableToAgents: f.Shareable,
+		_, _ = lt.AppendWorkObservation(ctx, memory.WorkObservation{
+			Text:    fmt.Sprintf("偏好候选[%s]：%s", key, truncateString(strings.TrimSpace(f.Content), 220)),
+			Kind:    "distill.candidate",
+			Origin:  origin,
+			Session: memory.SessionInteractive,
 		})
 	}
+	for i, c := range parsed.Corrections {
+		if i >= 2 || strings.TrimSpace(c) == "" {
+			break
+		}
+		_, _ = lt.AppendWorkObservation(ctx, memory.WorkObservation{
+			Text:    "用户纠正候选：" + truncateString(strings.TrimSpace(c), 220),
+			Kind:    "distill.candidate",
+			Origin:  origin,
+			Session: memory.SessionInteractive,
+		})
+	}
+
 	cmLedger := defense.NewCommitmentLedger(e.db)
 	for i, cm := range parsed.Commitments {
 		if i >= 2 || strings.TrimSpace(cm.Summary) == "" {
@@ -1714,6 +1599,13 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 		}
 		_, _ = cmLedger.RecordDraft(ctx, cp, truncateString(strings.TrimSpace(cm.Summary), 200), "commitment.accept", 0)
 	}
+	if needle := strings.TrimSpace(parsed.CancelCommitment); needle != "" {
+		_, _ = cmLedger.CancelByMatch(ctx, needle)
+	}
+	if topic := strings.TrimSpace(parsed.MissedOpportunity); topic != "" {
+		_ = proactive.NewLoopStore(e.db).RecordMissedOpportunity(ctx, truncateString(topic, 180), "semantic_distill")
+	}
+
 	il := innerlife.NewStore(e.db)
 	for i, em := range parsed.Emotions {
 		if i >= 2 {
@@ -1733,6 +1625,7 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 			_, _ = il.ApplyImpulse(ctx, em.Emotion, d, truncateString(em.Trigger, 80))
 		}
 	}
+
 	twin := cognition.NewTwinStore(e.db)
 	for i, df := range parsed.DomainFamiliarity {
 		if i >= 3 || strings.TrimSpace(df.Domain) == "" {
@@ -1746,8 +1639,18 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 		}
 		_ = twin.RecordPreferenceTension(ctx, tn.Key, tn.Stated, tn.Revealed)
 	}
+	p := parsed.Personality
+	if p.Directness != 0 || p.Warmth != 0 || p.Humor != 0 || p.TasteStrictness != 0 || p.ProactiveFreq != 0 {
+		if cur, err := twin.GetPersonalitySliders(ctx); err == nil {
+			cur.Directness = clampSlider(cur.Directness + clampDelta(p.Directness))
+			cur.Warmth = clampSlider(cur.Warmth + clampDelta(p.Warmth))
+			cur.Humor = clampSlider(cur.Humor + clampDelta(p.Humor))
+			cur.TasteStrictness = clampSlider(cur.TasteStrictness + clampDelta(p.TasteStrictness))
+			cur.ProactiveFreq = clampSlider(cur.ProactiveFreq + clampDelta(p.ProactiveFreq))
+			_, _ = twin.SetPersonalitySliders(ctx, cur)
+		}
+	}
 
-	// Evolve living WORLDVIEW.md, TASTE.md, RELATIONSHIP.md and discover emergent long-horizon intents.
 	var evVault *memory.Vault
 	if dir := e.vaultDir(); dir != "" {
 		evVault = memory.NewVault(dir)
@@ -1808,13 +1711,24 @@ Rules: emit empty arrays when nothing durable was expressed; never output secret
 	return nil
 }
 
-func containsAnyCue(lower string, cues []string) bool {
-	for _, c := range cues {
-		if strings.Contains(lower, c) {
-			return true
-		}
+func clampDelta(d int) int {
+	if d > 10 {
+		return 10
 	}
-	return false
+	if d < -10 {
+		return -10
+	}
+	return d
+}
+
+func clampSlider(v int) int {
+	if v > 100 {
+		return 100
+	}
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 func (e *Engine) resolveBrowserDriver() work.BrowserDriver {

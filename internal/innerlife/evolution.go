@@ -62,27 +62,40 @@ type MindSnapshot struct {
 	Milestones []string          `json:"milestones"`
 }
 
-// Evolver manages the living evolution of WORLDVIEW.md, TASTE.md, SOUL.md, and
-// RELATIONSHIP.md backed by time-aware memory_facts and conflict-safe Vault sync.
+// Evolver stages what the assistant learns about itself and reads back what
+// the consolidation pass has promoted. Since the curated tier has a single
+// writer, Record* never touches WORLDVIEW.md, TASTE.md or RELATIONSHIP.md: it
+// appends an episodic candidate that the consolidator gates.
 type Evolver struct {
 	db    *sql.DB
 	store *memory.LongTermStore
-	vault *memory.Vault
 	now   func() time.Time
 }
 
-func NewEvolver(db *sql.DB, vault *memory.Vault) *Evolver {
+// NewEvolver builds an evolver over the long-term store. The vault argument is
+// kept for call-site compatibility; curated files are written by the
+// consolidator, not here.
+func NewEvolver(db *sql.DB, _ *memory.Vault) *Evolver {
 	return &Evolver{
 		db:    db,
 		store: memory.NewLongTermStore(db),
-		vault: vault,
 		now:   time.Now,
 	}
 }
 
-// RecordBelief upserts an evidence-backed worldview perspective and syncs WORLDVIEW.md.
-// External observations (e.g. from RSS macro feeds) are allowed with lower initial
-// conviction and explicitly marked provenance_tier="external_observed".
+func (e *Evolver) stage(ctx context.Context, text string, origin memory.OriginClass) error {
+	_, err := e.store.AppendWorkObservation(ctx, memory.WorkObservation{
+		Text:    text,
+		Kind:    "distill.candidate",
+		Origin:  origin,
+		Session: memory.SessionInteractive,
+	})
+	return err
+}
+
+// RecordBelief stages an evidence-backed worldview perspective. An external
+// observation (from macro feeds) is recorded as untrusted, so it can be read
+// as an observation but never promoted into the curated worldview.
 func (e *Evolver) RecordBelief(ctx context.Context, b Belief, tainted bool) error {
 	if e == nil || e.store == nil {
 		return nil
@@ -98,40 +111,21 @@ func (e *Evolver) RecordBelief(ctx context.Context, b Belief, tainted bool) erro
 	if tainted && !b.External {
 		return ErrTaintedInnerEvolution
 	}
-	conv := b.Conviction
-	if conv <= 0 {
-		conv = 0.65
-	}
-	if conv > 1 {
-		conv = 1
-	}
-	prov := "co_experienced"
+	origin := memory.OriginAgent
 	if b.External || tainted {
-		prov = "external_observed"
-		if conv > 0.65 {
-			conv = 0.65 // external macro observations never override strong co-experienced beliefs
-		}
+		origin = memory.OriginUntrusted
 	}
-	content := stance
+	text := fmt.Sprintf("世界观候选[%s]：%s", topic, stance)
 	if ev := strings.TrimSpace(b.Evidence); ev != "" {
-		content = fmt.Sprintf("%s（依据：%s）", stance, ev)
+		text += fmt.Sprintf("（依据：%s）", ev)
 	}
-	if _, err := e.store.UpsertFact(ctx, memory.LongTermFact{
-		Scope:             "worldview",
-		AttrKey:           "worldview." + topic,
-		Content:           content,
-		Confidence:        conv,
-		ProvenanceTier:    prov,
-		ShareableToAgents: false,
-	}); err != nil {
-		return err
+	if b.External {
+		text += "（外部观察，不进入策展层）"
 	}
-	return e.syncProfileFile(ctx, "WORLDVIEW.md", "worldview", "已沉淀的世界观与大局观")
+	return e.stage(ctx, text, origin)
 }
 
-// RecordTaste records an aesthetic or engineering standard and syncs TASTE.md.
-// Taste standards are marked shareable_to_agents=true so BriefCompiler passes
-// the user's & assistant's quality bar directly into Claude Code / Codex!
+// RecordTaste stages an aesthetic or engineering standard.
 func (e *Evolver) RecordTaste(ctx context.Context, ts TasteStandard, tainted bool) error {
 	if e == nil || e.store == nil {
 		return nil
@@ -147,28 +141,17 @@ func (e *Evolver) RecordTaste(ctx context.Context, ts TasteStandard, tainted boo
 	if security.ClassifySensitivity(principle) == security.SensitivityS0 {
 		return security.ErrS0Blocked
 	}
-	content := fmt.Sprintf("[%s] %s", domain, principle)
+	text := fmt.Sprintf("审美标准候选[%s]：%s", domain, principle)
 	if ap := strings.TrimSpace(ts.AntiPattern); ap != "" {
-		content += fmt.Sprintf("；反模式：%s", ap)
+		text += fmt.Sprintf("；反模式：%s", ap)
 	}
 	if ev := strings.TrimSpace(ts.Evidence); ev != "" {
-		content += fmt.Sprintf("（经历：%s）", ev)
+		text += fmt.Sprintf("（经历：%s）", ev)
 	}
-	key := "taste." + domain + "." + shortKeySlug(principle)
-	if _, err := e.store.UpsertFact(ctx, memory.LongTermFact{
-		Scope:             "taste",
-		AttrKey:           key,
-		Content:           content,
-		Confidence:        0.88,
-		ProvenanceTier:    "co_experienced",
-		ShareableToAgents: true,
-	}); err != nil {
-		return err
-	}
-	return e.syncProfileFile(ctx, "TASTE.md", "taste", "共同沉淀的审美品味与工程标准")
+	return e.stage(ctx, text, memory.OriginAgent)
 }
 
-// RecordMilestone logs a shared lived experience or mutual shorthand into RELATIONSHIP.md.
+// RecordMilestone stages a shared lived experience or mutual shorthand.
 func (e *Evolver) RecordMilestone(ctx context.Context, m Milestone, tainted bool) error {
 	if e == nil || e.store == nil {
 		return nil
@@ -187,21 +170,11 @@ func (e *Evolver) RecordMilestone(ctx context.Context, m Milestone, tainted bool
 	if key == "" {
 		key = shortKeySlug(summary)
 	}
-	dated := fmt.Sprintf("[%s] %s", e.now().UTC().Format("2006-01-02"), summary)
-	if _, err := e.store.UpsertFact(ctx, memory.LongTermFact{
-		Scope:             "relationship",
-		AttrKey:           "milestone." + key,
-		Content:           dated,
-		Confidence:        0.92,
-		ProvenanceTier:    "co_experienced",
-		ShareableToAgents: false,
-	}); err != nil {
-		return err
-	}
-	return e.syncProfileFile(ctx, "RELATIONSHIP.md", "relationship", "共同经历的里程碑与相处默契")
+	return e.stage(ctx, fmt.Sprintf("共同经历候选[%s]（%s）：%s", key, e.now().UTC().Format("2006-01-02"), summary), memory.OriginAgent)
 }
 
-// Snapshot builds the living MindSnapshot including relationship growth stage.
+// Snapshot builds the living MindSnapshot from the curated self entries and the
+// relationship growth stage.
 func (e *Evolver) Snapshot(ctx context.Context) (MindSnapshot, error) {
 	if e == nil || e.db == nil || e.store == nil {
 		return MindSnapshot{Stage: StageStranger}, nil
@@ -211,24 +184,30 @@ func (e *Evolver) Snapshot(ctx context.Context) (MindSnapshot, error) {
 		`SELECT COUNT(*) FROM memory_events WHERE kind = 'conversation.turn' AND deleted_at = 0`,
 	).Scan(&turns)
 
-	wv, _ := e.store.ListActiveFacts(ctx, "worldview", 8)
-	ts, _ := e.store.ListActiveFacts(ctx, "taste", 8)
-	ms, _ := e.store.ListActiveFacts(ctx, "relationship", 6)
-
-	stage := computeRelationshipStage(turns, len(ms), len(ts))
-	out := MindSnapshot{
-		Stage:     stage,
-		TurnCount: turns,
+	entries, err := e.store.ListEntries(ctx, memory.EntryFilter{
+		Subjects: []string{"self"}, Status: memory.EntryStatusActive, Limit: 100,
+	})
+	if err != nil {
+		return MindSnapshot{Stage: StageStranger, TurnCount: turns}, nil
 	}
-	for _, f := range wv {
-		out.Worldview = append(out.Worldview, f.Content)
+	out := MindSnapshot{TurnCount: turns}
+	for _, en := range entries {
+		switch strings.ToLower(strings.TrimSpace(en.Category)) {
+		case "belief", "worldview":
+			if len(out.Worldview) < 8 {
+				out.Worldview = append(out.Worldview, en.Content)
+			}
+		case "taste":
+			if len(out.Taste) < 8 {
+				out.Taste = append(out.Taste, en.Content)
+			}
+		case "milestone", "relationship":
+			if len(out.Milestones) < 6 {
+				out.Milestones = append(out.Milestones, en.Content)
+			}
+		}
 	}
-	for _, f := range ts {
-		out.Taste = append(out.Taste, f.Content)
-	}
-	for _, f := range ms {
-		out.Milestones = append(out.Milestones, f.Content)
-	}
+	out.Stage = computeRelationshipStage(turns, len(out.Milestones), len(out.Taste))
 	return out, nil
 }
 
@@ -261,54 +240,6 @@ func (s MindSnapshot) RenderPromptBlock() string {
 		}
 	}
 	return strings.TrimSpace(b.String())
-}
-
-const (
-	managedBlockStart = "<!-- openpanda:evolved:start -->"
-	managedBlockEnd   = "<!-- openpanda:evolved:end -->"
-)
-
-// syncProfileFile updates the managed section inside one Vault profile file
-// via CAS without ever erasing human-written notes outside the managed markers.
-func (e *Evolver) syncProfileFile(ctx context.Context, fileName, scope, heading string) error {
-	if e.vault == nil {
-		return nil
-	}
-	doc, err := e.vault.ReadProfile(fileName)
-	if err != nil {
-		return err
-	}
-	facts, err := e.store.ListActiveFacts(ctx, scope, 30)
-	if err != nil {
-		return err
-	}
-	var block strings.Builder
-	block.WriteString(managedBlockStart + "\n")
-	fmt.Fprintf(&block, "## %s\n\n", heading)
-	for _, f := range facts {
-		fmt.Fprintf(&block, "- `%s` %s\n", f.AttrKey, f.Content)
-	}
-	block.WriteString(managedBlockEnd)
-
-	updated := spliceManagedBlock(doc.Content, block.String())
-	if updated == doc.Content {
-		return nil
-	}
-	_, err = e.vault.WriteProfileCAS(fileName, doc.SHA256, updated)
-	if errors.Is(err, memory.ErrVaultConflict) {
-		return nil // conflict copy preserved safely; do not fail caller
-	}
-	return err
-}
-
-func spliceManagedBlock(existing, replacement string) string {
-	start := strings.Index(existing, managedBlockStart)
-	end := strings.Index(existing, managedBlockEnd)
-	if start >= 0 && end > start {
-		return existing[:start] + replacement + existing[end+len(managedBlockEnd):]
-	}
-	trimmed := strings.TrimRight(existing, "\n")
-	return trimmed + "\n\n" + replacement + "\n"
 }
 
 func computeRelationshipStage(turns, milestones, tasteCount int) RelationshipStage {

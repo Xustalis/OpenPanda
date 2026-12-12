@@ -248,6 +248,28 @@ func (l *CommitmentLedger) UpdateStatus(ctx context.Context, commitmentID, statu
 	return err
 }
 
+// CancelByMatch cancels every open commitment whose counterparty or summary
+// contains needle. It is the deterministic half of "the user cancelled this";
+// what the user meant is decided upstream, never by a keyword here.
+func (l *CommitmentLedger) CancelByMatch(ctx context.Context, needle string) (int, error) {
+	needle = strings.TrimSpace(needle)
+	if needle == "" {
+		return 0, nil
+	}
+	if _, err := CheckBrainEpochFence(ctx, l.db, l.epoch); err != nil {
+		return 0, err
+	}
+	res, err := l.db.ExecContext(ctx,
+		`UPDATE commitment_ledger SET status = 'cancelled', updated_at = ?
+		 WHERE status IN ('draft', 'confirmed') AND (counterparty LIKE ? OR summary LIKE ?)`,
+		l.now().Unix(), "%"+needle+"%", "%"+needle+"%")
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 func (l *CommitmentLedger) ListOpen(ctx context.Context, limit int) ([]Commitment, error) {
 	if limit <= 0 {
 		limit = 20
