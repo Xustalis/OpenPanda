@@ -1463,6 +1463,39 @@ export const api = {
   assistantSaveAutonomy(body: AssistantAutonomyRequest): Promise<AssistantAutonomy> {
     return request('PUT', '/api/assistant/autonomy', body)
   },
+  assistantModelPools(): Promise<AssistantModelPoolsResponse> {
+    return request('GET', '/api/assistant/model-pools')
+  },
+  assistantSaveModelPools(body: { tempo?: string; model_pools?: Record<string, AssistantModelPool> }): Promise<AssistantModelPoolsResponse> {
+    return request('PUT', '/api/assistant/model-pools', body)
+  },
+  nodeProfile(): Promise<{ ok: boolean; profile: NodeProfileData }> {
+    return request('GET', '/api/node/profile')
+  },
+  saveNodeProfile(body: { display_name: string; bio: string }): Promise<{ ok: boolean; profile: NodeProfileData }> {
+    return request('PUT', '/api/node/profile', body)
+  },
+  generateNodeBio(): Promise<{ ok: boolean; bio: string }> {
+    return request('POST', '/api/node/profile/generate-bio', {})
+  },
+  assistantCalendar(): Promise<{ ok: boolean; events: CalendarEventItem[] }> {
+    return request('GET', '/api/assistant/calendar')
+  },
+  assistantMutateBundle(bundleId: string, action: 'reschedule' | 'cancel', deltaSeconds?: number): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
+    return request('POST', `/api/assistant/bundles/${encodeURIComponent(bundleId)}/mutate`, { action, delta_seconds: deltaSeconds })
+  },
+  assistantUndoBundle(undoId: string): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
+    return request('POST', '/api/assistant/bundles/undo', { undo_id: undoId })
+  },
+  assistantJournal(): Promise<AssistantJournalResponse> {
+    return request('GET', '/api/assistant/journal')
+  },
+  assistantRevokeJournalPromotion(entryId: string): Promise<{ ok: boolean }> {
+    return request('POST', '/api/assistant/journal/revoke', { entry_id: entryId })
+  },
+  assistantPeerCircle(): Promise<AssistantPeerCircleResponse> {
+    return request('GET', '/api/assistant/peers/circle')
+  },
   assistantCorrect(text: string): Promise<{ ok: boolean; message: string }> {
     return request('POST', '/api/assistant/proactive/correct', { text })
   },
@@ -2124,6 +2157,16 @@ export const api = {
 
   session(id: string): Promise<Session> {
     return request('GET', `/api/sessions/${encodeURIComponent(id)}`)
+  },
+
+  /** This node's pinned partner thread — created on first use, idempotent. */
+  partnerSession(): Promise<Session> {
+    return request('POST', '/api/sessions/partner', {})
+  },
+
+  /** Clear a thread's unread badge once the user has engaged with it. */
+  markSessionRead(id: string, turnId?: string): Promise<{ ok: boolean }> {
+    return request('POST', `/api/sessions/${encodeURIComponent(id)}/read`, turnId ? { turn_id: turnId } : {})
   },
 
   deleteSession(id: string): Promise<void> {
@@ -3362,6 +3405,10 @@ export interface Session {
   /** The thread's permission policy (auto/manual/edits/plan/bypass). Absent
    *  reads as auto. Saved with the thread so it follows it across devices. */
   permission_mode?: string
+  kind?: 'primary_partner' | 'work_thread' | 'peer_group'
+  initiated_by?: 'user' | 'panda'
+  unread_count?: number
+  last_read_turn_id?: string
 }
 
 export interface SessionBulkDeleteResult {
@@ -4297,4 +4344,90 @@ export interface AssistantPulse {
   weekly_review: AssistantWeeklyReview
   brain_lease?: { owner_node: string; epoch: number; failover_mode: string }
   brain_initialized?: boolean
+}
+
+export interface NodeProfileData {
+  node_id: string
+  display_name: string
+  bio: string
+  updated_at?: string
+}
+
+export interface AssistantPoolMember {
+  model: string
+  weight?: number
+  capabilities?: string[]
+}
+
+export interface AssistantModelPool {
+  members: AssistantPoolMember[]
+  strategy?: 'priority' | 'weighted' | 'quota_aware' | 'capability_match'
+  daily_limit_tokens?: number
+}
+
+export interface AssistantModelPoolsResponse {
+  ok: boolean
+  tempo: 'off' | 'light' | 'balanced' | 'abundant'
+  model_slots: string[]
+  model_pools: Record<string, AssistantModelPool>
+}
+
+export interface CalendarEventItem {
+  event_id: string
+  title: string
+  start_at: string
+  end_at: string
+  kind: 'human_block' | 'agent_block'
+  bundle_id: string
+  node_kind: 'event' | 'reminder' | 'prep_task' | 'ephemeral_watch' | 'knowledge_artifact'
+  owner_peer_id: string
+  status: 'active' | 'cancelled' | 'completed'
+  prep_state: string
+}
+
+export interface BundleMutationReceipt {
+  bundle_id: string
+  action: string
+  undo_id?: string
+  affected_events: number
+  affected_entries: number
+  preserved_artifacts: number
+  conflicts?: CalendarEventItem[]
+}
+
+export interface LocalJournalItem {
+  granularity: 'daily' | 'monthly' | 'yearly'
+  period_key: string
+  path: string
+  content: string
+  mod_time: number
+}
+
+export interface AssistantJournalResponse {
+  ok: boolean
+  retention: string
+  daily: LocalJournalItem[]
+  monthly: LocalJournalItem[]
+  yearly: LocalJournalItem[]
+  promoted: Array<{ entry_id: string; subject: string; content: string; visibility?: string; origin_class?: string }>
+}
+
+export interface AssistantPeerCircleResponse {
+  ok: boolean
+  peers: Array<{
+    node_id: string
+    display_name: string
+    bio: string
+    status_line: string
+    online: boolean
+    unread_count: number
+  }>
+  notes: Array<{
+    note_id: string
+    from_peer_id: string
+    from_name: string
+    summary: string
+    importance: number
+    received_at: number
+  }>
 }

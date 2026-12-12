@@ -20,6 +20,9 @@ type submitterStub struct {
 	specs []TaskSpec
 	id    string
 	err   error
+	// isolates is what the submitter says about its backend: whether a task
+	// it queues is really confined.
+	isolates bool
 }
 
 func (s *submitterStub) SubmitAutonomous(_ context.Context, spec TaskSpec) (string, error) {
@@ -28,11 +31,13 @@ func (s *submitterStub) SubmitAutonomous(_ context.Context, spec TaskSpec) (stri
 	return s.id, s.err
 }
 
+func (s *submitterStub) EnforcesIsolation() bool { return s.isolates }
+
 func executorFixture(t *testing.T) (*Executor, *submitterStub, string) {
 	t.Helper()
 	db := testdb.Open(t)
 	root := filepath.Join(t.TempDir(), "speculative")
-	stub := &submitterStub{id: "task-1"}
+	stub := &submitterStub{id: "task-1", isolates: true}
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	x := NewExecutor(db, NewLoopStore(db), stub, func() time.Time { return now }).WithSpeculativeRoot(root)
 	return x, stub, root
@@ -200,4 +205,40 @@ func TestExecutorCountsKernelEvaluations(t *testing.T) {
 	if x.Evaluations() != len(prop.RequiredActions) {
 		t.Fatalf("kernel evaluations = %d, want one per required action (%d)", x.Evaluations(), len(prop.RequiredActions))
 	}
+}
+
+// The kernel is told what the backend really does. A submitter that cannot
+// confine a task has no sandbox to offer, so tainted work is refused there
+// instead of being run with the user's own access and network.
+func TestExecutorTaintedRefusedWhenSubmitterCannotIsolate(t *testing.T) {
+	x, stub, _ := executorFixture(t)
+	stub.isolates = false
+	prop := testProposal("execute")
+	prop.Tainted = true
+	if _, err := x.Run(context.Background(), prop); err == nil {
+		t.Fatal("tainted work was accepted by a submitter that cannot isolate it")
+	}
+	if stub.calls != 0 {
+		t.Fatalf("submitter called %d times for a refused proposal", stub.calls)
+	}
+}
+
+// A submitter that says nothing about isolation is treated as one that does
+// not isolate.
+func TestExecutorTaintedRefusedWhenSubmitterIsSilent(t *testing.T) {
+	db := testdb.Open(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	x := NewExecutor(db, NewLoopStore(db), silentSubmitter{}, func() time.Time { return now }).
+		WithSpeculativeRoot(filepath.Join(t.TempDir(), "speculative"))
+	prop := testProposal("execute")
+	prop.Tainted = true
+	if _, err := x.Run(context.Background(), prop); err == nil {
+		t.Fatal("tainted work was accepted by a submitter that never claimed isolation")
+	}
+}
+
+type silentSubmitter struct{}
+
+func (silentSubmitter) SubmitAutonomous(_ context.Context, _ TaskSpec) (string, error) {
+	return "task-1", nil
 }

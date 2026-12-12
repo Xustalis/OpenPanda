@@ -112,11 +112,15 @@ v0.2.0 的记忆与主动能力已经写完了骨架，但代码审计发现三�
 - 修 CI 前先跑 make gate，再动依赖。 <!-- subject:self key:self.work.ci_fix status:active observed:2026-12-10 importance:9 trigger:CI,依赖,make gate source:ev-91c2,card-3b -->
 ```
 
-字段：`subject`、`key`（稳定属性键，不含当前值）、`status`（active / superseded）、`observed`、`importance`（1–10，缺省为中性）、`trigger`（触发词，中文按字匹配、英文按整词）、`source`（来源事件或卡片 ID）、`project`（项目键，多个用分号）。缺省注解一律中性，不猜。
+字段：`subject`、`key`（稳定属性键，不含当前值）、`status`（active / superseded）、`observed`、`importance`（1–10，缺省为中性）、`trigger`（触发词，中文按字匹配、英文按整词）、`source`（来源事件或卡片 ID）、`project`（项目键，多个用分号）、`visibility`（`private` / `personal_circle` / `shared`，缺省 `personal_circle`）。缺省注解一律中性，不猜。
+
+> **2026-12-13 修订**：新增 `visibility` 字段。`private` 的过滤点不止写入层——`replication.go` 出站查询、`vault_replication.go` 的 manifest 扫描、社交通道与导出包四处都要挡，落地任务见 [`plans/2026-12-13-living-partner.md`](plans/2026-12-13-living-partner.md) 的 R1。
 
 ### 5.4 索引
 
-新增 `memory_entries` 表（V92），每条策展行一行：`entry_id`、`file`、`line_no`、`subject`、`category`、`attr_key`、`content`、`status`、`observed_at`、`superseded_by`、`importance`、`triggers`、`project_keys`、`origin_class`、`session_kind`、`source_ids`、`content_sha256`、`confidence`、`shareable`、`valid_from`、`valid_to`、`updated_at`。
+新增 `memory_entries` 表（V92），每条策展行一行：`entry_id`、`file`、`line_no`、`subject`、`category`、`attr_key`、`content`、`status`、`observed_at`、`superseded_by`、`importance`、`triggers`、`project_keys`、`origin_class`、`session_kind`、`source_ids`、`content_sha256`、`confidence`、`shareable`、`valid_from`、`valid_to`、`updated_at`。V93 追加 `visibility`、`lifecycle`、`recheck_at`、`source_peer_id`、`bundle_id`。
+
+> **2026-12-13 修订**：`shareable` 与 `visibility` 语义分离。`visibility` 是可见性的唯一权威（三级），`shareable` 只表示「是否允许派给子 agent」，两者不再互相推导；旧行的 `shareable` 原值保留不迁移。默认查询不带 `private` 行。见计划 5 的 R2。
 
 后四列沿用 `memory_facts` 的语义，偏好引擎的冲突裁决与 `BriefCompiler` 的白名单依赖它们，不重写。迁移分三步：建表、从 `memory_facts` 与 Vault 文件回填、同一发布内把所有读者切到 `memory_entries`。`memory_facts` 保留为只读快照两个发布周期，用于回滚，之后删除。
 
@@ -247,7 +251,7 @@ v0.2.0 的记忆与主动能力已经写完了骨架，但代码审计发现三�
 ```yaml
 assistant:
   autonomy:
-    enabled: false
+    tempo: off                        # off | light | balanced | abundant
     slots:
       - purpose: sense_summarize        # 感知摘要
         model: light                    # 模型注册表里的 id；缺省回退主力模型
@@ -270,6 +274,13 @@ assistant:
         daily_limit_tokens: 100000
 ```
 
+> **2026-12-13 修订（按 living-partner §6 为准）**：
+>
+> - 全局开关由 `enabled: false` 改为 `tempo: off | light | balanced | abundant`，缺省 `off`（0 Token）。`enabled` 降级为只读派生值（`tempo != off`），旧配置的 `enabled: true` 加载时映射为 `tempo: balanced` 并打 doctor 提示。见计划 5 的 R3。
+> - 每个槽位可改配 `pool`（模型组）替代单个 `model`，两者互斥。组内支持 `priority` / `weighted` / `capability_match` 三种路由策略与组级 `daily_limit_tokens`。见计划 5 的 R4。
+> - 用途（purpose）与槽位（slot）是两个维度：purpose 是「做什么」，slot 是「用哪组模型」。`SlotForPurpose` 是两者之间唯一的映射表，新增 purpose 必须同步它。
+> - 预算熔断按槽位区分：`primary` 永不熔断；`background` 超预算立即休眠且**不回退贵模型**；其余槽位组内顺延，全不可用时回落 `primary`。
+
 约束：
 
 - `allowed_actions` 只能引用 `defense.BuiltinActionClasses` 里已注册的类。现有 8 类是 `mail.send`、`calendar.write`、`browser.submit`、`fs.delete`、`money.pay`、`social.post`、`commitment.accept`、`desktop.control`。上例用到的 `browser.read`、`fs.write.worktree`、`test.run` 需要先注册进表，并补上工具到动作类的映射（`classifyToolCallOperation`），否则授权检查查不到它们。
@@ -277,6 +288,7 @@ assistant:
 - `model` 引用 `models:` 注册表里的条目；未配置时回退主力模型。新增 `light` 与 `background` 两个槽位别名。
 - 每次模型调用按 `purpose` 走统一的模型路由器，路由器同时负责预算桶扣费与出域账本。
 - 表单只暴露用途、模型、级别、动作、预算、时段六项；`Grant` 本身仍只能在授权页或周回顾里创建。
+- `tempo = off` 时所有后台入口（`loop` / `schedule` / `weekly_review` / `sensory_runner` / `executor` / `planner` 与 `innerlife` 推演）一律不产生模型调用，由统一的 `TempoGate` 包装保证，不靠逐处 if。见计划 5 的 R5。
 
 ## 10. 同步拓扑
 
@@ -286,7 +298,17 @@ assistant:
 
 **后续独立工程**：改成每节点独立链加并集合并。代价是放弃「一条链」的可验证性，换成每节点链加定期交叉签名。不阻塞本轮各项。
 
-**导出与密钥**：导出包不带设备 HMAC 密钥。导入时事件按来源去重后重新链接进本地链，原始链哈希作为旁证存进单独的表。这样便携备份不含伪造凭证，导入端也不需要信任对方的密钥。
+> **2026-12-13 修订（按 living-partner §4 为准）**：
+>
+> living-partner 要求「每台设备维护独立的记忆、日记、性格与好奇心」，这与单主脑全量复制并不等价。本轮按下列三条收敛，不推翻上面的租约决策：
+>
+> - **日记独立**。日记落 `data/journal/`，不进 Open Vault（Vault 参与复制，进 Vault 即等于跨节点同步）。见计划 5 的 R6。
+> - **社交通道独立**。`PeerNote` 与 `SyncPull` 走 `internal/bus` 的同一套 AEAD 通道但用独立的请求类型，只承载高重要度摘要，落 `peer_notes` 表，**不进事件链**；既有 `maybeMemorySyncPull`（15 秒心跳、全量复制）保持原样。两条通道在类型上彻底分开，不共享请求结构。见计划 5 的 R7。
+> - **保密优先于同步**。`private` 条目在四条出站路径（replication 出站、vault manifest、社交通道、导出包）全部拦截，这是比「保留单写手」更硬的约束。见计划 5 的 R1。
+>
+> 「每节点独立事件链」仍属后续独立工程，不在本轮。
+
+**导出与密钥**：导出包不带设备 HMAC 密钥。导入时事件按来源去重后重新链接进本地链，原始链哈希作为旁证存进单独的表。这样便携备份不含伪造凭证，导入端也不需要信任对方的密钥。导出包同时排除 `visibility = 'private'` 的条目。
 
 ## 11. 分发形态
 

@@ -23,7 +23,20 @@ func (s *LongTermStore) QueueReembed(ctx context.Context, docID, currentTag stri
 			return nil
 		}
 	}
+	// The probe above may have found the endpoint down. A fallback vector is
+	// not a refresh of an endpoint vector: leave the row for the next sweep
+	// that reaches the endpoint.
+	if embedderDegraded(s.embedder) {
+		return nil
+	}
 	return s.reembedDoc(ctx, docID)
+}
+
+// embedderDegraded reports whether the embedder's last call fell back to a
+// local approximation because its endpoint did not answer.
+func embedderDegraded(e Embedder) bool {
+	d, ok := e.(interface{ Degraded() bool })
+	return ok && d.Degraded()
 }
 
 // ReembedPending re-indexes up to limit documents whose vector row does not
@@ -36,11 +49,18 @@ func (s *LongTermStore) ReembedPending(ctx context.Context, limit int) (int, err
 	if limit <= 0 {
 		limit = 100
 	}
-	tag := s.embedder.ModelTag()
+	// Probe first: it tells whether the endpoint answers. A sweep that runs
+	// while it does not must leave the vectors the endpoint produced alone,
+	// or every outage rewrites the semantic index in a vector space that
+	// cannot be compared with the queries that come back.
 	dims := 0
 	if v, err := s.embedder.EmbedInt8(ctx, "probe"); err == nil {
 		dims = len(v)
 	}
+	if embedderDegraded(s.embedder) {
+		return 0, nil
+	}
+	tag := s.embedder.ModelTag()
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT doc_id FROM memory_vectors WHERE model_tag != ? OR dims != ? LIMIT ?`, tag, dims, limit)
 	if err != nil {

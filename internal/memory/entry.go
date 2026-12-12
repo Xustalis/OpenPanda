@@ -3,11 +3,61 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// Visibility governs whether a memory record may leave the local device.
+// private is hard-locked at both SQLite and outbound transport layers;
+// personal_circle may sync with same-owner mesh peers; shared flows only
+// within participating group/task peers.
+type Visibility string
+
+const (
+	VisibilityPrivate        Visibility = "private"
+	VisibilityPersonalCircle Visibility = "personal_circle"
+	VisibilityShared         Visibility = "shared"
+)
+
+// Lifecycle distinguishes durable long-term facts from time-bounded ephemeral
+// states that are rechecked and retired.
+const (
+	LifecycleDurable   = "durable"
+	LifecycleEphemeral = "ephemeral"
+)
+
+// ErrPrivateLeak is returned when a private record reaches any outbound
+// replication, social sync, or export assertion boundary.
+var ErrPrivateLeak = errors.New("memory: private entry reached an outbound channel")
+
+// ValidVisibility reports whether v is one of the three closed visibility tiers.
+func ValidVisibility(v Visibility) bool {
+	switch v {
+	case VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeVisibility returns v if valid, or VisibilityPersonalCircle when empty.
+func NormalizeVisibility(v Visibility) Visibility {
+	v = Visibility(strings.ToLower(strings.TrimSpace(string(v))))
+	if ValidVisibility(v) {
+		return v
+	}
+	return VisibilityPersonalCircle
+}
+
+// VisibilityFromShareable maps legacy shareable booleans onto the default
+// personal_circle tier: visibility is now the sole authority for cross-node
+// sharing, while shareable only governs sub-agent delegation.
+func VisibilityFromShareable(_ bool) Visibility {
+	return VisibilityPersonalCircle
+}
 
 // Entry is one line of a curated Vault file (design
 // docs/design/v0.2.0/memory-and-autonomy-redesign.md, "条目格式"). The file is the
@@ -44,14 +94,21 @@ type Entry struct {
 	RecallCount    int
 	LastRecalledAt int64
 	UpdatedAt      int64
+
+	Visibility   Visibility
+	Lifecycle    string
+	RecheckAt    int64
+	SourcePeerID string
+	BundleID     string
 }
 
-// EntryStatusActive and EntryStatusSuperseded are the only two statuses a
-// curated entry carries. A superseded entry stays in the file so the history
-// is inspectable; it never ranks or injects.
+// EntryStatusActive, EntryStatusSuperseded, and EntryStatusArchivedHistory are
+// the statuses a curated entry may carry. Superseded and archived_history rows
+// stay inspectable by ID without ranking in default active queries.
 const (
-	EntryStatusActive     = "active"
-	EntryStatusSuperseded = "superseded"
+	EntryStatusActive          = "active"
+	EntryStatusSuperseded      = "superseded"
+	EntryStatusArchivedHistory = "archived_history"
 )
 
 // ValidSubject reports whether s names one of the four memory subjects:
@@ -80,7 +137,7 @@ func HasEntryLines(content string) bool {
 var annotationKeys = map[string]bool{
 	"subject": true, "category": true, "key": true, "status": true,
 	"observed": true, "importance": true, "trigger": true, "source": true,
-	"project": true,
+	"project": true, "visibility": true, "lifecycle": true, "bundle": true,
 }
 
 // ParseEntryLine parses one curated entry line. The content is everything
@@ -169,6 +226,16 @@ func applyAnnotations(e *Entry, comment string) {
 			e.SourceIDs = splitList(joined, ",")
 		case "project":
 			e.ProjectKeys = splitList(joined, ";")
+		case "visibility":
+			if v := Visibility(strings.ToLower(joined)); ValidVisibility(v) {
+				e.Visibility = v
+			}
+		case "lifecycle":
+			if joined == LifecycleDurable || joined == LifecycleEphemeral {
+				e.Lifecycle = joined
+			}
+		case "bundle":
+			e.BundleID = joined
 		}
 	}
 	for _, tok := range strings.Fields(comment) {
@@ -234,6 +301,15 @@ func FormatEntryLine(e Entry) string {
 	}
 	if len(e.ProjectKeys) > 0 {
 		b.WriteString(" project:" + strings.Join(e.ProjectKeys, ";"))
+	}
+	if e.Visibility == VisibilityPrivate || e.Visibility == VisibilityShared {
+		b.WriteString(" visibility:" + string(e.Visibility))
+	}
+	if e.Lifecycle == LifecycleEphemeral {
+		b.WriteString(" lifecycle:" + e.Lifecycle)
+	}
+	if e.BundleID != "" {
+		b.WriteString(" bundle:" + e.BundleID)
 	}
 	b.WriteString(" -->")
 	return b.String()

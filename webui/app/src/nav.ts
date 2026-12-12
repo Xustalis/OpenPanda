@@ -22,6 +22,7 @@ export type Route =
   | { view: 'memory' }
   | { view: 'inbox' }
   | { view: 'autonomy' }
+  | { view: 'circle' }
   | { view: 'workspace' }
   | { view: 'profile' }
   | { view: 'settings'; tab?: string | null }
@@ -63,6 +64,7 @@ export const navViews: Array<[view: string, key: string]> = [
   ['control:projects', 'nav.projects'],
   ['profile', 'nav.profile'],
   ['autonomy', 'nav.autonomy'],
+  ['circle', 'partner.circleTitle'],
   ['settings', 'nav.settings'],
 ]
 
@@ -139,7 +141,8 @@ export function parseHash(): Route {
   // `#/settings?tab=memory` bookmark is answered by the redirect below.
   if (path === 'memory' || path.startsWith('memory/')) return { view: 'memory' }
   if (path === 'inbox') return { view: 'inbox' }
-  if (path === 'autonomy') return { view: 'autonomy' }
+  if (path === 'autonomy') return { view: 'settings', tab: 'autonomy' }
+  if (path === 'circle') return { view: 'circle' }
   if (path === 'skills') return { view: 'settings', tab: 'skills' }
   // The identity chip's destination. It is not a rail row: the chip in the
   // footer is the only way in, which is the point — "who am I / what am I

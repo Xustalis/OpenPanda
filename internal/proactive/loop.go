@@ -36,12 +36,30 @@ type ProactiveCard struct {
 // LoopStore manages proactive cards, Speculative Workspace GC, and the
 // Interruption Policy (global pause + bounded implicit feedback + 1-line NL correction).
 type LoopStore struct {
-	db  *sql.DB
-	now func() time.Time
+	db   *sql.DB
+	gate *TempoGate
+	now  func() time.Time
 }
 
 func NewLoopStore(db *sql.DB) *LoopStore {
 	return &LoopStore{db: db, now: time.Now}
+}
+
+// WithTempoGate attaches a background tempo gate to the loop store.
+func (s *LoopStore) WithTempoGate(g *TempoGate) *LoopStore {
+	s.gate = g
+	return s
+}
+
+// RunTick invokes fn behind the loop's TempoGate when one is configured.
+func (s *LoopStore) RunTick(purpose string, fn func() error) error {
+	if s.gate != nil {
+		return s.gate.Wrap(purpose, fn)
+	}
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 func (s *LoopStore) CreateCard(ctx context.Context, c ProactiveCard) (ProactiveCard, error) {

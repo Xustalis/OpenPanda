@@ -336,3 +336,155 @@ func TestSearchFiltersByKindAndSubject(t *testing.T) {
 		t.Fatalf("kind filter returned entries for an event-only search: %+v", hits)
 	}
 }
+
+// A document with no vector of the query's model and dimension has an unknown
+// semantic score, not a zero one. It is scored on its lexical match alone, so
+// a search still answers while the embedding endpoint is down.
+func TestSearchScoresLexicallyWhenVectorsAreNotComparable(t *testing.T) {
+	st := newSearchStore(t)
+	ctx := context.Background()
+	best := mustEntry(t, st, "world", "world.best", "alpha beta gamma delta")
+	mid := mustEntry(t, st, "world", "world.mid", "alpha beta gamma")
+	weak := mustEntry(t, st, "world", "world.weak", "alpha")
+
+	// The endpoint went away: the query vector now comes from the fallback
+	// embedder, whose tag and dimension match none of the stored vectors.
+	st.WithEmbedder(NewLocalSemanticEmbedder())
+	hits, err := st.Search(ctx, SearchOptions{Query: "alpha", TopK: 5})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	for _, e := range []Entry{best, mid, weak} {
+		h, ok := hitByID(hits, e.EntryID)
+		if !ok {
+			t.Fatalf("entry %q dropped although it matches lexically: %+v", e.AttrKey, hits)
+		}
+		if absDiff(h.Rel, h.KW) > 1e-9 {
+			t.Errorf("entry %q: Rel = %v, want the lexical score alone %v", e.AttrKey, h.Rel, h.KW)
+		}
+	}
+	top := 0.0
+	for _, h := range hits {
+		if h.KW > top {
+			top = h.KW
+		}
+	}
+	if top < 0.999 {
+		t.Errorf("the strongest lexical match normalizes to %v, want 1: %+v", top, hits)
+	}
+}
+
+// The rerank pass reads the vectors of the lexical candidates, not the whole
+// table: the statement carries the candidate ids and the query vector's model
+// and dimension.
+func TestVectorRowsSQLBoundsTheRerankRead(t *testing.T) {
+	rerank, args := vectorRowsSQL(false, []string{"doc-a", "doc-b"}, 8, "model-x")
+	if !strings.Contains(rerank, "doc_id IN (?,?)") {
+		t.Fatalf("rerank statement has no candidate bound: %s", rerank)
+	}
+	if !strings.Contains(rerank, "dims = ?") || !strings.Contains(rerank, "model_tag = ?") {
+		t.Fatalf("rerank statement does not filter by model and dimension: %s", rerank)
+	}
+	if len(args) != 5 {
+		t.Fatalf("rerank args = %d, want dimension, tag twice and two ids: %v", len(args), args)
+	}
+	if got := args[len(args)-2:]; got[0] != "doc-a" || got[1] != "doc-b" {
+		t.Fatalf("rerank ids = %v", got)
+	}
+
+	full, fullArgs := vectorRowsSQL(true, nil, 8, "model-x")
+	if strings.Contains(full, "doc_id IN") {
+		t.Fatalf("the full scan must not carry a candidate list: %s", full)
+	}
+	if len(fullArgs) != 3 {
+		t.Fatalf("full-scan args = %d, want dimension and tag twice: %v", len(fullArgs), fullArgs)
+	}
+}
+
+// An unflushed local event is scored by the share of query tokens it carries,
+// on a scale of its own. Mixing that count into the BM25 normalization would
+// push every indexed document under the threshold.
+func TestSearchOutboxCandidateDoesNotRescaleIndexedScores(t *testing.T) {
+	st, _ := replicaStore(t)
+	ctx := context.Background()
+	indexed := mustEntry(t, st, "world", "world.indexed", "alpha beta")
+	if err := st.EnqueueOutboxEvent(ctx, "ev-pending", EventInput{
+		Kind: "work.observation", Scope: "user", Subject: "self",
+		Origin: OriginAgent, Session: SessionInteractive,
+		Payload: map[string]any{"text": "alpha beta gamma delta epsilon"},
+	}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	hits, err := st.Search(ctx, SearchOptions{Query: "alpha beta gamma delta epsilon", TopK: 5, IncludeOutbox: true})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	h, ok := hitByID(hits, indexed.EntryID)
+	if !ok {
+		t.Fatalf("the indexed match was dropped by an unflushed event's token count: %+v", hits)
+	}
+	if h.KW < 0.999 {
+		t.Fatalf("the only indexed lexical match normalizes to %v, want 1", h.KW)
+	}
+	if _, ok := hitByID(hits, "ev-pending"); !ok {
+		t.Fatalf("the unflushed event itself is missing: %+v", hits)
+	}
+}
+
+// Events carry importance: the user's own words and the work the user acted on
+// outrank a passive observation of the same age, so decay does not bury them
+// first.
+func TestSearchEventsCarryProvenanceImportance(t *testing.T) {
+	st := newSearchStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	st.now = func() time.Time { return now.Add(-365 * 24 * time.Hour) }
+	owner, err := st.AppendEventWithOrigin(ctx, EventInput{
+		Kind: "conversation.turn", Scope: "user", Subject: "user",
+		Origin: OriginOwner, Session: SessionInteractive,
+		Payload: map[string]any{"prompt": "gateway host deadline"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acted, err := st.AppendEventWithOrigin(ctx, EventInput{
+		Kind: "work.card_outcome", Scope: "user", Subject: "self",
+		Origin: OriginAgent, Session: SessionBackground,
+		Payload: map[string]any{"text": "gateway host deadline", "user_acted": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := st.AppendEventWithOrigin(ctx, EventInput{
+		Kind: "work.observation", Scope: "user", Subject: "self",
+		Origin: OriginAgent, Session: SessionInteractive,
+		Payload: map[string]any{"text": "gateway host deadline"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.now = time.Now
+
+	hits, err := st.Search(ctx, SearchOptions{Query: "gateway host deadline", TopK: 5, Now: now})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	multiplier := func(id string) float64 {
+		h, ok := hitByID(hits, id)
+		if !ok {
+			t.Fatalf("event %s missing from hits: %+v", id, hits)
+		}
+		if h.Rel <= 0 {
+			t.Fatalf("event %s has no relevance: %+v", id, h)
+		}
+		return h.Score / h.Rel
+	}
+	decay := multiplier(agent.EventID)
+	if want := decay * 8 / 5; absDiff(multiplier(owner.EventID), want) > 1e-9 {
+		t.Errorf("owner event multiplier = %v, want %v", multiplier(owner.EventID), want)
+	}
+	if want := decay * 7 / 5; absDiff(multiplier(acted.EventID), want) > 1e-9 {
+		t.Errorf("acted-on event multiplier = %v, want %v", multiplier(acted.EventID), want)
+	}
+}

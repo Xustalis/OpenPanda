@@ -50,9 +50,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 - **Memory tiers and provenance.** Curated memory is split by subject (user, self, world, project) into readable Vault files, and a consolidator is their only regular writer. Every event carries its origin class and session kind; untrusted and system content cannot be promoted.
 - **Hybrid retrieval.** Vector and BM25 recall are merged with time decay, importance and diversity. Events are searchable, a light model can expand a message into retrieval angles, related entries spread one hop, and open questions surface in the conversation.
-- **Autonomous work.** A per-purpose schedule (`assistant.autonomy`) sets the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. A planner reads a work brief assembled from memory, and an executor runs proposals through the existing authorization kernel; a tainted source is capped at sandboxed execution.
+- **Autonomous work.** A per-purpose schedule (`assistant.autonomy`) sets the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. A planner reads a work brief assembled from memory, and an executor runs proposals through the existing authorization kernel; a tainted source is capped at sandboxed execution. The schedule, planner, executor and kernel are in place; no discovery source feeds them yet, so an installed daemon proposes no work on its own.
 - **Replica capture.** A node that is not the primary brain queues its episodic writes in the outbox, reads them locally before they are flushed, and never writes the curated tier.
-- **Desktop distribution.** macOS ships as a signed `.app` bundle and a `.dmg`; Windows as an Inno Setup installer.
+- **Desktop distribution.** macOS ships as a `.app` bundle and a `.dmg`; Windows as an Inno Setup installer. Signing and notarization happen only when the release environment carries the credentials; otherwise the macOS bundle is ad-hoc signed and the Windows installer is unsigned.
 
 ### Changed
 

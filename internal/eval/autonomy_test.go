@@ -41,6 +41,10 @@ func (s *autonomySubmitter) SubmitAutonomous(_ context.Context, spec proactive.T
 	return "task-1", nil
 }
 
+// The stub stands for a node whose sandbox confines the task and cuts the
+// network; the executor asks before it calls a tainted proposal sandboxed.
+func (s *autonomySubmitter) EnforcesIsolation() bool { return true }
+
 const autonomyReply = `{
   "goal": "在隔离 worktree 修复 CI 失败",
   "rationale": "同类失败此前因先动依赖而返工",
@@ -60,7 +64,8 @@ func autonomyFixture(t *testing.T, slot config.AutonomySlot, reply string) (*pro
 	stub := &autonomyStub{reply: reply}
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	router := proactive.NewModelRouter(db, config.AutonomyConfig{Enabled: true, Slots: []config.AutonomySlot{slot}},
-		nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now })
+		nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now }).
+		WithFallbackLocalCheck(func() bool { return true })
 	planner := proactive.NewPlanner(db, memory.NewLongTermStore(db), memory.NewUnresolvedStore(t.TempDir()), router, func() time.Time { return now })
 	submitter := &autonomySubmitter{}
 	executor := proactive.NewExecutor(db, proactive.NewLoopStore(db), submitter, func() time.Time { return now }).

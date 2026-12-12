@@ -135,13 +135,17 @@ func checkV020Assistant(cfg *config.Config) []Check {
 // runtime downgrades or skips exactly those, and says so here.
 func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 	auto := cfg.Assistant.Autonomy
-	if !auto.Enabled {
+	auto.Normalize()
+	if !auto.IsEnabled() {
 		return []Check{pass("doctor.autonomy.disabled")}
 	}
 	if err := auto.Validate(); err != nil {
 		return []Check{fail("doctor.autonomy.invalid", "err", err.Error())}
 	}
 	var out []Check
+	if auto.LegacyEnabled {
+		out = append(out, pass("doctor.autonomy.legacy_enabled"))
+	}
 	ctx := context.Background()
 	grants := defense.NewGrantStore(db)
 	for _, slot := range auto.Slots {

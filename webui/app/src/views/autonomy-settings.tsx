@@ -22,9 +22,23 @@ import {
  *  allowed actions, budget and hours. Grants are not created here: a row that
  *  needs one says so, and runs as a draft until the user grants it on the
  *  authorization page or in the weekly review. */
+import {
+  defaultTempo,
+  tempoHint,
+  type AutonomyTempo,
+} from './settings/model-pool'
+
+const TEMPO_TIERS: Array<{ id: AutonomyTempo; labelKey: string }> = [
+  { id: 'off', labelKey: 'partner.tempoOff' },
+  { id: 'light', labelKey: 'partner.tempoLight' },
+  { id: 'balanced', labelKey: 'partner.tempoBalanced' },
+  { id: 'abundant', labelKey: 'partner.tempoAbundant' },
+]
+
 export function AutonomySettingsView() {
   const [meta, setMeta] = useState<AssistantAutonomy | null>(null)
   const [state, setState] = useState<AutonomyState>({ enabled: false, slots: [] })
+  const [tempo, setTempo] = useState<AutonomyTempo>(defaultTempo())
   const [newPurpose, setNewPurpose] = useState('')
   const [saving, setSaving] = useState(false)
 
@@ -34,6 +48,9 @@ export function AutonomySettingsView() {
       setState({ enabled: res.enabled, slots: res.slots })
       setNewPurpose(res.purposes.find((p) => !res.slots.some((s) => s.purpose === p)) ?? '')
     }).catch(toastError)
+    api.assistantModelPools().then((res) => {
+      if (res.tempo) setTempo(res.tempo)
+    }).catch(() => {})
   }, [])
 
   if (!meta) return <section class="memory-page"><p class="dim">{t('common.loading')}</p></section>
@@ -60,6 +77,17 @@ export function AutonomySettingsView() {
     }
   }
 
+  async function selectTempo(next: AutonomyTempo) {
+    setTempo(next)
+    setState((s) => ({ ...s, enabled: next !== 'off' }))
+    try {
+      await api.assistantSaveModelPools({ tempo: next })
+      toast(t('autonomy.saved'), 'success')
+    } catch (err) {
+      toastError(err)
+    }
+  }
+
   return (
     <section class="memory-page">
       <header class="memory-head">
@@ -67,6 +95,25 @@ export function AutonomySettingsView() {
         <p class="memory-head-meta">{t('autonomy.subtitle')}</p>
       </header>
       <div class="memory-overview">
+        <div class="card memory-card" style="margin-bottom:12px;">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('partner.tempoTitle')}</span>
+            <span class="dim" style="font-size:12px;">{tempoHint(tempo)}</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+            {TEMPO_TIERS.map((tier) => (
+              <button
+                key={tier.id}
+                type="button"
+                class={`btn small${tempo === tier.id ? ' primary' : ''}`}
+                aria-pressed={tempo === tier.id}
+                onClick={() => void selectTempo(tier.id)}
+              >
+                {t(tier.labelKey)}
+              </button>
+            ))}
+          </div>
+        </div>
         <div class="card memory-card">
           <div class="memory-card-head">
             <label class="memory-card-name">

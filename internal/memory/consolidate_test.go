@@ -332,3 +332,95 @@ func TestConsolidatorAcceptsBackgroundWithUserAction(t *testing.T) {
 		t.Fatalf("model calls = %d, promoted = %v", stub.calls, rep.Promoted)
 	}
 }
+
+// Recurrence accumulates across sweeps. A candidate seen once a day is
+// rejected on the first two days, and those sweeps advance the cursor past
+// its events; the third day must still see all three sightings.
+func TestConsolidatorAccumulatesRecurrenceAcrossSweeps(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	clock := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return clock }
+
+	const text = "用户希望回答先给结论"
+	rewritten := userFileWith(FormatEntryLine(Entry{
+		Subject: "user", AttrKey: "user.style.structure", Content: "Always give the conclusion first.",
+		Status: EntryStatusActive, SourceIDs: []string{"ev-1", "ev-2", "ev-3"},
+	}))
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		return planJSON("profile/USER.md", rewritten), nil
+	}}
+	c := NewConsolidator(db, v, stub, "test-model")
+	c.now = func() time.Time { return clock }
+
+	for day := 0; day < 3; day++ {
+		if _, err := st.AppendWorkObservation(ctx, WorkObservation{
+			Text: text, Origin: OriginOwner, Session: SessionInteractive,
+		}); err != nil {
+			t.Fatalf("day %d: append observation: %v", day, err)
+		}
+		rep, err := c.Sweep(ctx)
+		if err != nil {
+			t.Fatalf("day %d: Sweep: %v", day, err)
+		}
+		if day < 2 {
+			if rep.Rejected[text] != "insufficient_recurrence" {
+				t.Fatalf("day %d: rejected = %v, want insufficient_recurrence", day, rep.Rejected)
+			}
+			if stub.calls != 0 {
+				t.Fatalf("day %d: the model was called for a candidate seen %d times", day, day+1)
+			}
+		}
+		clock = clock.Add(24 * time.Hour)
+	}
+	if stub.calls != 1 {
+		t.Fatalf("model calls after three daily sweeps = %d, want 1", stub.calls)
+	}
+	active, err := st.ListEntries(ctx, EntryFilter{Status: EntryStatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].AttrKey != "user.style.structure" {
+		t.Fatalf("indexed entries = %+v", active)
+	}
+
+	// The events are still inside the lookback window: the next sweep sees the
+	// same candidate again and must not send it to the model a second time.
+	rep, err := c.Sweep(ctx)
+	if err != nil {
+		t.Fatalf("fourth Sweep: %v", err)
+	}
+	if stub.calls != 1 {
+		t.Fatalf("a promoted candidate was sent to the model again: calls = %d", stub.calls)
+	}
+	if rep.Rejected[text] != "already_curated" {
+		t.Fatalf("rejected = %v, want already_curated", rep.Rejected)
+	}
+}
+
+// An imported event is history, not a fresh observation: whatever its origin
+// column says, it never becomes a candidate.
+func TestConsolidatorRejectsImportedSessions(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	seedRecurring(t, st, "导入包里的历史观察", OriginAgent, SessionImported)
+
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		t.Fatal("imported events must never reach the consolidation model")
+		return "", nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Rejected["导入包里的历史观察"] != "session_kind" {
+		t.Fatalf("rejected = %v, want session_kind", rep.Rejected)
+	}
+	if len(rep.Promoted) != 0 {
+		t.Fatalf("promoted = %v, want nothing", rep.Promoted)
+	}
+}

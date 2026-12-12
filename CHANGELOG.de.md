@@ -44,9 +44,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 - **Speicherebenen und Herkunft.** Der kuratierte Speicher wird nach Subjekt (user, self, world, project) in lesbare Vault-Dateien getrennt, und der Konsolidierer ist ihr einziger regulärer Schreiber. Jedes Ereignis trägt seine Herkunftsklasse und Sitzungsart; nicht vertrauenswürdige und Systeminhalte können nicht aufsteigen.
 - **Hybride Suche.** Vektor- und BM25-Treffer werden mit Zeitabfall, Wichtigkeit und Vielfalt zusammengeführt. Ereignisse sind durchsuchbar, ein leichtes Modell kann eine Nachricht in Suchwinkel auffächern, verwandte Einträge streuen einen Schritt, und offene Fragen erscheinen im Gespräch.
-- **Autonomes Arbeiten.** Ein Zeitplan je Zweck (`assistant.autonomy`) legt Modell, Stufe (Entwurf, Einreihen, Ausführen), erlaubte Aktionen, Budget und Zeitfenster fest. Ein Planer liest ein aus dem Speicher zusammengestelltes Arbeitsbriefing, und ein Ausführer schickt Vorschläge durch den bestehenden Autorisierungskern; eine kontaminierte Quelle ist auf isolierte Ausführung begrenzt.
+- **Autonomes Arbeiten.** Ein Zeitplan je Zweck (`assistant.autonomy`) legt Modell, Stufe (Entwurf, Einreihen, Ausführen), erlaubte Aktionen, Budget und Zeitfenster fest. Ein Planer liest ein aus dem Speicher zusammengestelltes Arbeitsbriefing, und ein Ausführer schickt Vorschläge durch den bestehenden Autorisierungskern; eine kontaminierte Quelle ist auf isolierte Ausführung begrenzt. Zeitplan, Planer, Ausführer und Kern stehen bereit; noch speist sie keine Entdeckungsquelle, daher schlägt ein installierter Daemon von sich aus keine Arbeit vor.
 - **Replikat-Erfassung.** Ein Knoten, der nicht das primäre Gehirn ist, legt seine episodischen Schreibvorgänge in die Outbox, liest sie lokal vor dem Leeren und schreibt die kuratierte Ebene nie.
-- **Desktop-Verteilung.** macOS erscheint als signiertes `.app`-Bundle und `.dmg`; Windows als Inno-Setup-Installer.
+- **Desktop-Verteilung.** macOS erscheint als `.app`-Bundle und `.dmg`; Windows als Inno-Setup-Installer. Signatur und Notarisierung erfolgen nur, wenn die Release-Umgebung die Zugangsdaten bereitstellt; andernfalls ist das macOS-Bundle ad-hoc signiert und der Windows-Installer unsigniert.
 
 ### Geändert
 

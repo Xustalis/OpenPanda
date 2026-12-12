@@ -1119,6 +1119,14 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 			logger.Info("migrated hermes memory into the vault", "entries", n)
 		}
 	}
+	// The V92 migration empties the lexical index to add the kind column.
+	// Refill it once per database, so what was indexed before the migration
+	// stays searchable.
+	if n, ferr := memory.NewLongTermStore(db).EnsureFTSIndex(ctx); ferr != nil {
+		logger.Warn("rebuild the lexical memory index", "err", ferr)
+	} else if n > 0 {
+		logger.Info("rebuilt the lexical memory index", "rows", n)
+	}
 	remind := reminders.NewStore(db)
 
 	client, err := entry.NewClient(cfg.Model)

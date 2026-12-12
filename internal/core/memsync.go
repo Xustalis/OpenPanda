@@ -22,7 +22,48 @@ const (
 	memSyncMaxPages = 16
 	// memSyncDigestTTL caches the local vault manifest digest across heartbeats.
 	memSyncDigestTTL = 5 * time.Second
+
+	// memSyncKindSocial identifies lightweight offline-catchup social sync pulls.
+	// Full-state replication needs no kind tag: its request and response shapes
+	// (memory.SyncPullRequest / SyncPushBundle) are already distinct from the
+	// social ones, and ApplySocialSyncResponse refuses any response that does
+	// not carry this kind.
+	memSyncKindSocial = "social"
+
+	// SocialSyncOfflineThreshold is how long a peer must have been offline
+	// before an automatic lightweight SocialSyncPull is issued on reconnect.
+	SocialSyncOfflineThreshold = 6 * time.Hour
+	// SocialSyncDefaultLimit caps the number of high-importance summaries returned.
+	SocialSyncDefaultLimit = 10
 )
+
+// SocialSyncRequest is the dedicated payload for lightweight post-offline
+// social catchup (strictly separate from memory.SyncPullRequest).
+type SocialSyncRequest struct {
+	Kind          string `json:"kind"`
+	RequesterNode string `json:"requester_node"`
+	SinceTS       int64  `json:"since_ts"`
+	Limit         int    `json:"limit"`
+}
+
+// SocialSyncNote is one high-importance, non-private user summary returned by
+// a mesh peer during SocialSyncPull.
+type SocialSyncNote struct {
+	EventHash  string            `json:"event_hash"`
+	FromPeerID string            `json:"from_peer_id"`
+	FromName   string            `json:"from_name"`
+	Summary    string            `json:"summary"`
+	Importance int               `json:"importance"`
+	TTL        int64             `json:"ttl"`
+	Visibility memory.Visibility `json:"visibility"`
+}
+
+// SocialSyncResponse carries bounded social catchup notes that land only in
+// peer_notes (never touching memory_events, memory_facts, or memory_episodes).
+type SocialSyncResponse struct {
+	Kind  string           `json:"kind"`
+	Notes []SocialSyncNote `json:"notes"`
+}
 
 type memSyncState struct {
 	mu          sync.Mutex
@@ -177,6 +218,26 @@ func (c *Core) brainSyncHeartbeatMeta(ctx context.Context) (epoch int64, owner s
 	return epoch, owner, seq, hash, vaultDigest
 }
 
+// peerIsAuthoritative reports whether a peer's heartbeat makes it a source to
+// pull brain state from. Only the node that holds the lease answers for the
+// chain: a replica reporting the same owner has a copy of it, and the pull
+// hands it our outbox — it cannot append, so an acknowledgement from it would
+// lose the writes. A peer in a newer term is followed only when it is the
+// owner of that term.
+func peerIsAuthoritative(p bus.HeartbeatPayload, peerID string, local BrainLease, hasLease bool, self string) bool {
+	owner := strings.TrimSpace(p.BrainOwner)
+	if owner == "" || owner == self || owner != peerID {
+		return false
+	}
+	if !hasLease {
+		return true
+	}
+	if p.BrainEpoch > local.Epoch {
+		return true
+	}
+	return p.BrainEpoch == local.Epoch && (local.OwnerNode == "" || local.OwnerNode == owner)
+}
+
 // maybeMemorySyncPull compares a trusted mesh peer's heartbeat brain/vault state
 // against our local state and initiates a cross-subnet pull when needed.
 func (c *Core) maybeMemorySyncPull(ctx context.Context, peerID string, p bus.HeartbeatPayload) {
@@ -193,19 +254,7 @@ func (c *Core) maybeMemorySyncPull(ctx context.Context, peerID string, p bus.Hea
 	localVault := c.cachedVaultDigest()
 	pendingOutbox := rep.PendingOutboxCount(ctx)
 
-	// Decide whether peer holds newer/authoritative brain state we should pull from:
-	//  1. Peer advertises strictly higher epoch.
-	//  2. Peer holds equal (or initial) epoch AND is the primary owner (or we have no lease)
-	//     and either has newer seq, mismatched hash, mismatched vault digest, or we have queued outbox items.
-	peerIsAuthoritative := false
-	if p.BrainEpoch > localLease.Epoch {
-		peerIsAuthoritative = true
-	} else if (!hasLease || p.BrainEpoch == localLease.Epoch) && (p.BrainOwner == "" || p.BrainOwner != c.nodeID) {
-		if p.BrainOwner != "" && (localLease.OwnerNode == "" || localLease.OwnerNode == p.BrainOwner) {
-			peerIsAuthoritative = true
-		}
-	}
-	if !peerIsAuthoritative {
+	if !peerIsAuthoritative(p, peerID, localLease, hasLease, c.nodeID) {
 		return
 	}
 	needsSync := p.BrainEpoch > localLease.Epoch ||
@@ -381,4 +430,109 @@ func (c *Core) handleMemorySyncPush(ctx context.Context, env bus.Envelope) {
 	if res.HasMore && c.memSyncPullAllowed(env.From, true) {
 		_ = c.sendMemorySyncPull(ctx, env.From, res.NextVaultCursor, res.NextFactID, res.NextEpisodeID, true)
 	}
+}
+
+// ShouldSocialSyncPull reports whether enough offline time has elapsed since
+// lastSeen to warrant one lightweight post-offline social catchup pull.
+func (c *Core) ShouldSocialSyncPull(_ string, lastSeen time.Time, now time.Time) bool {
+	if lastSeen.IsZero() {
+		return false
+	}
+	return now.Sub(lastSeen) >= SocialSyncOfflineThreshold
+}
+
+// handleSocialSyncPull constructs a bounded, private-free list of high-importance
+// user summaries without invoking the full memory Replicator.
+func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyncRequest) (SocialSyncResponse, error) {
+	limit := req.Limit
+	if limit <= 0 || limit > SocialSyncDefaultLimit {
+		limit = SocialSyncDefaultLimit
+	}
+	resp := SocialSyncResponse{Kind: memSyncKindSocial}
+	if c == nil || c.db == nil {
+		return resp, nil
+	}
+	st := memory.NewLongTermStore(c.db)
+	entries, err := st.ListEntries(ctx, memory.EntryFilter{
+		Status:     memory.EntryStatusActive,
+		Visibility: []memory.Visibility{memory.VisibilityPersonalCircle, memory.VisibilityShared},
+		Limit:      limit * 2,
+	})
+	if err != nil {
+		return resp, err
+	}
+	var outbound []memory.OutboundRow
+	for _, e := range entries {
+		if e.Visibility == memory.VisibilityPrivate {
+			continue
+		}
+		if req.SinceTS > 0 && e.UpdatedAt < req.SinceTS {
+			continue
+		}
+		outbound = append(outbound, memory.OutboundRow{
+			Kind:       "social_note",
+			ID:         e.EntryID,
+			Visibility: e.Visibility,
+			Content:    e.Content,
+		})
+		resp.Notes = append(resp.Notes, SocialSyncNote{
+			EventHash:  e.ContentSHA256,
+			FromPeerID: c.nodeID,
+			FromName:   c.nodeName(),
+			Summary:    e.Content,
+			Importance: e.Importance,
+			TTL:        time.Now().Add(7 * 24 * time.Hour).Unix(),
+			Visibility: e.Visibility,
+		})
+		if len(resp.Notes) >= limit {
+			break
+		}
+	}
+	if err := memory.AssertNoPrivate(outbound); err != nil {
+		return SocialSyncResponse{Kind: memSyncKindSocial}, err
+	}
+	return resp, nil
+}
+
+// ApplySocialSyncResponse filters out any private notes and records surviving
+// summaries into the social channel (never touching memory_events, memory_facts,
+// or memory_episodes). Returns the accepted notes count.
+func (c *Core) ApplySocialSyncResponse(ctx context.Context, peerID string, resp SocialSyncResponse) (int, error) {
+	if resp.Kind != "" && resp.Kind != memSyncKindSocial {
+		return 0, fmt.Errorf("core/memsync: unexpected social sync kind %q", resp.Kind)
+	}
+	now := time.Now().Unix()
+	accepted := 0
+	for _, n := range resp.Notes {
+		if memory.NormalizeVisibility(n.Visibility) == memory.VisibilityPrivate {
+			continue
+		}
+		if n.TTL > 0 && n.TTL < now {
+			continue
+		}
+		if err := memory.AssertNoPrivate([]memory.OutboundRow{{
+			Kind: "social_note", ID: n.EventHash, Visibility: n.Visibility, Content: n.Summary,
+		}}); err != nil {
+			continue
+		}
+		accepted++
+		if c != nil && c.db != nil {
+			// Best-effort persist into peer_notes once V95 is migrated; never write memory_events/facts/episodes.
+			_, _ = c.db.ExecContext(ctx,
+				`INSERT OR IGNORE INTO peer_notes(note_id, event_hash, from_peer_id, from_name, summary, importance, hops, ttl, received_at)
+				 VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+				"pn-"+n.EventHash, n.EventHash, peerID, n.FromName, n.Summary, n.Importance, n.TTL, now)
+		}
+	}
+	return accepted, nil
+}
+
+func (c *Core) nodeName() string {
+	if c == nil {
+		return "Panda"
+	}
+	if c.nodeID != "" {
+		return c.nodeID
+	}
+	return "Panda"
 }

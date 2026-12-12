@@ -31,6 +31,10 @@ const (
 	consolidationMinScore  = 0.8
 	recallLoopJaccard      = 0.9
 	recallLoopWindow       = 30 * 24 * time.Hour
+	// consolidationLookback is how far back a sweep counts sightings of a
+	// candidate. Recurrence is a property of the record, not of one sweep: a
+	// candidate seen once a day reaches the three-day gate on its third day.
+	consolidationLookback = 90 * 24 * time.Hour
 )
 
 // candidateKinds are the event kinds the consolidator reads. Raw conversation
@@ -171,7 +175,7 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 	}
 	c.recordContradictions(ctx)
 	cursor := c.cursor(ctx)
-	cands, maxSeq, err := c.light(ctx, cursor)
+	cands, maxSeq, err := c.light(ctx, c.readFloor(ctx, cursor))
 	if err != nil {
 		return rep, err
 	}
@@ -182,6 +186,10 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 		return rep, err
 	}
 	existing, err := c.activeEntryTexts(ctx)
+	if err != nil {
+		return rep, err
+	}
+	anchors, err := c.activeEntryAnchors(ctx)
 	if err != nil {
 		return rep, err
 	}
@@ -196,6 +204,10 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 		}
 		if reason := c.gateOne(cand, recalled, existing); reason != "" {
 			rep.Rejected[cand.Text] = reason
+			continue
+		}
+		if alreadyCurated(cand, anchors, existing) {
+			rep.Rejected[cand.Text] = "already_curated"
 			continue
 		}
 		eligible = append(eligible, cand)
@@ -278,7 +290,41 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 	return rep, c.saveCursor(ctx, maxSeq)
 }
 
-// light reads the events after the cursor and dedupes them into candidates.
+// readFloor is the lowest event seq one sweep reads: the cursor, or the start
+// of the trailing lookback window when the cursor is older than that. Reading
+// from the cursor alone makes recurrence impossible to accumulate, because a
+// sweep that rejects a candidate for insufficient recurrence advances the
+// cursor past its events and the next sweep counts it from zero again.
+func (c *Consolidator) readFloor(ctx context.Context, cursor int64) int64 {
+	var floor int64
+	err := c.db.QueryRowContext(ctx,
+		`SELECT MIN(seq) FROM memory_events WHERE created_at >= ?`, c.now().Add(-consolidationLookback).Unix()).Scan(&floor)
+	if err != nil || floor <= 0 || floor > cursor {
+		return cursor
+	}
+	return floor - 1
+}
+
+// alreadyCurated reports whether the curated tier already holds what a
+// candidate says: an active entry cites one of its events, or restates its
+// text. A candidate inside the lookback window comes back every sweep, and
+// without this the consolidation model would be asked to merge it again each
+// time.
+func alreadyCurated(cand *candidate, anchors map[string]bool, existing []string) bool {
+	for _, id := range cand.SourceIDs {
+		if anchors[id] {
+			return true
+		}
+	}
+	for _, text := range existing {
+		if tokenJaccard(cand.Text, text) >= recallLoopJaccard {
+			return true
+		}
+	}
+	return false
+}
+
+// light reads the events after the floor and dedupes them into candidates.
 func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, int64, error) {
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidateKinds)), ",")
 	args := make([]any, 0, len(candidateKinds)+1)
@@ -358,7 +404,8 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 }
 
 // structurallyExcluded reports whether a candidate carries an origin or a
-// session kind that can never reach the curated tier, whatever its score.
+// session kind that can never reach the curated tier, whatever its score:
+// untrusted and system content, heartbeat and cron runs, and imported history.
 func structurallyExcluded(cand *candidate) bool {
 	for origin := range cand.Origins {
 		if origin == OriginUntrusted || origin == OriginSystem {
@@ -366,7 +413,7 @@ func structurallyExcluded(cand *candidate) bool {
 		}
 	}
 	for session := range cand.Sessions {
-		if session == SessionHeartbeat || session == SessionCron {
+		if session == SessionHeartbeat || session == SessionCron || session == SessionImported {
 			return true
 		}
 	}
@@ -439,8 +486,8 @@ func (c *Consolidator) recordContradictions(ctx context.Context) {
 
 // gateOne is the rule-based gate. It returns the rejection reason, or "" when
 // the candidate may go to the consolidation model. Untrusted and system origins
-// and heartbeat and cron runs are removed structurally, before any prompt is
-// built; they are not a score penalty.
+// and heartbeat, cron and imported runs are removed structurally, before any
+// prompt is built; they are not a score penalty.
 func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) string {
 	for origin := range cand.Origins {
 		if origin == "" {
@@ -451,7 +498,7 @@ func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) str
 		}
 	}
 	for session := range cand.Sessions {
-		if session == SessionHeartbeat || session == SessionCron {
+		if session == SessionHeartbeat || session == SessionCron || session == SessionImported {
 			return "session_kind"
 		}
 	}
@@ -480,6 +527,29 @@ func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) str
 		return "low_score"
 	}
 	return ""
+}
+
+// activeEntryAnchors returns every source anchor the active curated entries
+// cite, so a candidate whose events are already curated can be recognized.
+func (c *Consolidator) activeEntryAnchors(ctx context.Context) (map[string]bool, error) {
+	rows, err := c.db.QueryContext(ctx, `SELECT source_ids FROM memory_entries WHERE status = 'active'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		for _, id := range decodeStringList(raw) {
+			if id = strings.TrimSpace(id); id != "" {
+				out[id] = true
+			}
+		}
+	}
+	return out, rows.Err()
 }
 
 func (c *Consolidator) cursor(ctx context.Context) int64 {

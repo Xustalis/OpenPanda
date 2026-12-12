@@ -165,6 +165,18 @@ type LocalHTTPEmbedder struct {
 	// vector. A fallback vector must never be labelled as the endpoint model,
 	// or a later search compares it against real embeddings.
 	lastTag atomic.Value
+	// degraded records that the most recent embedding fell back to the local
+	// hash embedder because the endpoint did not answer.
+	degraded atomic.Value
+}
+
+// Degraded reports whether the most recent embedding fell back to the local
+// hash embedder. A caller that would rewrite stored vectors must skip while it
+// is true: a fallback vector is not a refresh of an endpoint vector, it is a
+// different vector space that would replace a good one.
+func (e *LocalHTTPEmbedder) Degraded() bool {
+	v, _ := e.degraded.Load().(bool)
+	return v
 }
 
 func NewLocalHTTPEmbedder(endpoint, model string) (*LocalHTTPEmbedder, error) {
@@ -237,11 +249,13 @@ func (e *LocalHTTPEmbedder) EmbedInt8(ctx context.Context, text string) ([]byte,
 		return e.fallback(ctx, text)
 	}
 	e.lastTag.Store("local-http:" + e.Model)
+	e.degraded.Store(false)
 	return QuantizeFloat64ToInt8(vec), nil
 }
 
 func (e *LocalHTTPEmbedder) fallback(ctx context.Context, text string) ([]byte, error) {
 	e.lastTag.Store(e.fallbackTag())
+	e.degraded.Store(true)
 	if e.Fallback != nil {
 		return e.Fallback.EmbedInt8(ctx, text)
 	}

@@ -101,7 +101,8 @@ import { PlanProposalDock, PlanRunningDock } from './sessions/plan-proposal-dock
 import { PlanPane } from './sessions/plan-pane'
 import { shortcutFor, useBindings } from '../shortcuts'
 import { projectForDir, waitDevReady } from './sessions/session-project'
-import { ChatEmpty, ChatSkeleton, ChatTurn, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
+import { ChatEmpty, ChatSkeleton, ChatTurn, QuietPresenceView, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
+import { openNotifications } from '../components/notifications'
 import { hydrateTurns, localMsgId, statusNote, type ChatMsg } from './sessions/transcript-state'
 
 export {
@@ -626,6 +627,45 @@ export function SessionsView({
     spec: ClarifySpec
   } | null>(null)
   const [loadError, setLoadError] = useState('')
+  const [partnerHistoryRevealed, setPartnerHistoryRevealed] = useState(false)
+  const [partnerName, setPartnerName] = useState('Panda')
+  useEffect(() => {
+    api.nodeProfile()
+      .then((res) => {
+        if (res.profile?.display_name) setPartnerName(res.profile.display_name)
+      })
+      .catch(() => {})
+  }, [])
+  // The pinned partner thread is the one the quiet-presence viewport protects,
+  // and nothing else ever marks a thread `primary_partner` — so the console
+  // asks for it once on load instead of waiting for a thread to appear by
+  // itself. Idempotent server-side: an existing thread is returned as is.
+  useEffect(() => {
+    let alive = true
+    api
+      .partnerSession()
+      .then((partner) => {
+        if (!alive || !partner?.id) return
+        setSessions((ls) => (ls.some((x) => x.id === partner.id) ? ls : [partner, ...ls]))
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+  // Engaging with the partner thread — revealing its history or replying in it
+  // — is what marks Panda's proactive message read. Merely opening the console
+  // must not: the arrival is a knock, and clearing it on display would make the
+  // message vanish on the next load before the user had read it.
+  const markPartnerRead = useCallback((id: string) => {
+    api
+      .markSessionRead(id)
+      .then(() => {
+        setSession((s) => (s && s.id === id && s.unread_count ? { ...s, unread_count: 0 } : s))
+        setSessions((ls) => ls.map((x) => (x.id === id && x.unread_count ? { ...x, unread_count: 0 } : x)))
+      })
+      .catch(() => {})
+  }, [])
   // Poll the pending queue only while there is something to watch: a live turn
   // produces notes, and a waiting note disappears the moment a round folds it.
   // An idle thread with an empty queue costs nothing.
@@ -1085,6 +1125,7 @@ export function SessionsView({
     // line because nothing ever cleared it.
     setLoadError('')
     setSession(null)
+    setPartnerHistoryRevealed(false)
     setMsgs([])
     setTurnMs({})
     setLiveFrom(0)
@@ -1748,6 +1789,11 @@ export function SessionsView({
 
   async function send(e?: Event, providedText?: string, intoSid?: string, revision = false, sidebarObjective?: string, planVersion?: number) {
     e?.preventDefault()
+    // Replying in the partner thread counts as reading Panda's proactive
+    // message, so the arrival stops being treated as unread.
+    if (sessionRef.current?.kind === 'primary_partner' && (sessionRef.current.unread_count ?? 0) > 0) {
+      markPartnerRead(sessionRef.current.id)
+    }
     // A continuation turn carries its own prompt: the words came from the
     // notes the last turn never read, not from the composer. The draft and the
     // tray on screen belong to whatever the user types next, so they are left
@@ -3125,20 +3171,36 @@ export function SessionsView({
           }}
         >
           {msgs.length === 0 && loading && <ChatSkeleton />}
-          {!newChatPage && msgs.length === 0 && !loading && !busy && (
-            <ChatEmpty
-              onPick={useStarter}
-              hasDraft={input.trim() !== '' || pending.length > 0}
+          {session?.kind === 'primary_partner' && !partnerHistoryRevealed && !busy && !loading ? (
+            <QuietPresenceView
+              partnerName={partnerName}
+              proactiveMessage={
+                (session.unread_count ?? 0) > 0 && msgs.length > 0
+                  ? { id: msgs[msgs.length - 1]?.k ?? 'last', role: 'assistant', text: msgs[msgs.length - 1]?.text ?? '' }
+                  : null
+              }
+              onRevealHistory={() => {
+                setPartnerHistoryRevealed(true)
+                markPartnerRead(session.id)
+              }}
+              onOpenBundles={() => openNotifications()}
             />
-          )}
-          {msgs.map((m, i) => (
-            <div class="session-chat-turn" key={m.k}>
-            {!projection.hidden.has(m.k) && (
-              <ChatTurn
-                msg={m}
-                tasksById={tasksById}
-                fallbackRef={reportRefs.get(m.k)}
-                session={activeId}
+          ) : (
+            <>
+              {!newChatPage && msgs.length === 0 && !loading && !busy && (
+                <ChatEmpty
+                  onPick={useStarter}
+                  hasDraft={input.trim() !== '' || pending.length > 0}
+                />
+              )}
+              {msgs.map((m, i) => (
+                <div class="session-chat-turn" key={m.k}>
+                {!projection.hidden.has(m.k) && (
+                  <ChatTurn
+                    msg={m}
+                    tasksById={tasksById}
+                    fallbackRef={reportRefs.get(m.k)}
+                    session={activeId}
                 /* The local measurement wins while it is there (it is the only
                    one that exists between the reply landing and the transcript
                    being re-fetched); the panel's `duration_ms` is what survives
@@ -3171,6 +3233,8 @@ export function SessionsView({
             return task ? <TaskProgress key={id} task={task} /> : null
           })}
           {runSummary && <RunSummaryRow key={`${session?.id}:${msgs.at(-1)?.k}`} run={runSummary} onOpenTask={openTaskInPlace} />}
+            </>
+          )}
         </div>
 
         {/* The prompt rail. A long thread scrolls past dozens of replies and

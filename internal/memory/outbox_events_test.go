@@ -199,3 +199,120 @@ func TestEnqueueOutboxEventIsIdempotent(t *testing.T) {
 		t.Fatalf("outbox rows = %d, want 1", n)
 	}
 }
+
+// A node that is not the primary brain must not acknowledge another node's
+// outbox: it cannot append to the chain, and an acknowledgement tells the
+// sender the event is safe to drop.
+func TestOutboxApplyOnReplicaAcksNothing(t *testing.T) {
+	ctx := context.Background()
+	sender, senderDB := replicaStore(t)
+	if _, err := sender.AppendWorkObservation(ctx, WorkObservation{
+		Text: "副本写的工作观察", Origin: OriginAgent, Session: SessionBackground,
+	}); err != nil {
+		t.Fatalf("append on replica: %v", err)
+	}
+	items, err := NewReplicator(senderDB, "", nil).ListPendingOutbox(ctx, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("pending outbox = %+v, %v", items, err)
+	}
+
+	// The peer that answers is a replica too: its replicator follows the
+	// process-wide role.
+	SetDefaultPrimaryFunc(func() bool { return false })
+	defer SetDefaultPrimaryFunc(nil)
+	serverDB := testdb.Open(t)
+	acked := NewReplicator(serverDB, "", nil).ApplyOutboxOnPrimary(ctx, items)
+	if len(acked) != 0 {
+		t.Fatalf("a replica acked %v", acked)
+	}
+	if n := countRows(t, serverDB, `SELECT COUNT(*) FROM memory_events`); n != 0 {
+		t.Fatalf("a replica wrote %d events while applying another node's outbox", n)
+	}
+	if n := countRows(t, serverDB, `SELECT COUNT(*) FROM memory_sync_outbox`); n != 0 {
+		t.Fatalf("a replica queued %d rows while applying another node's outbox", n)
+	}
+	if n := countRows(t, senderDB, `SELECT COUNT(*) FROM memory_sync_outbox WHERE flushed_at = 0`); n != 1 {
+		t.Fatalf("the sender's event is no longer pending: %d rows", n)
+	}
+}
+
+// A failed append is not an acknowledgement. The sender keeps the item, and a
+// retry after the failure lands it.
+func TestOutboxApplyDoesNotAckFailedAppend(t *testing.T) {
+	ctx := context.Background()
+	replica, replicaDB := replicaStore(t)
+	if _, err := replica.AppendWorkObservation(ctx, WorkObservation{
+		Text: "副本写的工作观察", Origin: OriginAgent, Session: SessionBackground,
+	}); err != nil {
+		t.Fatalf("append on replica: %v", err)
+	}
+	items, err := NewReplicator(replicaDB, "", nil).ListPendingOutbox(ctx, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("pending outbox = %+v, %v", items, err)
+	}
+
+	primaryDB := testdb.Open(t)
+	if _, err := primaryDB.ExecContext(ctx,
+		`CREATE TRIGGER fail_event BEFORE INSERT ON memory_events BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatalf("install trigger: %v", err)
+	}
+	primary := NewReplicator(primaryDB, "", nil)
+	if acked := primary.ApplyOutboxOnPrimary(ctx, items); len(acked) != 0 {
+		t.Fatalf("a failed append was acked: %v", acked)
+	}
+	if n := countRows(t, primaryDB, `SELECT COUNT(*) FROM memory_sync_outbox`); n != 0 {
+		t.Fatalf("a failed apply left %d marker rows", n)
+	}
+	if _, err := primaryDB.ExecContext(ctx, `DROP TRIGGER fail_event`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if acked := primary.ApplyOutboxOnPrimary(ctx, items); len(acked) != 1 {
+		t.Fatalf("retry acked = %v, want the one key", acked)
+	}
+	if n := countRows(t, primaryDB, `SELECT COUNT(*) FROM memory_events`); n != 1 {
+		t.Fatalf("primary events after the retry = %d, want 1", n)
+	}
+	if n, err := NewLongTermStore(primaryDB).VerifyChain(ctx); err != nil || n != 1 {
+		t.Fatalf("primary chain: n=%d err=%v", n, err)
+	}
+}
+
+// The dedupe marker is written after the apply. A crash between the two must
+// not cost the sender a duplicate: the retry finds the event it already wrote.
+func TestOutboxQuickCaptureRetryAfterLostMarkerDoesNotDuplicate(t *testing.T) {
+	ctx := context.Background()
+	primaryDB := testdb.Open(t)
+	primary := NewReplicator(primaryDB, "", nil)
+	item := SyncOutboxItem{
+		IdempotencyKey: "cap-1700000000-deadbeef",
+		OpKind:         "quick_capture",
+		PayloadJSON:    `{"text":"速记一条"}`,
+		CreatedAt:      1700000000,
+	}
+	if _, err := primaryDB.ExecContext(ctx,
+		`CREATE TRIGGER fail_marker BEFORE INSERT ON memory_sync_outbox BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatalf("install trigger: %v", err)
+	}
+	if acked := primary.ApplyOutboxOnPrimary(ctx, []SyncOutboxItem{item}); len(acked) != 0 {
+		t.Fatalf("acked %v although the marker could not be written", acked)
+	}
+	if _, err := primaryDB.ExecContext(ctx, `DROP TRIGGER fail_marker`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if acked := primary.ApplyOutboxOnPrimary(ctx, []SyncOutboxItem{item}); len(acked) != 1 {
+		t.Fatalf("retry acked = %v, want the one key", acked)
+	}
+	if n := countRows(t, primaryDB, `SELECT COUNT(*) FROM memory_events`); n != 1 {
+		t.Fatalf("primary events = %d, want 1", n)
+	}
+	if n := countRows(t, primaryDB, `SELECT COUNT(*) FROM memory_episodes`); n != 1 {
+		t.Fatalf("primary episodes = %d, want 1", n)
+	}
+	var createdAt int64
+	if err := primaryDB.QueryRowContext(ctx, `SELECT created_at FROM memory_events`).Scan(&createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if createdAt != item.CreatedAt {
+		t.Fatalf("event created_at = %d, want the capture's own time %d", createdAt, item.CreatedAt)
+	}
+}

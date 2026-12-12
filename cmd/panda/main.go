@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -684,12 +685,18 @@ func runDaemon(args []string) {
 	if ego, err := work.NewEgoDriver(""); err == nil {
 		sensoryBrowser = ego
 	}
+	tempoGate := proactive.NewTempoGate(cfg.Assistant.Autonomy)
+	// The dream sweep is a model-backed background entry like any other: at
+	// tempo=off it must not run at all, so the consolidator and the post-dream
+	// collider make zero LLM calls. Retention pruning and pending-receipt
+	// repair stay ungated — neither calls a model.
+	dreamSched.WithTempoAllow(tempoGate.Allow)
 	sensory := proactive.NewSensoryRunner(db, sensoryRunnerConfigFor(cfg, func() memory.PromptCompleter {
 		if client := coreNode.BusinessModel(); client != nil {
 			return client
 		}
 		return nil
-	}, sensoryBrowser))
+	}, sensoryBrowser)).WithTempoGate(tempoGate)
 	guard.Go(logger, "daemon: sensory proactive runner", cancel, func() { sensory.Run(ctx, 2*time.Minute) })
 
 	colliderModel := memory.NewLLMColliderModel(func() memory.PromptCompleter {
@@ -710,6 +717,10 @@ func runDaemon(args []string) {
 			}); err != nil {
 				logger.Warn("record memory promotion", "err", err)
 			}
+		}
+		if !tempoGate.Allow("collision") {
+			logger.Info("collider skipped by tempo gate", "tempo", cfg.Assistant.Autonomy.EffectiveTempo())
+			return
 		}
 		if err := budgets.CanSpend(ctx, proactive.BucketOrganize, 600); err != nil {
 			logger.Info("collider skipped by organize budget/429 guard", "reason", err)
@@ -979,7 +990,8 @@ func newAutonomyRuntime(cfg *config.Config, db *sql.DB, coreNode *core.Core) aut
 		router: newAutonomyModelRouter(cfg, db, coreNode),
 		executor: proactive.NewExecutor(db, proactive.NewLoopStore(db),
 			autonomySubmitter{core: coreNode, scratch: cfg.ScratchRoot()}, time.Now).
-			WithSpeculativeRoot(filepath.Join(cfg.ScratchRoot(), "speculative")),
+			WithSpeculativeRoot(filepath.Join(cfg.ScratchRoot(), "speculative")).
+			WithTempoGate(proactive.NewTempoGate(cfg.Assistant.Autonomy)),
 	}
 }
 
@@ -1010,7 +1022,25 @@ func newAutonomyModelRouter(cfg *config.Config, db *sql.DB, coreNode *core.Core)
 			return client
 		}
 		return nil
-	}, time.Now)
+	}, time.Now).WithFallbackLocalCheck(func() bool {
+		// The work brief goes to the planning model and nowhere else, so a
+		// slot that names no model may fall back only to a model on this
+		// machine.
+		return loopbackEndpoint(commander.EffectiveBaseURL(coreNode.ModelConfig()))
+	})
+}
+
+// loopbackEndpoint reports whether a model endpoint runs on this machine.
+func loopbackEndpoint(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
 }
 
 // autonomySubmitter queues autonomous work on the existing task pipeline. A
@@ -1022,6 +1052,15 @@ func newAutonomyModelRouter(cfg *config.Config, db *sql.DB, coreNode *core.Core)
 type autonomySubmitter struct {
 	core    *core.Core
 	scratch string
+}
+
+// EnforcesIsolation reports whether a task this node queues is really
+// confined. Tainted autonomous work has no boundary other than the node's
+// sandbox: without it an agent CLI runs with the user's own access and
+// network, and the executor must not call that sandboxed.
+func (s autonomySubmitter) EnforcesIsolation() bool {
+	p := security.BasePolicy()
+	return (p.Mode == security.ModeStandard || p.Mode == security.ModeStrict) && !p.AllowNetwork
 }
 
 func (s autonomySubmitter) SubmitAutonomous(ctx context.Context, spec proactive.TaskSpec) (string, error) {

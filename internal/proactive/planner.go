@@ -85,6 +85,7 @@ type Planner struct {
 	lt         *memory.LongTermStore
 	unresolved *memory.UnresolvedStore
 	router     *ModelRouter
+	gate       *TempoGate
 	now        func() time.Time
 }
 
@@ -100,7 +101,16 @@ func NewPlanner(db *sql.DB, lt *memory.LongTermStore, unresolved *memory.Unresol
 // an error, when the slot may not run right now (paused, outside its hours,
 // out of budget, or not scheduled at all). A model reply that is not the
 // requested JSON is an error: a half-understood plan is never acted on.
+// WithTempoGate attaches a background tempo gate to the planner.
+func (p *Planner) WithTempoGate(g *TempoGate) *Planner {
+	p.gate = g
+	return p
+}
+
 func (p *Planner) Propose(ctx context.Context, t Trigger) (WorkProposal, bool, error) {
+	if p.gate != nil && !p.gate.Allow(triggerPurposes[t.Kind]) {
+		return WorkProposal{}, false, ErrTempoOff
+	}
 	purpose, known := triggerPurposes[t.Kind]
 	if !known {
 		return WorkProposal{}, false, fmt.Errorf("proactive: unknown trigger kind %q", t.Kind)
@@ -114,6 +124,13 @@ func (p *Planner) Propose(ctx context.Context, t Trigger) (WorkProposal, bool, e
 	}
 	if _, _, ok := p.router.For(purpose); !ok {
 		return WorkProposal{}, false, nil
+	}
+	// The work brief carries the user's directives, commitments and open
+	// questions, and its audience is the local planning model alone. A slot
+	// that names no model runs on the primary, so the primary has to be a
+	// model on this machine.
+	if p.router.UsesFallback(slot) && !p.router.FallbackIsLocal() {
+		return WorkProposal{}, false, fmt.Errorf("%w: planning for %s needs a local model: the slot names none and the primary model is not on this machine", ErrSlotUnavailable, purpose)
 	}
 	brief, err := BuildWorkBrief(ctx, p.db, p.lt, p.unresolved, t.Text, t.ProjectKey, p.now())
 	if err != nil {

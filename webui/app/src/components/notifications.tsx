@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   ApiError,
   api,
+  type CalendarEventItem,
   type DiscoveredDevice,
   type DoctorCheck,
   type OutgoingPair,
@@ -16,6 +17,7 @@ import {
   type Reminder,
   type UpdateStatus,
 } from '../api/client'
+import { buildReminderBundles } from './notifications.bundle'
 import { formatDuration, relativeTime } from '../format/time'
 import { trustLabel } from '../format/trust'
 import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
@@ -834,6 +836,90 @@ type PushState = 'checking' | 'idle' | 'on' | 'off' | 'unsupported' | 'denied' |
  *  raising it. Pending rows are a schedule (they are not unread — they have not
  *  happened yet), so they get their own pane with the compose form; a reminder
  *  that fires moves into 全部 as an ordinary row. */
+function ReminderBundlesSection() {
+  const [events, setEvents] = useState<CalendarEventItem[]>([])
+  const [undoId, setUndoId] = useState<string | null>(null)
+
+  const refresh = () => {
+    api.assistantCalendar()
+      .then((res) => setEvents(res.events ?? []))
+      .catch(() => {})
+  }
+
+  useEffect(refresh, [])
+
+  const bundles = buildReminderBundles(events)
+
+  async function cancelBundle(bundleId: string) {
+    try {
+      const res = await api.assistantMutateBundle(bundleId, 'cancel')
+      setUndoId(res.receipt.undo_id ?? null)
+      refresh()
+      toast(t('partner.bundleUndoHint'), 'success')
+    } catch (err) {
+      toastError(err)
+    }
+  }
+
+  async function undoLast() {
+    if (!undoId) return
+    try {
+      await api.assistantUndoBundle(undoId)
+      setUndoId(null)
+      refresh()
+      toast(t('inbox.saved'), 'success')
+    } catch (err) {
+      toastError(err)
+    }
+  }
+
+  if (bundles.length === 0 && !undoId) return null
+
+  return (
+    <div style="display:grid;gap:8px;margin-bottom:12px;">
+      {undoId && (
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;">
+          <span class="dim">{t('partner.bundleUndoHint')}</span>
+          <button type="button" class="btn small primary" onClick={() => void undoLast()}>
+            {t('partner.bundleUndo')}
+          </button>
+        </div>
+      )}
+      {bundles.map((b) => (
+        <details
+          key={b.bundle_id}
+          open
+          style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--bg);"
+        >
+          <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600;">
+            <span>{b.reminders[0]?.title ?? b.bundle_id}</span>
+            <span class="dim mono" style="font-size:11px;">
+              {t('partner.ownerPeer')}: {b.owner_peer_id || 'local'}
+            </span>
+          </summary>
+          <div style="display:grid;gap:4px;margin-top:8px;font-size:12px;">
+            {b.reminders.map((r) => (
+              <div key={r.event_id}>• {r.title}</div>
+            ))}
+            {b.preps.map((p) => (
+              <div key={p.event_id} class="dim">⚙ {p.title}</div>
+            ))}
+            {b.artifacts.map((a) => (
+              <div key={a.event_id} class="dim">📄 {a.title}</div>
+            ))}
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:11px;">
+            <span class="dim">{b.undo_hint}</span>
+            <button type="button" class="btn small" onClick={() => void cancelBundle(b.bundle_id)}>
+              {t('partner.bundleCancel')}
+            </button>
+          </div>
+        </details>
+      ))}
+    </div>
+  )
+}
+
 function ReminderPane(props: { reminders: Reminder[] | null; now: number; onChanged(): void }) {
   const [composing, setComposing] = useState(false)
   const [message, setMessage] = useState('')
@@ -993,6 +1079,7 @@ function ReminderPane(props: { reminders: Reminder[] | null; now: number; onChan
         </button>
       </div>
 
+      <ReminderBundlesSection />
       {composing && (
         <form class="rem-form" onSubmit={add}>
           <input

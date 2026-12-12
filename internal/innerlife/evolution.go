@@ -18,6 +18,10 @@ import (
 // personality, taste standards, or relationship terms.
 var ErrTaintedInnerEvolution = errors.New("innerlife: tainted session cannot mutate core soul/taste/relationship")
 
+// ErrBackgroundTempoOff is returned when background inner-life evolution is
+// invoked while autonomy tempo is off.
+var ErrBackgroundTempoOff = errors.New("innerlife: background evolution blocked because tempo is off")
+
 // RelationshipStage models the organic "stranger -> warming -> familiar -> deep_partner"
 // arc grown from shared turns, milestones, and mutual calibration.
 type RelationshipStage string
@@ -28,6 +32,41 @@ const (
 	StageFamiliar    RelationshipStage = "familiar"
 	StageDeepPartner RelationshipStage = "deep_partner"
 )
+
+// InitiativeKind constants classify proactive outreach behaviors gated by
+// relationship stage.
+const (
+	InitiativeReminderHighConfidence = "reminder_high_confidence"
+	InitiativeScheduleBreakdown      = "schedule_breakdown"
+	InitiativeCuriosityShare         = "curiosity_share"
+	InitiativeGentlePushback         = "gentle_pushback"
+	InitiativeShorthand              = "shorthand"
+)
+
+// StageAllows is the pure deterministic matrix governing which proactive
+// initiative kinds are appropriate at a given RelationshipStage.
+func StageAllows(stage RelationshipStage, kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch stage {
+	case "", StageStranger:
+		return k == InitiativeReminderHighConfidence
+	case StageWarming:
+		return k == InitiativeReminderHighConfidence || k == InitiativeScheduleBreakdown
+	case StageFamiliar:
+		return k == InitiativeReminderHighConfidence ||
+			k == InitiativeScheduleBreakdown ||
+			k == InitiativeCuriosityShare ||
+			k == InitiativeGentlePushback
+	case StageDeepPartner:
+		return k == InitiativeReminderHighConfidence ||
+			k == InitiativeScheduleBreakdown ||
+			k == InitiativeCuriosityShare ||
+			k == InitiativeGentlePushback ||
+			k == InitiativeShorthand
+	default:
+		return k == InitiativeReminderHighConfidence
+	}
+}
 
 // Belief represents one evidence-backed worldview perspective formed over time.
 type Belief struct {
@@ -67,9 +106,29 @@ type MindSnapshot struct {
 // writer, Record* never touches WORLDVIEW.md, TASTE.md or RELATIONSHIP.md: it
 // appends an episodic candidate that the consolidator gates.
 type Evolver struct {
-	db    *sql.DB
-	store *memory.LongTermStore
-	now   func() time.Time
+	db         *sql.DB
+	store      *memory.LongTermStore
+	tempoAllow func(purpose string) bool
+	now        func() time.Time
+}
+
+// WithTempoAllow attaches a background tempo check so background evolution
+// never invokes models when tempo is off.
+func (e *Evolver) WithTempoAllow(fn func(purpose string) bool) *Evolver {
+	e.tempoAllow = fn
+	return e
+}
+
+// RunBackgroundEvolution executes a background evolution callback only when
+// the configured tempo gate allows it.
+func (e *Evolver) RunBackgroundEvolution(purpose string, fn func() error) error {
+	if e != nil && e.tempoAllow != nil && !e.tempoAllow(purpose) {
+		return ErrBackgroundTempoOff
+	}
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // NewEvolver builds an evolver over the long-term store. The vault argument is

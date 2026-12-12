@@ -36,6 +36,8 @@ type Config struct {
 	Injection InjectionConfig `yaml:"injection"`
 	Routing   RoutingConfig   `yaml:"routing"`
 	Memory    MemoryConfig    `yaml:"memory"`
+	// Journal is this node's independent diary and its retention policy.
+	Journal JournalConfig `yaml:"journal,omitempty"`
 	// Delegation bounds the sub-agent orchestration a running task may build:
 	// how many PANDA_DELEGATE children it may spawn, how many of them run at
 	// once, and how deep the causal tree may grow.
@@ -515,6 +517,17 @@ type MemoryConfig struct {
 	// Collider configures the opt-in minimal honest presence collider attached
 	// after the daily Dreaming consolidation cycle.
 	Collider ColliderConfig `yaml:"collider,omitempty"`
+}
+
+// JournalConfig is the node's own first-person diary (living-partner §7). It
+// lives under data/journal, outside Open Vault, so one node's journal never
+// P2P-replicates onto another.
+type JournalConfig struct {
+	// Retention says what happens to the daily files once their month has been
+	// distilled into a monthly journal: compress (default — tar.gz the days
+	// and drop the originals), prune (keep only the monthly journal) or keep
+	// (leave every daily file in place).
+	Retention string `yaml:"retention,omitempty" json:"retention,omitempty"`
 }
 
 // ColliderConfig bounds the post-dream collision window (daily budget hard

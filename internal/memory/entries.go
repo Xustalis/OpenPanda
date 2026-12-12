@@ -19,11 +19,15 @@ import (
 )
 
 // EntryFilter selects curated entries. An empty Status means active only.
+// When Visibility is empty, private entries are excluded by default.
 type EntryFilter struct {
 	Subjects   []string
 	Status     string
 	ProjectKey string
 	Shareable  *bool
+	Visibility []Visibility
+	Lifecycle  string
+	BundleID   string
 	Limit      int
 }
 
@@ -66,6 +70,10 @@ func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error)
 	}
 	if e.SessionKind == "" {
 		e.SessionKind = "interactive"
+	}
+	e.Visibility = NormalizeVisibility(e.Visibility)
+	if e.Lifecycle == "" {
+		e.Lifecycle = LifecycleDurable
 	}
 	e.UpdatedAt = now
 	e.ContentSHA256 = entryLineHash(e)
@@ -119,12 +127,14 @@ func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error)
 		`INSERT INTO memory_entries(entry_id, file, line_no, subject, category, attr_key, content, status,
 			observed_at, superseded_by, importance, triggers, project_keys, origin_class, session_kind,
 			source_ids, content_sha256, confidence, shareable, valid_from, valid_to, asserted,
-			recall_count, last_recalled_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			recall_count, last_recalled_at, updated_at,
+			visibility, lifecycle, recheck_at, source_peer_id, bundle_id)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.EntryID, e.File, e.LineNo, e.Subject, e.Category, e.AttrKey, e.Content, e.Status,
 		e.ObservedAt, e.SupersededBy, e.Importance, string(triggers), string(projects), e.OriginClass, e.SessionKind,
 		string(sources), e.ContentSHA256, e.Confidence, shareable, e.ValidFrom, e.ValidTo, asserted,
-		e.RecallCount, e.LastRecalledAt, e.UpdatedAt); err != nil {
+		e.RecallCount, e.LastRecalledAt, e.UpdatedAt,
+		string(e.Visibility), e.Lifecycle, e.RecheckAt, e.SourcePeerID, e.BundleID); err != nil {
 		return Entry{}, err
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -170,16 +180,19 @@ func nonNilStrings(in []string) []string {
 const entryColumns = `entry_id, file, line_no, subject, category, attr_key, content, status,
 	observed_at, superseded_by, importance, triggers, project_keys, origin_class, session_kind,
 	source_ids, content_sha256, confidence, shareable, valid_from, valid_to, asserted,
-	recall_count, last_recalled_at, updated_at`
+	recall_count, last_recalled_at, updated_at,
+	visibility, lifecycle, recheck_at, source_peer_id, bundle_id`
 
 func scanEntry(rows interface{ Scan(...any) error }) (Entry, error) {
 	var e Entry
 	var triggers, projects, sources string
 	var shareable, asserted int
+	var vis string
 	if err := rows.Scan(&e.EntryID, &e.File, &e.LineNo, &e.Subject, &e.Category, &e.AttrKey, &e.Content, &e.Status,
 		&e.ObservedAt, &e.SupersededBy, &e.Importance, &triggers, &projects, &e.OriginClass, &e.SessionKind,
 		&sources, &e.ContentSHA256, &e.Confidence, &shareable, &e.ValidFrom, &e.ValidTo, &asserted,
-		&e.RecallCount, &e.LastRecalledAt, &e.UpdatedAt); err != nil {
+		&e.RecallCount, &e.LastRecalledAt, &e.UpdatedAt,
+		&vis, &e.Lifecycle, &e.RecheckAt, &e.SourcePeerID, &e.BundleID); err != nil {
 		return Entry{}, err
 	}
 	e.Triggers = decodeStringList(triggers)
@@ -187,6 +200,10 @@ func scanEntry(rows interface{ Scan(...any) error }) (Entry, error) {
 	e.SourceIDs = decodeStringList(sources)
 	e.Shareable = shareable != 0
 	e.Asserted = asserted != 0
+	e.Visibility = NormalizeVisibility(Visibility(vis))
+	if e.Lifecycle == "" {
+		e.Lifecycle = LifecycleDurable
+	}
 	return e, nil
 }
 
@@ -232,6 +249,22 @@ func (s *LongTermStore) ListEntries(ctx context.Context, f EntryFilter) ([]Entry
 		query += ` AND shareable = ?`
 		args = append(args, v)
 	}
+	if len(f.Visibility) == 0 {
+		query += ` AND visibility != 'private'`
+	} else {
+		query += ` AND visibility IN (` + strings.TrimSuffix(strings.Repeat("?,", len(f.Visibility)), ",") + `)`
+		for _, v := range f.Visibility {
+			args = append(args, string(v))
+		}
+	}
+	if f.Lifecycle != "" {
+		query += ` AND lifecycle = ?`
+		args = append(args, f.Lifecycle)
+	}
+	if f.BundleID != "" {
+		query += ` AND bundle_id = ?`
+		args = append(args, f.BundleID)
+	}
 	query += ` ORDER BY importance DESC, updated_at DESC LIMIT ?`
 	args = append(args, limit)
 
@@ -259,6 +292,25 @@ func (s *LongTermStore) GetEntry(ctx context.Context, entryID string) (Entry, er
 		return Entry{}, sql.ErrNoRows
 	}
 	return e, err
+}
+
+// SetVisibility updates an entry's visibility tier without rewriting
+// content_sha256, FTS, or vector rows (visibility is metadata, not content).
+func (s *LongTermStore) SetVisibility(ctx context.Context, entryID string, v Visibility) error {
+	if !ValidVisibility(v) {
+		return fmt.Errorf("memory: invalid visibility %q", v)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE memory_entries SET visibility = ?, updated_at = ? WHERE entry_id = ?`,
+		string(v), s.now().Unix(), strings.TrimSpace(entryID))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // AppendEntryToVault writes one curated entry into the Vault file that owns its
@@ -474,9 +526,34 @@ func (s *LongTermStore) findActiveForLine(ctx context.Context, parsed Entry, has
 	return &e, nil
 }
 
+// ftsRebuildKey marks that the lexical index was rebuilt after the V92
+// migration dropped memory_fts to add the kind column.
+const ftsRebuildKey = "fts_rebuilt_v92"
+
+// EnsureFTSIndex rebuilds the lexical index once on a database that migrated
+// to V92 with rows in it. The migration drops memory_fts because FTS5 cannot
+// add a column, and nothing else repopulates what was indexed before the
+// drop: without this call the lexical recall of those facts, episodes and
+// events is gone without a trace. The second call is a no-op.
+func (s *LongTermStore) EnsureFTSIndex(ctx context.Context) (int, error) {
+	var done string
+	if err := s.db.QueryRowContext(ctx, `SELECT meta_value FROM memory_meta WHERE meta_key = ?`, ftsRebuildKey).Scan(&done); err == nil && done != "" {
+		return 0, nil
+	}
+	n, err := s.RebuildFTS(ctx)
+	if err != nil {
+		return n, err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO memory_meta(meta_key, meta_value, updated_at) VALUES(?, '1', ?)
+		 ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at`,
+		ftsRebuildKey, s.now().Unix())
+	return n, err
+}
+
 // RebuildFTS repopulates memory_fts from the active entries, the legacy
-// time-aware facts and the episodes. The V92 migration drops the index to add
-// the kind column; this is what fills it again.
+// time-aware facts, the episodes and the events. The V92 migration drops the
+// index to add the kind column; this is what fills it again.
 func (s *LongTermStore) RebuildFTS(ctx context.Context) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -546,6 +623,27 @@ func (s *LongTermStore) RebuildFTS(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		if err := insert(id, "episode", "episode", summary); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	// Events are indexed when they are appended; the ones that predate the
+	// drop are indexed here. A tombstoned event has no payload to index.
+	rows, err = tx.QueryContext(ctx, `SELECT event_id, scope, payload_json FROM memory_events WHERE deleted_at = 0`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var id, scope, payload string
+		if err := rows.Scan(&id, &scope, &payload); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if err := insert(id, "event", scope, payload); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}

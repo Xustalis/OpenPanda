@@ -87,7 +87,9 @@ human-approved tasks, and it brings its own memory — a curated tier it
 consolidates on its own, hybrid retrieval over the event log, and a
 schedule of autonomous work it may draft, enqueue or execute inside the
 existing authorization kernel (design:
-`docs/design/v0.2.0/memory-and-autonomy-redesign.md`).
+`docs/design/v0.2.0/memory-and-autonomy-redesign.md`). No discovery source
+feeds that schedule yet, so an installed daemon proposes no autonomous work
+on its own.
 
 Requires Go 1.26.12+ (the security floor in go.mod includes the
 GO-2026-6809 crypto/x509 fix, the GO-2026-6859 HTTP fix and the five
@@ -220,7 +222,9 @@ packages by subsystem.
   `memory` also carries `export`/`import`/`forget`/`verify` over the
   ten-year store, and `assistant.autonomy` in `config.yaml` is the model
   schedule of autonomous work (`internal/config/autonomy.go`; the console
-  edits it at `#/autonomy`, the inbox is `#/inbox`).
+  edits it at `#/autonomy`, the inbox is `#/inbox`). Nothing triggers it yet:
+  the planner and executor are built and tested, but no discovery source
+  calls them.
 - `internal/` — all runtime code (see below).
 - `adapters/` — Python scripts, one per agent CLI (claude_code, codex,
   opencode, generic, hermes, pi, antigravity, deepseek, grok, openclaw…),

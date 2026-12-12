@@ -25,6 +25,7 @@ const TeamView = lazy(() => import('./views/team').then((m) => ({ default: m.Tea
 const MemoryView = lazy(() => import('./views/memory').then((m) => ({ default: m.MemoryView })))
 const ProactiveInbox = lazy(() => import('./components/proactive-inbox.tsx').then((m) => ({ default: m.ProactiveInbox })))
 const AutonomySettingsView = lazy(() => import('./views/autonomy-settings.tsx').then((m) => ({ default: m.AutonomySettingsView })))
+const MobilePeerCircleView = lazy(() => import('./views/mobile/peer-circle.tsx').then((m) => ({ default: m.MobilePeerCircleView })))
 const ProfileView = lazy(() => import('./views/profile').then((m) => ({ default: m.ProfileView })))
 const SettingsView = lazy(() => import('./views/settings').then((m) => ({ default: m.SettingsView })))
 // The same chunks, warm. A lazy view is fetched the instant the reader picks a
@@ -477,6 +478,7 @@ export function App() {
         {base.view === 'memory' && <MemoryView />}
         {base.view === 'inbox' && <ProactiveInbox />}
         {base.view === 'autonomy' && <AutonomySettingsView />}
+        {base.view === 'circle' && <MobilePeerCircleView />}
         {base.view === 'workspace' && <WorkspaceView />}
         {base.view === 'profile' && <ProfileView />}
         {route.view === 'settings' && (

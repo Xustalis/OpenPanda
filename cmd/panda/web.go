@@ -448,7 +448,7 @@ func runWeb(args []string) {
 			}
 		}
 		return nil
-	}, webBrowser))
+	}, webBrowser)).WithTempoGate(proactive.NewTempoGate(cfg.Assistant.Autonomy))
 	guard.Go(logger, "web: sensory proactive runner", nil, func() {
 		webSensory.Run(ctx, 45*time.Second)
 	})

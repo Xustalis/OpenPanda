@@ -98,12 +98,15 @@ func TestReplicaConsolidatorIsNoop(t *testing.T) {
 	}
 }
 
-// A replica that pulled an older version and was edited by hand in between
-// takes the primary's version. Only the primary keeps a conflict copy.
-func TestReplicaVaultSyncDoesNotCreateConflicts(t *testing.T) {
+// A file edited by hand since the last sync is never overwritten, on either
+// role: the local edit stays and the incoming version is parked beside it. A
+// replica's curated tier is read-only for the assistant, not for the person
+// who owns the files.
+func TestReplicaVaultSyncKeepsHandEdits(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
 	remote := "# MEMORY\n\n- The primary's line <!-- subject:world key:world.a status:active -->\n"
+	local := "# MEMORY\n\n- a line edited on this machine <!-- subject:world key:world.a status:active -->\n"
 	t.Cleanup(func() { SetDefaultPrimaryFunc(nil) })
 
 	apply := func(t *testing.T, replica bool) (root, content string, applied int, conflicts []string) {
@@ -111,7 +114,6 @@ func TestReplicaVaultSyncDoesNotCreateConflicts(t *testing.T) {
 		db := testdb.Open(t)
 		root = t.TempDir()
 		target := filepath.Join(root, "MEMORY.md")
-		local := "# MEMORY\n\n- a line edited on this machine <!-- subject:world key:world.a status:active -->\n"
 		if err := os.WriteFile(target, []byte(local), 0o600); err != nil {
 			t.Fatalf("write local: %v", err)
 		}
@@ -125,39 +127,48 @@ func TestReplicaVaultSyncDoesNotCreateConflicts(t *testing.T) {
 		} else {
 			SetDefaultPrimaryFunc(nil)
 		}
-		applied, conflicts, _, err := ApplyVaultFilesCAS(ctx, db, root, nil, 1,
-			[]VaultFilePayload{{RelPath: "MEMORY.md", Content: remote, SHA256: sha256Hex([]byte(remote))}}, nil, now)
+		file := []VaultFilePayload{{RelPath: "MEMORY.md", Content: remote, SHA256: sha256Hex([]byte(remote))}}
+		applied, conflicts, _, err := ApplyVaultFilesCAS(ctx, db, root, nil, 1, file, nil, now)
 		if err != nil {
 			t.Fatalf("ApplyVaultFilesCAS: %v", err)
+		}
+		// The sync repeats until the conflict is resolved: the same remote
+		// version must not leave a second copy.
+		if _, _, _, err := ApplyVaultFilesCAS(ctx, db, root, nil, 1, file, nil, now); err != nil {
+			t.Fatalf("second ApplyVaultFilesCAS: %v", err)
 		}
 		got, _ := os.ReadFile(target)
 		return root, string(got), applied, conflicts
 	}
 
-	root, got, applied, conflicts := apply(t, true)
-	if got != remote || applied != 1 || len(conflicts) != 0 {
-		t.Fatalf("replica: file=%q applied=%d conflicts=%v, want the primary's version", got, applied, conflicts)
-	}
-	entries, _ := os.ReadDir(root)
-	for _, e := range entries {
-		if strings.Contains(e.Name(), ".conflict-sync-") {
-			t.Fatalf("the replica wrote a conflict copy: %s", e.Name())
-		}
-	}
-
-	root, got, applied, conflicts = apply(t, false)
-	if got == remote || applied != 0 || len(conflicts) != 1 {
-		t.Fatalf("primary: file=%q applied=%d conflicts=%v, want the local edit kept and a conflict copy", got, applied, conflicts)
-	}
-	entries, _ = os.ReadDir(root)
-	kept := false
-	for _, e := range entries {
-		if strings.Contains(e.Name(), ".conflict-sync-") {
-			kept = true
-		}
-	}
-	if !kept {
-		t.Fatalf("the primary did not keep a conflict copy: %v", entries)
+	for _, tc := range []struct {
+		name    string
+		replica bool
+	}{{"replica", true}, {"primary", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, got, applied, conflicts := apply(t, tc.replica)
+			if got != local || applied != 0 || len(conflicts) != 1 {
+				t.Fatalf("file=%q applied=%d conflicts=%v, want the local edit kept and a conflict copy", got, applied, conflicts)
+			}
+			entries, _ := os.ReadDir(root)
+			copies := 0
+			for _, e := range entries {
+				if !strings.Contains(e.Name(), ".conflict-sync-") {
+					continue
+				}
+				copies++
+				raw, err := os.ReadFile(filepath.Join(root, e.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(raw) != remote {
+					t.Fatalf("conflict copy %s holds %q, want the incoming version", e.Name(), raw)
+				}
+			}
+			if copies != 1 {
+				t.Fatalf("conflict copies = %d, want exactly 1: %v", copies, entries)
+			}
+		})
 	}
 }
 

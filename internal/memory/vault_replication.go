@@ -124,7 +124,7 @@ func ScanVaultManifest(vaultRoot string, mounts []VaultMount) (string, map[strin
 			}
 			name := d.Name()
 			if d.IsDir() {
-				if path != root && (strings.HasPrefix(name, ".") || name == "node_modules") {
+				if path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || strings.EqualFold(name, "journal")) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -148,6 +148,9 @@ func ScanVaultManifest(vaultRoot string, mounts []VaultMount) (string, map[strin
 			}
 			if security.ClassifySensitivity(string(raw)) == security.SensitivityS0 {
 				return nil // hard boundary: S0 secrets never leave the device
+			}
+			if isPrivateVaultContent(string(raw)) {
+				return nil // hard boundary: private notes never leave the device
 			}
 			rel, err := filepath.Rel(root, path)
 			if err != nil {
@@ -186,6 +189,26 @@ func ScanVaultManifest(vaultRoot string, mounts []VaultMount) (string, map[strin
 		}
 	}
 	return FoldVaultDigest(stamps), stamps, nil
+}
+
+// isPrivateVaultContent reports whether a Vault file declares private
+// visibility via YAML frontmatter (`visibility: private`) or inline entry
+// annotations (`visibility:private` / `visibility: private`).
+func isPrivateVaultContent(content string) bool {
+	if strings.TrimSpace(content) == "" {
+		return false
+	}
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if lower == "visibility: private" || lower == "visibility:private" {
+			return true
+		}
+		if parsed, ok := ParseEntryLine(line); ok && parsed.Visibility == VisibilityPrivate {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeMountLabel(label, path string) string {
@@ -329,6 +352,28 @@ func DiffVaultFiles(vaultRoot string, mounts []VaultMount, peerStamps map[string
 	return digest, files, nextCursor, hasMore, nil
 }
 
+// conflictCopyExists reports whether a conflict sibling of target already
+// holds this exact content.
+func conflictCopyExists(target, hash string) bool {
+	dir := filepath.Dir(target)
+	ext := filepath.Ext(target)
+	prefix := strings.TrimSuffix(filepath.Base(target), ext) + ".conflict-sync-"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ext) {
+			continue
+		}
+		if raw, rerr := os.ReadFile(filepath.Join(dir, name)); rerr == nil && sha256Hex(raw) == hash {
+			return true
+		}
+	}
+	return false
+}
+
 // ApplyVaultFilesCAS applies replicated vault files and deletions using SHA-256
 // baseline tracking in vault_sync_state:
 //   - Clean fast-forward updates overwrite atomically.
@@ -352,12 +397,6 @@ func ApplyVaultFilesCAS(
 	if strings.TrimSpace(vaultRoot) != "" {
 		_ = NewVault(vaultRoot).EnsureScaffold()
 	}
-	// Conflict copies are the primary's instrument: there, a local edit that
-	// the last sync did not produce is a human edit and must survive. On a
-	// replica the curated tier is read-only — the file is the primary's, and
-	// the primary's version simply wins.
-	primary := NewLongTermStore(db).isPrimary()
-
 	readSyncedHash := func(rel string) string {
 		if db == nil {
 			return ""
@@ -418,14 +457,19 @@ func ApplyVaultFilesCAS(
 			baseline := readSyncedHash(cleanRel)
 			// If local file already existed with non-default human edits and does not
 			// match the last synced baseline, preserve user's file and save conflict copy.
+			// This holds on a replica too: its curated tier is read-only for the
+			// assistant, not for the person who edits the files by hand.
 			isStarterDefault := baseline == "" && isDefaultScaffoldProfile(cleanRel, string(existing))
-			if !isStarterDefault && baseline != localHash && primary {
-				ts := now.UTC().Format("20060102T150405Z")
-				ext := filepath.Ext(target)
-				base := strings.TrimSuffix(target, ext)
-				conflictPath := fmt.Sprintf("%s.conflict-sync-%s%s", base, ts, ext)
-				if werr := os.WriteFile(conflictPath, []byte(f.Content), 0o600); werr == nil {
-					conflicts = append(conflicts, cleanRel)
+			if !isStarterDefault && baseline != localHash {
+				conflicts = append(conflicts, cleanRel)
+				// The sync repeats until the conflict is resolved; the same
+				// remote version must not leave a new copy each time.
+				if !conflictCopyExists(target, computed) {
+					ts := now.UTC().Format("20060102T150405Z")
+					ext := filepath.Ext(target)
+					base := strings.TrimSuffix(target, ext)
+					conflictPath := fmt.Sprintf("%s.conflict-sync-%s%s", base, ts, ext)
+					_ = os.WriteFile(conflictPath, []byte(f.Content), 0o600)
 				}
 				continue
 			}

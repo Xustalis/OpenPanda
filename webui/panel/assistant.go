@@ -275,7 +275,10 @@ func (h *handler) autonomyPayload(ctx context.Context) map[string]any {
 	}
 	return map[string]any{
 		"ok":             true,
-		"enabled":        auto.Enabled,
+		"tempo":          string(auto.EffectiveTempo()),
+		"enabled":        auto.IsEnabled(),
+		"model_pools":    auto.ModelPools,
+		"model_slots":    config.ModelSlots,
 		"slots":          slots,
 		"purposes":       config.AutonomyPurposes,
 		"levels":         []string{config.AutonomyLevelDraft, config.AutonomyLevelEnqueue, config.AutonomyLevelExecute},
@@ -318,6 +321,72 @@ func (h *handler) assistantSaveAutonomy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, h.autonomyPayload(r.Context()))
+}
+
+// assistantGetModelPools serves GET /api/assistant/model-pools — returns the
+// active tempo tier and 6-slot model pool bindings.
+func (h *handler) assistantGetModelPools(w http.ResponseWriter, r *http.Request) {
+	var auto config.AutonomyConfig
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			auto = c.Assistant.Autonomy
+			auto.Normalize()
+		}
+	})
+	pools := auto.ModelPools
+	if pools == nil {
+		pools = map[string]config.ModelPool{}
+	}
+	writeJSON(w, map[string]any{
+		"ok":          true,
+		"tempo":       string(auto.EffectiveTempo()),
+		"model_slots": config.ModelSlots,
+		"model_pools": pools,
+	})
+}
+
+// assistantSaveModelPools serves PUT /api/assistant/model-pools — updates
+// tempo and model_pools inside assistant.autonomy while preserving YAML comments.
+func (h *handler) assistantSaveModelPools(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Tempo      config.Tempo                `json:"tempo"`
+		ModelPools map[string]config.ModelPool `json:"model_pools"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	var updated config.AutonomyConfig
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			updated = c.Assistant.Autonomy
+		}
+	})
+	if req.Tempo != "" {
+		updated.Tempo = req.Tempo
+	}
+	if req.ModelPools != nil {
+		updated.ModelPools = req.ModelPools
+	}
+	updated.Normalize()
+	if err := updated.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if h.configPath != "" {
+		if err := config.UpdateAutonomySection(h.configPath, updated); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if err := h.mutateCfgErr(func(c *config.Config) error {
+		c.Assistant.Autonomy = updated
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	h.assistantGetModelPools(w, r)
 }
 
 // assistantCapture serves POST /api/assistant/capture — 0.5s instant capture

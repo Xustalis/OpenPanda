@@ -4,6 +4,7 @@ package proactive
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,8 @@ func plannerFixture(t *testing.T, slot config.AutonomySlot, reply string) (*Plan
 	stub := &plannerStub{reply: reply}
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	router := NewModelRouter(db, config.AutonomyConfig{Enabled: true, Slots: []config.AutonomySlot{slot}},
-		nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now })
+		nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now }).
+		WithFallbackLocalCheck(func() bool { return true })
 	return NewPlanner(db, lt, memory.NewUnresolvedStore(t.TempDir()), router, func() time.Time { return now }), stub, lt
 }
 
@@ -174,5 +176,37 @@ func TestPlannerAttachesEvidence(t *testing.T) {
 	}
 	if !strings.Contains(joined, lesson.EntryID) {
 		t.Fatalf("evidence has no self entry id:\n%s", joined)
+	}
+}
+
+// The work brief carries the user's directives, commitments and open
+// questions, and its audience is the local planning model alone. A slot that
+// names no model runs on the primary, so the primary must be a model on this
+// machine.
+func TestPlannerRefusesAFallbackThatIsNotLocal(t *testing.T) {
+	trigger := Trigger{Kind: TriggerRecurringFailure, Text: "CI 失败", ProjectKey: "demo"}
+
+	p, stub, _ := plannerFixture(t, codeFixSlot(), plannerReply)
+	p.router.WithFallbackLocalCheck(func() bool { return false })
+	if _, ok, err := p.Propose(context.Background(), trigger); ok || !errors.Is(err, ErrSlotUnavailable) {
+		t.Fatalf("Propose with a fallback that is not local = ok %v, err %v; want ErrSlotUnavailable", ok, err)
+	}
+	if stub.calls != 0 {
+		t.Fatalf("the brief reached a model that is not local: %d calls", stub.calls)
+	}
+
+	// A slot that names its model does not depend on the fallback at all.
+	db := testdb.Open(t)
+	named := &plannerStub{reply: plannerReply}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	slot := codeFixSlot()
+	slot.Model = "light"
+	router := NewModelRouter(db, config.AutonomyConfig{Enabled: true, Slots: []config.AutonomySlot{slot}},
+		map[string]func() memory.PromptCompleter{"light": func() memory.PromptCompleter { return named }},
+		func() memory.PromptCompleter { return &plannerStub{} }, func() time.Time { return now }).
+		WithFallbackLocalCheck(func() bool { return false })
+	p = NewPlanner(db, memory.NewLongTermStore(db), memory.NewUnresolvedStore(t.TempDir()), router, func() time.Time { return now })
+	if _, ok, err := p.Propose(context.Background(), trigger); err != nil || !ok || named.calls != 1 {
+		t.Fatalf("Propose on a named model = ok %v, err %v, calls %d", ok, err, named.calls)
 	}
 }

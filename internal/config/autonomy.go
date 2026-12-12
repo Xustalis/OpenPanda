@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"math/rand"
 	"regexp"
 	"strings"
 	"time"
@@ -11,6 +12,180 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"gopkg.in/yaml.v3"
 )
+
+// Tempo governs the global autonomous background cadence. Default is TempoOff
+// (zero background LLM calls).
+type Tempo string
+
+const (
+	TempoOff      Tempo = "off"
+	TempoLight    Tempo = "light"
+	TempoBalanced Tempo = "balanced"
+	TempoAbundant Tempo = "abundant"
+)
+
+// ModelSlots is the closed set of 6 semantic model pool slots.
+var ModelSlots = []string{
+	"primary",
+	"fast",
+	"background",
+	"consolidator",
+	"embedding",
+	"multimodal",
+}
+
+// AutonomyTempoPurposes defines the background purpose allowlist for each tempo
+// tier. TempoOff allows nothing; TempoAbundant allows every purpose.
+//
+// "dream" is memory maintenance rather than an initiative: the consolidator
+// runs at every tier above off so the curated tier keeps getting consolidated,
+// and stops dead at off so a node that never opted into autonomy spends zero
+// background tokens.
+var AutonomyTempoPurposes = map[Tempo][]string{
+	TempoOff: nil,
+	TempoLight: {
+		"speculative_prep",
+		"sense_summarize",
+		"ephemeral_recheck",
+		"dream",
+	},
+	TempoBalanced: {
+		"speculative_prep",
+		"sense_summarize",
+		"ephemeral_recheck",
+		"weekly_review",
+		"research",
+		"collision",
+		"journal",
+		"dream",
+	},
+	TempoAbundant: {
+		"sense_summarize",
+		"speculative_prep",
+		"ephemeral_recheck",
+		"campaign_pave",
+		"collision",
+		"code_fix",
+		"research",
+		"weekly_review",
+		"journal",
+		"curiosity",
+		"dream",
+	},
+}
+
+// PoolMember is one candidate model inside a semantic ModelPool.
+type PoolMember struct {
+	Model        string   `yaml:"model" json:"model"`
+	Weight       int      `yaml:"weight,omitempty" json:"weight,omitempty"`
+	Capabilities []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
+}
+
+// ModelPool routes calls for one semantic slot across a group of models using
+// priority, weighted, or capability_match strategy with a pool-level daily cap.
+type ModelPool struct {
+	Members          []PoolMember `yaml:"members,omitempty" json:"members,omitempty"`
+	Strategy         string       `yaml:"strategy,omitempty" json:"strategy,omitempty"` // priority | weighted | capability_match
+	DailyLimitTokens int64        `yaml:"daily_limit_tokens,omitempty" json:"daily_limit_tokens,omitempty"`
+}
+
+// Pick selects one available model from the pool according to its strategy.
+// now provides a deterministic seed for weighted selection in tests; when nil,
+// time.Now().UnixNano() is used.
+func (p ModelPool) Pick(available []string, now func() int64) (string, bool) {
+	return p.PickWithCapabilities(available, nil, now)
+}
+
+// PickWithCapabilities filters pool members by availability and required
+// capabilities, then applies priority or weighted selection.
+func (p ModelPool) PickWithCapabilities(available []string, requiredCaps []string, now func() int64) (string, bool) {
+	availSet := make(map[string]bool, len(available))
+	for _, m := range available {
+		availSet[strings.TrimSpace(m)] = true
+	}
+	var candidates []PoolMember
+	for _, mem := range p.Members {
+		name := strings.TrimSpace(mem.Model)
+		if name == "" || !availSet[name] {
+			continue
+		}
+		if len(requiredCaps) > 0 && !memberHasCaps(mem, requiredCaps) {
+			continue
+		}
+		candidates = append(candidates, mem)
+	}
+	if len(candidates) == 0 {
+		return "", false
+	}
+	strat := strings.ToLower(strings.TrimSpace(p.Strategy))
+	if strat == "" || strat == "priority" || strat == "capability_match" {
+		return strings.TrimSpace(candidates[0].Model), true
+	}
+	if strat == "weighted" || strat == "quota_aware" {
+		total := 0
+		for _, c := range candidates {
+			w := c.Weight
+			if w <= 0 {
+				w = 1
+			}
+			total += w
+		}
+		seed := int64(0)
+		if now != nil {
+			seed = now()
+		} else {
+			seed = time.Now().UnixNano()
+		}
+		r := rand.New(rand.NewSource(seed)).Intn(total)
+		acc := 0
+		for _, c := range candidates {
+			w := c.Weight
+			if w <= 0 {
+				w = 1
+			}
+			acc += w
+			if r < acc {
+				return strings.TrimSpace(c.Model), true
+			}
+		}
+		return strings.TrimSpace(candidates[0].Model), true
+	}
+	return strings.TrimSpace(candidates[0].Model), true
+}
+
+func memberHasCaps(m PoolMember, req []string) bool {
+	have := make(map[string]bool, len(m.Capabilities))
+	for _, c := range m.Capabilities {
+		have[strings.ToLower(strings.TrimSpace(c))] = true
+	}
+	for _, r := range req {
+		if !have[strings.ToLower(strings.TrimSpace(r))] {
+			return false
+		}
+	}
+	return true
+}
+
+// SlotForPurpose maps every autonomous purpose onto its canonical semantic
+// model slot.
+func SlotForPurpose(purpose string) string {
+	switch strings.ToLower(strings.TrimSpace(purpose)) {
+	case "sense_summarize", "speculative_prep", "ephemeral_recheck":
+		return "fast"
+	case "campaign_pave", "collision", "research", "journal", "curiosity":
+		return "background"
+	case "code_fix", "primary":
+		return "primary"
+	case "weekly_review", "dream", "consolidate":
+		return "consolidator"
+	case "embedding":
+		return "embedding"
+	case "multimodal":
+		return "multimodal"
+	default:
+		return "background"
+	}
+}
 
 // AutonomyPurposes are the kinds of work the assistant may do on its own
 // initiative (memory-and-autonomy-redesign.md, "模型调度表"). A slot names one of them; everything else the
@@ -41,33 +216,143 @@ var autonomyBuckets = map[string]bool{"organize": true, "work": true}
 
 var activeHoursRe = regexp.MustCompile(`^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$`)
 
-// AutonomyConfig is the model schedule of autonomous work: one slot per
-// purpose, each naming the model, the level of initiative, the actions it may
-// take, the budget it draws from and the hours it may run in.
+// AutonomyConfig is the model schedule of autonomous work: global tempo tier
+// (default off = 0 tokens), optional 6-slot model pools, and per-purpose slots.
+// Enabled is retained as a read-only derived field for backwards compatibility;
+// legacy configs with enabled: true and no tempo map to TempoBalanced.
 type AutonomyConfig struct {
-	Enabled bool           `yaml:"enabled" json:"enabled"`
-	Slots   []AutonomySlot `yaml:"slots,omitempty" json:"slots,omitempty"`
+	Tempo         Tempo                `yaml:"tempo,omitempty" json:"tempo,omitempty"`
+	Enabled       bool                 `yaml:"enabled,omitempty" json:"enabled"`
+	ModelPools    map[string]ModelPool `yaml:"model_pools,omitempty" json:"model_pools,omitempty"`
+	Slots         []AutonomySlot       `yaml:"slots,omitempty" json:"slots,omitempty"`
+	LegacyEnabled bool                 `yaml:"-" json:"-"`
+}
+
+// EffectiveTempo resolves the active Tempo tier, mapping legacy enabled:true
+// (with empty tempo) to TempoBalanced and empty default to TempoOff.
+func (a AutonomyConfig) EffectiveTempo() Tempo {
+	t := Tempo(strings.ToLower(strings.TrimSpace(string(a.Tempo))))
+	if t == "" {
+		if a.Enabled {
+			return TempoBalanced
+		}
+		return TempoOff
+	}
+	return t
+}
+
+// IsEnabled reports whether autonomous background work is active (tempo != off).
+func (a AutonomyConfig) IsEnabled() bool {
+	return a.EffectiveTempo() != TempoOff
+}
+
+// Normalize reconciles Tempo and legacy Enabled after unmarshaling.
+func (a *AutonomyConfig) Normalize() {
+	if a == nil {
+		return
+	}
+	raw := Tempo(strings.ToLower(strings.TrimSpace(string(a.Tempo))))
+	if raw == "" && a.Enabled {
+		a.Tempo = TempoBalanced
+		a.LegacyEnabled = true
+	} else if raw == "" {
+		a.Tempo = TempoOff
+	} else {
+		a.Tempo = raw
+	}
+	a.Enabled = a.Tempo != TempoOff
+}
+
+// NormalizeForModels enforces simple mode: when at most one model is configured
+// in the registry, tempo is forced to TempoOff to avoid surprise background spend.
+func (a *AutonomyConfig) NormalizeForModels(models []ModelConfig) {
+	if a == nil {
+		return
+	}
+	a.Normalize()
+	if len(models) <= 1 {
+		a.Tempo = TempoOff
+		a.Enabled = false
+	}
+}
+
+// TempoAllows reports whether the configured tempo tier permits purpose to run
+// in the background.
+func (a AutonomyConfig) TempoAllows(purpose string) bool {
+	t := a.EffectiveTempo()
+	if t == TempoOff {
+		return false
+	}
+	if a.LegacyEnabled {
+		if _, ok := a.Slot(purpose); ok {
+			return true
+		}
+	}
+	allowed := AutonomyTempoPurposes[t]
+	p := strings.ToLower(strings.TrimSpace(purpose))
+	for _, cand := range allowed {
+		if cand == p {
+			return true
+		}
+	}
+	return false
 }
 
 // AutonomySlot is one row of the schedule.
 type AutonomySlot struct {
-	Purpose          string   `yaml:"purpose" json:"purpose"`
-	Model            string   `yaml:"model,omitempty" json:"model,omitempty"`
-	Level            string   `yaml:"level" json:"level"`
-	AllowedActions   []string `yaml:"allowed_actions,omitempty" json:"allowed_actions,omitempty"`
-	Bucket           string   `yaml:"bucket" json:"bucket"`
-	DailyLimitTokens int64    `yaml:"daily_limit_tokens,omitempty" json:"daily_limit_tokens,omitempty"`
-	ActiveHours      string   `yaml:"active_hours,omitempty" json:"active_hours,omitempty"`
+	Purpose          string     `yaml:"purpose" json:"purpose"`
+	Model            string     `yaml:"model,omitempty" json:"model,omitempty"`
+	Pool             *ModelPool `yaml:"pool,omitempty" json:"pool,omitempty"`
+	Level            string     `yaml:"level" json:"level"`
+	AllowedActions   []string   `yaml:"allowed_actions,omitempty" json:"allowed_actions,omitempty"`
+	Bucket           string     `yaml:"bucket" json:"bucket"`
+	DailyLimitTokens int64      `yaml:"daily_limit_tokens,omitempty" json:"daily_limit_tokens,omitempty"`
+	ActiveHours      string     `yaml:"active_hours,omitempty" json:"active_hours,omitempty"`
 }
 
-// Validate checks every slot against the closed sets it may name. An empty
-// level is the safe floor (draft), not an error; an unknown purpose, level,
-// bucket or action class is.
+// Validate checks tempo, model pools, and every slot against the closed sets.
 func (a AutonomyConfig) Validate() error {
+	if raw := Tempo(strings.ToLower(strings.TrimSpace(string(a.Tempo)))); raw != "" {
+		switch raw {
+		case TempoOff, TempoLight, TempoBalanced, TempoAbundant:
+		default:
+			return fmt.Errorf("assistant.autonomy.tempo: unknown tempo %q (want off, light, balanced, or abundant)", a.Tempo)
+		}
+	}
+	for slotName, pool := range a.ModelPools {
+		if !isKnownModelSlot(slotName) {
+			return fmt.Errorf("assistant.autonomy.model_pools: unknown slot %q", slotName)
+		}
+		if err := pool.validate(); err != nil {
+			return fmt.Errorf("assistant.autonomy.model_pools[%s]: %w", slotName, err)
+		}
+	}
 	for i, s := range a.Slots {
 		if err := s.validate(); err != nil {
 			return fmt.Errorf("assistant.autonomy.slots[%d] (%s): %w", i, s.Purpose, err)
 		}
+	}
+	return nil
+}
+
+func isKnownModelSlot(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, s := range ModelSlots {
+		if s == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (p ModelPool) validate() error {
+	if p.DailyLimitTokens < 0 {
+		return fmt.Errorf("daily_limit_tokens must not be negative")
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Strategy)) {
+	case "", "priority", "weighted", "quota_aware", "capability_match":
+	default:
+		return fmt.Errorf("unknown pool strategy %q", p.Strategy)
 	}
 	return nil
 }
@@ -83,6 +368,14 @@ func (s AutonomySlot) validate() error {
 	}
 	if !known {
 		return fmt.Errorf("unknown purpose %q (want one of %s)", s.Purpose, strings.Join(AutonomyPurposes, ", "))
+	}
+	if strings.TrimSpace(s.Model) != "" && s.Pool != nil {
+		return fmt.Errorf("model and pool are mutually exclusive")
+	}
+	if s.Pool != nil {
+		if err := s.Pool.validate(); err != nil {
+			return err
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(s.Level)) {
 	case "", AutonomyLevelDraft, AutonomyLevelEnqueue, AutonomyLevelExecute:

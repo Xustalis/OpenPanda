@@ -21,12 +21,17 @@ const (
 	eventHalfLife     = 180 * 24 * time.Hour
 	noteHalfLife      = 30 * 24 * time.Hour
 	neutralImportance = 5
-	mmrLambda         = 0.7
-	ftsCandidateLimit = 200
-	defaultMinScore   = 0.25
-	vectorMinCosine   = 0.30
-	recallThrottle    = 60 * time.Second
-	mmrPoolLimit      = 50
+	// ownerEventImportance is the importance of an event the user typed in a
+	// trusted channel; actedEventImportance that of unattended work whose
+	// result the user accepted, edited or dismissed.
+	ownerEventImportance = 8
+	actedEventImportance = 7
+	mmrLambda            = 0.7
+	ftsCandidateLimit    = 200
+	defaultMinScore      = 0.25
+	vectorMinCosine      = 0.30
+	recallThrottle       = 60 * time.Second
+	mmrPoolLimit         = 50
 	// fullScanBelow is the lexical-candidate count under which the vector pass
 	// scans every row. A specific query (few lexical hits) gets full semantic
 	// recall; a broad one reranks only the lexical shortlist, which bounds the
@@ -59,6 +64,12 @@ type searchCand struct {
 	kw      float64
 	sem     float64
 	vec     []byte
+	// semKnown records that a vector of the query's model and dimension was
+	// compared. Without one the semantic score is unknown, not zero.
+	semKnown bool
+	// kwAbsolute marks a keyword score that is already normalized (an
+	// unflushed local event), so the indexed BM25 scale is left alone.
+	kwAbsolute bool
 }
 
 // EmbedQuery embeds one query with the store's embedder and returns the vector
@@ -120,7 +131,7 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 	}
 	var outboxDocs map[string]docMeta
 	if opts.IncludeOutbox {
-		outboxDocs = s.outboxCandidates(ctx, opts.Query, queryVec, cands, &order, &kwMax)
+		outboxDocs = s.outboxCandidates(ctx, opts.Query, queryVec, cands, &order)
 	}
 
 	type scored struct {
@@ -134,10 +145,23 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 			continue
 		}
 		kwNorm := 0.0
-		if kwMax > 0 {
+		switch {
+		case c.kwAbsolute:
+			kwNorm = c.kw
+		case kwMax > 0:
 			kwNorm = c.kw / kwMax
 		}
-		rel := semanticWeight*c.sem + keywordWeight*kwNorm
+		rel := 0.0
+		switch {
+		case c.semKnown:
+			rel = semanticWeight*c.sem + keywordWeight*kwNorm
+		case kwNorm > 0:
+			// No vector of the query's model and dimension exists for this
+			// document, so its semantic score is unknown rather than zero.
+			// Scoring it as zero puts the whole lexical path under the
+			// threshold the moment the embedding endpoint is unavailable.
+			rel = kwNorm
+		}
 		if rel < minScore {
 			continue
 		}
@@ -212,9 +236,10 @@ const outboxSearchLimit = 50
 
 // outboxCandidates adds this node's unflushed episodic writes to the candidate
 // set. They are not in the chain and not in the index, so their lexical score
-// is the number of query tokens their payload carries and their vector is
-// computed now, for this search only.
-func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, queryVec []byte, cands map[string]*searchCand, order *[]string, kwMax *float64) map[string]docMeta {
+// is the share of query tokens their payload carries — a scale of its own,
+// never mixed into the BM25 normalization of the indexed documents — and
+// their vector is computed now, for this search only.
+func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, queryVec []byte, cands map[string]*searchCand, order *[]string) map[string]docMeta {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT payload_json FROM memory_sync_outbox
 		 WHERE op_kind = 'event' AND flushed_at = 0 ORDER BY created_at DESC LIMIT ?`, outboxSearchLimit)
@@ -248,22 +273,31 @@ func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, quer
 			}
 		}
 		sem := 0.0
+		semKnown := false
 		var vec []byte
 		if len(queryVec) > 0 && s.embedder != nil {
 			if v, verr := s.embedder.EmbedInt8(ctx, truncateRunes(body.Payload, 2000)); verr == nil && len(v) == len(queryVec) {
 				sem = CosineInt8(queryVec, v)
+				semKnown = true
 				vec = v
 			}
 		}
 		if kw == 0 && sem < vectorMinCosine {
 			continue
 		}
-		cands[body.EventID] = &searchCand{id: body.EventID, kind: "event", scope: body.Scope, kw: kw, sem: sem, vec: vec}
-		*order = append(*order, body.EventID)
-		if kw > *kwMax {
-			*kwMax = kw
+		kwNorm := 0.0
+		if len(queryTokens) > 0 {
+			kwNorm = kw / float64(len(queryTokens))
 		}
-		docs[body.EventID] = docMeta{kind: "event", subject: body.Subject, content: body.Payload, ts: body.CreatedAt}
+		cands[body.EventID] = &searchCand{
+			id: body.EventID, kind: "event", scope: body.Scope,
+			kw: kwNorm, kwAbsolute: true, sem: sem, semKnown: semKnown, vec: vec,
+		}
+		*order = append(*order, body.EventID)
+		docs[body.EventID] = docMeta{
+			kind: "event", subject: body.Subject, content: body.Payload, ts: body.CreatedAt,
+			importance: eventImportance(OriginClass(body.OriginClass), body.Payload),
+		}
 	}
 	return docs
 }
@@ -341,19 +375,52 @@ func ftsQueryTokens(query string) []string {
 	return out
 }
 
+// vectorRowsSQL builds the statement that reads the vector rows one search
+// compares against. Only rows of the query vector's dimension and model can
+// match it, and the rerank pass reads the lexical candidates alone: without
+// that bound every search pulls the whole vector table into memory only to
+// skip most of it.
+func vectorRowsSQL(fullScan bool, ids []string, dims int, tag string) (string, []any) {
+	sqlText := `SELECT doc_id, model_tag, dims, vec FROM memory_vectors WHERE dims = ? AND (? = '' OR model_tag = ?)`
+	args := []any{dims, tag, tag}
+	if fullScan {
+		return sqlText, args
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	sqlText += ` AND doc_id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	return sqlText, args
+}
+
 // vectorRecall scores the vector path. With fullScan it compares every row
 // whose model tag and dimension match the query vector; otherwise it only
 // reranks the lexical shortlist.
 func (s *LongTermStore) vectorRecall(ctx context.Context, queryVec []byte, cands map[string]*searchCand, order *[]string, fullScan bool) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, model_tag, dims, vec FROM memory_vectors`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	wantTag := ""
 	if s.embedder != nil {
 		wantTag = s.embedder.ModelTag()
 	}
+	var ids []string
+	if !fullScan {
+		for _, id := range *order {
+			if _, ok := cands[id]; ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	sqlText, args := vectorRowsSQL(fullScan, ids, len(queryVec), wantTag)
+	if sqlText == "" {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
 	for rows.Next() {
 		var id, tag string
 		var dims int
@@ -377,6 +444,7 @@ func (s *LongTermStore) vectorRecall(ctx context.Context, queryVec []byte, cands
 			*order = append(*order, id)
 		}
 		s.vecCompares.Add(1)
+		c.semKnown = true
 		cos := CosineInt8(queryVec, blob)
 		if cos > c.sem {
 			c.sem = cos
@@ -443,10 +511,12 @@ func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMet
 	switch kind {
 	case "event":
 		var m docMeta
+		var origin string
 		m.kind = "event"
 		err := s.db.QueryRowContext(ctx,
-			`SELECT payload_json, subject, created_at FROM memory_events WHERE event_id = ? AND deleted_at = 0`, id).
-			Scan(&m.content, &m.subject, &m.ts)
+			`SELECT payload_json, subject, created_at, origin_class FROM memory_events WHERE event_id = ? AND deleted_at = 0`, id).
+			Scan(&m.content, &m.subject, &m.ts, &origin)
+		m.importance = eventImportance(OriginClass(origin), m.content)
 		return m, err == nil
 	case "entry":
 		var m docMeta
@@ -501,10 +571,24 @@ func halfLifeDecay(age, halfLife time.Duration) float64 {
 	return math.Pow(2, -float64(age)/float64(halfLife))
 }
 
-func importanceFor(m docMeta) float64 {
-	if m.kind != "entry" {
-		return 1
+// eventImportance is the importance an event carries without a model in the
+// loop: the user's own words, and unattended work the user then acted on,
+// outrank a passive observation. It is what keeps the tiered decay from
+// burying the events that matter most first.
+func eventImportance(origin OriginClass, payload string) int {
+	if origin == OriginOwner {
+		return ownerEventImportance
 	}
+	var fields map[string]any
+	if json.Unmarshal([]byte(payload), &fields) == nil {
+		if acted, _ := fields["user_acted"].(bool); acted {
+			return actedEventImportance
+		}
+	}
+	return neutralImportance
+}
+
+func importanceFor(m docMeta) float64 {
 	imp := m.importance
 	if imp <= 0 {
 		imp = neutralImportance

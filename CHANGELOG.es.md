@@ -44,9 +44,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 - **Niveles de memoria y procedencia.** La memoria curada se divide por sujeto (user, self, world, project) en archivos Vault legibles, y el consolidador es su único escritor habitual. Cada evento lleva su clase de origen y su tipo de sesión; el contenido no confiable y el del sistema no puede promoverse.
 - **Recuperación híbrida.** La recuperación vectorial y BM25 se combina con decaimiento temporal, importancia y diversidad. Los eventos se pueden buscar, un modelo ligero puede expandir un mensaje en ángulos de recuperación, las entradas relacionadas se difunden un salto y las preguntas abiertas llegan a la conversación.
-- **Trabajo autónomo.** Una programación por propósito (`assistant.autonomy`) fija el modelo, el nivel (borrador, encolar, ejecutar), las acciones permitidas, el presupuesto y el horario. Un planificador lee un informe de trabajo armado desde la memoria y un ejecutor pasa las propuestas por el núcleo de autorización existente; una fuente contaminada se limita a ejecución aislada.
+- **Trabajo autónomo.** Una programación por propósito (`assistant.autonomy`) fija el modelo, el nivel (borrador, encolar, ejecutar), las acciones permitidas, el presupuesto y el horario. Un planificador lee un informe de trabajo armado desde la memoria y un ejecutor pasa las propuestas por el núcleo de autorización existente; una fuente contaminada se limita a ejecución aislada. La programación, el planificador, el ejecutor y el núcleo están listos; aún no hay una fuente de descubrimiento que los alimente, así que un daemon instalado no propone trabajo por su cuenta.
 - **Captura en réplicas.** Un nodo que no es el cerebro primario encola sus escrituras episódicas en el outbox, las lee localmente antes de vaciarlas y nunca escribe el nivel curado.
-- **Distribución de escritorio.** macOS se entrega como paquete `.app` firmado y `.dmg`; Windows como instalador Inno Setup.
+- **Distribución de escritorio.** macOS se entrega como paquete `.app` y `.dmg`; Windows como instalador Inno Setup. La firma y la notarización solo se realizan cuando el entorno de publicación tiene las credenciales; de lo contrario, el paquete de macOS queda con firma ad-hoc y el instalador de Windows sin firmar.
 
 ### Cambiado
 

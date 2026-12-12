@@ -39,6 +39,22 @@ type TaskSubmitter interface {
 	SubmitAutonomous(ctx context.Context, spec TaskSpec) (taskID string, err error)
 }
 
+// IsolationEnforcer is implemented by a task submitter that can really
+// confine the tasks it queues: the task writes nothing outside its own
+// directory and has no network. The executor asks before it calls a proposal
+// sandboxed, because the kernel's sandboxed branch is a claim about the
+// backend, not a hope.
+type IsolationEnforcer interface {
+	EnforcesIsolation() bool
+}
+
+// isolationEnforced reports whether the submitter can confine a task. A
+// submitter that does not say is treated as one that cannot.
+func (x *Executor) isolationEnforced() bool {
+	e, ok := x.submit.(IsolationEnforcer)
+	return ok && e.EnforcesIsolation()
+}
+
 // Executor carries a proposal out at the level it is actually allowed: a
 // draft writes PROPOSAL.md into the isolated speculative area, anything above
 // it goes to the task pipeline. Every action a proposal names is first put to
@@ -47,6 +63,7 @@ type TaskSubmitter interface {
 type Executor struct {
 	db     *sql.DB
 	loop   *LoopStore
+	gate   *TempoGate
 	submit TaskSubmitter
 	now    func() time.Time
 	root   string
@@ -81,7 +98,16 @@ func (x *Executor) Evaluations() int {
 // proposal is capped at sandboxed execution, and one whose actions are not
 // all granted becomes a draft. An action the kernel refuses outright stops
 // the run.
+// WithTempoGate attaches a background tempo gate to the executor.
+func (x *Executor) WithTempoGate(g *TempoGate) *Executor {
+	x.gate = g
+	return x
+}
+
 func (x *Executor) Run(ctx context.Context, prop WorkProposal) (ProactiveCard, error) {
+	if x.gate != nil && !x.gate.Allow(prop.Purpose) {
+		return ProactiveCard{}, ErrTempoOff
+	}
 	if x == nil || x.loop == nil {
 		return ProactiveCard{}, errors.New("proactive: executor needs a loop store")
 	}
@@ -101,7 +127,7 @@ func (x *Executor) Run(ctx context.Context, prop WorkProposal) (ProactiveCard, e
 	sess := eval.SessionContext{Domain: eval.DomainActing, Tainted: prop.Tainted, Grants: grants}
 	missingGrant := false
 	for _, action := range prop.RequiredActions {
-		decision := eval.EvaluateAutonomous(sess, eval.ProposedOperation{ActionClass: action, Sandboxed: true})
+		decision := eval.EvaluateAutonomous(sess, eval.ProposedOperation{ActionClass: action, Sandboxed: x.isolationEnforced()})
 		x.mu.Lock()
 		x.evals++
 		x.mu.Unlock()

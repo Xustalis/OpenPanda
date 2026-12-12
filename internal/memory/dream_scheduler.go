@@ -44,6 +44,11 @@ type Scheduler struct {
 	// OnDream, when set, runs after a successful consolidation cycle
 	// completes — the clean attachment point for the post-dream Collider.
 	OnDream func(ConsolidationReport)
+	// tempoAllow, when set, gates the model-backed Deep sweep: a false return
+	// for "dream" skips the sweep so a node whose autonomy tempo forbids it
+	// makes zero background LLM calls. Retention pruning and pending-receipt
+	// repair stay ungated — neither calls a model.
+	tempoAllow func(purpose string) bool
 }
 
 // NewScheduler builds a scheduler. idle may be nil (treat as always idle);
@@ -57,6 +62,13 @@ func NewScheduler(consolidator *Consolidator, diary *DreamDiary, idle func() boo
 // Chainable; nil disables the sweep.
 func (s *Scheduler) WithDaily(d *Daily) *Scheduler {
 	s.daily = d
+	return s
+}
+
+// WithTempoAllow attaches the autonomy tempo predicate gating the model-backed
+// dream sweep. Chainable; nil leaves the sweep ungated (tests, one-shot CLI).
+func (s *Scheduler) WithTempoAllow(fn func(purpose string) bool) *Scheduler {
+	s.tempoAllow = fn
 	return s
 }
 
@@ -116,6 +128,9 @@ func (s *Scheduler) tick(now time.Time) (bool, error) {
 		return false, err
 	}
 	if now.Sub(last) < dreamInterval {
+		return false, nil
+	}
+	if s.tempoAllow != nil && !s.tempoAllow("dream") {
 		return false, nil
 	}
 	report, err := s.consolidator.Sweep(context.Background())

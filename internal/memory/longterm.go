@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,20 +27,21 @@ import (
 
 // MemoryEvent is one immutable append-only row in memory_events.
 type MemoryEvent struct {
-	EventID        string `json:"event_id"`
-	Seq            int64  `json:"seq"`
-	PrevHash       string `json:"prev_hash"`
-	PayloadHash    string `json:"payload_hash"`
-	ChainHash      string `json:"chain_hash"`
-	Kind           string `json:"kind"`
-	Scope          string `json:"scope"`
-	ProvenanceTier string `json:"provenance_tier"`
-	PayloadJSON    string `json:"payload_json"`
-	DeletedAt      int64  `json:"deleted_at,omitempty"`
-	CreatedAt      int64  `json:"created_at"`
-	OriginClass    string `json:"origin_class,omitempty"`
-	SessionKind    string `json:"session_kind,omitempty"`
-	Subject        string `json:"subject,omitempty"`
+	EventID        string     `json:"event_id"`
+	Seq            int64      `json:"seq"`
+	PrevHash       string     `json:"prev_hash"`
+	PayloadHash    string     `json:"payload_hash"`
+	ChainHash      string     `json:"chain_hash"`
+	Kind           string     `json:"kind"`
+	Scope          string     `json:"scope"`
+	ProvenanceTier string     `json:"provenance_tier"`
+	PayloadJSON    string     `json:"payload_json"`
+	DeletedAt      int64      `json:"deleted_at,omitempty"`
+	CreatedAt      int64      `json:"created_at"`
+	OriginClass    string     `json:"origin_class,omitempty"`
+	SessionKind    string     `json:"session_kind,omitempty"`
+	Subject        string     `json:"subject,omitempty"`
+	Visibility     Visibility `json:"visibility,omitempty"`
 }
 
 // LongTermFact is one time-aware structured fact in memory_facts.
@@ -505,7 +507,8 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 
 	var evCreated int64
 	var evPayload string
-	if err := s.db.QueryRowContext(ctx, `SELECT created_at, payload_json FROM memory_events WHERE event_id = ?`, eventID).Scan(&evCreated, &evPayload); err != nil {
+	var evSeq int64
+	if err := s.db.QueryRowContext(ctx, `SELECT created_at, payload_json, seq FROM memory_events WHERE event_id = ?`, eventID).Scan(&evCreated, &evPayload, &evSeq); err != nil {
 		return DeletionReceipt{}, err
 	}
 
@@ -537,9 +540,16 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 
 	// Cascade to the curated entries derived from this event, and take their
 	// lines out of the curated files: a true deletion leaves nothing behind.
+	// The consolidator anchors a promoted entry to its events as "ev-<seq>",
+	// while a caller forgets an event by its id. Both spellings must match, or
+	// the curated line survives the event it was derived from. The list is a
+	// JSON array, so the quoted anchor is one whole element and "ev-1" cannot
+	// match inside "ev-12".
+	seqAnchor := `%"ev-` + strconv.FormatInt(evSeq, 10) + `"%`
 	var deletedEntries []Entry
 	if rows, qerr := s.db.QueryContext(ctx,
-		`SELECT `+entryColumns+` FROM memory_entries WHERE source_ids LIKE ?`, "%"+eventID+"%"); qerr == nil {
+		`SELECT `+entryColumns+` FROM memory_entries WHERE source_ids LIKE ? OR source_ids LIKE ?`,
+		"%"+eventID+"%", seqAnchor); qerr == nil {
 		for rows.Next() {
 			if e, serr := scanEntry(rows); serr == nil {
 				deletedEntries = append(deletedEntries, e)
@@ -1225,7 +1235,7 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 	}
 	evRows, err := s.db.QueryContext(ctx,
 		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, origin_class, session_kind, subject
-		 FROM memory_events ORDER BY seq ASC`)
+		 FROM memory_events WHERE visibility != 'private' ORDER BY seq ASC`)
 	if err != nil {
 		return err
 	}
@@ -1235,13 +1245,16 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 			_ = evRows.Close()
 			return err
 		}
+		if hasPrivatePayloadMarker(ev.PayloadJSON) {
+			continue
+		}
 		bundle.Events = append(bundle.Events, ev)
 	}
 	_ = evRows.Close()
 
-	if rows, qerr := s.db.QueryContext(ctx, `SELECT `+entryColumns+` FROM memory_entries ORDER BY updated_at ASC`); qerr == nil {
+	if rows, qerr := s.db.QueryContext(ctx, `SELECT `+entryColumns+` FROM memory_entries WHERE visibility != 'private' ORDER BY updated_at ASC`); qerr == nil {
 		for rows.Next() {
-			if e, serr := scanEntry(rows); serr == nil {
+			if e, serr := scanEntry(rows); serr == nil && e.Visibility != VisibilityPrivate {
 				bundle.Entries = append(bundle.Entries, e)
 			}
 		}
@@ -1250,7 +1263,7 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 
 	fRows, err := s.db.QueryContext(ctx,
 		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at
-		 FROM memory_facts ORDER BY updated_at ASC`)
+		 FROM memory_facts WHERE visibility != 'private' ORDER BY updated_at ASC`)
 	if err != nil {
 		return err
 	}
@@ -1266,11 +1279,17 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 	}
 	_ = fRows.Close()
 
-	eps, err := s.RecentEpisodes(ctx, 10000)
-	if err != nil {
-		return err
+	if epRows, eerr := s.db.QueryContext(ctx,
+		`SELECT episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, created_at
+		 FROM memory_episodes WHERE visibility != 'private' ORDER BY created_at DESC LIMIT 10000`); eerr == nil {
+		for epRows.Next() {
+			var ep Episode
+			if epRows.Scan(&ep.EpisodeID, &ep.Granularity, &ep.PeriodKey, &ep.VaultPath, &ep.Valence, &ep.LinkedIntentIDs, &ep.Summary, &ep.SourceEventIDs, &ep.GeneratorModel, &ep.CreatedAt) == nil {
+				bundle.Episodes = append(bundle.Episodes, ep)
+			}
+		}
+		_ = epRows.Close()
 	}
-	bundle.Episodes = eps
 
 	if lrows, lerr := s.db.QueryContext(ctx,
 		`SELECT event_id, imported_from, original_chain_hash, original_payload_hash, imported_at FROM memory_import_lineage ORDER BY imported_at ASC`); lerr == nil {

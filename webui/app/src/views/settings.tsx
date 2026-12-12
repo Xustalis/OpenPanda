@@ -38,6 +38,8 @@ import { ItemSettings } from '../components/item-settings'
 import { SystemView } from './system'
 import { shortcuts, shortcutKeys, chordOf, eventChord, saveBindings, useBindings, shortcutIds, type ShortcutID, type Bindings } from '../shortcuts'
 import { ModelsSection } from './models'
+import { ModelPoolsCard } from './settings/model-pool-card'
+import { AutonomySettingsView } from './autonomy-settings.tsx'
 import { ChannelsSection } from './channels'
 import { loadAgentRoster } from '../utils/agent-roster'
 
@@ -52,6 +54,7 @@ export type Section =
   | 'models'
   | 'team'
   | 'policy'
+  | 'autonomy'
   | 'agents'
   | 'mcp'
   | 'channels'
@@ -87,6 +90,7 @@ const GROUPS: Array<{ label: string; items: Array<{ id: Section; label: string; 
     label: 'settings.group.features',
     items: [
       { id: 'policy', label: 'settings.policy', icon: 'shield' },
+      { id: 'autonomy', label: 'nav.autonomy', icon: 'sparkles' },
       { id: 'agents', label: 'settings.group.agents', icon: 'bot' },
       { id: 'channels', label: 'settings.channels', icon: 'plug' },
       { id: 'mcp', label: 'settings.mcp', icon: 'plug' },
@@ -249,10 +253,16 @@ export function SettingsView(props: {
           <PaneHead title={t(title)} onClose={props.onClose} />
           <div class="settings-pane-body">
             {section === 'general' && <GeneralSection onLogout={props.onLogout} />}
-            {section === 'models' && <ModelsSection />}
+            {section === 'models' && (
+              <>
+                <ModelsSection />
+                <ModelPoolsCard />
+              </>
+            )}
             {section === 'shortcuts' && <ShortcutSection />}
             {section === 'team' && <TeamSection />}
             {section === 'policy' && <PolicySection actions={actions} />}
+            {section === 'autonomy' && <AutonomySettingsView />}
             {section === 'agents' && <AgentsTab actions={actions} />}
             {section === 'channels' && <ChannelsSection />}
             {section === 'mcp' && <MCPSection actions={actions} settings={mcp} />}

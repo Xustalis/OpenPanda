@@ -54,3 +54,19 @@ func BuildWeeklyReview(ctx context.Context, db *sql.DB, now time.Time) (WeeklyRe
 	}
 	return rev, nil
 }
+
+// BuildWeeklyReviewGated runs BuildWeeklyReview behind a TempoGate.
+func BuildWeeklyReviewGated(ctx context.Context, db *sql.DB, now time.Time, gate *TempoGate) (WeeklyReview, error) {
+	var rev WeeklyReview
+	if gate != nil {
+		if err := gate.Wrap("weekly_review", func() error {
+			var err error
+			rev, err = BuildWeeklyReview(ctx, db, now)
+			return err
+		}); err != nil {
+			return WeeklyReview{}, err
+		}
+		return rev, nil
+	}
+	return BuildWeeklyReview(ctx, db, now)
+}

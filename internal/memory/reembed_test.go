@@ -122,3 +122,49 @@ func TestReembedNeverVectorizesS1(t *testing.T) {
 		t.Fatalf("S1 content kept a vector row after re-embed: %d", n)
 	}
 }
+
+// While the embedding endpoint is down the sweep must leave the vectors it
+// produced alone. Rewriting them with fallback vectors destroys the semantic
+// index for as long as the endpoint stays down.
+func TestReembedPendingLeavesVectorsAloneWhileEndpointIsDown(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	emb, err := NewLocalHTTPEmbedder("http://127.0.0.1:1/api/embeddings", "nomic-embed-text")
+	if err != nil {
+		t.Fatalf("NewLocalHTTPEmbedder: %v", err)
+	}
+	st.WithEmbedder(emb)
+
+	e, err := st.UpsertEntry(ctx, Entry{
+		Subject: "world", AttrKey: "world.deploy", Content: "deploy the release", Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The vector the endpoint produced while it was up.
+	if _, err := db.ExecContext(ctx,
+		`UPDATE memory_vectors SET model_tag = 'local-http:nomic-embed-text', dims = 768, vec = ? WHERE doc_id = ?`,
+		make([]byte, 768), e.EntryID); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := st.ReembedPending(ctx, 10)
+	if err != nil {
+		t.Fatalf("ReembedPending: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("re-embedded %d rows while the endpoint is down, want 0", n)
+	}
+	if err := st.QueueReembed(ctx, e.EntryID, "local-http:nomic-embed-text", 768); err != nil {
+		t.Fatalf("QueueReembed: %v", err)
+	}
+	var tag string
+	var dims int
+	if err := db.QueryRowContext(ctx, `SELECT model_tag, dims FROM memory_vectors WHERE doc_id = ?`, e.EntryID).Scan(&tag, &dims); err != nil {
+		t.Fatalf("read vector row: %v", err)
+	}
+	if tag != "local-http:nomic-embed-text" || dims != 768 {
+		t.Fatalf("row after the sweep = %s/%d, want the endpoint vector untouched", tag, dims)
+	}
+}

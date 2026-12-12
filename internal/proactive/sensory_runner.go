@@ -81,6 +81,7 @@ type SensoryRunner struct {
 	thought     *ThoughtFrameEngine
 	filter      *intake.NoiseFilter
 	novelty     *NoveltyGate
+	gate        *TempoGate
 	now         func() time.Time
 
 	mu               sync.Mutex
@@ -209,7 +210,17 @@ func (r *SensoryRunner) Run(ctx context.Context, interval time.Duration) {
 //     PREP_DRAFT.md in an isolated directory, and creates a ProactiveCard.
 //  4. Advances NoveltyGate for any active Intent that saw zero new delta across
 //     consecutive sweeps, putting stagnant concerns into dormancy.
+//
+// WithTempoGate attaches a background tempo gate to the sensory runner.
+func (r *SensoryRunner) WithTempoGate(g *TempoGate) *SensoryRunner {
+	r.gate = g
+	return r
+}
+
 func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
+	if r.gate != nil && !r.gate.Allow("sense_summarize") {
+		return 0, ErrTempoOff
+	}
 	if r == nil || r.db == nil {
 		return 0, nil
 	}

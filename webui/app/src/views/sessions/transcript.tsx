@@ -156,6 +156,7 @@ export function ChatStarters({ onPick }: { onPick(text: string): void }) {
  *  fill the composer. The brand mark and fleet strip stay out — the pet is
  *  already standing on the composer — but a blank page gives a first-time
  *  reader no verb, and a chip is cheaper to click than a sentence to invent. */
+export { QuietPresenceView } from './quiet-presence-view'
 export function ChatEmpty({
   onPick,
   hasDraft,

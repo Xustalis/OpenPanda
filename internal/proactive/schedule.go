@@ -99,3 +99,18 @@ func BuildDailySchedule(day time.Time, events []intake.CalendarEvent, rhythm cog
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Start < blocks[j].Start })
 	return blocks
 }
+
+// BuildDailyScheduleGated runs BuildDailySchedule behind a TempoGate.
+func BuildDailyScheduleGated(day time.Time, events []intake.CalendarEvent, rhythm cognition.EnergyRhythm, activeCampaigns []string, gate *TempoGate) ([]ScheduleBlock, error) {
+	var blocks []ScheduleBlock
+	if gate != nil {
+		if err := gate.Wrap("speculative_prep", func() error {
+			blocks = BuildDailySchedule(day, events, rhythm, activeCampaigns)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return blocks, nil
+	}
+	return BuildDailySchedule(day, events, rhythm, activeCampaigns), nil
+}

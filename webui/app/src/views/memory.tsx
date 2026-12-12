@@ -2,6 +2,7 @@
 
 import type { ComponentChildren } from 'preact'
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { MemoryJournalView } from './memory-journal-view'
 import {
   api,
   ApiError,
@@ -275,7 +276,12 @@ export function MemoryView(props: { initialTab?: string }) {
         )}
         {tab === 'dreams' && <DreamsView content={data.dreams} version={data.versions.dreams} truncated={data.dreams_truncated} reload={reload} />}
         {tab === 'topics' && <TopicsView topics={data.topics} selectedName={graphTarget?.tab === 'topics' ? graphTarget.name : undefined} limit={data.mem_limit} reload={reload} />}
-        {tab === 'daily' && <DailyView daily={data.daily} selectedName={graphTarget?.tab === 'daily' ? graphTarget.name : undefined} reload={reload} />}
+        {tab === 'daily' && (
+          <>
+            <MemoryJournalView />
+            <DailyView daily={data.daily} selectedName={graphTarget?.tab === 'daily' ? graphTarget.name : undefined} reload={reload} />
+          </>
+        )}
         {tab === 'projects' && <ProjectsView refreshKey={tick} selectedName={graphTarget?.tab === 'projects' ? graphTarget.name : undefined} defaultLimit={data.project_limit} reload={reload} />}
       </div>
     </section>

@@ -470,9 +470,10 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 
 	// 3. Page memory_events strictly past afterSeq, bounded by maxEvents and maxBytes.
 	usedBytes := 0
+	var outboundCheck []OutboundRow
 	evRows, err := r.db.QueryContext(ctx,
-		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at
-		 FROM memory_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, visibility
+		 FROM memory_events WHERE seq > ? AND visibility != 'private' ORDER BY seq ASC LIMIT ?`,
 		afterSeq, maxEvents+1,
 	)
 	if err != nil {
@@ -480,10 +481,15 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 	}
 	for evRows.Next() {
 		var ev MemoryEvent
+		var vis string
 		if scanErr := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash,
-			&ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt); scanErr != nil {
+			&ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt, &vis); scanErr != nil {
 			_ = evRows.Close()
 			return SyncPushBundle{}, scanErr
+		}
+		ev.Visibility = NormalizeVisibility(Visibility(vis))
+		if ev.Visibility == VisibilityPrivate || hasPrivatePayloadMarker(ev.PayloadJSON) {
+			continue
 		}
 		if ev.DeletedAt == 0 && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
 			continue
@@ -494,26 +500,29 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 			break
 		}
 		bundle.Events = append(bundle.Events, ev)
+		outboundCheck = append(outboundCheck, OutboundRow{Kind: "event", ID: ev.EventID, Visibility: ev.Visibility, Content: ev.PayloadJSON})
 		usedBytes += rowSize
 	}
 	_ = evRows.Close()
 
-	// 4. Incremental facts with keyset pagination (updated_at, fact_id), S0-filtered.
+	// 4. Incremental facts with keyset pagination (updated_at, fact_id), S0 & private filtered.
 	if fRows, ferr := r.db.QueryContext(ctx,
-		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at
+		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at, visibility
 		 FROM memory_facts
-		 WHERE (updated_at > ? OR (updated_at = ? AND fact_id > ?))
+		 WHERE (updated_at > ? OR (updated_at = ? AND fact_id > ?)) AND visibility != 'private'
 		 ORDER BY updated_at ASC, fact_id ASC LIMIT ?`,
 		req.FactsSince, req.FactsSince, req.AfterFactID, DefaultSyncMaxStateRows+1,
 	); ferr == nil {
 		for fRows.Next() {
 			var f LongTermFact
 			var sh int
-			if fRows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &f.UpdatedAt) != nil {
+			var vis string
+			if fRows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &f.UpdatedAt, &vis) != nil {
 				continue
 			}
 			f.ShareableToAgents = sh != 0
-			if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+			v := NormalizeVisibility(Visibility(vis))
+			if v == VisibilityPrivate || security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
 				continue
 			}
 			if len(bundle.Facts) >= DefaultSyncMaxStateRows {
@@ -522,25 +531,28 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 				break
 			}
 			bundle.Facts = append(bundle.Facts, f)
+			outboundCheck = append(outboundCheck, OutboundRow{Kind: "fact", ID: f.FactID, Visibility: v, Content: f.Content})
 			usedBytes += len(f.Content) + 160
 		}
 		_ = fRows.Close()
 	}
 
-	// 5. Incremental episodes with keyset pagination (created_at, episode_id), portable vault_path, S0-filtered.
+	// 5. Incremental episodes with keyset pagination (created_at, episode_id), portable vault_path, S0 & private filtered.
 	if epRows, eerr := r.db.QueryContext(ctx,
-		`SELECT episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, created_at
+		`SELECT episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, created_at, visibility
 		 FROM memory_episodes
-		 WHERE (created_at > ? OR (created_at = ? AND episode_id > ?))
+		 WHERE (created_at > ? OR (created_at = ? AND episode_id > ?)) AND visibility != 'private'
 		 ORDER BY created_at ASC, episode_id ASC LIMIT ?`,
 		req.EpisodesSince, req.EpisodesSince, req.AfterEpisodeID, DefaultSyncMaxStateRows+1,
 	); eerr == nil {
 		for epRows.Next() {
 			var ep Episode
-			if epRows.Scan(&ep.EpisodeID, &ep.Granularity, &ep.PeriodKey, &ep.VaultPath, &ep.Valence, &ep.LinkedIntentIDs, &ep.Summary, &ep.SourceEventIDs, &ep.GeneratorModel, &ep.CreatedAt) != nil {
+			var vis string
+			if epRows.Scan(&ep.EpisodeID, &ep.Granularity, &ep.PeriodKey, &ep.VaultPath, &ep.Valence, &ep.LinkedIntentIDs, &ep.Summary, &ep.SourceEventIDs, &ep.GeneratorModel, &ep.CreatedAt, &vis) != nil {
 				continue
 			}
-			if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
+			v := NormalizeVisibility(Visibility(vis))
+			if v == VisibilityPrivate || security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
 				continue
 			}
 			if len(bundle.Episodes) >= DefaultSyncMaxStateRows {
@@ -550,6 +562,7 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 			}
 			ep.VaultPath = r.encodeWireVaultPath(ep.VaultPath)
 			bundle.Episodes = append(bundle.Episodes, ep)
+			outboundCheck = append(outboundCheck, OutboundRow{Kind: "episode", ID: ep.EpisodeID, Visibility: v, Content: ep.Summary})
 			usedBytes += len(ep.Summary) + 160
 		}
 		_ = epRows.Close()
@@ -602,9 +615,53 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 		if vMore {
 			bundle.HasMore = true
 		}
+		for _, vf := range vFiles {
+			if isPrivateVaultContent(vf.Content) {
+				outboundCheck = append(outboundCheck, OutboundRow{Kind: "vault_file", ID: vf.RelPath, Visibility: VisibilityPrivate, Content: vf.Content})
+			}
+		}
+	}
+
+	if err := r.assertNoPrivate(outboundCheck); err != nil {
+		return SyncPushBundle{}, err
 	}
 
 	return bundle, nil
+}
+
+// OutboundRow represents one record about to leave the local device.
+type OutboundRow struct {
+	Kind       string
+	ID         string
+	Visibility Visibility
+	Content    string
+}
+
+// AssertNoPrivate is the final outbound transport guard: if any candidate row
+// carries private visibility or a private marker, it aborts the entire page
+// with ErrPrivateLeak.
+func AssertNoPrivate(rows []OutboundRow) error {
+	for _, row := range rows {
+		if NormalizeVisibility(row.Visibility) == VisibilityPrivate {
+			return ErrPrivateLeak
+		}
+		if hasPrivatePayloadMarker(row.Content) || isPrivateVaultContent(row.Content) {
+			return ErrPrivateLeak
+		}
+	}
+	return nil
+}
+
+func (r *Replicator) assertNoPrivate(rows []OutboundRow) error {
+	return AssertNoPrivate(rows)
+}
+
+func hasPrivatePayloadMarker(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, `"visibility":"private"`) || strings.Contains(lower, `"visibility": "private"`)
 }
 
 func (r *Replicator) findCommonAncestor(ctx context.Context, anchors []SeqHashAnchor) int64 {
@@ -1376,8 +1433,16 @@ func (r *Replicator) MarkOutboxFlushed(ctx context.Context, keys []string, nowUn
 
 // ApplyOutboxOnPrimary ingests idempotent replica captures into the primary Brain's
 // immutable memory_events + memory_episodes log without duplicating retried keys.
+// An item is acknowledged only once it is durably applied and its dedupe
+// marker is written; a node that is not the primary brain acknowledges nothing.
 func (r *Replicator) ApplyOutboxOnPrimary(ctx context.Context, items []SyncOutboxItem) []string {
 	if r == nil || r.db == nil || len(items) == 0 {
+		return nil
+	}
+	// A replica cannot append to the chain, and an acknowledgement tells the
+	// sender the event is safe to drop. Accepting another node's outbox here
+	// would lose the write on both nodes.
+	if !r.store.isPrimary() {
 		return nil
 	}
 	acked := make([]string, 0, len(items))
@@ -1391,58 +1456,90 @@ func (r *Replicator) ApplyOutboxOnPrimary(ctx context.Context, items []SyncOutbo
 			acked = append(acked, key) // permanently drop S0 secret item
 			continue
 		}
-		// Deduplicate via memory_meta / intake_seen idempotence key.
-		res, err := r.db.ExecContext(ctx,
+		if !r.applyOutboxItem(ctx, key, it) {
+			// Nothing was written, so nothing is acknowledged: the sender keeps
+			// the item and retries.
+			continue
+		}
+		// The dedupe marker is written after the apply. A crash between the two
+		// leaves the item unacknowledged, and every apply above is idempotent
+		// under the item's key, so the retry lands it without duplicating it.
+		if _, err := r.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO memory_sync_outbox(idempotency_key, op_kind, payload_json, created_at, flushed_at)
 			 VALUES(?, ?, ?, ?, ?)`,
 			key, it.OpKind, it.PayloadJSON, it.CreatedAt, nowUnix,
-		)
-		if err != nil {
+		); err != nil {
 			continue
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			// Already applied on an earlier retry; ack idempotently.
-			acked = append(acked, key)
-			continue
-		}
-		switch it.OpKind {
-		case "quick_capture":
-			var body struct {
-				Text string `json:"text"`
-			}
-			if json.Unmarshal([]byte(it.PayloadJSON), &body) == nil && strings.TrimSpace(body.Text) != "" {
-				if ev, aerr := r.store.AppendEvent(ctx, "quick_capture", "user", "user_direct", it.PayloadJSON); aerr == nil {
-					_, _ = r.store.RecordEpisode(ctx, Episode{
-						Granularity:    "capture",
-						Summary:        strings.TrimSpace(body.Text),
-						SourceEventIDs: `["` + ev.EventID + `"]`,
-						CreatedAt:      it.CreatedAt,
-					})
-				}
-			}
-		case "upsert_fact":
-			var f LongTermFact
-			if json.Unmarshal([]byte(it.PayloadJSON), &f) == nil && strings.TrimSpace(f.Content) != "" {
-				_, _ = r.store.UpsertFact(ctx, f)
-			}
-		case "event":
-			// A replica's episodic write: appended to the primary's chain
-			// under the event id the replica gave it, at the time it was
-			// written there. A retry that finds the id already present is a
-			// no-op.
-			var body outboxEvent
-			if json.Unmarshal([]byte(it.PayloadJSON), &body) == nil && strings.TrimSpace(body.EventID) != "" {
-				var present int
-				if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_events WHERE event_id = ?`, body.EventID).Scan(&present); err == nil && present == 0 {
-					_, _ = r.store.appendEventAt(ctx, body.EventID, body.Kind, body.Scope, body.Subject, body.ProvenanceTier,
-						OriginClass(body.OriginClass), SessionKind(body.SessionKind), body.Payload, body.CreatedAt)
-				}
-			}
 		}
 		acked = append(acked, key)
 	}
 	return acked
+}
+
+// applyOutboxItem applies one item to the primary's stores and reports
+// whether it is durably there. Each branch is idempotent under the item's
+// key: a retry after a lost marker finds what the first attempt wrote.
+func (r *Replicator) applyOutboxItem(ctx context.Context, key string, it SyncOutboxItem) bool {
+	switch it.OpKind {
+	case "quick_capture":
+		var body struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(it.PayloadJSON), &body) != nil || strings.TrimSpace(body.Text) == "" {
+			return true // nothing to apply; the marker retires the item
+		}
+		// The key becomes the event id, so a retry recognizes the capture it
+		// already appended. The event keeps the moment the replica recorded it.
+		if !r.eventPresent(ctx, key) {
+			if _, err := r.store.appendEventAt(ctx, key, "quick_capture", "user", "", "user_direct",
+				OriginOwner, SessionInteractive, it.PayloadJSON, it.CreatedAt); err != nil && !r.eventPresent(ctx, key) {
+				return false
+			}
+		}
+		if r.episodePresent(ctx, key) {
+			return true
+		}
+		_, err := r.store.RecordEpisode(ctx, Episode{
+			Granularity:    "capture",
+			Summary:        strings.TrimSpace(body.Text),
+			SourceEventIDs: `["` + key + `"]`,
+			CreatedAt:      it.CreatedAt,
+		})
+		return err == nil
+	case "upsert_fact":
+		var f LongTermFact
+		if json.Unmarshal([]byte(it.PayloadJSON), &f) != nil || strings.TrimSpace(f.Content) == "" {
+			return true
+		}
+		_, err := r.store.UpsertFact(ctx, f)
+		return err == nil
+	case "event":
+		// A replica's episodic write: appended to the primary's chain under
+		// the event id the replica gave it, at the time it was written there.
+		var body outboxEvent
+		if json.Unmarshal([]byte(it.PayloadJSON), &body) != nil || strings.TrimSpace(body.EventID) == "" {
+			return true
+		}
+		if r.eventPresent(ctx, body.EventID) {
+			return true
+		}
+		_, err := r.store.appendEventAt(ctx, body.EventID, body.Kind, body.Scope, body.Subject, body.ProvenanceTier,
+			OriginClass(body.OriginClass), SessionKind(body.SessionKind), body.Payload, body.CreatedAt)
+		return err == nil
+	}
+	// An op kind this build does not know: retire it rather than retry it
+	// forever. A newer peer that needs it has a newer primary to send it to.
+	return true
+}
+
+func (r *Replicator) eventPresent(ctx context.Context, eventID string) bool {
+	var n int
+	return r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_events WHERE event_id = ?`, eventID).Scan(&n) == nil && n > 0
+}
+
+func (r *Replicator) episodePresent(ctx context.Context, eventID string) bool {
+	var n int
+	return r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_episodes WHERE source_event_ids LIKE ?`, `%"`+eventID+`"%`).Scan(&n) == nil && n > 0
 }
 
 // LoadCursor reads the persisted incremental replication cursor for peerKey.

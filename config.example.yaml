@@ -528,6 +528,12 @@ injection:
 #     memory: 10000            # MEMORY.md (environment notes)
 #     project: 30000           # per-project MEMORY.md
 
+# This node's own first-person diary. It lives under data/journal, outside Open
+# Vault, so one node's journal never P2P-replicates onto another.
+# journal:
+#   retention: compress        # compress (default) | prune | keep — what happens
+#                              # to the daily files once their month is distilled
+
 # Task approval gate.
 #   always      every task needs explicit approval before execution
 #   on-request  only tasks the entry model flags as risky need approval

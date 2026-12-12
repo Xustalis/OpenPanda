@@ -244,3 +244,34 @@ func TestMeshMemorySyncTrustGate(t *testing.T) {
 		t.Fatalf("replica SOUL.md not synced over mesh: %v %q", err, soul.Content)
 	}
 }
+
+// Only the node that holds the brain lease answers for the chain. A replica
+// reporting the same owner has a copy of it, and handing it our outbox would
+// lose the writes: it cannot append, and it would acknowledge them.
+func TestPeerIsAuthoritativeOnlyForTheLeaseOwner(t *testing.T) {
+	lease := BrainLease{OwnerNode: "A", Epoch: 7}
+	cases := []struct {
+		name     string
+		peer     string
+		p        bus.HeartbeatPayload
+		lease    BrainLease
+		hasLease bool
+		want     bool
+	}{
+		{"the owner itself", "A", bus.HeartbeatPayload{BrainOwner: "A", BrainEpoch: 7}, lease, true, true},
+		{"a replica reporting the same owner", "B", bus.HeartbeatPayload{BrainOwner: "A", BrainEpoch: 7}, lease, true, false},
+		{"a replica in a newer term", "B", bus.HeartbeatPayload{BrainOwner: "A", BrainEpoch: 8}, lease, true, false},
+		{"the owner of an older term", "A", bus.HeartbeatPayload{BrainOwner: "A", BrainEpoch: 6}, lease, true, false},
+		{"no owner advertised", "B", bus.HeartbeatPayload{BrainEpoch: 7}, lease, true, false},
+		{"a peer that names us as the owner", "B", bus.HeartbeatPayload{BrainOwner: "C", BrainEpoch: 7}, lease, true, false},
+		{"no local lease, the peer is the owner", "A", bus.HeartbeatPayload{BrainOwner: "A", BrainEpoch: 3}, BrainLease{}, false, true},
+		{"no local lease, the peer is a replica", "B", bus.HeartbeatPayload{BrainOwner: "A", BrainEpoch: 3}, BrainLease{}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := peerIsAuthoritative(tc.p, tc.peer, tc.lease, tc.hasLease, "C"); got != tc.want {
+				t.Fatalf("peerIsAuthoritative = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -48,8 +48,8 @@ func TestMigrateV92CreatesEntriesAndOriginColumns(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 92 {
-		t.Fatalf("user_version = %d, want 92", version)
+	if version < 92 {
+		t.Fatalf("user_version = %d, want >= 92", version)
 	}
 
 	entries := tableColumns(t, db, "memory_entries")

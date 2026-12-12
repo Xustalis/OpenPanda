@@ -85,17 +85,18 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 
 	reg.Register(entry.Tool{
 		Name:        memory.ToolReplace,
-		Description: "Replace an existing memory / 替换一条已有记忆。old: unique substring matching entry / 能唯一匹配待替换条目的子串。",
+		Description: "Replace an existing memory / 替换一条已有记忆。old: unique substring matching entry / 能唯一匹配待替换条目的子串。Set user_requested only when the user asked you to change it; anything else is recorded as an episodic event and the entry is left as it is.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target":   targetEnum,
-				"old":      map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待替换条目的子串"},
-				"new":      map[string]any{"type": "string", "description": "Replacement content / 替换后的内容"},
-				"project":  projectArg,
-				"category": map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
-				"key":      map[string]any{"type": "string", "description": "Stable attribute key; preserve the existing key when correcting its value."},
+				"target":         targetEnum,
+				"old":            map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待替换条目的子串"},
+				"new":            map[string]any{"type": "string", "description": "Replacement content / 替换后的内容"},
+				"project":        projectArg,
+				"category":       map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
+				"key":            map[string]any{"type": "string", "description": "Stable attribute key; preserve the existing key when correcting its value."},
+				"user_requested": map[string]any{"type": "boolean", "description": "True only when the user explicitly asked you to change this entry. A true value rewrites the curated entry; otherwise the request is recorded as an episodic event and the entry is left as it is."},
 			},
 			"required": []string{"target", "old", "new"},
 		},
@@ -106,14 +107,15 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 
 	reg.Register(entry.Tool{
 		Name:        memory.ToolRemove,
-		Description: "Delete a memory entry / 删除一条记忆。old: unique substring matching entry / 能唯一匹配待删除条目的子串。",
+		Description: "Delete a memory entry / 删除一条记忆。old: unique substring matching entry / 能唯一匹配待删除条目的子串。Set user_requested only when the user asked you to forget it; anything else is recorded as an episodic event and the entry is kept.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target":  targetEnum,
-				"old":     map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待删除条目的子串"},
-				"project": projectArg,
+				"target":         targetEnum,
+				"old":            map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待删除条目的子串"},
+				"project":        projectArg,
+				"user_requested": map[string]any{"type": "boolean", "description": "True only when the user explicitly asked you to forget this entry. A true value deletes the curated entry; otherwise the request is recorded as an episodic event and the entry is kept."},
 			},
 			"required": []string{"target", "old"},
 		},

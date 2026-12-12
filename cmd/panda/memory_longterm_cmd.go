@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"flag"
 	"fmt"
 	"io"
@@ -29,7 +30,18 @@ func openLongTermMemoryStore(configPath string) (*memory.LongTermStore, func()) 
 		_ = db.Close()
 		fatal("migrate db", err)
 	}
-	return memory.NewLongTermStore(db), func() { _ = db.Close() }
+	return newRepairedLongTermStore(db), func() { _ = db.Close() }
+}
+
+// newRepairedLongTermStore opens the ten-year store and refills the lexical
+// index once if the V92 migration emptied it. A failure here is not fatal: the
+// command still works, it just cannot find what the index no longer holds.
+func newRepairedLongTermStore(db *sql.DB) *memory.LongTermStore {
+	st := memory.NewLongTermStore(db)
+	if _, err := st.EnsureFTSIndex(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, "memory: rebuild the lexical index:", err)
+	}
+	return st
 }
 
 func runMemoryExport(args []string) {
@@ -74,7 +86,7 @@ func runMemoryImport(args []string) {
 	if err := storage.Migrate(db); err != nil {
 		fatal("migrate db", err)
 	}
-	st := memory.NewLongTermStore(db)
+	st := newRepairedLongTermStore(db)
 	ctx := context.Background()
 
 	switch strings.ToLower(strings.TrimSpace(*format)) {
@@ -174,7 +186,7 @@ func runMemoryForget(args []string) {
 	if err := storage.Migrate(db); err != nil {
 		fatal("migrate db", err)
 	}
-	st := memory.NewLongTermStore(db)
+	st := newRepairedLongTermStore(db)
 	var vault *memory.Vault
 	if strings.TrimSpace(cfg.Storage.MemoryPath) != "" {
 		vault = memory.NewVault(cfg.Storage.MemoryPath + "/../vault")

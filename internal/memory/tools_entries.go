@@ -26,6 +26,57 @@ var curatedCategories = map[string]bool{
 	"environment": true, "convention": true, "project": true,
 }
 
+// curatedChannel reports whether one tool call may reach the curated tier.
+// The explicit-request channel has two structural conditions
+// (memory-and-autonomy-redesign.md, "写入路径与来源"): the model asserts the user asked
+// for the change, and the turn is clean. A call that fails either is an
+// episodic event, whichever tool the model reached for — a rewrite or a
+// deletion changes the curated tier exactly as much as an addition does.
+func curatedChannel(ctx context.Context, args map[string]any) (requested, tainted bool, err error) {
+	if raw, ok := args["user_requested"]; ok {
+		b, ok := raw.(bool)
+		if !ok {
+			return false, false, fmt.Errorf("memory: argument %q must be a boolean", "user_requested")
+		}
+		requested = b
+	}
+	return requested, TaintedTurn(ctx), nil
+}
+
+// recordEpisodicRequest queues a curated-tier request the channel refused as
+// an episodic event with the origin the turn deserves. The kinds it writes are
+// not the ones the consolidator reads: a request to rewrite or delete a
+// curated line is a record of what was asked, never a candidate to replace it.
+func (t *Tool) recordEpisodicRequest(ctx context.Context, subject, target, kind, text string, tainted bool) (string, error) {
+	project := ""
+	if target == targetProject {
+		project = strings.TrimPrefix(subject, "project:")
+	}
+	origin := OriginAgent
+	if tainted {
+		origin = OriginUntrusted
+	}
+	if _, err := t.longTerm.AppendWorkObservation(ctx, WorkObservation{
+		Project: project, Text: text, Kind: kind, Origin: origin, Session: SessionInteractive,
+	}); err != nil {
+		return "", err
+	}
+	if tainted {
+		return fmt.Sprintf("已记入情节记忆（本轮来源不可信，不会进入长期记忆，%s）：%s", target, text), nil
+	}
+	return fmt.Sprintf("已记入情节记忆，未改写长期记忆（%s）：%s", target, text), nil
+}
+
+// requirePrimary refuses a curated write on a node that is not the primary
+// brain. A replica's curated files are overwritten by the next Vault sync, so
+// a local edit could never win and would only diverge until then.
+func (t *Tool) requirePrimary() error {
+	if t.longTerm == nil || t.longTerm.isPrimary() {
+		return nil
+	}
+	return fmt.Errorf("%w: this node is not the primary brain, so it does not write curated memory", ErrNotPrimaryBrain)
+}
+
 // entrySubject resolves the curated subject one tool call acts on. The tool
 // targets map onto subjects: user -> user, memory -> world, project ->
 // project:<name>, pinned by the turn's scope like the legacy target.
@@ -113,33 +164,12 @@ func (t *Tool) addEntry(ctx context.Context, args map[string]any) (string, error
 	if strings.TrimSpace(entry) == "" {
 		return "", errors.New("memory: entry must not be empty")
 	}
-	requested := false
-	if raw, ok := args["user_requested"]; ok {
-		b, ok := raw.(bool)
-		if !ok {
-			return "", fmt.Errorf("memory: argument %q must be a boolean", "user_requested")
-		}
-		requested = b
+	requested, tainted, err := curatedChannel(ctx, args)
+	if err != nil {
+		return "", err
 	}
-	tainted := TaintedTurn(ctx)
 	if !requested || tainted {
-		project := ""
-		if target == targetProject {
-			project = strings.TrimPrefix(subject, "project:")
-		}
-		origin := OriginAgent
-		if tainted {
-			origin = OriginUntrusted
-		}
-		if _, err := t.longTerm.AppendWorkObservation(ctx, WorkObservation{
-			Project: project, Text: entry, Kind: "memory.add", Origin: origin, Session: SessionInteractive,
-		}); err != nil {
-			return "", err
-		}
-		if tainted {
-			return fmt.Sprintf("已记入情节记忆（本轮来源不可信，不会进入长期记忆，%s）：%s", target, entry), nil
-		}
-		return fmt.Sprintf("已记入情节记忆，等待整合（%s）：%s", target, entry), nil
+		return t.recordEpisodicRequest(ctx, subject, target, "memory.add", entry, tainted)
 	}
 
 	category, key, err := curatedMeta(target, entry, args)
@@ -157,10 +187,52 @@ func (t *Tool) addEntry(ctx context.Context, args map[string]any) (string, error
 			}
 		}
 	}
+	vis := VisibilityPersonalCircle
+	if rawVis, ok := args["visibility"]; ok {
+		s, ok := rawVis.(string)
+		if !ok {
+			return "", fmt.Errorf("memory: argument %q must be a string", "visibility")
+		}
+		v := Visibility(strings.ToLower(strings.TrimSpace(s)))
+		if !ValidVisibility(v) {
+			return "", fmt.Errorf("memory: invalid visibility %q", s)
+		}
+		vis = v
+	}
+	lifecycle := LifecycleDurable
+	if rawLC, ok := args["lifecycle"]; ok {
+		s, ok := rawLC.(string)
+		if !ok {
+			return "", fmt.Errorf("memory: argument %q must be a string", "lifecycle")
+		}
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != LifecycleDurable && s != LifecycleEphemeral {
+			return "", fmt.Errorf("memory: invalid lifecycle %q", s)
+		}
+		lifecycle = s
+	}
+	var recheckAt int64
+	if rawRC, ok := args["recheck_at"]; ok {
+		switch v := rawRC.(type) {
+		case float64:
+			recheckAt = int64(v)
+		case int64:
+			recheckAt = v
+		case int:
+			recheckAt = int64(v)
+		}
+	}
+	bundleID := ""
+	if rawB, ok := args["bundle_id"]; ok {
+		if s, ok := rawB.(string); ok {
+			bundleID = strings.TrimSpace(s)
+		}
+	}
 	stored, err := t.longTerm.AppendEntryToVault(ctx, t.vault, Entry{
 		Subject: subject, Category: category, AttrKey: key, Content: strings.TrimSpace(entry),
 		Status: EntryStatusActive, ObservedAt: time.Now().Unix(),
 		OriginClass: string(OriginOwner), SessionKind: string(SessionInteractive), Asserted: true,
+		Visibility: vis, Lifecycle: lifecycle, RecheckAt: recheckAt, BundleID: bundleID,
 	})
 	if err != nil {
 		return "", err
@@ -189,6 +261,16 @@ func (t *Tool) replaceEntry(ctx context.Context, args map[string]any) (string, e
 	}
 	if strings.TrimSpace(old) == "" {
 		return "", fmt.Errorf("memory: old must not be empty")
+	}
+	requested, tainted, err := curatedChannel(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	if !requested || tainted {
+		return t.recordEpisodicRequest(ctx, subject, target, "memory.replace", old+" → "+next, tainted)
+	}
+	if err := t.requirePrimary(); err != nil {
+		return "", err
 	}
 	if err := validateCuratedLine(next); err != nil {
 		return "", err
@@ -253,6 +335,19 @@ func (t *Tool) removeEntry(ctx context.Context, args map[string]any) (string, er
 	}
 	old, err := argString(args, "old")
 	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(old) == "" {
+		return "", fmt.Errorf("memory: old must not be empty")
+	}
+	requested, tainted, err := curatedChannel(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	if !requested || tainted {
+		return t.recordEpisodicRequest(ctx, subject, target, "memory.remove", old, tainted)
+	}
+	if err := t.requirePrimary(); err != nil {
 		return "", err
 	}
 	path, err := t.vault.CuratedPath(subject, "")

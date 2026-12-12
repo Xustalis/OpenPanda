@@ -231,6 +231,12 @@ type Session struct {
 	// a user-facing ordering flag only — it does not protect the session
 	// from deletion.
 	Pinned bool `json:"pinned,omitempty"`
+	// Kind distinguishes the pinned local partner thread ("primary_partner"),
+	// ordinary work threads ("work_thread"), and multi-Panda group chats ("peer_group").
+	Kind           string `json:"kind,omitempty"`
+	InitiatedBy    string `json:"initiated_by,omitempty"` // "user" | "panda"
+	UnreadCount    int    `json:"unread_count,omitempty"`
+	LastReadTurnID string `json:"last_read_turn_id,omitempty"`
 	// Team is the roster of agents (registry/card keys) this thread may hand
 	// work to — the "who works on this" pick the composer makes when a thread
 	// starts. Empty means no restriction: the scheduler routes every task by
@@ -517,6 +523,13 @@ func (s *Store) Get(id string) (*Session, error) {
 func (s *Store) List() ([]*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.listLocked()
+}
+
+// listLocked is List without the mutex: callers that already hold s.mu (and
+// the cross-process store lock) use it to keep a scan and a follow-up write in
+// one critical section.
+func (s *Store) listLocked() ([]*Session, error) {
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -539,10 +552,107 @@ func (s *Store) List() ([]*Session, error) {
 	return out, nil
 }
 
-// Sort orders a session listing the way the rail renders it: pinned threads
-// first, then newest activity first within each group.
+// SessionKind constants classify conversation threads in the JSON store.
+const (
+	SessionKindPrimaryPartner = "primary_partner"
+	SessionKindWorkThread     = "work_thread"
+	SessionKindPeerGroup      = "peer_group"
+)
+
+// DefaultPartnerTitle is the rail label of the pinned partner thread until the
+// node's display name replaces it.
+const DefaultPartnerTitle = "Panda"
+
+// EnsurePrimaryPartner returns this node's pinned partner thread, creating it
+// on first use. It is the only writer of Kind == SessionKindPrimaryPartner, so
+// the quiet-presence viewport has exactly one thread to protect and the rail
+// has exactly one row to pin. Idempotent across processes.
+func (s *Store) EnsurePrimaryPartner(title string) (*Session, error) {
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return nil, fmt.Errorf("sessions: mkdir: %w", err)
+	}
+	// Transcripts hold verbatim user text — including pasted secrets — so a
+	// session root created by an older build keeps its looser mode no longer.
+	_ = os.Chmod(s.root, 0o700)
+	unlock, err := lockStore(s.root)
+	if err != nil {
+		return nil, fmt.Errorf("sessions: lock: %w", err)
+	}
+	defer unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list, err := s.listLocked()
+	if err != nil {
+		return nil, err
+	}
+	for _, sess := range list {
+		if sess.Kind == SessionKindPrimaryPartner {
+			return sess, nil
+		}
+	}
+	if strings.TrimSpace(title) == "" {
+		title = DefaultPartnerTitle
+	}
+	now := time.Now()
+	id, err := s.newIDLocked()
+	if err != nil {
+		return nil, err
+	}
+	sess := &Session{
+		ID:        id,
+		Title:     title,
+		Kind:      SessionKindPrimaryPartner,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.save(sess); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// AppendProactiveTurn files a turn Panda sent on its own initiative and leaves
+// the thread unread. It is the only writer of UnreadCount, so the
+// quiet-presence viewport shows exactly the messages the user has not read.
+func (s *Store) AppendProactiveTurn(id string, turn Turn) (*Session, error) {
+	return s.AppendProactiveTurns(id, turn)
+}
+
+// AppendProactiveTurns files several Panda-initiated turns under one lock, so
+// the unread count never lands without the transcript it counts.
+func (s *Store) AppendProactiveTurns(id string, turns ...Turn) (*Session, error) {
+	sess, _, err := s.persistTurns(id, turns, func(sess *Session) {
+		sess.InitiatedBy = "panda"
+		for _, t := range turns {
+			if t.Role == "assistant" {
+				sess.UnreadCount++
+			}
+		}
+	})
+	return sess, err
+}
+
+// MarkRead clears UnreadCount and records LastReadTurnID for a session.
+func (s *Store) MarkRead(_ context.Context, id, turnID string) error {
+	_, err := s.Update(id, func(sess *Session) error {
+		sess.UnreadCount = 0
+		if strings.TrimSpace(turnID) != "" {
+			sess.LastReadTurnID = strings.TrimSpace(turnID)
+		}
+		return nil
+	})
+	return err
+}
+
+// Sort orders a session listing the way the rail renders it: primary_partner
+// always first, then pinned threads, then newest activity first within each group.
 func Sort(list []*Session) {
 	sort.Slice(list, func(i, j int) bool {
+		ip := list[i].Kind == SessionKindPrimaryPartner
+		jp := list[j].Kind == SessionKindPrimaryPartner
+		if ip != jp {
+			return ip
+		}
 		if list[i].Pinned != list[j].Pinned {
 			return list[i].Pinned
 		}
@@ -628,6 +738,14 @@ func (s *Store) AppendTurns(id string, turns ...Turn) (*Session, error) {
 // PersistTurns atomically writes turns without snapshotting the worktree. A
 // controller holding a database transaction may checkpoint after its commit.
 func (s *Store) PersistTurns(id string, turns ...Turn) (*Session, bool, error) {
+	return s.persistTurns(id, turns, nil)
+}
+
+// persistTurns is PersistTurns with an optional mutation applied to the
+// session inside the same locked read-modify-write, so a caller that must
+// change session metadata together with the transcript (unread count,
+// initiator) never opens a window where one landed without the other.
+func (s *Store) persistTurns(id string, turns []Turn, after func(*Session)) (*Session, bool, error) {
 	if len(turns) == 0 {
 		sess, err := s.Get(id)
 		return sess, false, err
@@ -680,6 +798,9 @@ func (s *Store) PersistTurns(id string, turns ...Turn) (*Session, bool, error) {
 	}
 	if !appended {
 		return sess, false, nil
+	}
+	if after != nil {
+		after(sess)
 	}
 	sess.UpdatedAt = now
 	if err := s.save(sess); err != nil {
