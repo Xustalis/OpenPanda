@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
@@ -87,15 +88,21 @@ func runMemoryImport(args []string) {
 			defer f.Close()
 			r = f
 		}
-		nf, ne, err := st.ImportJSON(ctx, r)
+		vault := memory.NewVault(filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault"))
+		rep, err := st.ImportJSON(ctx, r, vault)
 		if err != nil {
 			fatal("import memory", err)
 		}
 		if jsonOutput {
-			emitJSON(map[string]int{"imported_facts": nf, "imported_episodes": ne})
+			emitJSON(map[string]int{
+				"imported_events":   rep.Events,
+				"imported_entries":  rep.Entries,
+				"imported_episodes": rep.Episodes,
+				"imported_facts":    rep.Facts,
+			})
 			return
 		}
-		fmt.Printf("imported %d facts and %d episodes\n", nf, ne)
+		fmt.Printf("imported %d events, %d entries, %d episodes and %d legacy facts\n", rep.Events, rep.Entries, rep.Episodes, rep.Facts)
 
 	case "hermes":
 		dir := strings.TrimSpace(*inPath)

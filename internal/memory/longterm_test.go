@@ -97,9 +97,9 @@ func TestTimeAwareFactsHybridSearchAndExportImport(t *testing.T) {
 	}
 	db2 := testdb.Open(t)
 	st2 := NewLongTermStore(db2)
-	nf, _, err := st2.ImportJSON(ctx, &buf)
-	if err != nil || nf < 2 {
-		t.Fatalf("ImportJSON: facts=%d err=%v", nf, err)
+	rep, err := st2.ImportJSON(ctx, &buf, NewVault(t.TempDir()))
+	if err != nil || rep.Facts < 2 {
+		t.Fatalf("ImportJSON: facts=%d err=%v", rep.Facts, err)
 	}
 }
 

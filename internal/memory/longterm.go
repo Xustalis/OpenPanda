@@ -37,6 +37,9 @@ type MemoryEvent struct {
 	PayloadJSON    string `json:"payload_json"`
 	DeletedAt      int64  `json:"deleted_at,omitempty"`
 	CreatedAt      int64  `json:"created_at"`
+	OriginClass    string `json:"origin_class,omitempty"`
+	SessionKind    string `json:"session_kind,omitempty"`
+	Subject        string `json:"subject,omitempty"`
 }
 
 // LongTermFact is one time-aware structured fact in memory_facts.
@@ -85,13 +88,34 @@ type SearchHit struct {
 	KW  float64 `json:"kw,omitempty"`
 }
 
+// ImportLineage records where an imported event came from and the chain
+// hashes it carried there. An import re-chains events under the importing
+// device's own key, so the original hashes are kept as evidence only.
+type ImportLineage struct {
+	EventID             string `json:"event_id"`
+	ImportedFrom        string `json:"imported_from"`
+	OriginalChainHash   string `json:"original_chain_hash"`
+	OriginalPayloadHash string `json:"original_payload_hash"`
+	ImportedAt          int64  `json:"imported_at"`
+}
+
 // ExportBundle is the open portable backup format for `panda memory export|import`.
 type ExportBundle struct {
-	Version    string         `json:"version"`
-	ExportedAt int64          `json:"exported_at"`
-	Events     []MemoryEvent  `json:"events"`
-	Facts      []LongTermFact `json:"facts"`
-	Episodes   []Episode      `json:"episodes"`
+	Version    string          `json:"version"`
+	ExportedAt int64           `json:"exported_at"`
+	Events     []MemoryEvent   `json:"events"`
+	Entries    []Entry         `json:"entries,omitempty"`
+	Facts      []LongTermFact  `json:"facts"`
+	Episodes   []Episode       `json:"episodes"`
+	Lineage    []ImportLineage `json:"lineage,omitempty"`
+}
+
+// BundleImportReport counts what one bundle import actually added.
+type BundleImportReport struct {
+	Events   int `json:"events"`
+	Entries  int `json:"entries"`
+	Episodes int `json:"episodes"`
+	Facts    int `json:"facts"`
 }
 
 // DeletionReceipt is the auditable proof of a cascaded true deletion.
@@ -99,6 +123,7 @@ type DeletionReceipt struct {
 	ReceiptID         string   `json:"receipt_id"`
 	EventID           string   `json:"event_id"`
 	DeletedFacts      int      `json:"deleted_facts"`
+	DeletedEntries    int      `json:"deleted_entries"`
 	DeletedEpisodes   int      `json:"deleted_episodes"`
 	DeletedVectors    int      `json:"deleted_vectors"`
 	RebuiltPeriods    []string `json:"rebuilt_periods"`
@@ -263,7 +288,7 @@ func (s *LongTermStore) AppendEvent(ctx context.Context, kind, scope, provenance
 	case "quick_capture", "conversation.turn":
 		origin = OriginOwner
 	}
-	return s.appendEvent(ctx, kind, scope, "", provenanceTier, origin, SessionInteractive, payloadJSON)
+	return s.appendEvent(ctx, "", kind, scope, "", provenanceTier, origin, SessionInteractive, payloadJSON)
 }
 
 // AppendEventWithOrigin appends an event whose provenance the caller states.
@@ -292,10 +317,10 @@ func (s *LongTermStore) AppendEventWithOrigin(ctx context.Context, in EventInput
 	if err != nil {
 		return MemoryEvent{}, err
 	}
-	return s.appendEvent(ctx, in.Kind, in.Scope, in.Subject, in.ProvenanceTier, origin, session, string(raw))
+	return s.appendEvent(ctx, "", in.Kind, in.Scope, in.Subject, in.ProvenanceTier, origin, session, string(raw))
 }
 
-func (s *LongTermStore) appendEvent(ctx context.Context, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string) (MemoryEvent, error) {
+func (s *LongTermStore) appendEvent(ctx context.Context, eventID, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string) (MemoryEvent, error) {
 	if security.ClassifySensitivity(payloadJSON) == security.SensitivityS0 {
 		return MemoryEvent{}, security.ErrS0Blocked
 	}
@@ -327,8 +352,11 @@ func (s *LongTermStore) appendEvent(ctx context.Context, kind, scope, subject, p
 	}
 
 	now := s.now().Unix()
+	if strings.TrimSpace(eventID) == "" {
+		eventID = uuid.NewString()
+	}
 	ev := MemoryEvent{
-		EventID:        uuid.NewString(),
+		EventID:        eventID,
 		Seq:            lastSeq + 1,
 		PrevHash:       prevHash,
 		PayloadHash:    computeHMACPayloadHash(secret, payloadJSON),
@@ -337,6 +365,9 @@ func (s *LongTermStore) appendEvent(ctx context.Context, kind, scope, subject, p
 		ProvenanceTier: provenanceTier,
 		PayloadJSON:    payloadJSON,
 		CreatedAt:      now,
+		OriginClass:    string(origin),
+		SessionKind:    string(session),
+		Subject:        subject,
 	}
 	ev.ChainHash = computeChainHash(ev.EventID, ev.PrevHash, ev.PayloadHash, ev.CreatedAt)
 
@@ -417,6 +448,32 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 		if n, _ := r.RowsAffected(); n > 0 {
 			receipt.DeletedVectors += int(n)
 		}
+	}
+
+	// Cascade to the curated entries derived from this event, and take their
+	// lines out of the curated files: a true deletion leaves nothing behind.
+	var deletedEntries []Entry
+	if rows, qerr := s.db.QueryContext(ctx,
+		`SELECT `+entryColumns+` FROM memory_entries WHERE source_ids LIKE ?`, "%"+eventID+"%"); qerr == nil {
+		for rows.Next() {
+			if e, serr := scanEntry(rows); serr == nil {
+				deletedEntries = append(deletedEntries, e)
+			}
+		}
+		_ = rows.Close()
+	}
+	for _, e := range deletedEntries {
+		if r, derr := s.db.ExecContext(ctx, `DELETE FROM memory_entries WHERE entry_id = ?`, e.EntryID); derr == nil {
+			if n, _ := r.RowsAffected(); n > 0 {
+				receipt.DeletedEntries += int(n)
+			}
+		}
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, e.EntryID)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, e.EntryID)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(e.EntryID))
+	}
+	if vault != nil && len(deletedEntries) > 0 {
+		removeEntryLines(vault, deletedEntries)
 	}
 
 	// Cascade to any episodes referencing eventID or covering the event's fractal periods.
@@ -1041,27 +1098,70 @@ func (s *LongTermStore) RecentEpisodes(ctx context.Context, limit int) ([]Episod
 	return out, rows.Err()
 }
 
-// ExportJSON writes an open portable backup of events, facts, and episodes.
+// removeEntryLines takes the given entries' lines out of their curated files.
+func removeEntryLines(v *Vault, entries []Entry) {
+	byFile := map[string][]Entry{}
+	for _, e := range entries {
+		if e.File != "" {
+			byFile[e.File] = append(byFile[e.File], e)
+		}
+	}
+	for rel, es := range byFile {
+		path := filepath.Join(v.Root(), filepath.FromSlash(rel))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var kept []string
+		for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+			drop := false
+			if parsed, ok := ParseEntryLine(line); ok {
+				for _, e := range es {
+					if parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey && parsed.Content == e.Content {
+						drop = true
+						break
+					}
+				}
+			}
+			if !drop {
+				kept = append(kept, line)
+			}
+		}
+		_ = writeFileAtomic(path, []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+	}
+}
+
+// ExportJSON writes an open portable backup of events, curated entries, legacy
+// facts, episodes and import lineage. The device HMAC key is never exported.
 func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 	bundle := ExportBundle{
-		Version:    "openpanda-memory/v0.2.0",
+		Version:    "openpanda-memory/v0.3.0",
 		ExportedAt: s.now().Unix(),
 	}
 	evRows, err := s.db.QueryContext(ctx,
-		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at
+		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, origin_class, session_kind, subject
 		 FROM memory_events ORDER BY seq ASC`)
 	if err != nil {
 		return err
 	}
 	for evRows.Next() {
 		var ev MemoryEvent
-		if err := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash, &ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt); err != nil {
+		if err := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash, &ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt, &ev.OriginClass, &ev.SessionKind, &ev.Subject); err != nil {
 			_ = evRows.Close()
 			return err
 		}
 		bundle.Events = append(bundle.Events, ev)
 	}
 	_ = evRows.Close()
+
+	if rows, qerr := s.db.QueryContext(ctx, `SELECT `+entryColumns+` FROM memory_entries ORDER BY updated_at ASC`); qerr == nil {
+		for rows.Next() {
+			if e, serr := scanEntry(rows); serr == nil {
+				bundle.Entries = append(bundle.Entries, e)
+			}
+		}
+		_ = rows.Close()
+	}
 
 	fRows, err := s.db.QueryContext(ctx,
 		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at
@@ -1087,29 +1187,112 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 	}
 	bundle.Episodes = eps
 
+	if lrows, lerr := s.db.QueryContext(ctx,
+		`SELECT event_id, imported_from, original_chain_hash, original_payload_hash, imported_at FROM memory_import_lineage ORDER BY imported_at ASC`); lerr == nil {
+		for lrows.Next() {
+			var l ImportLineage
+			if lrows.Scan(&l.EventID, &l.ImportedFrom, &l.OriginalChainHash, &l.OriginalPayloadHash, &l.ImportedAt) == nil {
+				bundle.Lineage = append(bundle.Lineage, l)
+			}
+		}
+		_ = lrows.Close()
+	}
+
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(bundle)
 }
 
-// ImportJSON restores facts and episodes from an ExportBundle idempotently.
-func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader) (importedFacts, importedEpisodes int, err error) {
+// ImportJSON restores an ExportBundle idempotently. Events are re-chained under
+// this device's key and their original hashes recorded as lineage; curated
+// entries are written back into the Vault when one is supplied, so the files
+// stay the authority.
+func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vault) (BundleImportReport, error) {
+	var rep BundleImportReport
 	var bundle ExportBundle
 	if err := json.NewDecoder(r).Decode(&bundle); err != nil {
-		return 0, 0, err
+		return rep, err
 	}
+	from := strings.TrimSpace(bundle.Version)
+	if from == "" {
+		from = "unknown"
+	}
+	now := s.now().Unix()
+
+	for _, ev := range bundle.Events {
+		// A tombstone carries no content; skipping it is the same as importing
+		// the deletion, and the payload hash stays unverifiable by design.
+		if ev.DeletedAt != 0 || strings.TrimSpace(ev.PayloadJSON) == "" {
+			continue
+		}
+		var exists int
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_events WHERE event_id = ?`, ev.EventID).Scan(&exists)
+		if exists > 0 {
+			continue
+		}
+		origin := OriginClass(ev.OriginClass)
+		if origin == "" {
+			origin = OriginAgent
+		}
+		if _, err := s.appendEvent(ctx, ev.EventID, ev.Kind, ev.Scope, ev.Subject, ev.ProvenanceTier, origin, SessionImported, ev.PayloadJSON); err != nil {
+			return rep, err
+		}
+		_, _ = s.db.ExecContext(ctx,
+			`INSERT OR REPLACE INTO memory_import_lineage(event_id, imported_from, original_chain_hash, original_payload_hash, imported_at)
+			 VALUES(?, ?, ?, ?, ?)`,
+			ev.EventID, from, ev.ChainHash, ev.PayloadHash, now)
+		rep.Events++
+	}
+
+	for _, e := range bundle.Entries {
+		if e.Status != EntryStatusActive {
+			continue
+		}
+		var exists int
+		if e.AttrKey != "" {
+			_ = s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND attr_key = ? AND status = 'active'`, e.Subject, e.AttrKey).Scan(&exists)
+		} else {
+			_ = s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND content = ? AND status = 'active'`, e.Subject, e.Content).Scan(&exists)
+		}
+		if exists > 0 {
+			continue
+		}
+		var err error
+		if vault != nil {
+			_, err = s.AppendEntryToVault(ctx, vault, e)
+		} else {
+			_, err = s.UpsertEntry(ctx, e)
+		}
+		if err == nil {
+			rep.Entries++
+		}
+	}
+
+	for _, ep := range bundle.Episodes {
+		if s.episodeExists(ctx, ep.EpisodeID) {
+			continue
+		}
+		if _, err := s.RecordEpisode(ctx, ep); err == nil {
+			rep.Episodes++
+		}
+	}
+
 	for _, f := range bundle.Facts {
 		if f.ValidTo != 0 {
 			continue
 		}
+		var exists int
+		_ = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM memory_facts WHERE scope = ? AND attr_key = ? AND content = ? AND valid_to = 0`,
+			f.Scope, f.AttrKey, f.Content).Scan(&exists)
+		if exists > 0 {
+			continue
+		}
 		if _, err := s.UpsertFact(ctx, f); err == nil {
-			importedFacts++
+			rep.Facts++
 		}
 	}
-	for _, ep := range bundle.Episodes {
-		if _, err := s.RecordEpisode(ctx, ep); err == nil {
-			importedEpisodes++
-		}
-	}
-	return importedFacts, importedEpisodes, nil
+	return rep, nil
 }

@@ -59,6 +59,9 @@ const (
 	SessionSubagent    SessionKind = "subagent"
 	SessionHeartbeat   SessionKind = "heartbeat"
 	SessionCron        SessionKind = "cron"
+	// SessionImported marks events re-chained from an export bundle. They are
+	// history, not fresh observations, so they never become candidates.
+	SessionImported SessionKind = "imported"
 )
 
 // ClassifyOrigin resolves the origin of one piece of content. Classification
@@ -92,7 +95,7 @@ func Promotable(o OriginClass, k SessionKind) bool {
 		return false
 	}
 	switch k {
-	case SessionHeartbeat, SessionCron:
+	case SessionHeartbeat, SessionCron, SessionImported:
 		return false
 	}
 	return true
