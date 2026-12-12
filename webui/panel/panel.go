@@ -478,6 +478,8 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/assistant/memory/narrative", h.assistantGetNarrative)
 	mux.HandleFunc("PUT /api/assistant/memory/narrative", h.assistantSaveNarrative)
 	mux.HandleFunc("POST /api/assistant/memory/narrative/synthesize", h.assistantSynthesizeNarrative)
+	mux.HandleFunc("GET /api/assistant/autonomy", h.assistantGetAutonomy)
+	mux.HandleFunc("PUT /api/assistant/autonomy", h.assistantSaveAutonomy)
 	mux.HandleFunc("POST /api/assistant/proactive/pause", h.assistantSetPaused)
 	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
 	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)

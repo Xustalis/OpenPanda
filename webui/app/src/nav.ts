@@ -20,6 +20,8 @@ export type Route =
   | { view: 'team'; tab?: 'mine' | 'spaces' | 'review' }
   | { view: 'work'; key: string; connection?: string }
   | { view: 'memory' }
+  | { view: 'inbox' }
+  | { view: 'autonomy' }
   | { view: 'workspace' }
   | { view: 'profile' }
   | { view: 'settings'; tab?: string | null }
@@ -52,10 +54,15 @@ export const navViews: Array<[view: string, key: string]> = [
   // you go and read, not a knob you turn, so it left 设置 when the sheet was
   // rebuilt. 技能 stayed behind — it is configuration.
   ['memory', 'nav.memory'],
+  // The assistant's own cards — a place to read and decide, so it sits with
+  // the work rows. The schedule that bounds them is configuration and stays
+  // next to 设置.
+  ['inbox', 'nav.inbox'],
   // The two boards that are tabs rather than rows.
   ['control:plans', 'nav.plans'],
   ['control:projects', 'nav.projects'],
   ['profile', 'nav.profile'],
+  ['autonomy', 'nav.autonomy'],
   ['settings', 'nav.settings'],
 ]
 
@@ -131,6 +138,8 @@ export function parseHash(): Route {
   // memory page; `#/skills` still opens the settings sheet on its tab, and a
   // `#/settings?tab=memory` bookmark is answered by the redirect below.
   if (path === 'memory' || path.startsWith('memory/')) return { view: 'memory' }
+  if (path === 'inbox') return { view: 'inbox' }
+  if (path === 'autonomy') return { view: 'autonomy' }
   if (path === 'skills') return { view: 'settings', tab: 'skills' }
   // The identity chip's destination. It is not a rail row: the chip in the
   // footer is the only way in, which is the point — "who am I / what am I

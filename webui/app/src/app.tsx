@@ -23,6 +23,8 @@ const DetailView = lazy(() => import('./views/detail').then((m) => ({ default: m
 const WorkspaceView = lazy(() => import('./views/workspace').then((m) => ({ default: m.WorkspaceView })))
 const TeamView = lazy(() => import('./views/team').then((m) => ({ default: m.TeamView })))
 const MemoryView = lazy(() => import('./views/memory').then((m) => ({ default: m.MemoryView })))
+const ProactiveInbox = lazy(() => import('./components/proactive-inbox.tsx').then((m) => ({ default: m.ProactiveInbox })))
+const AutonomySettingsView = lazy(() => import('./views/autonomy-settings.tsx').then((m) => ({ default: m.AutonomySettingsView })))
 const ProfileView = lazy(() => import('./views/profile').then((m) => ({ default: m.ProfileView })))
 const SettingsView = lazy(() => import('./views/settings').then((m) => ({ default: m.SettingsView })))
 // The same chunks, warm. A lazy view is fetched the instant the reader picks a
@@ -38,6 +40,8 @@ const ROUTE_CHUNKS: Array<() => Promise<unknown>> = [
   () => import('./views/control'),
   () => import('./views/workspace'),
   () => import('./views/memory'),
+  () => import('./components/proactive-inbox.tsx'),
+  () => import('./views/autonomy-settings.tsx'),
   () => import('./views/profile'),
   () => import('./views/settings'),
   () => import('./views/detail'),
@@ -471,6 +475,8 @@ export function App() {
         {teamEnabled && base.view === 'team' && <TeamView tab={base.tab || 'spaces'} />}
         {teamEnabled && base.view === 'work' && <TeamView taskKey={base.key} connection={base.connection} />}
         {base.view === 'memory' && <MemoryView />}
+        {base.view === 'inbox' && <ProactiveInbox />}
+        {base.view === 'autonomy' && <AutonomySettingsView />}
         {base.view === 'workspace' && <WorkspaceView />}
         {base.view === 'profile' && <ProfileView />}
         {route.view === 'settings' && (

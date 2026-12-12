@@ -7,6 +7,7 @@ import {
   ApiError,
   type AssistantBrainStatus,
   type AssistantMemoryEpisode,
+  type AssistantMemoryCategory,
   type AssistantMemoryFact,
   type AssistantMemoryNarrative,
   type AssistantMindResponse,
@@ -305,6 +306,11 @@ function OverviewTab({
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [synthesizing, setSynthesizing] = useState(false)
+  const [newFact, setNewFact] = useState('')
+  const [newCategory, setNewCategory] = useState<AssistantMemoryCategory>('about')
+  const [editId, setEditId] = useState<string | null>(null)
+  const [editDraft, setEditDraft] = useState('')
+  const [factBusy, setFactBusy] = useState(false)
 
   useEffect(() => {
     const q = query.trim()
@@ -413,6 +419,37 @@ function OverviewTab({
       reload()
     } catch (e) {
       memorySaveError(e)
+    }
+  }
+
+  async function addFact() {
+    const content = newFact.trim()
+    if (!content) return
+    setFactBusy(true)
+    try {
+      await api.assistantCreateFact(content, newCategory)
+      setNewFact('')
+      toast(t('memory.saved'), 'success')
+      reload()
+    } catch (e) {
+      memorySaveError(e)
+    } finally {
+      setFactBusy(false)
+    }
+  }
+
+  async function saveFactEdit(item: OrganizedItem) {
+    if (item.source.kind !== 'fact') return
+    setFactBusy(true)
+    try {
+      await api.assistantUpdateFact(item.source.factId, editDraft.trim())
+      setEditId(null)
+      toast(t('memory.saved'), 'success')
+      reload()
+    } catch (e) {
+      memorySaveError(e)
+    } finally {
+      setFactBusy(false)
     }
   }
 
@@ -572,6 +609,33 @@ function OverviewTab({
             )}
           </article>
 
+          <div class="card memory-card">
+            <div class="memory-card-head">
+              <span class="memory-card-name">{t('memory.factAdd')}</span>
+            </div>
+            <div class="memory-search-bar">
+              <input
+                type="text"
+                value={newFact}
+                placeholder={t('memory.factAddPlaceholder')}
+                aria-label={t('memory.factAdd')}
+                onInput={(e) => setNewFact((e.target as HTMLInputElement).value)}
+              />
+              <select
+                value={newCategory}
+                aria-label={t('memory.factCategory')}
+                onChange={(e) => setNewCategory((e.target as HTMLSelectElement).value as AssistantMemoryCategory)}
+              >
+                {(['about', 'preferences', 'projects', 'events'] as const).map((c) => (
+                  <option key={c} value={c}>{t(`memory.group.${c}`)}</option>
+                ))}
+              </select>
+              <button type="button" class="btn small primary" disabled={factBusy || newFact.trim() === ''} onClick={() => void addFact()}>
+                {t('memory.factAddButton')}
+              </button>
+            </div>
+          </div>
+
           {allRawItems.length > 0 && (
             <details class="memory-raw-drawer">
               <summary class="dim">
@@ -590,6 +654,34 @@ function OverviewTab({
                         </div>
                       </div>
                       <span class="memory-entry-actions">
+                        {item.source.kind === 'fact' && (
+                          editId === item.id ? (
+                            <>
+                              <input
+                                type="text"
+                                value={editDraft}
+                                aria-label={t('memory.factEdit')}
+                                onInput={(e) => setEditDraft((e.target as HTMLInputElement).value)}
+                              />
+                              <button type="button" class="btn small primary" disabled={factBusy} onClick={() => void saveFactEdit(item)}>
+                                {t('common.save')}
+                              </button>
+                              <button type="button" class="btn small ghost" onClick={() => setEditId(null)}>
+                                {t('common.cancel')}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              class="icon-btn"
+                              title={t('memory.factEdit')}
+                              aria-label={t('memory.factEdit')}
+                              onClick={() => { setEditId(item.id); setEditDraft(item.text) }}
+                            >
+                              <Icon name="pencil" size={13} />
+                            </button>
+                          )
+                        )}
                         <button
                           type="button"
                           class="icon-btn memory-entry-del"
@@ -1889,12 +1981,17 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
 
 function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
   const [pulse, setPulse] = useState<AssistantPulse | null>(null)
+  const [mind, setMind] = useState<AssistantMindResponse | null>(null)
 
   useEffect(() => {
     void api.assistantPulse().then(setPulse).catch(() => {})
+    void api.assistantMind().then(setMind).catch(() => {})
   }, [refreshKey])
 
-  if (!pulse) return <LoadingState title={t('memory.egress')} sub={t('memory.guide.egress')} />
+  if (!pulse || !mind) return <LoadingState title={t('memory.egress')} sub={t('memory.guide.egress')} />
+
+  const egress = mind.egress_summary ?? []
+  const weekly = mind.weekly_review
 
   return (
     <div class="memory-overview">
@@ -1902,11 +1999,11 @@ function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
         <div class="memory-card-head">
           <span class="memory-card-name">{t('memory.egress')}</span>
         </div>
-        {pulse.egress_summary.length === 0 ? (
+        {egress.length === 0 ? (
           <p class="dim memory-empty">{t('memory.egressEmpty')}</p>
         ) : (
           <ul class="memory-entries">
-            {pulse.egress_summary.map((e) => (
+            {egress.map((e) => (
               <li key={e.provider} class="memory-entry memory-kv-row">
                 <strong>{e.provider}</strong>
                 <span class="mono dim">
@@ -1917,6 +2014,30 @@ function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
           </ul>
         )}
       </div>
+      {weekly && (
+        <div class="card memory-card">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('memory.weeklyReview')}</span>
+          </div>
+          <ul class="memory-entries">
+            <li class="memory-entry memory-kv-row">
+              <span>{t('memory.weeklyCards')}</span>
+              <span class="mono dim">{weekly.accepted_cards} / {weekly.dismissed_cards} / {weekly.expired_cards}</span>
+            </li>
+            <li class="memory-entry memory-kv-row">
+              <span>{t('memory.weeklyEgress')}</span>
+              <span class="mono dim">{weekly.egress_calls} · {weekly.egress_tokens} tok</span>
+            </li>
+            <li class="memory-entry memory-kv-row">
+              <span>{t('memory.weeklyGrants')}</span>
+              <span class="mono dim">{weekly.active_grants}</span>
+            </li>
+            {weekly.suggestions.map((s, i) => (
+              <li key={i} class="memory-entry"><span class="memory-entry-text">{s}</span></li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div class="card memory-card">
         <div class="memory-card-head">
           <span class="memory-card-name">{t('assistant.budgetsHeading')}</span>

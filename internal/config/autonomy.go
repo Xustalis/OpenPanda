@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/defense"
+	"gopkg.in/yaml.v3"
 )
 
 // AutonomyPurposes are the kinds of work the assistant may do on its own
@@ -44,19 +45,19 @@ var activeHoursRe = regexp.MustCompile(`^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3
 // purpose, each naming the model, the level of initiative, the actions it may
 // take, the budget it draws from and the hours it may run in.
 type AutonomyConfig struct {
-	Enabled bool           `yaml:"enabled"`
-	Slots   []AutonomySlot `yaml:"slots,omitempty"`
+	Enabled bool           `yaml:"enabled" json:"enabled"`
+	Slots   []AutonomySlot `yaml:"slots,omitempty" json:"slots,omitempty"`
 }
 
 // AutonomySlot is one row of the schedule.
 type AutonomySlot struct {
-	Purpose          string   `yaml:"purpose"`
-	Model            string   `yaml:"model,omitempty"`
-	Level            string   `yaml:"level"`
-	AllowedActions   []string `yaml:"allowed_actions,omitempty"`
-	Bucket           string   `yaml:"bucket"`
-	DailyLimitTokens int64    `yaml:"daily_limit_tokens,omitempty"`
-	ActiveHours      string   `yaml:"active_hours,omitempty"`
+	Purpose          string   `yaml:"purpose" json:"purpose"`
+	Model            string   `yaml:"model,omitempty" json:"model,omitempty"`
+	Level            string   `yaml:"level" json:"level"`
+	AllowedActions   []string `yaml:"allowed_actions,omitempty" json:"allowed_actions,omitempty"`
+	Bucket           string   `yaml:"bucket" json:"bucket"`
+	DailyLimitTokens int64    `yaml:"daily_limit_tokens,omitempty" json:"daily_limit_tokens,omitempty"`
+	ActiveHours      string   `yaml:"active_hours,omitempty" json:"active_hours,omitempty"`
 }
 
 // Validate checks every slot against the closed sets it may name. An empty
@@ -186,4 +187,38 @@ func (s AutonomySlot) ModelKnown(models []ModelConfig) bool {
 		}
 	}
 	return false
+}
+
+// UpdateAutonomySection persists assistant.autonomy in the config file at
+// path while preserving every other section and its comments: the document is
+// round-tripped as a YAML node and only that one key is replaced. A missing
+// file is materialized from the defaults first, as the other section updaters
+// do. The schedule is validated before anything is written.
+func UpdateAutonomySection(path string, a AutonomyConfig) error {
+	if err := a.Validate(); err != nil {
+		return err
+	}
+	root, top, err := loadDocForUpdate(path)
+	if err != nil {
+		return err
+	}
+	assistant, err := sectionMapping(path, top, []string{"assistant"})
+	if err != nil {
+		return err
+	}
+	var node yaml.Node
+	if err := node.Encode(a); err != nil {
+		return fmt.Errorf("encode autonomy config: %w", err)
+	}
+	for i := 0; i+1 < len(assistant.Content); i += 2 {
+		if assistant.Content[i].Value == "autonomy" {
+			assistant.Content[i+1] = &node
+			return writeDoc(path, root)
+		}
+	}
+	assistant.Content = append(assistant.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "autonomy"},
+		&node,
+	)
+	return writeDoc(path, root)
 }

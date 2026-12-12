@@ -3,6 +3,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -194,6 +196,128 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 		"brain_lease":       lease,
 		"brain_initialized": leaseOK,
 	})
+}
+
+// autonomySlotView is one row of the schedule as the console sees it: what is
+// configured, what it will actually run at, and which Grants it is missing.
+type autonomySlotView struct {
+	Purpose          string   `json:"purpose"`
+	Model            string   `json:"model"`
+	Level            string   `json:"level"`
+	AllowedActions   []string `json:"allowed_actions"`
+	Bucket           string   `json:"bucket"`
+	DailyLimitTokens int64    `json:"daily_limit_tokens"`
+	ActiveHours      string   `json:"active_hours"`
+	EffectiveLevel   string   `json:"effective_level"`
+	MissingGrants    []string `json:"missing_grants"`
+}
+
+// autonomyPayload renders the schedule with the vocabulary the form needs:
+// the purposes, levels, buckets and action classes a slot may name, the
+// models the registry has, and the Grants in force. The effective level is
+// computed the way the runtime computes it, so the console never shows a
+// level the assistant will not run at.
+func (h *handler) autonomyPayload(ctx context.Context) map[string]any {
+	var auto config.AutonomyConfig
+	models := []string{}
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		auto = c.Assistant.Autonomy
+		for _, m := range c.Models {
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = strings.TrimSpace(m.Model)
+			}
+			if name != "" {
+				models = append(models, name)
+			}
+		}
+	})
+
+	classes := make([]string, 0, len(defense.BuiltinActionClasses))
+	for name := range defense.BuiltinActionClasses {
+		classes = append(classes, name)
+	}
+	sort.Strings(classes)
+	granted := []string{}
+	if h.db != nil {
+		store := defense.NewGrantStore(h.db)
+		for _, name := range classes {
+			if ok, err := store.HasActiveGrant(ctx, name); err == nil && ok {
+				granted = append(granted, name)
+			}
+		}
+	}
+	inForce := make(map[string]bool, len(granted))
+	for _, name := range granted {
+		inForce[name] = true
+	}
+
+	slots := make([]autonomySlotView, 0, len(auto.Slots))
+	for _, s := range auto.Slots {
+		missing := []string{}
+		for _, action := range s.AllowedActions {
+			if !inForce[strings.TrimSpace(action)] {
+				missing = append(missing, action)
+			}
+		}
+		actions := s.AllowedActions
+		if actions == nil {
+			actions = []string{}
+		}
+		slots = append(slots, autonomySlotView{
+			Purpose: s.Purpose, Model: s.Model, Level: s.Level, AllowedActions: actions,
+			Bucket: s.Bucket, DailyLimitTokens: s.DailyLimitTokens, ActiveHours: s.ActiveHours,
+			EffectiveLevel: s.EffectiveLevel(len(missing) == 0, false), MissingGrants: missing,
+		})
+	}
+	return map[string]any{
+		"ok":             true,
+		"enabled":        auto.Enabled,
+		"slots":          slots,
+		"purposes":       config.AutonomyPurposes,
+		"levels":         []string{config.AutonomyLevelDraft, config.AutonomyLevelEnqueue, config.AutonomyLevelExecute},
+		"buckets":        []string{"organize", "work"},
+		"action_classes": classes,
+		"models":         models,
+		"grants":         granted,
+	}
+}
+
+// assistantGetAutonomy serves GET /api/assistant/autonomy — the model schedule.
+func (h *handler) assistantGetAutonomy(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, h.autonomyPayload(r.Context()))
+}
+
+// assistantSaveAutonomy serves PUT /api/assistant/autonomy — validates the
+// schedule, writes it to config.yaml (comments elsewhere survive) and applies
+// it to the running config.
+func (h *handler) assistantSaveAutonomy(w http.ResponseWriter, r *http.Request) {
+	var req config.AutonomyConfig
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if h.configPath != "" {
+		if err := config.UpdateAutonomySection(h.configPath, req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if err := h.mutateCfgErr(func(c *config.Config) error {
+		c.Assistant.Autonomy = req
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, h.autonomyPayload(r.Context()))
 }
 
 // assistantCapture serves POST /api/assistant/capture — 0.5s instant capture
@@ -1392,12 +1516,19 @@ func (h *handler) assistantMind(w http.ResponseWriter, r *http.Request) {
 	}
 
 	verified, verr := memory.NewLongTermStore(h.db).VerifyChain(ctx)
+	weekly, _ := proactive.BuildWeeklyReview(ctx, h.db, time.Now())
+	egress, _ := security.NewEgressLedger(h.db).SummaryLastDays(ctx, 30)
+	if egress == nil {
+		egress = []security.EgressProviderSummary{}
+	}
 	writeJSON(w, map[string]any{
 		"ok":              true,
 		"mind":            snap,
 		"fractal_counts":  fractalCounts,
 		"chain_ok":        verr == nil,
 		"events_verified": verified,
+		"weekly_review":   weekly,
+		"egress_summary":  egress,
 	})
 }
 

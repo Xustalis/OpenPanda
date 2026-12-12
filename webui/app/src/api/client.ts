@@ -1457,6 +1457,12 @@ export const api = {
   assistantSetPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
     return request('POST', '/api/assistant/proactive/pause', { paused })
   },
+  assistantAutonomy(): Promise<AssistantAutonomy> {
+    return request('GET', '/api/assistant/autonomy')
+  },
+  assistantSaveAutonomy(body: AssistantAutonomyRequest): Promise<AssistantAutonomy> {
+    return request('PUT', '/api/assistant/autonomy', body)
+  },
   assistantCorrect(text: string): Promise<{ ok: boolean; message: string }> {
     return request('POST', '/api/assistant/proactive/correct', { text })
   },
@@ -4048,6 +4054,45 @@ export interface SkillRead {
  resources?: string[]
 }
 
+/** One row of the autonomy schedule, with what the server says it will run
+ *  at given the Grants in force. */
+export interface AssistantAutonomySlot {
+  purpose: string
+  model: string
+  level: string
+  allowed_actions: string[]
+  bucket: string
+  daily_limit_tokens: number
+  active_hours: string
+  effective_level: string
+  missing_grants: string[]
+}
+
+export interface AssistantAutonomy {
+  ok: boolean
+  enabled: boolean
+  slots: AssistantAutonomySlot[]
+  purposes: string[]
+  levels: string[]
+  buckets: string[]
+  action_classes: string[]
+  models: string[]
+  grants: string[]
+}
+
+export interface AssistantAutonomyRequest {
+  enabled: boolean
+  slots: Array<{
+    purpose: string
+    model: string
+    level: string
+    allowed_actions: string[]
+    bucket: string
+    daily_limit_tokens: number
+    active_hours: string
+  }>
+}
+
 export interface AssistantCard {
   card_id: string
   kind: string
@@ -4114,6 +4159,8 @@ export interface AssistantMindResponse {
   fractal_counts: Record<string, number>
   chain_ok: boolean
   events_verified: number
+  weekly_review?: AssistantWeeklyReview
+  egress_summary?: Array<{ provider: string; calls: number; total_tokens: number; redacted_calls: number }>
 }
 
 export interface AssistantFractalReport {
