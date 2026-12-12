@@ -3,18 +3,22 @@
 // Command panda-bench10y is the v0.2.0 Phase 0 empirical benchmark for 10-year
 // memory storage and retrieval using pure-Go modernc.org/sqlite (CGO_ENABLED=0).
 // It synthesizes 3,650 daily episodes + 20,000 time-aware facts + 50 campaigns,
-// populates FTS5 (Han bigram pre-tokenized) and 1536-dim int8 quantized vectors,
-// and measures disk footprint, heap/RSS delta, query latency (P50/P95/P99),
+// populates FTS5 (Han bigram pre-tokenized) and int8 quantized vectors, and
+// measures disk footprint, heap/RSS delta, query latency (P50/P95/P99),
 // Top-5 recall, and temporal-awareness accuracy.
+//
+// Vectors come from a real embedding model when OPENPANDA_EVAL_EMBED_ENDPOINT
+// names a loopback endpoint; without it the n-gram fallback embedder is used,
+// which measures the storage and retrieval machinery and not semantic quality.
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +40,7 @@ type benchReport struct {
 	Facts                int     `json:"facts"`
 	Campaigns            int     `json:"campaigns"`
 	VectorDims           int     `json:"vector_dims"`
+	ModelTag             string  `json:"model_tag"`
 	SeedDurationMS       int64   `json:"seed_duration_ms"`
 	DBBytes              int64   `json:"db_bytes"`
 	DBSizeMB             float64 `json:"db_size_mb"`
@@ -48,6 +53,7 @@ type benchReport struct {
 	HybridTopKP50MS      float64 `json:"hybrid_topk_p50_ms"`
 	HybridTopKP95MS      float64 `json:"hybrid_topk_p95_ms"`
 	HybridTopKP99MS      float64 `json:"hybrid_topk_p99_ms"`
+	HybridTop5RecallRate float64 `json:"hybrid_top5_recall_rate"`
 	FullScanVecP50MS     float64 `json:"full_scan_vec_p50_ms"`
 	FullScanVecP95MS     float64 `json:"full_scan_vec_p95_ms"`
 	Top5RecallRate       float64 `json:"top5_recall_rate"`
@@ -59,12 +65,22 @@ func main() {
 		episodes  = flag.Int("episodes", 3650, "number of daily episodes (10 years)")
 		facts     = flag.Int("facts", 20000, "number of time-aware facts")
 		campaigns = flag.Int("campaigns", 50, "number of long-horizon campaigns")
-		dims      = flag.Int("dims", 1536, "int8 vector dimensions")
 		queries   = flag.Int("queries", 100, "number of timed queries per mode")
 		dbDir     = flag.String("dir", "", "optional directory for benchmark sqlite file (defaults to temp dir)")
 		jsonOut   = flag.Bool("json", false, "print JSON report")
 	)
 	flag.Parse()
+
+	ctx := context.Background()
+	embedder, err := benchEmbedder()
+	if err != nil {
+		fatal("embedding endpoint: %v", err)
+	}
+	probe, err := embedder.EmbedInt8(ctx, "probe")
+	if err != nil || len(probe) == 0 {
+		fatal("embed probe: %v", err)
+	}
+	dims := len(probe)
 
 	workDir := *dbDir
 	cleanup := false
@@ -96,9 +112,8 @@ func main() {
 		fatal("init schema: %v", err)
 	}
 
-	rng := rand.New(rand.NewSource(42))
 	startSeed := time.Now()
-	needleQueries, temporalChecks, err := seedData(db, rng, *episodes, *facts, *campaigns, *dims)
+	needleQueries, temporalChecks, err := seedData(ctx, db, embedder, *episodes, *facts, *campaigns)
 	if err != nil {
 		fatal("seed data: %v", err)
 	}
@@ -133,21 +148,36 @@ func main() {
 
 	// Benchmark 2: Two-stage Hybrid (FTS5 top-50 candidates -> int8 cosine rerank + RRF)
 	hybridLat := make([]float64, 0, *queries)
-	qVec := randomUnitInt8(rng, *dims)
+	hybridHits := 0
 	for i := 0; i < *queries; i++ {
 		nq := needleQueries[i%len(needleQueries)]
+		qVec, err := embedder.EmbedInt8(ctx, nq.query)
+		if err != nil {
+			fatal("embed query: %v", err)
+		}
 		t0 := time.Now()
-		_, err := queryHybridTwoStage(db, nq.query, qVec, 50, 5)
+		ids, err := queryHybridTwoStage(db, nq.query, qVec, 50, 5)
 		if err != nil {
 			fatal("hybrid query: %v", err)
 		}
 		hybridLat = append(hybridLat, float64(time.Since(t0).Microseconds())/1000.0)
+		for _, id := range ids {
+			if id == nq.wantID {
+				hybridHits++
+				break
+			}
+		}
 	}
 
 	// Benchmark 3: Pure brute-force int8 vector scan across all 20,000 facts (10 samples)
 	scanSamples := 10
 	fullScanLat := make([]float64, 0, scanSamples)
 	for i := 0; i < scanSamples; i++ {
+		nq := needleQueries[i%len(needleQueries)]
+		qVec, err := embedder.EmbedInt8(ctx, nq.query)
+		if err != nil {
+			fatal("embed query: %v", err)
+		}
 		t0 := time.Now()
 		if _, err := queryFullVectorScan(db, qVec, 5); err != nil {
 			fatal("full vector scan: %v", err)
@@ -181,7 +211,8 @@ func main() {
 		Episodes:             *episodes,
 		Facts:                *facts,
 		Campaigns:            *campaigns,
-		VectorDims:           *dims,
+		VectorDims:           dims,
+		ModelTag:             embedder.ModelTag(),
 		SeedDurationMS:       seedDur.Milliseconds(),
 		DBBytes:              st.Size(),
 		DBSizeMB:             round2(float64(st.Size()) / (1024 * 1024)),
@@ -194,6 +225,7 @@ func main() {
 		HybridTopKP50MS:      round2(percentile(hybridLat, 50)),
 		HybridTopKP95MS:      round2(percentile(hybridLat, 95)),
 		HybridTopKP99MS:      round2(percentile(hybridLat, 99)),
+		HybridTop5RecallRate: round2(float64(hybridHits) / float64(*queries)),
 		FullScanVecP50MS:     round2(percentile(fullScanLat, 50)),
 		FullScanVecP95MS:     round2(percentile(fullScanLat, 95)),
 		Top5RecallRate:       round2(float64(hits) / float64(*queries)),
@@ -207,13 +239,24 @@ func main() {
 		return
 	}
 	fmt.Printf("OpenPanda v0.2.0 10-Year Memory Benchmark (%s/%s, %d CPU, %s)\n", rep.GOOS, rep.GOARCH, rep.NumCPU, rep.GoVersion)
-	fmt.Printf("  Dataset:   %d episodes + %d facts + %d campaigns (%d-dim int8 vectors)\n", rep.Episodes, rep.Facts, rep.Campaigns, rep.VectorDims)
+	fmt.Printf("  Dataset:   %d episodes + %d facts + %d campaigns (%d-dim int8 vectors, model %s)\n", rep.Episodes, rep.Facts, rep.Campaigns, rep.VectorDims, rep.ModelTag)
 	fmt.Printf("  Seed time: %d ms | DB size: %.2f MB (target < 150 MB)\n", rep.SeedDurationMS, rep.DBSizeMB)
 	fmt.Printf("  Heap:      before=%.2f MB after=%.2f MB delta=%.2f MB (target < 25 MB)\n", rep.HeapBeforeMB, rep.HeapAfterQueryMB, rep.HeapDeltaMB)
 	fmt.Printf("  FTS5 only: P50=%.2f ms  P95=%.2f ms  P99=%.2f ms (target P95 < 50 ms)\n", rep.FTSOnlyP50MS, rep.FTSOnlyP95MS, rep.FTSOnlyP99MS)
 	fmt.Printf("  Hybrid:    P50=%.2f ms  P95=%.2f ms  P99=%.2f ms (FTS5 top-50 + int8 rerank)\n", rep.HybridTopKP50MS, rep.HybridTopKP95MS, rep.HybridTopKP99MS)
-	fmt.Printf("  Full scan: P50=%.2f ms  P95=%.2f ms (20k x 1536 int8 brute-force)\n", rep.FullScanVecP50MS, rep.FullScanVecP95MS)
-	fmt.Printf("  Quality:   Top-5 Recall=%.0f%% (target >= 90%%) | Temporal=%.0f%% (target >= 85%%)\n", rep.Top5RecallRate*100, rep.TemporalAccuracyRate*100)
+	fmt.Printf("  Full scan: P50=%.2f ms  P95=%.2f ms (%d x %d int8 brute-force)\n", rep.FullScanVecP50MS, rep.FullScanVecP95MS, rep.Facts, rep.VectorDims)
+	fmt.Printf("  Quality:   Top-5 Recall=%.0f%% (target >= 90%%) | Hybrid Top-5=%.0f%% | Temporal=%.0f%% (target >= 85%%)\n", rep.Top5RecallRate*100, rep.HybridTop5RecallRate*100, rep.TemporalAccuracyRate*100)
+}
+
+// benchEmbedder picks the vector source: the loopback endpoint named by
+// OPENPANDA_EVAL_EMBED_ENDPOINT when it is set, the zero-dependency n-gram
+// fallback otherwise.
+func benchEmbedder() (memory.Embedder, error) {
+	endpoint := strings.TrimSpace(os.Getenv("OPENPANDA_EVAL_EMBED_ENDPOINT"))
+	if endpoint == "" {
+		return memory.NewLocalSemanticEmbedder(), nil
+	}
+	return memory.NewLocalHTTPEmbedder(endpoint, strings.TrimSpace(os.Getenv("OPENPANDA_EVAL_EMBED_MODEL")))
 }
 
 func initSchema(db *sql.DB) error {
@@ -262,7 +305,7 @@ type temporalCheck struct {
 	wantCurrent string
 }
 
-func seedData(db *sql.DB, rng *rand.Rand, episodes, facts, campaigns, dims int) ([]needleQuery, []temporalCheck, error) {
+func seedData(ctx context.Context, db *sql.DB, embedder memory.Embedder, episodes, facts, campaigns int) ([]needleQuery, []temporalCheck, error) {
 	topics := []string{
 		"机器人竞赛红头文件与赛区确认",
 		"分布式系统共识与单主脑租约设计",
@@ -292,7 +335,7 @@ func seedData(db *sql.DB, rng *rand.Rand, episodes, facts, campaigns, dims int) 
 	}
 	defer stmtFact.Close()
 
-	stmtVec, err := tx.Prepare(`INSERT INTO memory_vectors(doc_id, model_tag, vec) VALUES(?, 'int8-1536-v1', ?)`)
+	stmtVec, err := tx.Prepare(`INSERT INTO memory_vectors(doc_id, model_tag, vec) VALUES(?, ?, ?)`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -320,8 +363,6 @@ func seedData(db *sql.DB, rng *rand.Rand, episodes, facts, campaigns, dims int) 
 	// Plant 25 distinct needles + 25 temporal evolution chains inside the 20,000 facts.
 	needles := make([]needleQuery, 0, 25)
 	temporals := make([]temporalCheck, 0, 25)
-	vecBuf := make([]byte, dims)
-
 	for i := 0; i < facts; i++ {
 		id := fmt.Sprintf("fact-%05d", i)
 		ts := baseTime.AddDate(0, 0, i%3650).Unix()
@@ -360,8 +401,11 @@ func seedData(db *sql.DB, rng *rand.Rand, episodes, facts, campaigns, dims int) 
 		if _, err := stmtFTS.Exec(id, memory.PreTokenizeFTS(content)); err != nil {
 			return nil, nil, err
 		}
-		fillRandomInt8(rng, vecBuf)
-		if _, err := stmtVec.Exec(id, vecBuf); err != nil {
+		vec, err := embedder.EmbedInt8(ctx, content)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err := stmtVec.Exec(id, embedder.ModelTag(), vec); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -483,18 +527,6 @@ func queryFullVectorScan(db *sql.DB, qVec []byte, topK int) ([]string, error) {
 		out[i] = r.id
 	}
 	return out, rows.Err()
-}
-
-func fillRandomInt8(rng *rand.Rand, dst []byte) {
-	for i := range dst {
-		dst[i] = byte(int8(rng.Intn(255) - 127))
-	}
-}
-
-func randomUnitInt8(rng *rand.Rand, dims int) []byte {
-	b := make([]byte, dims)
-	fillRandomInt8(rng, b)
-	return b
 }
 
 func percentile(vals []float64, p float64) float64 {
