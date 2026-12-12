@@ -4,58 +4,86 @@ package memory
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
 
-func TestHybridSemanticVectorRecallWithoutLiteralOverlap(t *testing.T) {
+// TestFallbackEmbedderHasNoConceptClusters pins the "no keyword tables" rule:
+// the zero-dependency fallback is a pure n-gram projection. Cross-lingual and
+// synonym recall is the job of a real embedding endpoint, not of a hand-written
+// cue list.
+func TestFallbackEmbedderHasNoConceptClusters(t *testing.T) {
+	src, err := os.ReadFile("embedder.go")
+	if err != nil {
+		t.Fatalf("read embedder.go: %v", err)
+	}
+	if strings.Contains(string(src), "semanticConceptClusters") {
+		t.Error("embedder.go still carries a hand-written concept cluster table")
+	}
+	if got := NewLocalSemanticEmbedder().ModelTag(); got != "local-ngram-int8-v1-256" {
+		t.Errorf("fallback model tag = %q, want local-ngram-int8-v1-256", got)
+	}
+}
+
+// TestFallbackEmbedderRecallsMorphologicalVariants keeps the one property the
+// fallback does have: character n-grams recall a near-miss spelling that FTS5
+// cannot match.
+func TestFallbackEmbedderRecallsMorphologicalVariants(t *testing.T) {
 	db := testdb.Open(t)
 	ctx := context.Background()
 	lt := NewLongTermStore(db)
 
-	// Store Chinese memory about deadline & competition with ZERO English words.
 	if _, err := lt.RecordEpisode(ctx, Episode{
 		Granularity: "capture",
-		Summary:     "华东赛区大赛报名材料最晚下周五截止提交",
+		Summary:     "competition deadline submission",
 	}); err != nil {
 		t.Fatalf("RecordEpisode: %v", err)
 	}
-	if _, err := lt.UpsertFact(ctx, LongTermFact{
-		Scope:   "user",
-		AttrKey: "finance.tax_reminder",
-		Content: "每年三月需要核对个人所得税发票抵扣",
-	}); err != nil {
-		t.Fatalf("UpsertFact: %v", err)
-	}
 
-	// Verify memory_vectors rows were populated automatically during writes!
-	var vecCount int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_vectors`).Scan(&vecCount); err != nil || vecCount < 2 {
-		t.Fatalf("expected >=2 auto-indexed memory_vectors rows, got %d err=%v", vecCount, err)
-	}
-
-	// Query in English ("competition deadline") with ZERO literal FTS5 overlap -> semantic vector MUST recall the Chinese episode!
-	hits, err := lt.SearchHybrid(ctx, "competition deadline", nil, 5)
+	hits, err := lt.Search(ctx, SearchOptions{Query: "competiton deadline", TopK: 5})
 	if err != nil || len(hits) == 0 {
-		t.Fatalf("expected semantic vector hit for 'competition deadline', got hits=%v err=%v", hits, err)
+		t.Fatalf("expected a fuzzy lexical hit for a misspelled query, got %v err=%v", hits, err)
 	}
-	if !strings.Contains(hits[0].Content, "报名材料") {
-		t.Fatalf("expected top semantic hit to be competition deadline episode, got %+v", hits[0])
+	if !strings.Contains(hits[0].Content, "competition") {
+		t.Fatalf("top hit = %+v", hits[0])
 	}
+}
 
-	// Query in English ("tax invoice") -> semantic vector MUST recall the Chinese tax fact!
-	taxHits, err := lt.SearchHybrid(ctx, "tax invoice", nil, 5)
-	if err != nil || len(taxHits) == 0 || !strings.Contains(taxHits[0].Content, "发票抵扣") {
-		t.Fatalf("expected semantic vector hit for 'tax invoice', got hits=%+v err=%v", taxHits, err)
-	}
-
-	// Loopback enforcement on LocalHTTPEmbedder blocks remote cloud hosts for S1 safety.
+func TestLocalHTTPEmbedderRejectsRemoteAndAllowsLoopback(t *testing.T) {
 	if _, err := NewLocalHTTPEmbedder("https://api.openai.com/v1/embeddings", "text-embedding-3-small"); err == nil {
-		t.Fatalf("expected non-loopback embedding endpoint to be rejected")
+		t.Fatal("expected a non-loopback embedding endpoint to be rejected")
 	}
 	if _, err := NewLocalHTTPEmbedder("http://127.0.0.1:11434/api/embeddings", "nomic-embed-text"); err != nil {
-		t.Fatalf("expected loopback ollama endpoint to be allowed: %v", err)
+		t.Fatalf("expected a loopback ollama endpoint to be allowed: %v", err)
+	}
+}
+
+// TestHTTPEmbedderFallbackUsesOwnModelTag pins the anti-impersonation rule: a
+// vector produced by the fallback must never be labelled as the endpoint
+// model, or a later search compares it against real embeddings.
+func TestHTTPEmbedderFallbackUsesOwnModelTag(t *testing.T) {
+	// Port 1 on loopback refuses connections, so the endpoint path fails.
+	emb, err := NewLocalHTTPEmbedder("http://127.0.0.1:1/api/embeddings", "nomic-embed-text")
+	if err != nil {
+		t.Fatalf("NewLocalHTTPEmbedder: %v", err)
+	}
+	if got := emb.ModelTag(); got != "local-http:nomic-embed-text" {
+		t.Errorf("model tag before any call = %q", got)
+	}
+	vec, err := emb.EmbedInt8(context.Background(), "hello world")
+	if err != nil {
+		t.Fatalf("EmbedInt8: %v", err)
+	}
+	if len(vec) != localEmbedDims {
+		t.Fatalf("fallback vector dims = %d, want %d", len(vec), localEmbedDims)
+	}
+	if got := emb.ModelTag(); got == "local-http:nomic-embed-text" {
+		t.Errorf("after a fallback the tag must not claim the endpoint model: %q", got)
+	}
+	if got := emb.ModelTag(); got != "local-ngram-int8-v1-256" {
+		t.Errorf("fallback tag = %q", got)
 	}
 }

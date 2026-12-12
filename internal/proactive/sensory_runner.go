@@ -56,6 +56,8 @@ type SensoryRunnerConfig struct {
 	StagnantCampaignThreshold time.Duration                                                                               // defaults to 7 days before gentle 1-step path-paving
 	ResolveCompleter          func() memory.PromptCompleter                                                               // optional live LLM to draft real tailored prep materials
 	Browser                   work.BrowserDriver                                                                          // optional ego-browser / chrome-cdp driver to fetch referenced URLs read-only
+	EmbeddingEndpoint         string                                                                                      // optional loopback embedding endpoint for semantic recall
+	EmbeddingModel            string                                                                                      // model name at EmbeddingEndpoint
 }
 
 const (
@@ -306,6 +308,11 @@ func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
 
 	intentStore := intent.NewStore(r.db)
 	lt := memory.NewLongTermStore(r.db)
+	if ep := strings.TrimSpace(r.cfg.EmbeddingEndpoint); ep != "" {
+		if emb, err := memory.NewLocalHTTPEmbedder(ep, r.cfg.EmbeddingModel); err == nil {
+			lt.WithEmbedder(emb)
+		}
+	}
 	created := 0
 	advancedIntents := make(map[string]bool)
 	var unmatchedSignals []intake.SensorySignal
@@ -543,6 +550,10 @@ func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
 			}
 		}
 	}
+	// Re-embed documents whose vector predates the current embedding model, a
+	// bounded batch per sweep so a model change converges without a spike.
+	_, _ = lt.ReembedPending(ctx, 100)
+
 	return created, nil
 }
 

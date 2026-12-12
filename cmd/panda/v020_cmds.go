@@ -475,15 +475,17 @@ func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptComp
 		}
 	}
 	return proactive.SensoryRunnerConfig{
-		WatchDirs:        watchDirs,
-		WatchURLs:        watchURLs,
-		RSSFeeds:         rssFeeds,
-		VaultMounts:      vaultMounts,
-		Vault:            memory.NewVault(vaultDir),
-		IMAPAccounts:     imapAccounts,
-		SpeculativeRoot:  specRoot,
-		CalendarDir:      calDir,
-		ResolveCompleter: resolve,
-		Browser:          browser,
+		WatchDirs:         watchDirs,
+		WatchURLs:         watchURLs,
+		RSSFeeds:          rssFeeds,
+		VaultMounts:       vaultMounts,
+		Vault:             memory.NewVault(vaultDir),
+		IMAPAccounts:      imapAccounts,
+		SpeculativeRoot:   specRoot,
+		CalendarDir:       calDir,
+		ResolveCompleter:  resolve,
+		Browser:           browser,
+		EmbeddingEndpoint: strings.TrimSpace(cfg.Assistant.EmbeddingEndpoint),
+		EmbeddingModel:    strings.TrimSpace(cfg.Assistant.EmbeddingModel),
 	}
 }
