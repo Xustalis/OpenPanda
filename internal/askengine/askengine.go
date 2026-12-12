@@ -2719,8 +2719,10 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// acquire that capability by selecting a project or naming a directory.
 	// Project execution still loads only its own selective memory manifest.
 	conversationMemory := ""
+	lane1Strong := false
+	deepRecallDone := false
 	if scope.PersonalMemory {
-		conversationMemory = e.personalMemoryBlock(ctx, prompt)
+		conversationMemory, lane1Strong = e.personalMemoryBlock(ctx, prompt)
 	}
 
 	reg := e.currentRegistry()
@@ -3086,6 +3088,16 @@ rounds:
 			}
 		} else {
 			e.recordModelSuccess(client.Key())
+		}
+
+		// Lane two: the classifier says this message asks about the past and
+		// lane one found nothing strong. One bounded deep recall per turn; its
+		// summary joins the memory the following rounds see.
+		if out.RecallIntent && !deepRecallDone && !lane1Strong {
+			deepRecallDone = true
+			if res, ok := e.maybeDeepRecall(withRecallIntent(ctx, true), e.associationCompleter(), prompt, lane1Strong, time.Now()); ok {
+				conversationMemory += "\n\n" + renderDeepRecall(res)
+			}
 		}
 
 		switch out.Kind {

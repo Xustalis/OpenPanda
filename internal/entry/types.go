@@ -52,6 +52,11 @@ type Output struct {
 	Plan    *PlanSpec    // KindPlan
 	Clarify *ClarifySpec // KindClarify
 	Note    string       // text emitted alongside the tool call(s) (KindToolCall)
+	// RecallIntent is the classifier's verdict that this message asks about
+	// the past — something said before, an earlier decision, a time
+	// reference. It is read, never inferred here: it opens the deep-recall
+	// lane, and a directive without it leaves that lane closed.
+	RecallIntent bool
 }
 
 // ClarifySpec is the pre-execution question round the model emits for

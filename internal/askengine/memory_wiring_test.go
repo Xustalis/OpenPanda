@@ -34,7 +34,7 @@ func TestInjectorNoLongerReadsHermes(t *testing.T) {
 		injector: memory.NewInjector(hermes, memory.NewProjects(filepath.Join(t.TempDir(), "projects"))),
 	}
 
-	block := e.personalMemoryBlock(context.Background(), "你好")
+	block, _ := e.personalMemoryBlock(context.Background(), "你好")
 	if strings.Contains(block, "HERMES-USER-MARKER") || strings.Contains(block, "HERMES-MEMORY-MARKER") {
 		t.Fatalf("owner conversation still injects Hermes memory:\n%s", block)
 	}

@@ -76,8 +76,8 @@ func (e *Engine) vaultDir() string {
 // conversation: the curated tier, 10-year recall and the cognitive sections.
 // Hermes files are migrated into the Vault at startup and are not read here;
 // Injector.Conversation remains for callers outside the ask path.
-func (e *Engine) personalMemoryBlock(ctx context.Context, prompt string) string {
-	return e.enrichCognitiveMemory(ctx, prompt, "")
+func (e *Engine) personalMemoryBlock(ctx context.Context, prompt string) (block string, lane1Strong bool) {
+	return e.enrichCognitiveMemoryWithStrength(ctx, prompt, "")
 }
 
 // queryAngles expands one message into retrieval angles when the user has
@@ -112,9 +112,18 @@ func (e *Engine) queryAngles(ctx context.Context, prompt string) []string {
 // 0-token Intent opportunity wake-ups, and optional functional tone state.
 // Only called when scope.PersonalMemory is true, preserving the isolation wall.
 func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string) string {
+	block, _ := e.enrichCognitiveMemoryWithStrength(ctx, prompt, base)
+	return block
+}
+
+// enrichCognitiveMemoryWithStrength also reports whether lane one answered
+// the message strongly, which is what decides whether lane two (deep recall)
+// has anything to add.
+func (e *Engine) enrichCognitiveMemoryWithStrength(ctx context.Context, prompt, base string) (string, bool) {
 	if e == nil {
-		return base
+		return base, false
 	}
+	lane1Strong := false
 	var sections []string
 	if strings.TrimSpace(base) != "" {
 		sections = append(sections, strings.TrimSpace(base))
@@ -169,6 +178,7 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 			hits, _ = lt.Search(ctx, recallOpts)
 		}
 		if len(hits) > 0 {
+			lane1Strong = hits[0].Rel >= deepRecallLane1Strong
 			var lines []string
 			for _, h := range hits {
 				lines = append(lines, fmt.Sprintf("- [%s/%s] %s", h.Kind, h.Subject, strings.TrimSpace(h.Content)))
@@ -266,7 +276,7 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 		}
 	}
 
-	return strings.Join(sections, "\n\n")
+	return strings.Join(sections, "\n\n"), lane1Strong
 }
 
 func describePersonalityStyle(s cognition.PersonalitySliders) string {

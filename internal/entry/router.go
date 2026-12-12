@@ -276,16 +276,24 @@ func decodeRepairedEnvelope(raw string) (Output, bool, error) {
 // envelopeBody is the top-level directive shape. Exactly one payload matches
 // Kind; the rest stay nil.
 type envelopeBody struct {
-	Kind    Kind         `json:"kind"`
-	Answer  string       `json:"answer"`
-	Tool    *ToolCall    `json:"tool"`
-	Task    *TaskSpec    `json:"task"`
-	Plan    *PlanSpec    `json:"plan"`
-	Clarify *ClarifySpec `json:"clarify"`
+	Kind         Kind         `json:"kind"`
+	Answer       string       `json:"answer"`
+	Tool         *ToolCall    `json:"tool"`
+	Task         *TaskSpec    `json:"task"`
+	Plan         *PlanSpec    `json:"plan"`
+	Clarify      *ClarifySpec `json:"clarify"`
+	RecallIntent bool         `json:"recall_intent"`
 }
 
-// resolveEnvelope validates a decoded envelope and turns it into an Output.
+// resolveEnvelope validates a decoded envelope and turns it into an Output,
+// carrying the classifier's recall flag through whatever kind it resolved to.
 func resolveEnvelope(envelope envelopeBody) (Output, bool, error) {
+	out, ok, err := resolveEnvelopeKind(envelope)
+	out.RecallIntent = envelope.RecallIntent
+	return out, ok, err
+}
+
+func resolveEnvelopeKind(envelope envelopeBody) (Output, bool, error) {
 	switch envelope.Kind {
 	case KindToolCall:
 		if envelope.Tool == nil {
