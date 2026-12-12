@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-package eval
+// External test package: this file imports proactive, which imports eval.
+package eval_test
 
 import (
 	"context"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/commander"
 	"github.com/Xustalis/OpenPanda/internal/decision"
+	"github.com/Xustalis/OpenPanda/internal/eval"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/proactive"
@@ -242,7 +244,7 @@ func TestBlindEvalCollectorAndQualityGate(t *testing.T) {
 	db := testdb.Open(t)
 	ctx := context.Background()
 
-	bs := NewBlindEvalStore(db)
+	bs := eval.NewBlindEvalStore(db)
 	for i := 0; i < 7; i++ {
 		if _, err := bs.Record(ctx, "real task "+string(rune('A'+i)), "engine", "better preference alignment"); err != nil {
 			t.Fatalf("Record engine win: %v", err)
