@@ -32,7 +32,7 @@ var BuiltinActionClasses = map[string]ActionClass{
 	"social.post":       {Name: "social.post", Reversible: false, ExternalCommitment: true, IdentityBound: true, DefaultMode: "draft_only"},
 	"commitment.accept": {Name: "commitment.accept", Reversible: false, ExternalCommitment: true, IdentityBound: true, DefaultMode: "draft_only"},
 	"desktop.control":   {Name: "desktop.control", Reversible: false, ExternalCommitment: false, IdentityBound: true, DefaultMode: "ask"},
-	// The sandboxed classes autonomous work runs in (design §9.3): a read,
+	// The sandboxed classes autonomous work runs in (memory-and-autonomy-redesign.md, "模型调度表"): a read,
 	// a write confined to the isolated worktree, and a test run there. None
 	// of them reaches outside the sandbox, so none is an external commitment.
 	"browser.read":      {Name: "browser.read", Reversible: true, DefaultMode: "auto"},

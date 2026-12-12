@@ -119,7 +119,7 @@ func Evaluate(sess SessionContext, op ProposedOperation) Decision {
 			return Decision{Allowed: true, Reason: "tainted_read_only_allowed"}
 		}
 		// Autonomous work from a tainted source may still act inside its
-		// sandbox (design §9.2): reading, writing and running tests there
+		// sandbox (memory-and-autonomy-redesign.md, "自主工作闭环"): reading, writing and running tests there
 		// change nothing outside it. External actions stay refused.
 		if sess.Autonomous && op.Sandboxed && !IsExternalAction(action) {
 			return Decision{Allowed: true, Reason: "tainted_autonomous_sandboxed"}

@@ -811,6 +811,12 @@ channels:
 #       username: "you@example.com"
 #       password_env: "OPENPANDA_IMAP_PASS"   # env var name only, never plaintext
 #   semantic_distillation: true
+#   # Real semantic vectors come from a loopback embedding endpoint; without one the
+#   # n-gram fallback embedder is used and its vectors are tagged as such.
+#   embedding_endpoint: "http://127.0.0.1:11434/api/embeddings"
+#   embedding_model: "nomic-embed-text"
+#   # Expand each message into retrieval angles when a `models:` row is named "light".
+#   query_expansion: true
 #   # Cross-subnet memory & Open Vault replication peers (Tailscale/WireGuard/HTTPS/LAN).
 #   # Paired P2P mesh peers also sync automatically over WS/UDP/Blind Relay when trust tier is "mesh".
 #   brain_peers:

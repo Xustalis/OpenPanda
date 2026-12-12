@@ -33,7 +33,7 @@ func (s Sources) Trusted() bool {
 }
 
 // OriginClass is the closed set of content origins every memory candidate
-// carries (design §6.1). It is stored as a column the model cannot write
+// carries (memory-and-autonomy-redesign.md, "来源类别"). It is stored as a column the model cannot write
 // through prose, and the promotion gate is structural: untrusted and system
 // content never reaches the curated tier, whatever its score.
 type OriginClass string

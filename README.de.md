@@ -111,6 +111,9 @@ Aus dem Quellcode: `git clone` und `make build` (Go ≥ 1.26.11, ohne CGO). Upda
 
 ### Speicher, Skills & Oberflächen
 - **Zweischicht-Speicher & lernende Skills** — trennt Benutzerpräferenzen (`USER.md`) von Projektfakten (`MEMORY.md`), mit Session-Bäumen (`/fork`), Auto-Kompaktierung und `SKILL.md`-Playbooks (`panda skill hub`).
+- **Kuratierte Speicherebenen** — was Panda über dich, über sich selbst, über die Welt und über jedes Projekt weiß, liegt als lesbares Markdown in einem Vault; der Konsolidierer ist sein einziger regulärer Schreiber, darunter ist das Ereignisprotokoll die Wahrheit.
+- **Hybride Suche** — Vektoren plus BM25 mit Zeitabfall, Wichtigkeit und Vielfalt, dazu Abfrageerweiterung und ein Schritt über den Beziehungsgraphen; keine Stichworttabelle entscheidet etwas.
+- **Autonomes Arbeiten in drei Stufen** — Entwurf, Einreihen oder Ausführen je Zweck, mit eigenem Modell, Budget und Zeitfenster; eine kontaminierte Quelle ist auf isolierte Ausführung begrenzt, und jede Aktion läuft durch denselben Autorisierungskern wie ein Gespräch.
 - **Flexible Einstiegspunkte** — Bubble-Tea-TUI, Zero-Config-Web-Konsole (Live-SSE, Topologie, Kanban, Web Push), skriptbares CLI (`panda ask`), `panda mcp`-Stdio-Server sowie experimentelles `panda rpc` und `panda voice`.
 
 ---

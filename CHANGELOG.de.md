@@ -40,6 +40,25 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Hinzugefügt
+
+- **Speicherebenen und Herkunft.** Der kuratierte Speicher wird nach Subjekt (user, self, world, project) in lesbare Vault-Dateien getrennt, und der Konsolidierer ist ihr einziger regulärer Schreiber. Jedes Ereignis trägt seine Herkunftsklasse und Sitzungsart; nicht vertrauenswürdige und Systeminhalte können nicht aufsteigen.
+- **Hybride Suche.** Vektor- und BM25-Treffer werden mit Zeitabfall, Wichtigkeit und Vielfalt zusammengeführt. Ereignisse sind durchsuchbar, ein leichtes Modell kann eine Nachricht in Suchwinkel auffächern, verwandte Einträge streuen einen Schritt, und offene Fragen erscheinen im Gespräch.
+- **Autonomes Arbeiten.** Ein Zeitplan je Zweck (`assistant.autonomy`) legt Modell, Stufe (Entwurf, Einreihen, Ausführen), erlaubte Aktionen, Budget und Zeitfenster fest. Ein Planer liest ein aus dem Speicher zusammengestelltes Arbeitsbriefing, und ein Ausführer schickt Vorschläge durch den bestehenden Autorisierungskern; eine kontaminierte Quelle ist auf isolierte Ausführung begrenzt.
+- **Replikat-Erfassung.** Ein Knoten, der nicht das primäre Gehirn ist, legt seine episodischen Schreibvorgänge in die Outbox, liest sie lokal vor dem Leeren und schreibt die kuratierte Ebene nie.
+- **Desktop-Verteilung.** macOS erscheint als signiertes `.app`-Bundle und `.dmg`; Windows als Inno-Setup-Installer.
+
+### Geändert
+
+- **Speicherwerkzeuge.** `memory_add` schreibt die kuratierte Ebene nur als ausdrückliche Bitte des Nutzers in einer sauberen Runde; alles andere ist ein episodisches Ereignis. Das Agenten-Briefing wird aus kuratierten Einträgen nach ihrer Relevanz für die Aufgabe zusammengestellt.
+- **Hermes-Dateien.** `USER.md`, `MEMORY.md` und `topics/` werden beim Start in den Vault migriert. Der alte Importer bleibt einen Release-Zyklus lang.
+
+### Behoben
+
+- **Löschen und Export.** Das Löschen eines Ereignisses kaskadiert zu den Einträgen, die es erzeugt hat. Ein Export trägt Ereignisse, Einträge und Episoden, und ein Import verkettet sie ohne den Schlüssel des exportierenden Geräts neu.
+- **Liste der Ungelösten.** Fehlgeschlagene Aufgaben, Korrekturen, Widersprüche und wiederkehrende Themen schreiben sie jetzt, sodass das Kollisionsfenster nach dem Traum Eingaben hat.
+- **Stichwort-Abgleich.** Intent-Abgleich, Destillation pro Runde und Speicherklassifikation entscheiden nicht mehr über Stichworttabellen.
+
 ## [0.1.7] - 2026-11-23 — "Constellation"
 
 - Updates werden nach dem Schließen der Konsole weitergeladen. Die Konsole zeigt den Fortschritt und erlaubt Abbruch und Wiederholung. Die CLI unterstützt langsame Verbindungen. Der Unix-Installer wiederholt unterbrochene HTTP/2-Downloads mit HTTP/1.1.

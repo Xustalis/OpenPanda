@@ -11,7 +11,7 @@ import (
 	"unicode"
 )
 
-// Trigger injection (design §8.1): a curated entry can carry short phrases
+// Trigger injection (memory-and-autonomy-redesign.md, "两车道"): a curated entry can carry short phrases
 // describing when it is relevant. Each inbound message runs a cheap lexical and
 // vector prefilter against them; only strong matches are injected, at most
 // three per turn, and only from the curated tier.

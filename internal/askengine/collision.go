@@ -12,7 +12,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 )
 
-// The in-turn cross-domain collision (design §8.1, lane one): once per turn,
+// The in-turn cross-domain collision (memory-and-autonomy-redesign.md, "两车道", lane one): once per turn,
 // a light model may look at a few recent fragments that have nothing to do
 // with the message and say, in one sentence, that one of them connects. It is
 // a note at the end of the answer — never a change to it, never an action.

@@ -14,7 +14,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
-// Lane two (design §8.1): when the classifier says the message asks about
+// Lane two (memory-and-autonomy-redesign.md, "两车道"): when the classifier says the message asks about
 // the past and lane one found nothing strong, one bounded deep recall runs —
 // a light model may search the ten-year memory and read the Vault profile
 // files a few times, then says what it found in a short summary with its

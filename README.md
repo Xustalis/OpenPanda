@@ -111,6 +111,9 @@ From source: `git clone` then `make build` (Go ≥ 1.26.11, no CGO). Upgrade in 
 
 ### Memory, Skills & Interfaces
 - **Dual-layer memory & self-evolving skills** — separates user preferences (`USER.md`) from project facts (`MEMORY.md`), with session trees (`/fork`), auto-compaction, and reusable `SKILL.md` playbooks (`panda skill hub`).
+- **Curated memory tiers** — what Panda knows about you, about itself, about the world and about each project lives as readable Markdown in a Vault; a consolidator is its only regular writer, and the event log is the truth under it.
+- **Hybrid retrieval** — vectors plus BM25 with time decay, importance and diversity, query expansion and one hop of a relation graph; no keyword table decides anything.
+- **Autonomous work in three levels** — draft, enqueue or execute per purpose, with its own model schedule, budget and hours; a tainted source is capped at sandboxed execution, and every action passes the same authorization kernel as a conversation.
 - **Multiple entry points** — Bubble Tea TUI, zero-config Web Console (SSE live traces, workspace topology, kanban, Web Push), scriptable CLI (`panda ask`), `panda mcp` stdio server, experimental `panda rpc`, and `panda voice`.
 
 ---

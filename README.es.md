@@ -111,6 +111,9 @@ Desde el código fuente: `git clone` y `make build` (Go ≥ 1.26.11, sin CGO). A
 
 ### Memoria, habilidades e interfaces
 - **Memoria en dos capas y habilidades autoevolutivas** — separa preferencias de usuario (`USER.md`) de hechos del proyecto (`MEMORY.md`), con árboles de sesión (`/fork`), compactación automática y `SKILL.md` (`panda skill hub`).
+- **Memoria curada por niveles** — lo que Panda sabe de ti, de sí mismo, del mundo y de cada proyecto vive como Markdown legible en un Vault; el consolidador es su único escritor habitual y el registro de eventos es la verdad que hay debajo.
+- **Recuperación híbrida** — vectores más BM25 con decaimiento temporal, importancia y diversidad, expansión de consultas y un salto por el grafo de relaciones; ninguna tabla de palabras clave decide nada.
+- **Trabajo autónomo en tres niveles** — borrador, encolar o ejecutar según el propósito, con su modelo, presupuesto y horario; una fuente contaminada se limita a ejecución aislada y cada acción pasa por el mismo núcleo de autorización que una conversación.
 - **Múltiples puntos de entrada** — TUI Bubble Tea, Consola Web sin configuración (SSE en vivo, topología, kanban, Web Push), CLI programable (`panda ask`), servidor stdio `panda mcp`, y `panda rpc` / `panda voice` experimentales.
 
 ---

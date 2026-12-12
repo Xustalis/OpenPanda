@@ -46,6 +46,25 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Added
+
+- **Memory tiers and provenance.** Curated memory is split by subject (user, self, world, project) into readable Vault files, and a consolidator is their only regular writer. Every event carries its origin class and session kind; untrusted and system content cannot be promoted.
+- **Hybrid retrieval.** Vector and BM25 recall are merged with time decay, importance and diversity. Events are searchable, a light model can expand a message into retrieval angles, related entries spread one hop, and open questions surface in the conversation.
+- **Autonomous work.** A per-purpose schedule (`assistant.autonomy`) sets the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. A planner reads a work brief assembled from memory, and an executor runs proposals through the existing authorization kernel; a tainted source is capped at sandboxed execution.
+- **Replica capture.** A node that is not the primary brain queues its episodic writes in the outbox, reads them locally before they are flushed, and never writes the curated tier.
+- **Desktop distribution.** macOS ships as a signed `.app` bundle and a `.dmg`; Windows as an Inno Setup installer.
+
+### Changed
+
+- **Memory tools.** `memory_add` writes the curated tier only as an explicit user request in a clean turn; anything else is an episodic event. The agent brief is compiled from curated entries by their relevance to the task.
+- **Hermes files.** `USER.md`, `MEMORY.md` and `topics/` are migrated into the Vault at start-up. The legacy importer stays for one release cycle.
+
+### Fixed
+
+- **Deletion and export.** Deleting an event cascades to the entries it produced. An export carries events, entries and episodes, and an import re-chains them without the exporting device's key.
+- **Unresolved list.** Failed tasks, corrections, contradictions and recurring themes now write it, so the post-dream collision window has input.
+- **Hard matching.** Intent matching, per-turn distillation and memory classification no longer decide on keyword tables.
+
 ## [0.1.7] - 2026-11-23 — "Constellation"
 
 - Update downloads continue when the console closes. The console shows transfer progress and supports cancel and retry. The CLI allows slow transfers, and the Unix installer retries interrupted HTTP/2 transfers over HTTP/1.1.

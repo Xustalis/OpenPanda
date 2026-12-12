@@ -12,11 +12,11 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
-// The four sources of the unresolved list (design §12, defect 7): failed
-// tasks, corrections from the owner, contradictions between curated values,
-// and themes that keep coming back. Together they are the gravity field the
-// post-dream collision window reads; before they existed the list was always
-// empty and the collider never ran.
+// The four sources of the unresolved list (memory-and-autonomy-redesign.md,
+// "审计缺陷修复清单", defect 7): failed tasks, corrections from the owner,
+// contradictions between curated values, and themes that keep coming back.
+// Together they are the gravity field the post-dream collision window reads;
+// before they existed the list was always empty and the collider never ran.
 const (
 	UnresolvedSourceFailedTask    = "failed_task"
 	UnresolvedSourceCorrection    = "correction"

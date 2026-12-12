@@ -24,7 +24,7 @@ var ErrSlotUnavailable = errors.New("proactive: autonomy slot is not available")
 // ModelRouter is the single way autonomous work calls a model. A purpose is
 // resolved to its slot, the slot to a model, and every call is gated by the
 // global pause, the slot's hours and its budget, then debited and recorded in
-// the egress ledger (design §9.3).
+// the egress ledger (memory-and-autonomy-redesign.md, "模型调度表").
 type ModelRouter struct {
 	cfg      config.AutonomyConfig
 	models   map[string]func() memory.PromptCompleter

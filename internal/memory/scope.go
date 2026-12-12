@@ -55,9 +55,10 @@ func ScopeProject(ctx context.Context) (string, bool) {
 type taintedTurnKey struct{}
 
 // WithTaintedTurn marks the context as belonging to a turn whose remaining
-// assistant output is derived from external content (design §6.2). Memory
-// tools read it to keep such a turn out of the curated tier structurally,
-// rather than by inspecting the text for markers.
+// assistant output is derived from external content
+// (memory-and-autonomy-redesign.md, "卫生规则"). Memory tools read it to keep
+// such a turn out of the curated tier structurally, rather than by inspecting
+// the text for markers.
 func WithTaintedTurn(ctx context.Context, tainted bool) context.Context {
 	return context.WithValue(ctx, taintedTurnKey{}, tainted)
 }

@@ -22,6 +22,7 @@ OpenPanda project docs that are intentionally part of the public source tree.
 - [`../SECURITY.md`](../SECURITY.md) — trust model (single shared secret, negotiated session AEAD + gated plaintext fallback, encrypted UDP/DTN planes, mesh-exclusive display content), deployment red lines, and the vulnerability reporting channel. (中文 · [English](../SECURITY.en.md) · [日本語](../SECURITY.ja.md) · [Español](../SECURITY.es.md) · [Deutsch](../SECURITY.de.md))
 - [`windows-sandbox.md`](windows-sandbox.md) — Windows AppContainer task sandbox: temporary ACL grants, toolchain compatibility, strict read-policy refusals, hardlinks, loopback, pinned paths and recovery. (中文 · [English](windows-sandbox.en.md))
 - [`design/`](design/README.md) — public architectural notes distilled from the implementation (routing/scoring/negotiation, entry/commander/defense/skills, self-evolution), plus the proposed [`v0.2.0` Personal Cognitive & Action Engine](design/v0.2.0/README.md) design set.
+- [`design/v0.2.0/memory-and-autonomy-redesign.md`](design/v0.2.0/memory-and-autonomy-redesign.md) — the approved v0.2.0 design for memory tiers, hybrid retrieval and autonomous work, with its four implementation plans under `design/v0.2.0/plans/`. (中文)
 
 The repository root also carries the public policy and legal texts (SECURITY,
 CLA, TERMS, COMMERCIAL, CONTRIBUTING, CODE_OF_CONDUCT), the licensing note

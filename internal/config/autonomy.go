@@ -13,7 +13,7 @@ import (
 )
 
 // AutonomyPurposes are the kinds of work the assistant may do on its own
-// initiative (design §9.3). A slot names one of them; everything else the
+// initiative (memory-and-autonomy-redesign.md, "模型调度表"). A slot names one of them; everything else the
 // assistant does is a response to a person.
 var AutonomyPurposes = []string{
 	"sense_summarize",

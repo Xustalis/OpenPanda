@@ -15,7 +15,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
-// The work brief (design §9.1) is what the assistant reads before it plans
+// The work brief (memory-and-autonomy-redesign.md, "工作简报") is what the assistant reads before it plans
 // autonomous work: what it learned from similar work, what the user asked for,
 // what the project is like, what it still owes, and what is open. It is
 // assembled from the same index the conversation reads, is bounded per

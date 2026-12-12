@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Ranking constants (design §8.2). The weights decide how a lexical and a
+// Ranking constants (memory-and-autonomy-redesign.md, "排序算法"). The weights decide how a lexical and a
 // semantic signal combine; decay is per tier; importance only exists on curated
 // entries, so events and episodes always use the neutral multiplier.
 const (

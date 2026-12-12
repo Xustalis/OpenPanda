@@ -10,7 +10,7 @@ import (
 )
 
 // Entry is one line of a curated Vault file (design
-// docs/design/v0.2.0/memory-and-autonomy-redesign.md §5.3). The file is the
+// docs/design/v0.2.0/memory-and-autonomy-redesign.md, "条目格式"). The file is the
 // authority; this struct is what the SQLite index stores for it.
 type Entry struct {
 	EntryID string

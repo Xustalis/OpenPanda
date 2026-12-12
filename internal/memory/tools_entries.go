@@ -14,7 +14,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
-// The memory tools on the curated entry layer (design §6.3). The model may
+// The memory tools on the curated entry layer (memory-and-autonomy-redesign.md, "写入路径与来源"). The model may
 // write a curated entry only through the explicit-request channel — a
 // user_requested assertion in a clean turn — and everything else it asks to
 // remember is an episodic event that waits for the consolidator.

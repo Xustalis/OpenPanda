@@ -56,7 +56,7 @@ func (t *Tool) WithLongTerm(lt *LongTermStore) *Tool {
 }
 
 // WithVault attaches the curated Vault. Together with a LongTermStore it moves
-// the tool onto the entry layer (design §6.3): a model write reaches the
+// the tool onto the entry layer (memory-and-autonomy-redesign.md, "写入路径与来源"): a model write reaches the
 // curated tier only as an explicit user request in a clean turn; everything
 // else is an episodic event. Without a Vault the legacy file stores stay in
 // use for the one release cycle the Hermes importer is kept.

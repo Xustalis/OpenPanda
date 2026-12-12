@@ -40,6 +40,25 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Añadido
+
+- **Niveles de memoria y procedencia.** La memoria curada se divide por sujeto (user, self, world, project) en archivos Vault legibles, y el consolidador es su único escritor habitual. Cada evento lleva su clase de origen y su tipo de sesión; el contenido no confiable y el del sistema no puede promoverse.
+- **Recuperación híbrida.** La recuperación vectorial y BM25 se combina con decaimiento temporal, importancia y diversidad. Los eventos se pueden buscar, un modelo ligero puede expandir un mensaje en ángulos de recuperación, las entradas relacionadas se difunden un salto y las preguntas abiertas llegan a la conversación.
+- **Trabajo autónomo.** Una programación por propósito (`assistant.autonomy`) fija el modelo, el nivel (borrador, encolar, ejecutar), las acciones permitidas, el presupuesto y el horario. Un planificador lee un informe de trabajo armado desde la memoria y un ejecutor pasa las propuestas por el núcleo de autorización existente; una fuente contaminada se limita a ejecución aislada.
+- **Captura en réplicas.** Un nodo que no es el cerebro primario encola sus escrituras episódicas en el outbox, las lee localmente antes de vaciarlas y nunca escribe el nivel curado.
+- **Distribución de escritorio.** macOS se entrega como paquete `.app` firmado y `.dmg`; Windows como instalador Inno Setup.
+
+### Cambiado
+
+- **Herramientas de memoria.** `memory_add` escribe el nivel curado solo como petición explícita del usuario en un turno limpio; todo lo demás es un evento episódico. El informe para agentes se compila desde entradas curadas según su relevancia para la tarea.
+- **Archivos Hermes.** `USER.md`, `MEMORY.md` y `topics/` se migran al Vault al arrancar. El importador antiguo se queda un ciclo de lanzamiento.
+
+### Corregido
+
+- **Borrado y exportación.** Borrar un evento cascada a las entradas que produjo. Una exportación lleva eventos, entradas y episodios, y una importación los vuelve a encadenar sin la clave del dispositivo exportador.
+- **Lista de no resueltos.** Las tareas fallidas, las correcciones, las contradicciones y los temas recurrentes ahora la escriben, así que la ventana de colisión posterior al sueño tiene entrada.
+- **Coincidencia por palabras clave.** La coincidencia de intenciones, la destilación por turno y la clasificación de memoria ya no deciden con tablas de palabras clave.
+
 ## [0.1.7] - 2026-11-23 — "Constellation"
 
 - Las descargas continúan al cerrar la consola. La consola muestra el progreso y permite cancelar y reintentar. La CLI admite conexiones lentas y el instalador de Unix reintenta las transferencias HTTP/2 interrumpidas mediante HTTP/1.1.

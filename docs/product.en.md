@@ -20,6 +20,15 @@ Panda's choice is to **bring back cross-device work as one job, using agents you
 
 Desktop and mesh improvements are prioritized by how much they help that path. In the long run, we believe distributed intelligence emerges from collaboration across the nodes people actually own rather than a single cloud data center; satellites and larger intermittent-link networks represent the engineering limit of that same problem and remain long-term directions, not v0.1.x deployment commitments.
 
+## v0.2.0: memory and autonomous work (unreleased)
+
+The v0.1.x line is define → execute → verify. v0.2.0 adds two things on top of it.
+
+1. **Memory tiers.** What Panda knows about you, about itself, about the world and about each project is kept apart, in files you can read and edit. The episodic layer is the event log; only content that passes the origin gate and the consolidator reaches the curated tier. Retrieval is vector plus BM25 with time decay, importance and diversity, and no keyword table decides anything.
+2. **Autonomous work in levels.** Per purpose you set the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. Planning reads a work brief assembled from memory first, and execution goes through the existing authorization kernel: a missing Grant means a draft, a tainted source is capped at sandboxed execution, and an exhausted budget stops the work.
+
+The design is [`design/v0.2.0/memory-and-autonomy-redesign.md`](design/v0.2.0/memory-and-autonomy-redesign.md); its implementation plans are in `plans/` beside it.
+
 ## A task to judge the experience by
 
 From a laptop, ask Panda to run a project's tests and bring back the failing cases and raw output without changing the source. Try it locally first, then name a paired build machine that has the required tools and an agent. Check the actual executor, output and verification in the original conversation. If the job cannot recover after an interruption, it should be clear what ran, what evidence is missing and who needs to act next.

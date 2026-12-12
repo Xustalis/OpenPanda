@@ -21,7 +21,7 @@ import (
 )
 
 // TriggerKind names what made the assistant think there is work to do
-// (design §9.2, discovery sources).
+// (memory-and-autonomy-redesign.md, "自主工作闭环", discovery sources).
 type TriggerKind string
 
 const (
