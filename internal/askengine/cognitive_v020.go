@@ -85,21 +85,28 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 		sections = append(sections, strings.TrimSpace(base))
 	}
 
-	// 1. Living Narrative Memory Portrait & Open Vault profiles.
+	// 1. Curated tier: the Vault files are the authority, so they are synced
+	// into the index before the bootstrap block is rendered. The living
+	// narrative stays a separate prose block, and a profile file that still
+	// holds free-form prose (no entry lines yet) is injected as prose so
+	// nothing written before the entry format existed disappears.
+	var vault *memory.Vault
 	if dir := e.vaultDir(); dir != "" {
-		v := memory.NewVault(dir)
-		if narr, err := v.ReadNarrative(); err == nil && strings.TrimSpace(narr.Content) != "" {
+		vault = memory.NewVault(dir)
+		if narr, err := vault.ReadNarrative(); err == nil && strings.TrimSpace(narr.Content) != "" {
 			sections = append(sections, "<memory_portrait note=\"user's living prose memory; treat as authoritative context\">\n"+truncateString(strings.TrimSpace(narr.Content), 1800)+"\n</memory_portrait>")
 		}
-		if docs, err := v.ListProfiles(); err == nil {
+		if docs, err := vault.ListProfiles(); err == nil {
 			var lines []string
 			for _, d := range docs {
+				if memory.HasEntryLines(d.Content) {
+					continue // represented by the indexed entries below
+				}
 				body := stripVaultBoilerplate(d.Content)
 				if body == "" {
 					continue
 				}
-				body = truncateString(body, 600)
-				lines = append(lines, fmt.Sprintf("### %s\n%s", d.Name, body))
+				lines = append(lines, fmt.Sprintf("### %s\n%s", d.Name, truncateString(body, 600)))
 			}
 			if len(lines) > 0 {
 				sections = append(sections, "<open_vault_profiles>\n"+strings.Join(lines, "\n\n")+"\n</open_vault_profiles>")
@@ -108,13 +115,30 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 	}
 
 	if e.db != nil {
-		// 2. 10-Year FTS5 + int8 Semantic Vector Hybrid Memory recall.
-		if hits, err := e.longTermStore().SearchHybrid(ctx, prompt, nil, 5); err == nil && len(hits) > 0 {
+		lt := e.longTermStore()
+		if vault != nil {
+			_, _ = lt.SyncEntriesFromVault(ctx, vault)
+		}
+		projectKey, _ := memory.ScopeProject(ctx)
+		if block, err := memory.BuildBootstrap(ctx, lt, projectKey, time.Now()); err == nil && strings.TrimSpace(block) != "" {
+			sections = append(sections, block)
+		}
+
+		// 2. Hybrid recall and trigger injection share one query vector.
+		queryVec, _, _ := lt.EmbedQuery(ctx, prompt)
+		if hits, err := lt.Search(ctx, memory.SearchOptions{Query: prompt, QueryVec: queryVec, TopK: 5}); err == nil && len(hits) > 0 {
 			var lines []string
 			for _, h := range hits {
-				lines = append(lines, fmt.Sprintf("- [%s] %s", h.Scope, strings.TrimSpace(h.Content)))
+				lines = append(lines, fmt.Sprintf("- [%s/%s] %s", h.Kind, h.Subject, strings.TrimSpace(h.Content)))
 			}
 			sections = append(sections, "<long_term_memory_recall>\n"+strings.Join(lines, "\n")+"\n</long_term_memory_recall>")
+		}
+		if trig, err := lt.MatchTriggers(ctx, prompt, queryVec, time.Now()); err == nil && len(trig) > 0 {
+			var lines []string
+			for _, en := range trig {
+				lines = append(lines, fmt.Sprintf("- [%s/%s] %s", en.Subject, en.AttrKey, strings.TrimSpace(en.Content)))
+			}
+			sections = append(sections, "<triggered_memory note=\"curated entries whose trigger phrases matched this message\">\n"+strings.Join(lines, "\n")+"\n</triggered_memory>")
 		}
 
 		// 3. 0-token Intent / Campaign opportunity wake-up.
@@ -228,6 +252,8 @@ func describePersonalityStyle(s cognition.PersonalitySliders) string {
 	return strings.Join(hints, "; ")
 }
 
+// stripVaultBoilerplate drops frontmatter, HTML comments and short headings
+// from a profile document so only its prose reaches the prompt.
 func stripVaultBoilerplate(raw string) string {
 	var kept []string
 	inFrontmatter := false

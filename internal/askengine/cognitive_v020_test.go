@@ -170,9 +170,11 @@ func TestDistillOwnerTurnWriteBackLoopsAndDecisionEvaluate(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("expected 1 verified memory_events row, got %d err=%v", n, err)
 	}
-	hits, err := lt.SearchHybrid(ctx, "先给结论 客套", nil, 5)
+	// Events are indexed too, so a single-term query is the honest probe for
+	// "the distilled fact and the turn that produced it both rank".
+	hits, err := lt.Search(ctx, memory.SearchOptions{Query: "客套", TopK: 5})
 	if err != nil || len(hits) < 2 {
-		t.Fatalf("expected distilled style facts in FTS5, got hits=%v err=%v", hits, err)
+		t.Fatalf("expected the distilled style fact and its event in the index, got hits=%v err=%v", hits, err)
 	}
 	pride, err := innerlife.NewStore(db).Get(ctx, innerlife.EmotionPride)
 	if err != nil || pride.Level < 0.2 {

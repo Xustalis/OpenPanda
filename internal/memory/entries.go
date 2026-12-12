@@ -100,6 +100,7 @@ func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error)
 		for _, id := range staleIDs {
 			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id)
 			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(id))
 		}
 	}
 
@@ -138,6 +139,19 @@ func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error)
 				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
 				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
 				e.EntryID, s.embedder.ModelTag(), len(vec), vec, now)
+		}
+	}
+	// Trigger phrases get their own vector so MatchTriggers can prefilter
+	// against the message without embedding the whole entry.
+	if s.embedder != nil && len(e.Triggers) > 0 {
+		triggerText := strings.Join(e.Triggers, " ")
+		if security.ClassifySensitivity(triggerText) == security.SensitivityS2 {
+			if vec, verr := s.embedder.EmbedInt8(ctx, triggerText); verr == nil && len(vec) > 0 {
+				_, _ = tx.ExecContext(ctx,
+					`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+					 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+					triggerVectorDocID(e.EntryID), s.embedder.ModelTag(), len(vec), vec, now)
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -389,6 +403,7 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 		}
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, a.EntryID)
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, a.EntryID)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(a.EntryID))
 		changed++
 	}
 	return changed, nil

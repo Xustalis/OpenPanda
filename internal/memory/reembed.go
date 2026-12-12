@@ -106,6 +106,15 @@ func (s *LongTermStore) reembedDoc(ctx context.Context, docID string) error {
 
 // docTextForEmbedding returns the text one indexed document is embedded from.
 func (s *LongTermStore) docTextForEmbedding(ctx context.Context, docID string) (string, bool) {
+	if strings.HasPrefix(docID, triggerVectorDocID("")) {
+		var triggers string
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT triggers FROM memory_entries WHERE entry_id = ?`, strings.TrimPrefix(docID, triggerVectorDocID(""))).
+			Scan(&triggers); err != nil {
+			return "", false
+		}
+		return strings.Join(decodeStringList(triggers), " "), true
+	}
 	var kind string
 	if err := s.db.QueryRowContext(ctx, `SELECT kind FROM memory_fts WHERE doc_id = ? LIMIT 1`, docID).Scan(&kind); err != nil || kind == "" {
 		for _, k := range []string{"entry", "fact", "episode", "event"} {

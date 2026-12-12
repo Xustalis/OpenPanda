@@ -64,6 +64,17 @@ func ValidSubject(s string) bool {
 	return strings.HasPrefix(s, "project:") && len(s) > len("project:")
 }
 
+// HasEntryLines reports whether a curated file body carries at least one
+// annotated entry line. A file that does not is still free-form prose.
+func HasEntryLines(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		if _, ok := ParseEntryLine(line); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // annotationKeys are the only keys ParseEntryLine reads; anything else in the
 // comment is ignored so a hand-written note never breaks the index.
 var annotationKeys = map[string]bool{
