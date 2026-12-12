@@ -30,14 +30,16 @@ const (
 // ErrNoStore reports a tool targeting a layer whose store was not configured.
 var ErrNoStore = errors.New("memory: no store configured for target")
 
-// Tool executes whitelisted memory tools against the Hermes and project stores.
-// It is the Go-side executor the entry model's tool_call output lands in; the
+// Tool executes whitelisted memory tools against the curated entry layer, or
+// against the legacy Hermes and project stores when no Vault is attached. It
+// is the Go-side executor the entry model's tool_call output lands in; the
 // model never touches the files directly (docs/memory-lifecycle.md: Go core validates and
 // executes, the model emits only the request).
 type Tool struct {
 	hermes   *Hermes
 	projects *Projects
 	longTerm *LongTermStore
+	vault    *Vault
 }
 
 // NewTool builds a tool executor. Either store may be nil to disable its layer.
@@ -52,6 +54,18 @@ func (t *Tool) WithLongTerm(lt *LongTermStore) *Tool {
 	t.longTerm = lt
 	return t
 }
+
+// WithVault attaches the curated Vault. Together with a LongTermStore it moves
+// the tool onto the entry layer (design §6.3): a model write reaches the
+// curated tier only as an explicit user request in a clean turn; everything
+// else is an episodic event. Without a Vault the legacy file stores stay in
+// use for the one release cycle the Hermes importer is kept.
+func (t *Tool) WithVault(v *Vault) *Tool {
+	t.vault = v
+	return t
+}
+
+func (t *Tool) onEntryLayer() bool { return t.longTerm != nil && t.vault != nil }
 
 // Execute runs one tool call and returns a short, user-facing result. name must
 // be a Tool* constant; args is the model-supplied argument map, validated here
@@ -80,12 +94,24 @@ func (t *Tool) ExecuteCtx(ctx context.Context, name string, args map[string]any)
 	}
 	switch name {
 	case ToolRead:
+		if t.onEntryLayer() {
+			return t.readEntries(ctx, args)
+		}
 		return t.read(ctx, args)
 	case ToolAdd:
+		if t.onEntryLayer() {
+			return t.addEntry(ctx, args)
+		}
 		return t.add(ctx, args)
 	case ToolReplace:
+		if t.onEntryLayer() {
+			return t.replaceEntry(ctx, args)
+		}
 		return t.replace(ctx, args)
 	case ToolRemove:
+		if t.onEntryLayer() {
+			return t.removeEntry(ctx, args)
+		}
 		return t.remove(ctx, args)
 	default:
 		return "", fmt.Errorf("memory: unknown tool %q", name)

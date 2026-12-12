@@ -409,6 +409,41 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 	return changed, nil
 }
 
+// DeleteEntry removes one curated entry from the index for good: the row, its
+// FTS tokens and both of its vectors. The curated file is the authority for
+// what exists, so this is the index side of a line the caller already took out
+// (or replaced) in the Vault.
+func (s *LongTermStore) DeleteEntry(ctx context.Context, entryID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_entries WHERE entry_id = ?`, entryID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, entryID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, entryID, triggerVectorDocID(entryID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// entryLineKnown reports whether a curated line needs no migration: either it
+// was indexed before (whatever became of it since — a line the user retired
+// must not come back), or its key already carries a different active value,
+// which is the newer one and must not be overwritten by an older file.
+func (s *LongTermStore) entryLineKnown(ctx context.Context, e Entry) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND attr_key = ? AND (content_sha256 = ? OR status = 'active')`,
+		e.Subject, e.AttrKey, entryLineHash(e)).Scan(&n)
+	return n > 0, err
+}
+
 // findActiveForLine returns the indexed active entry that already represents
 // this file line: same key and same line hash, or for a keyless line the same
 // file and hash.

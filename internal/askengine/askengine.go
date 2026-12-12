@@ -1104,6 +1104,17 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 	hermes := memory.NewHermesWithLimits(cfg.Storage.MemoryPath, limits)
 	projects := memory.NewProjectsWithLimits(cfg.Storage.ProjectsPath, limits)
 	injector := memory.NewInjector(hermes, projects)
+	// The curated Vault replaces the Hermes files as the long-term tier. The
+	// migration is idempotent and never overwrites, so running it at every
+	// start only picks up Hermes lines that have not been indexed yet.
+	if strings.TrimSpace(cfg.Storage.MemoryPath) != "" {
+		vault := memory.NewVault(filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault"))
+		if n, merr := memory.MigrateHermesToVault(ctx, memory.NewLongTermStore(db), vault, cfg.Storage.MemoryPath); merr != nil {
+			logger.Warn("migrate hermes memory into the vault", "err", merr)
+		} else if n > 0 {
+			logger.Info("migrated hermes memory into the vault", "entries", n)
+		}
+	}
 	remind := reminders.NewStore(db)
 
 	client, err := entry.NewClient(cfg.Model)
@@ -2676,13 +2687,8 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// acquire that capability by selecting a project or naming a directory.
 	// Project execution still loads only its own selective memory manifest.
 	conversationMemory := ""
-	if scope.PersonalMemory && e.injector != nil {
-		var merr error
-		conversationMemory, merr = e.injector.Conversation(prompt)
-		if merr != nil {
-			e.logger.Warn("load memory", "err", merr)
-		}
-		conversationMemory = e.enrichCognitiveMemory(ctx, prompt, conversationMemory)
+	if scope.PersonalMemory {
+		conversationMemory = e.personalMemoryBlock(ctx, prompt)
 	}
 
 	reg := e.currentRegistry()

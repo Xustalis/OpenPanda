@@ -54,12 +54,24 @@ func TestPreferenceUnderstandingAdversarialBenchmark(t *testing.T) {
 	})
 	_, _ = pe.RecordInterviewAnswer(ctx, "preference.reply_style", "结论先行，直接指出问题与行动项", true)
 
+	// 3b. The brief is compiled from the curated tier, so the settled
+	//     preferences are mirrored as entries, with the old wording retired.
+	for _, en := range []memory.Entry{
+		{Subject: "user", Category: "preference", AttrKey: "preference.reply_style", Content: "旧偏好：长篇大论先讲背景再给结论", Status: memory.EntryStatusSuperseded},
+		{Subject: "user", Category: "preference", AttrKey: "preference.reply_style", Content: "结论先行，直接指出问题与行动项", Status: memory.EntryStatusActive, Shareable: true},
+		{Subject: "project:robot", Category: "project", AttrKey: "build.cgo", Content: "固件与桌面端严格保持零 CGO 编译", Status: memory.EntryStatusActive},
+	} {
+		if _, err := st.UpsertEntry(ctx, en); err != nil {
+			t.Fatalf("seed entry %s: %v", en.AttrKey, err)
+		}
+	}
+
 	// 4. Adversarial checks across 8 scenarios (must clear >=85%).
 	passed := 0
 	total := 8
 
 	// Case 1: Brief for project:robot includes project:robot rule AND latest global reply_style.
-	briefRobot, appliedIDs, err := bc.CompileWithAudit(ctx, "task-r1", "robot")
+	briefRobot, appliedIDs, err := bc.CompileWithAudit(ctx, "task-r1", "robot", "零 CGO 编译 结论先行")
 	if err == nil && strings.Contains(briefRobot, "零 CGO") && len(appliedIDs) >= 2 {
 		passed++
 	}
@@ -72,7 +84,7 @@ func TestPreferenceUnderstandingAdversarialBenchmark(t *testing.T) {
 		passed++
 	}
 	// Case 4: Project isolation — project:web MUST NOT inherit project:robot's build.cgo!
-	briefWeb, _, _ := bc.CompileWithAudit(ctx, "task-w1", "web")
+	briefWeb, _, _ := bc.CompileWithAudit(ctx, "task-w1", "web", "零 CGO 编译 结论先行")
 	if !strings.Contains(briefWeb, "零 CGO") && strings.Contains(briefWeb, "结论先行") {
 		passed++
 	}
@@ -81,7 +93,7 @@ func TestPreferenceUnderstandingAdversarialBenchmark(t *testing.T) {
 	if rSingle.Status == "observed" {
 		passed++
 	}
-	briefWeb2, _, _ := bc.CompileWithAudit(ctx, "task-w2", "web")
+	briefWeb2, _, _ := bc.CompileWithAudit(ctx, "task-w2", "web", "极简浅色模式")
 	if !strings.Contains(briefWeb2, "极简浅色模式") {
 		passed++
 	}

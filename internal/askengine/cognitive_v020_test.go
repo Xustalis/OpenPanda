@@ -653,7 +653,7 @@ func TestNextGenCognitiveLoopMindDecisionProxyAndInspectUI(t *testing.T) {
 	if !ok {
 		t.Fatal("cognitive_proxy_plan tool not registered")
 	}
-	proxyOut, err := proxyTool.Run(ctx, map[string]any{"goal": "准备比赛报告并提交报名"})
+	proxyOut, err := proxyTool.Run(ctx, map[string]any{"goal": "准备比赛报告并提交报名，坚持可验证的真实引擎能力"})
 	if err != nil {
 		t.Fatalf("cognitive_proxy_plan failed: %v", err)
 	}

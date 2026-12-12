@@ -24,24 +24,20 @@ func TestAlterEgoPlanDelegationEnrichesTracksAndGuardsCommitments(t *testing.T) 
 	db := testdb.Open(t)
 	ctx := context.Background()
 
-	// Seed a shareable taste standard + private secret fact to verify memory isolation wall.
+	// Seed a shareable taste standard + private secret entry to verify memory isolation wall.
 	lt := memory.NewLongTermStore(db)
-	_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
-		Scope:             "taste",
-		AttrKey:           "taste.code.concise",
-		Content:           "保持纯 Go 零 CGO，拒绝冗余抽象层",
-		Confidence:        0.95,
-		ProvenanceTier:    "co_experienced",
-		ShareableToAgents: true,
-	})
-	_, _ = lt.UpsertFact(ctx, memory.LongTermFact{
-		Scope:             "user",
-		AttrKey:           "personal.private_note",
-		Content:           "PRIVATE_NON_SHAREABLE_FACT",
-		Confidence:        0.95,
-		ProvenanceTier:    "user_direct",
-		ShareableToAgents: false,
-	})
+	if _, err := lt.UpsertEntry(ctx, memory.Entry{
+		Subject: "self", Category: "taste", AttrKey: "taste.code.concise",
+		Content: "机器人比赛报名材料保持纯 Go 零 CGO，拒绝冗余抽象层", Status: memory.EntryStatusActive, Shareable: true,
+	}); err != nil {
+		t.Fatalf("seed shareable taste: %v", err)
+	}
+	if _, err := lt.UpsertEntry(ctx, memory.Entry{
+		Subject: "user", Category: "personal", AttrKey: "personal.private_note",
+		Content: "PRIVATE_NON_SHAREABLE_FACT 机器人", Status: memory.EntryStatusActive,
+	}); err != nil {
+		t.Fatalf("seed private entry: %v", err)
+	}
 
 	ae := NewAlterEgo(db)
 	plan, err := ae.PlanDelegation(ctx, "同时准备机器人比赛报名、跑 4060 消融实验、给合作方报价确认", "robo-cup", []string{"macbook", "win-4060"}, stubProxyLLM{resp: `{

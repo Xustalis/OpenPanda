@@ -35,6 +35,14 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 	if e != nil && e.db != nil {
 		mem.WithLongTerm(e.longTermStore())
 	}
+	if dir := e.vaultDir(); dir != "" {
+		mem.WithVault(memory.NewVault(dir))
+	}
+	// A tainted turn is tainted for its memory tools too: the model may not
+	// reach the curated tier through the user_requested assertion in one.
+	memCtx := func(ctx context.Context) context.Context {
+		return memory.WithTaintedTurn(ctx, askTaintedFromContext(ctx))
+	}
 	reg := entry.NewRegistry()
 
 	targetEnum := map[string]any{"type": "string", "enum": []string{"user", "memory", "project"}}
@@ -50,27 +58,28 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 			"properties": map[string]any{"target": targetEnum, "project": projectArg},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolRead, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolRead, args)
 		},
 	})
 
 	reg.Register(entry.Tool{
 		Name:        memory.ToolAdd,
-		Description: "Remember only confirmed, reusable long-term facts; upsert by stable key. No task outcomes, temporary requests or guesses. user: identity/preference/personal; memory: environment/convention; project: project knowledge. Read before correcting legacy entries.",
+		Description: "Remember only confirmed, reusable long-term facts; upsert by stable key. No task outcomes, temporary requests or guesses. user: identity/preference/personal; memory: environment/convention; project: project knowledge. Set user_requested only when the user asked you to remember it; anything else is logged for consolidation instead of written to long-term memory.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target":   targetEnum,
-				"entry":    map[string]any{"type": "string", "description": "Content to remember / 要记住的内容"},
-				"project":  projectArg,
-				"category": map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
-				"key":      map[string]any{"type": "string", "description": "Stable attribute key, independent of value; reuse it for changes (user.name, preference.language, build.command). Required together with category for facts that cannot be inferred."},
+				"target":         targetEnum,
+				"entry":          map[string]any{"type": "string", "description": "Content to remember / 要记住的内容"},
+				"project":        projectArg,
+				"category":       map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
+				"key":            map[string]any{"type": "string", "description": "Stable attribute key, independent of value; reuse it for changes (user.name, preference.language, build.command). Required together with category for facts that cannot be inferred."},
+				"user_requested": map[string]any{"type": "boolean", "description": "True only when the user explicitly asked you to remember this. A true value writes a curated entry; otherwise the request is recorded as an episodic event that waits for consolidation."},
 			},
 			"required": []string{"target", "entry"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolAdd, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolAdd, args)
 		},
 	})
 
@@ -91,7 +100,7 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 			"required": []string{"target", "old", "new"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolReplace, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolReplace, args)
 		},
 	})
 
@@ -109,7 +118,7 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 			"required": []string{"target", "old"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolRemove, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolRemove, args)
 		},
 	})
 

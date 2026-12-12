@@ -747,7 +747,7 @@ func NewCore(db *sql.DB, nodeID string, card ledger.Card, tier int, logger *slog
 		// half-open trial slot on an agent that may not run.
 		c.router.SetAgentBlocked(func(name string) bool { return c.breaker.Blocked("agent:" + name) })
 		if db != nil {
-			c.router.SetBriefCompiler(commander.NewBriefCompiler(memory.NewLongTermStore(db)))
+			c.router.SetBriefCompiler(commander.NewBriefCompiler(memory.NewLongTermStore(db)).WithAuditDB(db))
 		}
 	}
 	// P2-9: hand the task store and the audit log this node's identity so

@@ -72,6 +72,14 @@ func (e *Engine) vaultDir() string {
 	return ""
 }
 
+// personalMemoryBlock assembles the memory block of the trusted owner
+// conversation: the curated tier, 10-year recall and the cognitive sections.
+// Hermes files are migrated into the Vault at startup and are not read here;
+// Injector.Conversation remains for callers outside the ask path.
+func (e *Engine) personalMemoryBlock(ctx context.Context, prompt string) string {
+	return e.enrichCognitiveMemory(ctx, prompt, "")
+}
+
 // enrichCognitiveMemory augments the trusted owner conversation's memory block
 // with v0.2.0 10-year FTS5 recall, user-authored Open Vault five-profile lines,
 // 0-token Intent opportunity wake-ups, and optional functional tone state.

@@ -63,7 +63,7 @@ func NewAlterEgo(db *sql.DB) *AlterEgo {
 	lt := memory.NewLongTermStore(db)
 	return &AlterEgo{
 		db:       db,
-		compiler: commander.NewBriefCompiler(lt),
+		compiler: commander.NewBriefCompiler(lt).WithAuditDB(db),
 		ledger:   defense.NewCommitmentLedger(db),
 	}
 }
@@ -139,9 +139,10 @@ Rules:
 	}
 
 	// Compile whitelisted <cognitive_proxy_brief> (respects memory isolation wall).
+	// Decomposition runs before any task exists, so there is no task ID to audit against.
 	brief := ""
 	if a.compiler != nil {
-		brief, _ = a.compiler.Compile(ctx, project)
+		brief, _, _ = a.compiler.CompileWithAudit(ctx, "", project, goal)
 	}
 
 	plan := DelegationPlan{
