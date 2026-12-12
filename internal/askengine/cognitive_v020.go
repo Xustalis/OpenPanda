@@ -1594,6 +1594,12 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 			Origin:  origin,
 			Session: memory.SessionInteractive,
 		})
+		// Only a correction the owner made in a clean turn is an open question;
+		// one derived from a tainted turn would let external content steer the
+		// gravity field.
+		if origin == memory.OriginAgent && e.cfg != nil && strings.TrimSpace(e.cfg.Storage.MemoryPath) != "" {
+			_ = memory.AddFromUserCorrection(ctx, memory.NewUnresolvedStore(e.cfg.Storage.MemoryPath), c)
+		}
 	}
 
 	cmLedger := defense.NewCommitmentLedger(e.db)

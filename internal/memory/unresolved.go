@@ -49,8 +49,10 @@ func (s *UnresolvedStore) path() string {
 	return filepath.Join(s.dir, unresolvedFileName)
 }
 
-// Add records a new unresolved question (or reinforces an existing identical
-// question by resetting its weight to 1.0).
+// Add records a new unresolved question, or reinforces the identical question
+// from the same source by resetting its weight to 1.0. The same text raised by
+// another source is a question of its own: a failing task and a recurring
+// theme that happen to read alike are two open threads, not one.
 func (s *UnresolvedStore) Add(question, source string) (UnresolvedItem, error) {
 	question = strings.TrimSpace(question)
 	if question == "" {
@@ -71,7 +73,7 @@ func (s *UnresolvedStore) Add(question, source string) (UnresolvedItem, error) {
 	}
 	now := s.now().Unix()
 	for i := range items {
-		if strings.EqualFold(strings.TrimSpace(items[i].Question), question) {
+		if strings.EqualFold(strings.TrimSpace(items[i].Question), question) && items[i].Source == source {
 			items[i].Weight = 1.0
 			items[i].LastHit = now
 			if err := s.saveUnlocked(items); err != nil {

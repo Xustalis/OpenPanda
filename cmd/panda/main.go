@@ -621,6 +621,8 @@ func runDaemon(args []string) {
 		}
 		return nil
 	}), "primary")
+	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
+	consolidator.WithUnresolved(unresolved)
 	audit := security.NewAudit(db)
 	// P2-9: the consolidation audit records carry the same attestation as the
 	// kernel's. Install the signer before the scheduler goroutine starts —
@@ -666,7 +668,6 @@ func runDaemon(args []string) {
 	}, sensoryBrowser))
 	guard.Go(logger, "daemon: sensory proactive runner", cancel, func() { sensory.Run(ctx, 2*time.Minute) })
 
-	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
 	colliderModel := memory.NewLLMColliderModel(func() memory.PromptCompleter {
 		if client := coreNode.BusinessModel(); client != nil {
 			return client

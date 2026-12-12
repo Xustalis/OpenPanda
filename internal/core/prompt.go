@@ -724,6 +724,19 @@ func (c *Core) logProjectTask(title string, ok bool, project string, loc ...i18n
 	}
 }
 
+// logFailedTask records a failed task in the episodic event log and opens the
+// question it leaves behind in the unresolved list, so the gravity field knows
+// what keeps going wrong. failure is the reason the caller has at hand.
+func (c *Core) logFailedTask(title, project, failure string) {
+	c.logProjectTask(title, false, project)
+	if c.daily == nil {
+		return
+	}
+	if err := memory.AddFromFailedTask(context.Background(), memory.NewUnresolvedStore(c.daily.Root()), title, failure); err != nil {
+		c.logger.Warn("record failed task as unresolved", "err", err)
+	}
+}
+
 // WaitPostTaskDistillation blocks until the background post-task distillation
 // started by logProjectTask has finished. Production never waits; tests do.
 func (c *Core) WaitPostTaskDistillation() {

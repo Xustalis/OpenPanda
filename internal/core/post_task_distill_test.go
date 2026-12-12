@@ -190,3 +190,25 @@ func TestPostTaskDistillationSkipsFailedTasksAndMissingModel(t *testing.T) {
 		t.Fatalf("without a model nothing may be written: %+v", entries)
 	}
 }
+
+// A failed task opens a question in the unresolved list; the episodic log
+// keeps the outcome, the gravity field keeps the "why".
+func TestLogFailedTaskOpensUnresolvedQuestion(t *testing.T) {
+	db := testdb.Open(t)
+	dir := t.TempDir()
+	c := &Core{
+		db:     db,
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		daily:  memory.NewDaily(filepath.Join(dir, "daily")),
+	}
+	c.logFailedTask("修构建", "alpha", "staticcheck 报 SA4006")
+
+	items, err := memory.NewUnresolvedStore(dir).ListActive(0)
+	if err != nil {
+		t.Fatalf("list unresolved: %v", err)
+	}
+	if len(items) != 1 || items[0].Source != "failed_task" ||
+		!strings.Contains(items[0].Question, "修构建") || !strings.Contains(items[0].Question, "SA4006") {
+		t.Fatalf("failed task did not open a question: %+v", items)
+	}
+}

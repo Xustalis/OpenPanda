@@ -2750,7 +2750,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					}
 					return roundOutcome{}, fmt.Errorf("park overflowed task: %w", err)
 				}
-				c.logProjectTask(task.Title, false, task.Project)
+				c.logFailedTask(task.Title, task.Project, msg)
 				trackTask(c, task.Project, required, task.Title, false)
 				return roundOutcome{done: true, payload: bus.TaskResultPayload{
 					TaskID: taskID, AttemptID: attemptID, State: StateReview,
@@ -2781,7 +2781,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					}
 					return roundOutcome{}, fmt.Errorf("park refused task: %w", err)
 				}
-				c.logProjectTask(task.Title, false, task.Project)
+				c.logFailedTask(task.Title, task.Project, res.Stderr)
 				trackTask(c, task.Project, required, task.Title, false)
 				return roundOutcome{done: true, payload: bus.TaskResultPayload{
 					TaskID: taskID, AttemptID: attemptID, State: StateReview,
@@ -2821,7 +2821,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					}
 					return roundOutcome{}, fmt.Errorf("park failed agent recovery: %w", err)
 				}
-				c.logProjectTask(task.Title, false, task.Project)
+				c.logFailedTask(task.Title, task.Project, reason)
 				trackTask(c, task.Project, required, task.Title, false)
 				return roundOutcome{done: true, payload: bus.TaskResultPayload{
 					TaskID: taskID, AttemptID: attemptID, State: StateReview,
@@ -2840,7 +2840,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 				}
 				return roundOutcome{}, fmt.Errorf("fail: %w", err)
 			}
-			c.logProjectTask(task.Title, false, task.Project)
+			c.logFailedTask(task.Title, task.Project, res.Stderr)
 			trackTask(c, task.Project, required, task.Title, false)
 			// A receipt without a result can hide completed side effects.
 			// Only the existing timeout-with-checkpoint path can resume it.
@@ -3267,7 +3267,7 @@ func (c *Core) finalizeRun(ctx context.Context, taskID string, task Task, plan c
 				}
 				return bus.TaskResultPayload{}, fmt.Errorf("fail on acceptance: %w", err)
 			}
-			c.logProjectTask(task.Title, false, task.Project)
+			c.logFailedTask(task.Title, task.Project, reason)
 			trackTask(c, task.Project, required, task.Title, false)
 			return bus.TaskResultPayload{
 				TaskID: taskID, AttemptID: attemptID, State: StateFailed,

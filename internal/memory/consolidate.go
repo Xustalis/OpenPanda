@@ -52,12 +52,13 @@ type ConsolidationReport struct {
 // episodic event log, applies two gates in sequence, and rewrites the Vault
 // files under a content-hash guard.
 type Consolidator struct {
-	db        *sql.DB
-	vault     *Vault
-	completer PromptCompleter
-	modelTag  string
-	diary     *DreamDiary
-	now       func() time.Time
+	db         *sql.DB
+	vault      *Vault
+	completer  PromptCompleter
+	modelTag   string
+	diary      *DreamDiary
+	unresolved *UnresolvedStore
+	now        func() time.Time
 }
 
 // lazyCompleter resolves the model at call time, so a node that starts before
@@ -94,6 +95,14 @@ func NewConsolidator(db *sql.DB, vault *Vault, completer PromptCompleter, modelT
 // WithDiary attaches the DREAMS.md diary so an accepted sweep records itself.
 func (c *Consolidator) WithDiary(d *DreamDiary) *Consolidator {
 	c.diary = d
+	return c
+}
+
+// WithUnresolved attaches the unresolved list. A sweep then records the two
+// things it notices but must not decide: a theme that keeps coming back, and
+// two values for one key observed on the same day.
+func (c *Consolidator) WithUnresolved(u *UnresolvedStore) *Consolidator {
+	c.unresolved = u
 	return c
 }
 
@@ -134,6 +143,7 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 	if err := c.vault.EnsureScaffold(); err != nil {
 		return rep, err
 	}
+	c.recordContradictions(ctx)
 	cursor := c.cursor(ctx)
 	cands, maxSeq, err := c.light(ctx, cursor)
 	if err != nil {
@@ -151,13 +161,23 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 	}
 
 	var eligible []*candidate
+	cleanThemes := map[string]int{}
 	for _, cand := range cands {
-		rep.Themes[dominantTheme(cand.Text)]++
+		theme := dominantTheme(cand.Text)
+		rep.Themes[theme]++
+		if !structurallyExcluded(cand) {
+			cleanThemes[theme]++
+		}
 		if reason := c.gateOne(cand, recalled, existing); reason != "" {
 			rep.Rejected[cand.Text] = reason
 			continue
 		}
 		eligible = append(eligible, cand)
+	}
+	// REM: a theme that keeps coming back is an open question, not a memory.
+	// Untrusted and system content never gets to pose one.
+	for theme, count := range cleanThemes {
+		_ = AddFromRecurringTheme(ctx, c.unresolved, theme, count)
 	}
 	if len(eligible) == 0 {
 		return rep, c.saveCursor(ctx, maxSeq)
@@ -306,6 +326,61 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Count > out[j].Count })
 	return out, maxSeq, nil
+}
+
+// structurallyExcluded reports whether a candidate carries an origin or a
+// session kind that can never reach the curated tier, whatever its score.
+func structurallyExcluded(cand *candidate) bool {
+	for origin := range cand.Origins {
+		if origin == OriginUntrusted || origin == OriginSystem {
+			return true
+		}
+	}
+	for session := range cand.Sessions {
+		if session == SessionHeartbeat || session == SessionCron {
+			return true
+		}
+	}
+	return false
+}
+
+// recordContradictions opens a question for every pair of active curated
+// entries that share a key and an observed day but disagree on the value.
+// The sweep never picks one: the two lines stay until a person decides.
+func (c *Consolidator) recordContradictions(ctx context.Context) {
+	if c.unresolved == nil {
+		return
+	}
+	files, err := c.vault.CuratedFiles()
+	if err != nil {
+		return
+	}
+	for _, rel := range files {
+		raw, rerr := os.ReadFile(filepath.Join(c.vault.Root(), filepath.FromSlash(rel)))
+		if rerr != nil {
+			continue
+		}
+		// key -> observed day -> the first value seen for it that day.
+		values := map[string]map[string]string{}
+		for _, line := range strings.Split(string(raw), "\n") {
+			e, ok := ParseEntryLine(line)
+			if !ok || e.Status != EntryStatusActive || e.AttrKey == "" || e.ObservedAt == 0 {
+				continue
+			}
+			key := entryKey(e)
+			day := time.Unix(e.ObservedAt, 0).UTC().Format("2006-01-02")
+			if values[key] == nil {
+				values[key] = map[string]string{}
+			}
+			if prior, seen := values[key][day]; seen {
+				if prior != e.Content {
+					_ = AddFromContradiction(ctx, c.unresolved, prior, e.Content)
+				}
+				continue
+			}
+			values[key][day] = e.Content
+		}
+	}
 }
 
 // gateOne is the rule-based gate. It returns the rejection reason, or "" when
