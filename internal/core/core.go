@@ -91,6 +91,10 @@ type Core struct {
 	// daily feeds the Dreaming engine with a line per completed task. Nil
 	// disables daily logging.
 	daily *memory.Daily
+	// postTaskCompleter resolves the model used for post-task lesson
+	// distillation; nil falls back to the supervisor model.
+	postTaskCompleter func() memory.PromptCompleter
+	postTaskWG        sync.WaitGroup
 	// skills supplies progressive skill loading into agent execution context
 	// (docs/design/execution-and-defense.md). Nil disables skill injection.
 	skills *skills.Store

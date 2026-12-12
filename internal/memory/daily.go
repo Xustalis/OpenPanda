@@ -34,6 +34,14 @@ type Daily struct {
 // NewDaily wraps a daily/ directory.
 func NewDaily(dir string) *Daily { return &Daily{dir: dir} }
 
+// Root returns the memory root the daily directory belongs to.
+func (d *Daily) Root() string {
+	if d == nil || d.dir == "" {
+		return ""
+	}
+	return filepath.Dir(d.dir)
+}
+
 func (d *Daily) lock() (func(), error) {
 	if d.projectRoot == "" {
 		return lockRoot(d.dir)

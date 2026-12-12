@@ -4,6 +4,7 @@ package commander
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -138,6 +139,37 @@ func (c *BriefCompiler) briefEntries(ctx context.Context, projectScope string) [
 		return out
 	}
 	return append(out, proj...)
+}
+
+// DistillPostTaskLesson writes one reusable project lesson as a curated entry
+// inside project:<projectName>. An empty lesson writes nothing. The entry goes
+// through the Vault, so the curated file stays the authority, and it never
+// crosses into personal memory or a sibling project.
+func (c *BriefCompiler) DistillPostTaskLesson(ctx context.Context, vault *memory.Vault, projectName, taskTitle, outcome string, evidence []string, lesson string) (memory.Entry, error) {
+	projectName = strings.TrimSpace(projectName)
+	lesson = strings.TrimSpace(lesson)
+	if projectName == "" {
+		return memory.Entry{}, fmt.Errorf("commander: post-task distillation requires a non-empty project name")
+	}
+	if lesson == "" {
+		return memory.Entry{}, nil
+	}
+	if vault == nil {
+		return memory.Entry{}, fmt.Errorf("commander: post-task distillation requires a vault")
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(taskTitle))))
+	return c.store.AppendEntryToVault(ctx, vault, memory.Entry{
+		Subject:     "project:" + projectName,
+		Category:    "lesson",
+		AttrKey:     fmt.Sprintf("project.lesson.%x", sum[:4]),
+		Content:     lesson,
+		Status:      memory.EntryStatusActive,
+		Confidence:  0.85,
+		Shareable:   true,
+		SourceIDs:   evidence,
+		OriginClass: string(memory.OriginAgent),
+		SessionKind: string(memory.SessionBackground),
+	})
 }
 
 // DistillPostTask records a reusable project-level convention or pitfall

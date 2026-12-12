@@ -21,6 +21,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodecli"
 	"github.com/Xustalis/OpenPanda/internal/objectives"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	"github.com/Xustalis/OpenPanda/internal/scout"
 	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/skills"
@@ -714,16 +715,83 @@ func (c *Core) logProjectTask(title string, ok bool, project string, loc ...i18n
 	}); err != nil {
 		c.logger.Warn("append task observation", "err", err)
 	}
-	if ok && project != "" && c.db != nil {
-		// Post-task distillation (v0.2.0): write reusable project continuity strictly
-		// inside project:<name>, never crossing the isolation wall into personal memory.
-		// Derive a deterministic per-title attr_key so distinct settled tasks accumulate
-		// cleanly instead of overwriting a single row.
-		bc := commander.NewBriefCompiler(memory.NewLongTermStore(c.db))
-		sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(title))))
-		attrKey := fmt.Sprintf("task.settled.%x", sum[:4])
-		_, _ = bc.DistillPostTask(context.Background(), project, attrKey, security.Redact(line))
+	if ok && project != "" {
+		// Post-task distillation: one bounded model call extracts a reusable
+		// project lesson, written strictly inside project:<name>. It runs off
+		// the settlement path so a slow model never delays a task result.
+		c.postTaskWG.Add(1)
+		go c.distillPostTaskLesson(project, title)
 	}
+}
+
+// WaitPostTaskDistillation blocks until the background post-task distillation
+// started by logProjectTask has finished. Production never waits; tests do.
+func (c *Core) WaitPostTaskDistillation() {
+	c.postTaskWG.Wait()
+}
+
+// distillPostTaskLesson extracts one reusable project-level lesson from a
+// settled task and writes it as a project-scoped curated entry. Without a
+// model, or with nothing durable to say, it writes nothing: a status line is
+// not a lesson.
+func (c *Core) distillPostTaskLesson(project, title string) {
+	defer c.postTaskWG.Done()
+	if c.db == nil || c.daily == nil {
+		return
+	}
+	resolve := c.postTaskCompleter
+	if resolve == nil {
+		resolve = func() memory.PromptCompleter {
+			if m := c.BusinessModel(); m != nil {
+				return m
+			}
+			return nil
+		}
+	}
+	completer := resolve()
+	if completer == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bm := proactive.NewBudgetManager(c.db)
+	if err := bm.CanSpend(ctx, proactive.BucketOrganize, 400); err != nil {
+		return
+	}
+	const sys = `You are OpenPanda's post-task distiller. Given one settled task in a project, write ONE reusable project-level lesson a future task in the same project should apply: a convention, a pitfall, a command that works. Never restate the task and never write a status summary. Return STRICT JSON only: {"lesson":"..."}; use an empty string when the task teaches nothing durable.`
+	user := fmt.Sprintf("Project: %s\nTask: %s\nOutcome: success", project, title)
+	raw, err := completer.Complete(ctx, sys, user)
+	if err != nil {
+		return
+	}
+	_ = bm.Consume(ctx, proactive.BucketOrganize, int64(len(sys+user+raw)/4+40))
+	lesson := parsePostTaskLesson(raw)
+	if strings.TrimSpace(lesson) == "" {
+		return
+	}
+	vault := memory.NewVault(filepath.Join(c.daily.Root(), "vault"))
+	bc := commander.NewBriefCompiler(memory.NewLongTermStore(c.db))
+	if _, err := bc.DistillPostTaskLesson(ctx, vault, project, title, "success", []string{"task:" + title}, lesson); err != nil {
+		c.logger.Warn("post-task distillation", "err", err)
+	}
+}
+
+// parsePostTaskLesson pulls the lesson out of a model reply that may be
+// wrapped in prose or a code fence.
+func parsePostTaskLesson(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	start := strings.Index(cleaned, "{")
+	end := strings.LastIndex(cleaned, "}")
+	if start < 0 || end <= start {
+		return ""
+	}
+	var parsed struct {
+		Lesson string `json:"lesson"`
+	}
+	if err := json.Unmarshal([]byte(cleaned[start:end+1]), &parsed); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(parsed.Lesson)
 }
 
 // recordSkillUse bumps the use counters of the skills that were loaded into an
