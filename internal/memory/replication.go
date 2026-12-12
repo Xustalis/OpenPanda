@@ -1426,6 +1426,19 @@ func (r *Replicator) ApplyOutboxOnPrimary(ctx context.Context, items []SyncOutbo
 			if json.Unmarshal([]byte(it.PayloadJSON), &f) == nil && strings.TrimSpace(f.Content) != "" {
 				_, _ = r.store.UpsertFact(ctx, f)
 			}
+		case "event":
+			// A replica's episodic write: appended to the primary's chain
+			// under the event id the replica gave it, at the time it was
+			// written there. A retry that finds the id already present is a
+			// no-op.
+			var body outboxEvent
+			if json.Unmarshal([]byte(it.PayloadJSON), &body) == nil && strings.TrimSpace(body.EventID) != "" {
+				var present int
+				if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_events WHERE event_id = ?`, body.EventID).Scan(&present); err == nil && present == 0 {
+					_, _ = r.store.appendEventAt(ctx, body.EventID, body.Kind, body.Scope, body.Subject, body.ProvenanceTier,
+						OriginClass(body.OriginClass), SessionKind(body.SessionKind), body.Payload, body.CreatedAt)
+				}
+			}
 		}
 		acked = append(acked, key)
 	}

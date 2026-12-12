@@ -137,6 +137,8 @@ type LongTermStore struct {
 	db       *sql.DB
 	now      func() time.Time
 	embedder Embedder
+	// primary overrides the process-wide primary-brain check (see primary.go).
+	primary atomic.Value
 
 	// vecCompares counts exact cosine comparisons for the latency budget tests.
 	vecCompares atomic.Int64
@@ -296,6 +298,16 @@ func (s *LongTermStore) AppendEvent(ctx context.Context, kind, scope, provenance
 // HMAC payload hash and therefore the whole hash chain cover them, and are
 // also stored as columns for the promotion gate and retrieval.
 func (s *LongTermStore) AppendEventWithOrigin(ctx context.Context, in EventInput) (MemoryEvent, error) {
+	raw, origin, session, err := eventPayload(in)
+	if err != nil {
+		return MemoryEvent{}, err
+	}
+	return s.appendEvent(ctx, "", in.Kind, in.Scope, in.Subject, in.ProvenanceTier, origin, session, raw)
+}
+
+// eventPayload renders the payload JSON an event is stored with: the caller's
+// fields plus the provenance, which the hash chain therefore covers.
+func eventPayload(in EventInput) (string, OriginClass, SessionKind, error) {
 	payload := make(map[string]any, len(in.Payload)+3)
 	for k, v := range in.Payload {
 		payload[k] = v
@@ -315,12 +327,64 @@ func (s *LongTermStore) AppendEventWithOrigin(ctx context.Context, in EventInput
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return MemoryEvent{}, err
+		return "", "", "", err
 	}
-	return s.appendEvent(ctx, "", in.Kind, in.Scope, in.Subject, in.ProvenanceTier, origin, session, string(raw))
+	return string(raw), origin, session, nil
+}
+
+// EnqueueOutboxEvent queues an episodic write on a replica under an
+// idempotency key. The primary applies it through ApplyOutboxOnPrimary. An
+// empty key gets a fresh event id.
+func (s *LongTermStore) EnqueueOutboxEvent(ctx context.Context, idempotencyKey string, in EventInput) error {
+	raw, origin, session, err := eventPayload(in)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(idempotencyKey) == "" {
+		idempotencyKey = uuid.NewString()
+	}
+	return s.enqueueOutboxEvent(ctx, idempotencyKey, in.Kind, in.Scope, in.Subject, in.ProvenanceTier, origin, session, raw, s.now().Unix())
+}
+
+// outboxEvent is the envelope an 'event' outbox row carries: everything the
+// primary needs to append the event as its replica wrote it.
+type outboxEvent struct {
+	EventID        string `json:"event_id"`
+	Kind           string `json:"kind"`
+	Scope          string `json:"scope"`
+	Subject        string `json:"subject"`
+	ProvenanceTier string `json:"provenance_tier"`
+	OriginClass    string `json:"origin_class"`
+	SessionKind    string `json:"session_kind"`
+	Payload        string `json:"payload"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
+func outboxEventKey(eventID string) string { return "ev:" + eventID }
+
+func (s *LongTermStore) enqueueOutboxEvent(ctx context.Context, eventID, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string, createdAt int64) error {
+	row, err := json.Marshal(outboxEvent{
+		EventID: eventID, Kind: kind, Scope: scope, Subject: subject, ProvenanceTier: provenanceTier,
+		OriginClass: string(origin), SessionKind: string(session), Payload: payloadJSON, CreatedAt: createdAt,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO memory_sync_outbox(idempotency_key, op_kind, payload_json, created_at, flushed_at)
+		 VALUES(?, 'event', ?, ?, 0)`,
+		outboxEventKey(eventID), string(row), createdAt)
+	return err
 }
 
 func (s *LongTermStore) appendEvent(ctx context.Context, eventID, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string) (MemoryEvent, error) {
+	return s.appendEventAt(ctx, eventID, kind, scope, subject, provenanceTier, origin, session, payloadJSON, 0)
+}
+
+// appendEventAt is appendEvent with the event's own time: an outbox event
+// applied on the primary keeps the moment its replica recorded it, so a
+// capture written offline is not dated to the day the primary woke up.
+func (s *LongTermStore) appendEventAt(ctx context.Context, eventID, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string, createdAt int64) (MemoryEvent, error) {
 	if security.ClassifySensitivity(payloadJSON) == security.SensitivityS0 {
 		return MemoryEvent{}, security.ErrS0Blocked
 	}
@@ -330,6 +394,27 @@ func (s *LongTermStore) appendEvent(ctx context.Context, eventID, kind, scope, s
 	if strings.TrimSpace(provenanceTier) == "" {
 		provenanceTier = "user_direct"
 	}
+	if strings.TrimSpace(eventID) == "" {
+		eventID = uuid.NewString()
+	}
+	// A replica never appends to the chain: the event is queued in the
+	// outbox under its own id and applied by the primary, which is the only
+	// writer. The local node can still read it before it is flushed.
+	if !s.isPrimary() {
+		now := s.now().Unix()
+		if createdAt > 0 {
+			now = createdAt
+		}
+		if err := s.enqueueOutboxEvent(ctx, eventID, kind, scope, subject, provenanceTier, origin, session, payloadJSON, now); err != nil {
+			return MemoryEvent{}, err
+		}
+		return MemoryEvent{
+			EventID: eventID, Kind: strings.TrimSpace(kind), Scope: scope, Subject: subject,
+			ProvenanceTier: provenanceTier, PayloadJSON: payloadJSON, CreatedAt: now,
+			OriginClass: string(origin), SessionKind: string(session),
+		}, nil
+	}
+
 	secret, err := s.deviceHMACSecret(ctx)
 	if err != nil {
 		return MemoryEvent{}, err
@@ -352,8 +437,8 @@ func (s *LongTermStore) appendEvent(ctx context.Context, eventID, kind, scope, s
 	}
 
 	now := s.now().Unix()
-	if strings.TrimSpace(eventID) == "" {
-		eventID = uuid.NewString()
+	if createdAt > 0 {
+		now = createdAt
 	}
 	ev := MemoryEvent{
 		EventID:        eventID,

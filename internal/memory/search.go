@@ -5,6 +5,7 @@ package memory
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"math"
 	"sort"
 	"strings"
@@ -45,6 +46,9 @@ type SearchOptions struct {
 	ProjectKey string
 	MinScore   float64
 	Now        time.Time
+	// IncludeOutbox adds this node's own episodic writes that have not been
+	// flushed to the primary yet, so a replica reads what it just wrote.
+	IncludeOutbox bool
 }
 
 type searchCand struct {
@@ -114,6 +118,10 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 			return nil, err
 		}
 	}
+	var outboxDocs map[string]docMeta
+	if opts.IncludeOutbox {
+		outboxDocs = s.outboxCandidates(ctx, opts.Query, queryVec, cands, &order, &kwMax)
+	}
 
 	type scored struct {
 		hit SearchHit
@@ -133,7 +141,13 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 		if rel < minScore {
 			continue
 		}
-		meta, ok := s.resolveDoc(ctx, c.id, c.kind)
+		meta, ok := docMeta{}, false
+		if outboxDocs != nil {
+			meta, ok = outboxDocs[c.id]
+		}
+		if !ok {
+			meta, ok = s.resolveDoc(ctx, c.id, c.kind)
+		}
 		if !ok || meta.content == "" {
 			continue
 		}
@@ -191,6 +205,67 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 	}
 	s.bumpRecall(ctx, out, now)
 	return out, nil
+}
+
+// outboxSearchLimit bounds how many unflushed local events one search reads.
+const outboxSearchLimit = 50
+
+// outboxCandidates adds this node's unflushed episodic writes to the candidate
+// set. They are not in the chain and not in the index, so their lexical score
+// is the number of query tokens their payload carries and their vector is
+// computed now, for this search only.
+func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, queryVec []byte, cands map[string]*searchCand, order *[]string, kwMax *float64) map[string]docMeta {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT payload_json FROM memory_sync_outbox
+		 WHERE op_kind = 'event' AND flushed_at = 0 ORDER BY created_at DESC LIMIT ?`, outboxSearchLimit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var queryTokens []string
+	for _, tok := range ftsQueryTokens(query) {
+		queryTokens = append(queryTokens, strings.Trim(tok, `"`))
+	}
+	docs := make(map[string]docMeta)
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var body outboxEvent
+		if json.Unmarshal([]byte(raw), &body) != nil || body.EventID == "" {
+			continue
+		}
+		if _, exists := cands[body.EventID]; exists {
+			continue
+		}
+		haystack := " " + PreTokenizeFTS(body.Payload) + " "
+		kw := 0.0
+		for _, tok := range queryTokens {
+			if strings.Contains(haystack, " "+tok+" ") {
+				kw++
+			}
+		}
+		sem := 0.0
+		var vec []byte
+		if len(queryVec) > 0 && s.embedder != nil {
+			if v, verr := s.embedder.EmbedInt8(ctx, truncateRunes(body.Payload, 2000)); verr == nil && len(v) == len(queryVec) {
+				sem = CosineInt8(queryVec, v)
+				vec = v
+			}
+		}
+		if kw == 0 && sem < vectorMinCosine {
+			continue
+		}
+		cands[body.EventID] = &searchCand{id: body.EventID, kind: "event", scope: body.Scope, kw: kw, sem: sem, vec: vec}
+		*order = append(*order, body.EventID)
+		if kw > *kwMax {
+			*kwMax = kw
+		}
+		docs[body.EventID] = docMeta{kind: "event", subject: body.Subject, content: body.Payload, ts: body.CreatedAt}
+	}
+	return docs
 }
 
 // ftsRow is one lexical hit; score is -bm25 so that higher is better.

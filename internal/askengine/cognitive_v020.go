@@ -170,7 +170,9 @@ func (e *Engine) enrichCognitiveMemoryWithStrength(ctx context.Context, prompt, 
 
 		// 2. Hybrid recall and trigger injection share one query vector.
 		queryVec, _, _ := lt.EmbedQuery(ctx, prompt)
-		recallOpts := memory.SearchOptions{Query: prompt, QueryVec: queryVec, TopK: 5}
+		// IncludeOutbox: on a replica, what this node wrote itself is still
+		// in its outbox until the primary acks it; the reader must see it.
+		recallOpts := memory.SearchOptions{Query: prompt, QueryVec: queryVec, TopK: 5, IncludeOutbox: true}
 		var hits []memory.SearchHit
 		if angles := e.queryAngles(ctx, prompt); len(angles) > 0 {
 			hits, _ = lt.SearchMulti(ctx, append([]string{prompt}, angles...), recallOpts)

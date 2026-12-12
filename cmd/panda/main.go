@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -657,14 +658,24 @@ func runDaemon(args []string) {
 	// SensoryRunner (WorkspaceWatcher + WebWatcher + read-only IMAP + ICS + TTL GC).
 	brainCfg := brainLoopConfigFor(cfg)
 	coreNode.SetVaultSyncConfig(brainCfg.VaultRoot, brainCfg.VaultMounts)
+	brainMgr := core.NewBrainLeaseManager(db)
+	// The role decides who may write the event chain: the primary appends, a
+	// replica queues its episodic writes in the outbox. Until a lease exists
+	// this node is the primary of its own database.
+	var primary atomic.Bool
+	primary.Store(true)
+	if lease, initialized, lerr := brainMgr.Status(ctx); lerr == nil && initialized {
+		primary.Store(lease.OwnerNode == cfg.Node.Name)
+	}
+	memory.SetDefaultPrimaryFunc(primary.Load)
 	brainCfg.OnRoleChange = func(isPrimary bool, epoch int64) {
+		primary.Store(isPrimary)
 		if isPrimary {
 			logger.Info("brain lease active", "owner", cfg.Node.Name, "epoch", epoch)
 		} else {
 			logger.Warn("brain lease demoted to read-only replica", "node", cfg.Node.Name, "epoch", epoch)
 		}
 	}
-	brainMgr := core.NewBrainLeaseManager(db)
 	guard.Go(logger, "daemon: single-brain lease watchdog", nil, func() {
 		brainMgr.RunLeaseLoop(ctx, brainCfg)
 	})
