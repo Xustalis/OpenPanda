@@ -110,8 +110,67 @@ jobs:
           path: dist/panda-*-darwin-*.dmg
           if-no-files-found: error
 
+  # The Windows installer needs Windows tools (Inno Setup, signtool), so it
+  # is built on a Windows runner and handed to the release job as an artifact.
+  # Without a certificate in the environment the installer is built unsigned
+  # and the build log says SmartScreen will block it.
+  windows-installer:
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: webui/app/package-lock.json
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build web console (embedded into binary)
+        shell: pwsh
+        run: |
+          Push-Location webui/app
+          npm ci --no-fund --no-audit
+          npm run typecheck
+          npm run build
+          Pop-Location
+          if (-not (Test-Path webui/panel/dist/app/index.html)) { throw 'make web: dist/app/index.html missing' }
+
+      - name: Build the release binary
+        shell: pwsh
+        run: |
+          $ver = "$env:GITHUB_REF_NAME".TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -ldflags "-s -w -X github.com/Xustalis/OpenPanda/internal/version.Version=$ver -X github.com/Xustalis/OpenPanda/internal/version.Provenance=release" -o "dist/panda-$ver-windows-amd64.exe" ./cmd/panda
+
+      - name: Build and sign the installer
+        shell: pwsh
+        env:
+          OPENPANDA_WIN_CERT_PFX: ${{ secrets.OPENPANDA_WIN_CERT_PFX }}
+          OPENPANDA_WIN_CERT_PASSWORD: ${{ secrets.OPENPANDA_WIN_CERT_PASSWORD }}
+        run: pwsh -File scripts/build-windows-installer.ps1 -Version "${{ github.ref_name }}" -Arch amd64
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-installer
+          path: dist/panda-*-windows-amd64-setup.exe
+          if-no-files-found: error
+
   release:
-    needs: [preflight, macos-app]
+    needs: [preflight, macos-app, windows-installer]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -258,6 +317,12 @@ jobs:
           name: macos-dmg
           path: dist
 
+      - name: Download the Windows installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-installer
+          path: dist
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
@@ -282,6 +347,7 @@ jobs:
             dist/panda-*.tar.gz
             dist/panda-*.zip
             dist/panda-*.dmg
+            dist/panda-*-setup.exe
             dist/checksums.txt
             dist/checksums.txt.sig
             dist/openpanda.rb
