@@ -41,7 +41,7 @@ NPM_INSTALL ?= npm ci --no-fund --no-audit
 
 .PHONY: all build web web-test web-gate build-webui build-darwin-amd64 build-darwin-arm64 build-linux-arm64 build-linux-amd64 build-windows-amd64 build-windows-arm64 \
         release-darwin-amd64 release-darwin-arm64 release-linux-arm64 release-linux-amd64 release-windows-amd64 release-windows-arm64 \
-        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local
+        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local package-macos-app notarize-macos
 
 all: build
 
@@ -167,6 +167,23 @@ release-windows-arm64:
 # console is baked into every binary.
 package:
 	./scripts/package.sh $(VERSION)
+
+# macOS desktop distribution: a thin .app shell around the same binary, a
+# .dmg, and (with credentials in the environment) notarization. The scripts
+# print what they skipped when OPENPANDA_CODESIGN_IDENTITY /
+# OPENPANDA_NOTARY_PROFILE are not set; they never read a credential from the
+# repository.
+package-macos-app: build
+	./scripts/build-macos-app.sh $(VERSION)
+
+notarize-macos: package-macos-app
+	@if [ -n "$$OPENPANDA_NOTARY_PROFILE" ]; then \
+		dmg=$$(ls dist/panda-$(VERSION)-darwin-*.dmg | head -1); \
+		xcrun notarytool submit "$$dmg" --keychain-profile "$$OPENPANDA_NOTARY_PROFILE" --wait && \
+		xcrun stapler staple "$$dmg" && echo "notarized and stapled $$dmg"; \
+	else \
+		echo "未配置 OPENPANDA_NOTARY_PROFILE，跳过公证；产物未公证，Gatekeeper 会拦截下载的副本"; \
+	fi
 
 # The bundled Python adapters get a black-box leg of their own: fake CLIs on
 # PATH assert the argv/env/progress/timeout contracts, so an adapter flag
