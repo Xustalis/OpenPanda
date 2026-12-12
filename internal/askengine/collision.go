@@ -48,8 +48,7 @@ func (e *Engine) maybeCollide(ctx context.Context, c memory.PromptCompleter, mes
 	if msg == "" || strings.Contains(msg, "<untrusted_external_data") {
 		return CollisionNote{}, false
 	}
-	lt := e.longTermStore()
-	fragments := e.collisionFragments(ctx, lt, msg)
+	fragments := e.CollisionFragments(ctx, msg)
 	if len(fragments) == 0 {
 		return CollisionNote{}, false
 	}
@@ -101,10 +100,19 @@ func collisionUserPrompt(message string, fragments []string) string {
 	return b.String()
 }
 
-// collisionFragments picks the recent episodic fragments least like the
+// CollisionFragments picks the recent episodic fragments least like the
 // message: the point is to look where the search would not. Fragments that
 // carry the user's profile or the relationship record never go in — the
-// collision is between domains, not about who the user is.
+// collision is between domains, not about who the user is. It is what
+// maybeCollide would show the light model, exposed so the choice itself can
+// be checked.
+func (e *Engine) CollisionFragments(ctx context.Context, message string) []string {
+	if e == nil || e.db == nil {
+		return nil
+	}
+	return e.collisionFragments(ctx, e.longTermStore(), message)
+}
+
 func (e *Engine) collisionFragments(ctx context.Context, lt *memory.LongTermStore, message string) []string {
 	queryVec, queryTag, err := lt.EmbedQuery(ctx, message)
 	if err != nil || len(queryVec) == 0 {
