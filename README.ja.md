@@ -90,7 +90,7 @@ panda web       # ローカル Web コンソールを起動
 panda pair <peer-address>   # 相手側で `panda pair confirm` を実行して短縮コードを確認
 ```
 
-ソースからビルド：`git clone` 後に `make build`（Go ≥ 1.26.11、CGO 不要）。インプレース更新：`panda update`。
+ソースからビルド：`git clone` 後に `make build`（Go ≥ 1.26.12、CGO 不要）。インプレース更新：`panda update`。
 
 ---
 

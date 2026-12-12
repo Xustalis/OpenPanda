@@ -56,6 +56,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Changed
 
+- **Toolchain floor.** The minimum Go version is 1.26.12: five standard-library advisories (GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039, GO-2026-7037) are fixed there.
 - **Memory tools.** `memory_add` writes the curated tier only as an explicit user request in a clean turn; anything else is an episodic event. The agent brief is compiled from curated entries by their relevance to the task.
 - **Hermes files.** `USER.md`, `MEMORY.md` and `topics/` are migrated into the Vault at start-up. The legacy importer stays for one release cycle.
 

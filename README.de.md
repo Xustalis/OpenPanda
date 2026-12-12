@@ -90,7 +90,7 @@ Ein zweites Gerät im Netzwerk koppeln:
 panda pair <peer-address>   # Kurzcode auf Gerät B mit `panda pair confirm` bestätigen
 ```
 
-Aus dem Quellcode: `git clone` und `make build` (Go ≥ 1.26.11, ohne CGO). Update an Ort und Stelle: `panda update`.
+Aus dem Quellcode: `git clone` und `make build` (Go ≥ 1.26.12, ohne CGO). Update an Ort und Stelle: `panda update`.
 
 ---
 

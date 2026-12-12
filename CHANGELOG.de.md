@@ -50,6 +50,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Geändert
 
+- **Toolchain-Untergrenze.** Die minimale Go-Version ist 1.26.12: fünf Advisories der Standardbibliothek (GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039, GO-2026-7037) sind dort behoben.
 - **Speicherwerkzeuge.** `memory_add` schreibt die kuratierte Ebene nur als ausdrückliche Bitte des Nutzers in einer sauberen Runde; alles andere ist ein episodisches Ereignis. Das Agenten-Briefing wird aus kuratierten Einträgen nach ihrer Relevanz für die Aufgabe zusammengestellt.
 - **Hermes-Dateien.** `USER.md`, `MEMORY.md` und `topics/` werden beim Start in den Vault migriert. Der alte Importer bleibt einen Release-Zyklus lang.
 

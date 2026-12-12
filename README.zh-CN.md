@@ -90,7 +90,7 @@ panda web       # 启动本地网页控制台
 panda pair <对端地址>   # 在设备 B 运行 `panda pair confirm` 核对短码即可加入
 ```
 
-源码构建：`git clone` 后运行 `make build`（需 Go ≥ 1.26.11，无 CGO）。原地升级：`panda update`。
+源码构建：`git clone` 后运行 `make build`（需 Go ≥ 1.26.12，无 CGO）。原地升级：`panda update`。
 
 ---
 

@@ -90,7 +90,7 @@ Empareja un segundo equipo en tu red:
 panda pair <peer-address>   # confirma el código corto en el equipo B con `panda pair confirm`
 ```
 
-Desde el código fuente: `git clone` y `make build` (Go ≥ 1.26.11, sin CGO). Actualización en sitio: `panda update`.
+Desde el código fuente: `git clone` y `make build` (Go ≥ 1.26.12, sin CGO). Actualización en sitio: `panda update`.
 
 ---
 

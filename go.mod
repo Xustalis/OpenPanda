@@ -1,6 +1,6 @@
 module github.com/Xustalis/OpenPanda
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/charmbracelet/glamour v1.0.0

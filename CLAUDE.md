@@ -89,8 +89,9 @@ schedule of autonomous work it may draft, enqueue or execute inside the
 existing authorization kernel (design:
 `docs/design/v0.2.0/memory-and-autonomy-redesign.md`).
 
-Requires Go 1.26.11+ (the security floor in go.mod includes the
-GO-2026-6809 crypto/x509 fix and GO-2026-6859 HTTP fix). The build deliberately
+Requires Go 1.26.12+ (the security floor in go.mod includes the
+GO-2026-6809 crypto/x509 fix, the GO-2026-6859 HTTP fix and the five
+net/http and mime/multipart advisories fixed in 1.26.12). The build deliberately
 avoids CGO: even SQLite comes from
 `modernc.org/sqlite`, so cross-compilation is just `GOOS/GOARCH`.
 

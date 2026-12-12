@@ -50,6 +50,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ### 变更
 
+- **工具链下限。** 最低 Go 版本升到 1.26.12：五个标准库安全公告（GO-2026-7052、GO-2026-7051、GO-2026-7049、GO-2026-7039、GO-2026-7037）在该版本修复。
 - **记忆工具。** `memory_add` 只在干净轮次里作为用户显式要求才写策展层，其余一律写情节事件。给 Agent 的简报按与任务的相关度从策展条目编译。
 - **Hermes 文件。** `USER.md`、`MEMORY.md` 与 `topics/` 在启动时迁入 Vault；旧导入器保留一个发布周期。
 

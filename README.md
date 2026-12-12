@@ -90,7 +90,7 @@ Pair a second machine on your network:
 panda pair <peer-address>   # confirm the short code on device B with `panda pair confirm`
 ```
 
-From source: `git clone` then `make build` (Go ≥ 1.26.11, no CGO). Upgrade in place: `panda update`.
+From source: `git clone` then `make build` (Go ≥ 1.26.12, no CGO). Upgrade in place: `panda update`.
 
 ---
 

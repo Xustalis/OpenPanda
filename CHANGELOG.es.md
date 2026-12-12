@@ -50,6 +50,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Cambiado
 
+- **Mínimo de toolchain.** La versión mínima de Go pasa a 1.26.12: cinco avisos de la biblioteca estándar (GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039, GO-2026-7037) están corregidos ahí.
 - **Herramientas de memoria.** `memory_add` escribe el nivel curado solo como petición explícita del usuario en un turno limpio; todo lo demás es un evento episódico. El informe para agentes se compila desde entradas curadas según su relevancia para la tarea.
 - **Archivos Hermes.** `USER.md`, `MEMORY.md` y `topics/` se migran al Vault al arrancar. El importador antiguo se queda un ciclo de lanzamiento.
 
