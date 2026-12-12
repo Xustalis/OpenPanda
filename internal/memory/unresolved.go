@@ -3,6 +3,7 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+)
+
+// UnresolvedKind is the kind unresolved items carry in the shared memory
+// index; unresolvedDocPrefix opens their document IDs.
+const (
+	UnresolvedKind      = "unresolved"
+	unresolvedDocPrefix = "unresolved:"
 )
 
 const (
@@ -36,13 +44,91 @@ type UnresolvedItem struct {
 // UnresolvedStore persists UNRESOLVED.md under the memory directory with 0600
 // permissions and file locking.
 type UnresolvedStore struct {
-	dir string
-	now func() time.Time
+	dir   string
+	now   func() time.Time
+	index *LongTermStore
 }
 
 // NewUnresolvedStore opens (or lazily creates) UNRESOLVED.md inside dir.
 func NewUnresolvedStore(dir string) *UnresolvedStore {
 	return &UnresolvedStore{dir: dir, now: time.Now}
+}
+
+// WithIndex attaches the shared memory index: every item is searchable under
+// the unresolved kind, and a search resolves an item against this list, so an
+// index row whose item has since decayed away is never returned. Items
+// already in the list are indexed on attach; from then on Add keeps the index
+// current. Indexing is best-effort: a failure leaves the list itself intact.
+func (s *UnresolvedStore) WithIndex(lt *LongTermStore) *UnresolvedStore {
+	if s == nil || lt == nil {
+		return s
+	}
+	s.index = lt
+	lt.RegisterExternalResolver(UnresolvedKind, s.resolveForSearch)
+	s.syncIndex(context.Background())
+	return s
+}
+
+// Get returns one item by ID, whatever its weight.
+func (s *UnresolvedStore) Get(id string) (UnresolvedItem, bool) {
+	items, err := s.loadUnlocked()
+	if err != nil {
+		return UnresolvedItem{}, false
+	}
+	for _, it := range items {
+		if it.ID == id {
+			return it, true
+		}
+	}
+	return UnresolvedItem{}, false
+}
+
+func unresolvedDocID(id string) string { return unresolvedDocPrefix + id }
+
+// indexItem writes one item into the shared index.
+func (s *UnresolvedStore) indexItem(ctx context.Context, it UnresolvedItem) {
+	if s.index == nil {
+		return
+	}
+	_ = s.index.IndexExternal(ctx, unresolvedDocID(it.ID), UnresolvedKind, it.Source, it.Question)
+}
+
+// syncIndex indexes the items the index does not have yet.
+func (s *UnresolvedStore) syncIndex(ctx context.Context) {
+	if s.index == nil {
+		return
+	}
+	items, err := s.loadUnlocked()
+	if err != nil {
+		return
+	}
+	rows, err := s.index.db.QueryContext(ctx, `SELECT doc_id FROM memory_fts WHERE kind = ?`, UnresolvedKind)
+	if err != nil {
+		return
+	}
+	indexed := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			indexed[id] = true
+		}
+	}
+	_ = rows.Close()
+	for _, it := range items {
+		if !indexed[unresolvedDocID(it.ID)] {
+			s.indexItem(ctx, it)
+		}
+	}
+}
+
+// resolveForSearch is the index's way back to the list: an item that is gone
+// or has decayed below the floor is not a result.
+func (s *UnresolvedStore) resolveForSearch(_ context.Context, docID string) (string, string, int64, bool) {
+	it, ok := s.Get(strings.TrimPrefix(docID, unresolvedDocPrefix))
+	if !ok || it.Weight < unresolvedMinWeight {
+		return "", "", 0, false
+	}
+	return it.Source, it.Question, it.LastHit, true
 }
 
 func (s *UnresolvedStore) path() string {
@@ -79,6 +165,7 @@ func (s *UnresolvedStore) Add(question, source string) (UnresolvedItem, error) {
 			if err := s.saveUnlocked(items); err != nil {
 				return UnresolvedItem{}, err
 			}
+			s.indexItem(context.Background(), items[i])
 			return items[i], nil
 		}
 	}
@@ -98,6 +185,7 @@ func (s *UnresolvedStore) Add(question, source string) (UnresolvedItem, error) {
 	if err := s.saveUnlocked(items); err != nil {
 		return UnresolvedItem{}, err
 	}
+	s.indexItem(context.Background(), item)
 	return item, nil
 }
 

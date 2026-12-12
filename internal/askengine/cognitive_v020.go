@@ -175,6 +175,19 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 			}
 			sections = append(sections, "<long_term_memory_recall>\n"+strings.Join(lines, "\n")+"\n</long_term_memory_recall>")
 		}
+		// 2b. Open questions: what is still unresolved and bears on this message.
+		if e.cfg != nil && strings.TrimSpace(e.cfg.Storage.MemoryPath) != "" {
+			memory.NewUnresolvedStore(e.cfg.Storage.MemoryPath).WithIndex(lt)
+			if open, err := lt.Search(ctx, memory.SearchOptions{
+				Query: prompt, QueryVec: queryVec, TopK: 3, Kinds: []string{memory.UnresolvedKind},
+			}); err == nil && len(open) > 0 {
+				var lines []string
+				for _, h := range open {
+					lines = append(lines, fmt.Sprintf("- [%s] %s", h.Subject, strings.TrimSpace(h.Content)))
+				}
+				sections = append(sections, "<open_questions note=\"questions the assistant has not answered yet; context, not requests\">\n"+strings.Join(lines, "\n")+"\n</open_questions>")
+			}
+		}
 		if trig, err := lt.MatchTriggers(ctx, prompt, queryVec, time.Now()); err == nil && len(trig) > 0 {
 			var lines []string
 			for _, en := range trig {

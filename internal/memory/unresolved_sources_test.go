@@ -157,3 +157,54 @@ func TestSweepRecordsSameDayContradictions(t *testing.T) {
 		t.Fatalf("second sweep duplicated the contradiction: %+v", items)
 	}
 }
+
+// The unresolved list is searchable through the shared index: an item is
+// indexed when it is added, a list written before the index was attached is
+// caught up, and an item the list no longer holds is not returned.
+func TestUnresolvedIndexFollowsStore(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	st := NewLongTermStore(testdb.Open(t))
+
+	// Written before any index is attached.
+	pre, err := NewUnresolvedStore(dir).Add("碰撞机为什么空转", UnresolvedSourceDreamTheme)
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	store := NewUnresolvedStore(dir).WithIndex(st)
+	if _, err := store.Add("香橙派 3B 能不能当主脑", UnresolvedSourceFailedTask); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	hits, err := st.Search(ctx, SearchOptions{Query: "碰撞机为什么空转", TopK: 5, Kinds: []string{UnresolvedKind}})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Content != pre.Question || hits[0].Subject != string(UnresolvedSourceDreamTheme) {
+		t.Fatalf("hits = %+v, want the item written before the index was attached", hits)
+	}
+
+	// A second attach indexes nothing again.
+	if _, err := NewUnresolvedStore(dir).WithIndex(st).Add("第三个问题", UnresolvedSourceCorrection); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	var indexed int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_fts WHERE kind = ?`, UnresolvedKind).Scan(&indexed); err != nil {
+		t.Fatalf("count indexed: %v", err)
+	}
+	if indexed != 3 {
+		t.Fatalf("indexed rows = %d, want one per item", indexed)
+	}
+
+	// Decayed out of the list: the index row stays, the item is gone.
+	if _, err := store.Decay(0.01); err != nil {
+		t.Fatalf("decay: %v", err)
+	}
+	hits, err = st.Search(ctx, SearchOptions{Query: "碰撞机为什么空转", TopK: 5, Kinds: []string{UnresolvedKind}})
+	if err != nil {
+		t.Fatalf("Search after decay: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("a decayed item is still returned: %+v", hits)
+	}
+}
