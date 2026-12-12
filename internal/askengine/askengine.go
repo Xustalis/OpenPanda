@@ -2637,6 +2637,17 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			bgCtx := context.WithoutCancel(ctx)
 			e.distillOwnerTurn(bgCtx, prompt, res.Answer)
 			e.maybeDistillOwnerTurnSemanticAsync(bgCtx, client, prompt, res.Answer)
+			// One sentence at the end of the answer, when a light model finds
+			// a connection worth making. It changes nothing else.
+			if c := e.associationCompleter(); c != nil {
+				if note, ok := e.maybeCollide(bgCtx, c, prompt, time.Now()); ok {
+					suffix := "\n\n" + i18n.Tf(effectiveLocale, "ask.collision.note", "text", note.Text)
+					res.Answer += suffix
+					if cb.OnDelta != nil {
+						cb.OnDelta(suffix)
+					}
+				}
+			}
 		}
 		if scope.RoundID != "" {
 			_ = e.Conversations(nil).store.Finish(context.WithoutCancel(ctx), scope.RoundID, requestUsage().Total())
