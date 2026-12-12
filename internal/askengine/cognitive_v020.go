@@ -80,6 +80,33 @@ func (e *Engine) personalMemoryBlock(ctx context.Context, prompt string) string 
 	return e.enrichCognitiveMemory(ctx, prompt, "")
 }
 
+// queryAngles expands one message into retrieval angles when the user has
+// query expansion on and a light slot exists. Anything else — the setting
+// off, no light slot, a tainted message, a model failure — returns no angles
+// and the caller keeps the single-query search.
+func (e *Engine) queryAngles(ctx context.Context, prompt string) []string {
+	if e == nil || e.cfg == nil {
+		return nil
+	}
+	if enabled, _ := e.cfg.Assistant.QueryExpansionExplicit(); !enabled {
+		return nil
+	}
+	completer := e.semanticDistiller
+	if completer == nil {
+		completer = e.lightCompleter
+	}
+	if completer == nil {
+		return nil
+	}
+	actx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	angles, err := memory.ExpandQuery(actx, completer, prompt, 5)
+	if err != nil {
+		return nil
+	}
+	return angles
+}
+
 // enrichCognitiveMemory augments the trusted owner conversation's memory block
 // with v0.2.0 10-year FTS5 recall, user-authored Open Vault five-profile lines,
 // 0-token Intent opportunity wake-ups, and optional functional tone state.
@@ -134,7 +161,14 @@ func (e *Engine) enrichCognitiveMemory(ctx context.Context, prompt, base string)
 
 		// 2. Hybrid recall and trigger injection share one query vector.
 		queryVec, _, _ := lt.EmbedQuery(ctx, prompt)
-		if hits, err := lt.Search(ctx, memory.SearchOptions{Query: prompt, QueryVec: queryVec, TopK: 5}); err == nil && len(hits) > 0 {
+		recallOpts := memory.SearchOptions{Query: prompt, QueryVec: queryVec, TopK: 5}
+		var hits []memory.SearchHit
+		if angles := e.queryAngles(ctx, prompt); len(angles) > 0 {
+			hits, _ = lt.SearchMulti(ctx, append([]string{prompt}, angles...), recallOpts)
+		} else {
+			hits, _ = lt.Search(ctx, recallOpts)
+		}
+		if len(hits) > 0 {
 			var lines []string
 			for _, h := range hits {
 				lines = append(lines, fmt.Sprintf("- [%s/%s] %s", h.Kind, h.Subject, strings.TrimSpace(h.Content)))

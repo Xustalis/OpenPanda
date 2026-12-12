@@ -179,6 +179,10 @@ type Engine struct {
 	criticCompleter decision.CritiqueCompleter
 	// semanticDistiller optionally overrides the LLM used for background semantic L1 distillation in tests.
 	semanticDistiller memory.PromptCompleter
+	// lightCompleter is the light model slot: the registry row named "light".
+	// Per-turn association calls (query expansion) run on it; without it they
+	// degrade to pure retrieval.
+	lightCompleter memory.PromptCompleter
 	// computerUseCtrl optionally overrides auto-resolved panda-screen/panda-input controller in tests.
 	computerUseCtrl *work.ComputerUseController
 	// webHTTPClient optionally overrides HTTP transport for web_fetch_extract in tests.
@@ -1195,6 +1199,23 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 	}
 	e.attachEgressHooks(client)
 	e.client.Store(client)
+
+	// The light slot: a models: row named "light" (by alias or model id). It
+	// is billed to the foreground bucket like the primary model.
+	for _, m := range cfg.Models {
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = strings.TrimSpace(m.Model)
+		}
+		if name != "light" {
+			continue
+		}
+		if lc, err := entry.NewClient(m); err == nil {
+			e.attachEgressHooks(lc)
+			e.lightCompleter = lc
+		}
+		break
+	}
 
 	mcpCmd := opts.MCPCommand
 	if mcpCmd == "" {

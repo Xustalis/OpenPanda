@@ -61,3 +61,51 @@ func TestDistillCorrectionsOpenUnresolvedQuestion(t *testing.T) {
 		t.Fatalf("correction did not open a question: %+v", items)
 	}
 }
+
+// With a light slot and query expansion on, one message is searched from the
+// angles the light model derives, so a memory the message's own words do not
+// reach is still recalled. Without either, the single-query search is used.
+func TestQueryAnglesExpandRecall(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Storage.MemoryPath = filepath.Join(t.TempDir(), "memory")
+	const message = "帮我准备一下比赛"
+
+	// The curated file is the authority: seed through the Vault, or the
+	// engine's sync retires the entry as a line that no longer exists.
+	e := &Engine{cfg: cfg, db: db}
+	lt := memory.NewLongTermStore(db)
+	if _, err := lt.AppendEntryToVault(ctx, memory.NewVault(e.vaultDir()), memory.Entry{
+		Subject: "world", AttrKey: "world.deadline", Content: "报名截止是五月一日", Status: memory.EntryStatusActive,
+	}); err != nil {
+		t.Fatalf("seed entry: %v", err)
+	}
+
+	// The recall block is what the search produced; the bootstrap block lists
+	// every world entry and says nothing about the search.
+	recall := func(out string) string {
+		start := strings.Index(out, "<long_term_memory_recall>")
+		end := strings.Index(out, "</long_term_memory_recall>")
+		if start < 0 || end < start {
+			return ""
+		}
+		return out[start:end]
+	}
+
+	if out := e.enrichCognitiveMemory(ctx, message, ""); strings.Contains(recall(out), "报名截止是五月一日") {
+		t.Fatalf("the single-query search recalled it without a light slot:\n%s", recall(out))
+	}
+
+	e.semanticDistiller = stubSemanticCompleter{reply: `["报名截止"]`}
+	out := e.enrichCognitiveMemory(ctx, message, "")
+	if !strings.Contains(recall(out), "报名截止是五月一日") {
+		t.Fatalf("the expanded search did not recall it:\n%s", out)
+	}
+
+	off := false
+	cfg.Assistant.QueryExpansion = &off
+	if out := e.enrichCognitiveMemory(ctx, message, ""); strings.Contains(recall(out), "报名截止是五月一日") {
+		t.Fatalf("query expansion ran with the setting off:\n%s", recall(out))
+	}
+}

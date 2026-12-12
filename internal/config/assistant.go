@@ -25,6 +25,7 @@ type AssistantConfig struct {
 	BrainSyncToken       string             `yaml:"brain_sync_token,omitempty"`
 	BrainSyncTokenEnv    string             `yaml:"brain_sync_token_env,omitempty"`
 	Autonomy             AutonomyConfig     `yaml:"autonomy,omitempty"`
+	QueryExpansion       *bool              `yaml:"query_expansion,omitempty"`
 }
 
 // BrainPeerConfig describes one remote OpenPanda panel endpoint (e.g. Tailscale,
@@ -79,6 +80,16 @@ func (a AssistantConfig) SemanticDistillationExplicit() (enabled bool, explicit 
 		return true, false
 	}
 	return *a.SemanticDistillation, true
+}
+
+// QueryExpansionExplicit reports whether the user explicitly set
+// assistant.query_expansion and what value they chose. Unset means on: the
+// engine still needs a light model slot before it spends a call.
+func (a AssistantConfig) QueryExpansionExplicit() (enabled bool, explicit bool) {
+	if a.QueryExpansion == nil {
+		return true, false
+	}
+	return *a.QueryExpansion, true
 }
 
 // EffectiveWatchDirs returns trimmed non-empty extra watch directories.
