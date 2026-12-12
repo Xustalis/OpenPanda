@@ -73,6 +73,7 @@ type WorkProposal struct {
 	EstimatedTokens   int64
 	IntentID          string
 	SourceCardID      string
+	ProjectKey        string
 	Tainted           bool
 }
 
@@ -138,6 +139,7 @@ func (p *Planner) Propose(ctx context.Context, t Trigger) (WorkProposal, bool, e
 		Risks:      cleanLines(plan.Risks),
 		Tainted:    t.Tainted,
 		IntentID:   strings.TrimSpace(t.IntentID),
+		ProjectKey: strings.TrimSpace(t.ProjectKey),
 	}
 	// The model may only ask for what the slot allows; an action it asks for
 	// anyway is not silently dropped — it becomes a decision for the user.

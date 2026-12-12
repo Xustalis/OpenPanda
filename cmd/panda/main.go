@@ -627,13 +627,14 @@ func runDaemon(args []string) {
 
 	// Autonomous work: every model call it makes goes through the router, so
 	// the schedule's hours, budgets and egress accounting cannot be bypassed.
-	autonomyRouter := newAutonomyModelRouter(cfg, db, coreNode)
+	autonomy := newAutonomyRuntime(cfg, db, coreNode)
 	if cfg.Assistant.Autonomy.Enabled {
 		for _, slot := range cfg.Assistant.Autonomy.Slots {
-			if _, _, ok := autonomyRouter.For(slot.Purpose); !ok {
+			if _, _, ok := autonomy.router.For(slot.Purpose); !ok {
 				logger.Info("autonomous slot is not available right now", "purpose", slot.Purpose)
 			}
 		}
+		logger.Info("autonomous work schedule loaded", "slots", len(cfg.Assistant.Autonomy.Slots))
 	}
 	audit := security.NewAudit(db)
 	// P2-9: the consolidation audit records carry the same attestation as the
@@ -954,6 +955,23 @@ func memoryLimits(cfg *config.Config) memory.Limits {
 	}
 }
 
+// autonomyRuntime is what the daemon builds for autonomous work: the router
+// every autonomous model call goes through, and the executor that carries a
+// proposal out at the level it is allowed.
+type autonomyRuntime struct {
+	router   *proactive.ModelRouter
+	executor *proactive.Executor
+}
+
+func newAutonomyRuntime(cfg *config.Config, db *sql.DB, coreNode *core.Core) autonomyRuntime {
+	return autonomyRuntime{
+		router: newAutonomyModelRouter(cfg, db, coreNode),
+		executor: proactive.NewExecutor(db, proactive.NewLoopStore(db),
+			autonomySubmitter{core: coreNode, scratch: cfg.ScratchRoot()}, time.Now).
+			WithSpeculativeRoot(filepath.Join(cfg.ScratchRoot(), "speculative")),
+	}
+}
+
 // newAutonomyModelRouter builds the router autonomous work calls models
 // through: one completer factory per registry row (by alias or model id) and
 // the primary model as the fallback for slots that name none.
@@ -982,6 +1000,41 @@ func newAutonomyModelRouter(cfg *config.Config, db *sql.DB, coreNode *core.Core)
 		}
 		return nil
 	}, time.Now)
+}
+
+// autonomySubmitter queues autonomous work on the existing task pipeline. A
+// clean task in a project runs in an isolated copy of the project tree. A
+// tainted task, or one with no project, runs in a private directory of its own
+// instead, so nothing it does can reach the user's tree. The task's token
+// quota is the proposal's estimate; it never carries the user's tier-2
+// consent.
+type autonomySubmitter struct {
+	core    *core.Core
+	scratch string
+}
+
+func (s autonomySubmitter) SubmitAutonomous(ctx context.Context, spec proactive.TaskSpec) (string, error) {
+	in := core.TaskInput{Title: spec.Title, Intent: spec.Prompt}
+	if spec.Tainted || strings.TrimSpace(spec.Project) == "" {
+		dir := filepath.Join(s.scratch, "autonomy", spec.ProposalID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+		in.WorkDir = dir
+	} else {
+		in.Project = spec.Project
+		in.Isolate = true
+	}
+	task, err := s.core.Enqueue(ctx, in, core.DefaultQueueSpec())
+	if err != nil {
+		return "", err
+	}
+	if spec.BudgetTokens > 0 {
+		if err := s.core.TaskStore().SetTokenBudget(ctx, task.TaskID, spec.BudgetTokens); err != nil {
+			return "", err
+		}
+	}
+	return task.TaskID, nil
 }
 
 func fatal(step string, err error) {
