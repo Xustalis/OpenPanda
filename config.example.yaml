@@ -819,4 +819,23 @@ channels:
 #       token_env: "OPENPANDA_PEER_TOKEN"     # optional if nodes already share network.shared_secret
 #   brain_peer_urls: []
 #   brain_sync_token_env: ""                  # optional fallback Bearer token env for brain_peer_urls
+#   # Autonomous work: one slot per purpose. level is draft | enqueue | execute; a tainted
+#   # source is always capped at sandboxed execution, and execute without every Grant in
+#   # allowed_actions falls back to draft. model is a name from `models:` (empty = primary).
+#   autonomy:
+#     enabled: false
+#     slots:
+#       - purpose: sense_summarize            # sense_summarize | speculative_prep | campaign_pave | collision | code_fix | research | weekly_review
+#         model: light
+#         level: draft
+#         allowed_actions: []                 # registered action classes only, e.g. browser.read
+#         bucket: organize                    # organize | work
+#         daily_limit_tokens: 20000
+#         active_hours: "09:00-23:00"
+#       - purpose: code_fix
+#         model: ""
+#         level: execute
+#         allowed_actions: [fs.write.worktree, test.run]
+#         bucket: work
+#         daily_limit_tokens: 100000
 

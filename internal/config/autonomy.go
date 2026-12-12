@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package config
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/defense"
+)
+
+// AutonomyPurposes are the kinds of work the assistant may do on its own
+// initiative (design §9.3). A slot names one of them; everything else the
+// assistant does is a response to a person.
+var AutonomyPurposes = []string{
+	"sense_summarize",
+	"speculative_prep",
+	"campaign_pave",
+	"collision",
+	"code_fix",
+	"research",
+	"weekly_review",
+}
+
+// The levels a slot may be configured at. sandbox is not one of them: it is
+// what a tainted source is capped to at runtime, never something to ask for.
+const (
+	AutonomyLevelDraft   = "draft"
+	AutonomyLevelEnqueue = "enqueue"
+	AutonomyLevelExecute = "execute"
+	AutonomyLevelSandbox = "sandbox"
+)
+
+// autonomyBuckets are the budget buckets autonomous work may spend from. The
+// foreground bucket belongs to the person typing; autonomous work never
+// competes with that.
+var autonomyBuckets = map[string]bool{"organize": true, "work": true}
+
+var activeHoursRe = regexp.MustCompile(`^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$`)
+
+// AutonomyConfig is the model schedule of autonomous work: one slot per
+// purpose, each naming the model, the level of initiative, the actions it may
+// take, the budget it draws from and the hours it may run in.
+type AutonomyConfig struct {
+	Enabled bool           `yaml:"enabled"`
+	Slots   []AutonomySlot `yaml:"slots,omitempty"`
+}
+
+// AutonomySlot is one row of the schedule.
+type AutonomySlot struct {
+	Purpose          string   `yaml:"purpose"`
+	Model            string   `yaml:"model,omitempty"`
+	Level            string   `yaml:"level"`
+	AllowedActions   []string `yaml:"allowed_actions,omitempty"`
+	Bucket           string   `yaml:"bucket"`
+	DailyLimitTokens int64    `yaml:"daily_limit_tokens,omitempty"`
+	ActiveHours      string   `yaml:"active_hours,omitempty"`
+}
+
+// Validate checks every slot against the closed sets it may name. An empty
+// level is the safe floor (draft), not an error; an unknown purpose, level,
+// bucket or action class is.
+func (a AutonomyConfig) Validate() error {
+	for i, s := range a.Slots {
+		if err := s.validate(); err != nil {
+			return fmt.Errorf("assistant.autonomy.slots[%d] (%s): %w", i, s.Purpose, err)
+		}
+	}
+	return nil
+}
+
+func (s AutonomySlot) validate() error {
+	purpose := strings.TrimSpace(s.Purpose)
+	known := false
+	for _, p := range AutonomyPurposes {
+		if p == purpose {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return fmt.Errorf("unknown purpose %q (want one of %s)", s.Purpose, strings.Join(AutonomyPurposes, ", "))
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Level)) {
+	case "", AutonomyLevelDraft, AutonomyLevelEnqueue, AutonomyLevelExecute:
+	default:
+		return fmt.Errorf("unknown level %q (want %s, %s or %s; %s is derived at runtime)",
+			s.Level, AutonomyLevelDraft, AutonomyLevelEnqueue, AutonomyLevelExecute, AutonomyLevelSandbox)
+	}
+	if !autonomyBuckets[strings.TrimSpace(s.Bucket)] {
+		return fmt.Errorf("unknown bucket %q (want organize or work)", s.Bucket)
+	}
+	for _, action := range s.AllowedActions {
+		if _, ok := defense.BuiltinActionClasses[strings.TrimSpace(action)]; !ok {
+			return fmt.Errorf("allowed_actions: %q is not a registered action class", action)
+		}
+	}
+	if s.DailyLimitTokens < 0 {
+		return fmt.Errorf("daily_limit_tokens must not be negative")
+	}
+	// No window means always; a window that is present must parse.
+	if strings.TrimSpace(s.ActiveHours) != "" {
+		if _, _, ok := s.activeMinutes(); !ok {
+			return fmt.Errorf("active_hours %q is not HH:MM-HH:MM", s.ActiveHours)
+		}
+	}
+	return nil
+}
+
+// Slot returns the slot configured for a purpose.
+func (a AutonomyConfig) Slot(purpose string) (AutonomySlot, bool) {
+	purpose = strings.TrimSpace(purpose)
+	for _, s := range a.Slots {
+		if strings.TrimSpace(s.Purpose) == purpose {
+			return s, true
+		}
+	}
+	return AutonomySlot{}, false
+}
+
+// EffectiveLevel is the level a slot actually runs at. A tainted source is
+// capped at sandboxed execution whatever the slot asks for; execute without
+// every Grant it needs falls back to a draft. Enqueue needs no Grant of its
+// own: the task pipeline applies its own authorization to what is queued.
+func (s AutonomySlot) EffectiveLevel(hasGrant bool, tainted bool) string {
+	level := strings.ToLower(strings.TrimSpace(s.Level))
+	if level == "" || level == AutonomyLevelDraft {
+		return AutonomyLevelDraft
+	}
+	if tainted {
+		return AutonomyLevelSandbox
+	}
+	if level == AutonomyLevelExecute && !hasGrant {
+		return AutonomyLevelDraft
+	}
+	return level
+}
+
+// WithinActiveHours reports whether now falls in the slot's window. A window
+// whose end is before its start wraps past midnight. A slot without a window
+// is always active.
+func (s AutonomySlot) WithinActiveHours(now time.Time) bool {
+	start, end, ok := s.activeMinutes()
+	if !ok {
+		return true
+	}
+	minute := now.Hour()*60 + now.Minute()
+	if start <= end {
+		return minute >= start && minute < end
+	}
+	return minute >= start || minute < end
+}
+
+func (s AutonomySlot) activeMinutes() (start, end int, ok bool) {
+	m := activeHoursRe.FindStringSubmatch(strings.TrimSpace(s.ActiveHours))
+	if m == nil {
+		return 0, 0, false
+	}
+	return atoiMinutes(m[1], m[2]), atoiMinutes(m[3], m[4]), true
+}
+
+func atoiMinutes(hour, minute string) int {
+	h, m := 0, 0
+	for _, r := range hour {
+		h = h*10 + int(r-'0')
+	}
+	for _, r := range minute {
+		m = m*10 + int(r-'0')
+	}
+	return h*60 + m
+}
+
+// ModelKnown reports whether the slot's model reference resolves: empty or
+// "primary" is the primary model; anything else must be a row of the models
+// registry, by alias or by model id.
+func (s AutonomySlot) ModelKnown(models []ModelConfig) bool {
+	name := strings.TrimSpace(s.Model)
+	if name == "" || name == "primary" {
+		return true
+	}
+	for _, m := range models {
+		if m.Name == name || m.Model == name {
+			return true
+		}
+	}
+	return false
+}

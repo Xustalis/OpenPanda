@@ -24,6 +24,7 @@ type AssistantConfig struct {
 	BrainPeers           []BrainPeerConfig  `yaml:"brain_peers,omitempty"`
 	BrainSyncToken       string             `yaml:"brain_sync_token,omitempty"`
 	BrainSyncTokenEnv    string             `yaml:"brain_sync_token_env,omitempty"`
+	Autonomy             AutonomyConfig     `yaml:"autonomy,omitempty"`
 }
 
 // BrainPeerConfig describes one remote OpenPanda panel endpoint (e.g. Tailscale,

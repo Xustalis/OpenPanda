@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"time"
+
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/storage"
 )
@@ -67,5 +70,79 @@ func TestCheckV020AssistantMemoryChainVaultsAndRSS(t *testing.T) {
 	}
 	if !foundFail {
 		t.Fatalf("expected doctor.vaults.fail on missing mount, got %+v", checks2)
+	}
+}
+
+// The autonomy table is diagnosed where it is enforced: a disabled table is
+// a note, an execute slot without its Grant is a problem, and so is a model
+// the registry does not have.
+func TestCheckV020AssistantAutonomy(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "panda.db")
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	if err := storage.Migrate(db); err != nil {
+		t.Fatalf("storage.Migrate: %v", err)
+	}
+	_ = db.Close()
+
+	cfg := config.Default()
+	cfg.Storage.DBPath = dbPath
+	find := func(checks []Check, key string) (Check, bool) {
+		for _, c := range checks {
+			if c.Key == key {
+				return c, true
+			}
+		}
+		return Check{}, false
+	}
+
+	if c, ok := find(checkV020Assistant(cfg), "doctor.autonomy.disabled"); !ok || !c.OK {
+		t.Fatalf("disabled autonomy must be reported as a note, got %+v", checkV020Assistant(cfg))
+	}
+
+	cfg.Assistant.Autonomy = config.AutonomyConfig{
+		Enabled: true,
+		Slots: []config.AutonomySlot{{
+			Purpose: "code_fix", Model: "ghost", Level: "execute",
+			AllowedActions: []string{"fs.write.worktree"}, Bucket: "work", DailyLimitTokens: 100000,
+		}},
+	}
+	checks := checkV020Assistant(cfg)
+	if c, ok := find(checks, "doctor.autonomy.missing_grant"); !ok || c.OK {
+		t.Fatalf("execute slot without a grant must be reported, got %+v", checks)
+	}
+	if c, ok := find(checks, "doctor.autonomy.unknown_model"); !ok || c.OK {
+		t.Fatalf("unknown slot model must be reported, got %+v", checks)
+	}
+
+	db, err = storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	if _, err := defense.NewGrantStore(db).CreateUserGrant(context.Background(), "fs.write.worktree", "{}", time.Hour, "user_confirmed"); err != nil {
+		t.Fatalf("CreateUserGrant: %v", err)
+	}
+	_ = db.Close()
+	cfg.Assistant.Autonomy.Slots[0].Model = ""
+	checks = checkV020Assistant(cfg)
+	if _, ok := find(checks, "doctor.autonomy.missing_grant"); ok {
+		t.Fatalf("granted slot still reported as missing a grant: %+v", checks)
+	}
+	if _, ok := find(checks, "doctor.autonomy.unknown_model"); ok {
+		t.Fatalf("a slot on the primary model reported as an unknown model: %+v", checks)
+	}
+
+	// A name no registry row provides is unknown, alias-sounding or not.
+	cfg.Assistant.Autonomy.Slots[0].Model = "light"
+	cfg.Models = nil
+	if c, ok := find(checkV020Assistant(cfg), "doctor.autonomy.unknown_model"); !ok || c.OK {
+		t.Fatalf("light without a registry row must be reported, got %+v", c)
+	}
+	cfg.Models = []config.ModelConfig{{Name: "light", Model: "deepseek-flash"}}
+	if _, ok := find(checkV020Assistant(cfg), "doctor.autonomy.unknown_model"); ok {
+		t.Fatal("a registry row named light was reported as an unknown model")
 	}
 }

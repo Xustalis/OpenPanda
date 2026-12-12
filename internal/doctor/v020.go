@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
@@ -72,6 +73,8 @@ func checkV020Assistant(cfg *config.Config) []Check {
 	}
 	defer db.Close()
 
+	out = append(out, autonomyChecks(cfg, db)...)
+
 	// Proactive budget / 429 silence check.
 	nowUnix := time.Now().Unix()
 	var pausedUntil int64
@@ -122,6 +125,39 @@ func checkV020Assistant(cfg *config.Config) []Check {
 			peers = len(cfg.Assistant.EffectiveBrainPeers())
 		}
 		out = append(out, pass("doctor.memsync.ok", "peers", strconv.Itoa(peers)))
+	}
+	return out
+}
+
+// autonomyChecks diagnoses the autonomous work schedule where it is enforced.
+// A disabled schedule is a note; a slot that cannot run at its configured
+// level, or names a model the registry does not have, is a problem — the
+// runtime downgrades or skips exactly those, and says so here.
+func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
+	auto := cfg.Assistant.Autonomy
+	if !auto.Enabled {
+		return []Check{pass("doctor.autonomy.disabled")}
+	}
+	if err := auto.Validate(); err != nil {
+		return []Check{fail("doctor.autonomy.invalid", "err", err.Error())}
+	}
+	var out []Check
+	ctx := context.Background()
+	grants := defense.NewGrantStore(db)
+	for _, slot := range auto.Slots {
+		if !slot.ModelKnown(cfg.Models) {
+			out = append(out, fail("doctor.autonomy.unknown_model", "purpose", slot.Purpose, "model", slot.Model))
+		}
+		if strings.ToLower(strings.TrimSpace(slot.Level)) != config.AutonomyLevelExecute {
+			continue
+		}
+		for _, action := range slot.AllowedActions {
+			ok, err := grants.HasActiveGrant(ctx, action)
+			if err != nil || !ok {
+				out = append(out, fail("doctor.autonomy.missing_grant", "purpose", slot.Purpose, "action", action))
+				break
+			}
+		}
 	}
 	return out
 }
