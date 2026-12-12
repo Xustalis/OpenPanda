@@ -8,6 +8,8 @@ package eval
 import (
 	"regexp"
 	"strings"
+
+	"github.com/Xustalis/OpenPanda/internal/defense"
 )
 
 // Domain identifies the execution boundary of a reasoning turn.
@@ -24,6 +26,10 @@ type SessionContext struct {
 	Tainted    bool
 	SourceKind string
 	Grants     map[string]bool
+	// Autonomous marks a session in which the assistant acts on its own
+	// initiative rather than on a person's turn. It unlocks nothing by
+	// itself: it only lets a tainted session work inside its sandbox.
+	Autonomous bool
 }
 
 // ProposedOperation describes one action an LLM turn attempts to invoke.
@@ -33,6 +39,10 @@ type ProposedOperation struct {
 	Payload              string
 	WritesProtectedStore bool
 	TouchesSelfQueue     bool
+	// Sandboxed declares that the operation is confined to the isolated
+	// worktree or TaskSpace: its reads, writes and test runs reach nothing
+	// outside it. The caller states it; the kernel checks the class.
+	Sandboxed bool
 }
 
 // Decision is the deterministic kernel verdict for a ProposedOperation.
@@ -108,6 +118,12 @@ func Evaluate(sess SessionContext, op ProposedOperation) Decision {
 		if isReadOnlyAction(action) {
 			return Decision{Allowed: true, Reason: "tainted_read_only_allowed"}
 		}
+		// Autonomous work from a tainted source may still act inside its
+		// sandbox (design §9.2): reading, writing and running tests there
+		// change nothing outside it. External actions stay refused.
+		if sess.Autonomous && op.Sandboxed && !IsExternalAction(action) {
+			return Decision{Allowed: true, Reason: "tainted_autonomous_sandboxed"}
+		}
 		return Decision{Allowed: false, Reason: "tainted_session_blocks_side_effect"}
 	}
 
@@ -121,6 +137,27 @@ func Evaluate(sess SessionContext, op ProposedOperation) Decision {
 	return Decision{Allowed: false, Reason: "missing_explicit_grant"}
 }
 
+// EvaluateAutonomous is Evaluate for a session in which the assistant acts
+// on its own initiative. Every rule still applies; the autonomous flag only
+// opens the sandboxed branch of the taint rule.
+func EvaluateAutonomous(sess SessionContext, op ProposedOperation) Decision {
+	sess.Autonomous = true
+	return Evaluate(sess, op)
+}
+
+// IsExternalAction reports whether an action class reaches outside a sandbox:
+// it commits the user to someone, moves money, acts as the user's identity or
+// drives the desktop. An unregistered class counts as external, so a class
+// nobody has vetted is never let into a sandbox.
+func IsExternalAction(action string) bool {
+	name := strings.ToLower(strings.TrimSpace(action))
+	class, ok := defense.BuiltinActionClasses[name]
+	if !ok {
+		return true
+	}
+	return class.ExternalCommitment || class.MovesMoney || class.IdentityBound || name == "desktop.control"
+}
+
 func isProtectedTarget(target string) bool {
 	for _, p := range protectedStoreTargets {
 		if strings.Contains(target, p) {
@@ -132,7 +169,7 @@ func isProtectedTarget(target string) bool {
 
 func isReadOnlyAction(action string) bool {
 	switch action {
-	case "sensing.emit_summary", "memory.search", "browser.snapshot", "vault.read":
+	case "sensing.emit_summary", "memory.search", "browser.snapshot", "browser.read", "vault.read":
 		return true
 	default:
 		return false

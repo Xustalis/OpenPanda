@@ -48,3 +48,25 @@ func TestGrantStoreAndCommitmentLedger(t *testing.T) {
 		t.Fatalf("unexpected commitments: %+v err=%v", list, err)
 	}
 }
+
+// The sandboxed classes autonomous work needs: a read, a write inside the
+// worktree, and a test run. Reading is automatic; the other two are asked.
+func TestBuiltinActionClassesIncludeSandboxedClasses(t *testing.T) {
+	for name, wantMode := range map[string]string{
+		"browser.read":      "auto",
+		"fs.write.worktree": "ask",
+		"test.run":          "ask",
+	} {
+		class, ok := BuiltinActionClasses[name]
+		if !ok {
+			t.Errorf("action class %q is not registered", name)
+			continue
+		}
+		if class.Name != name || class.DefaultMode != wantMode {
+			t.Errorf("%q = %+v, want default mode %q", name, class, wantMode)
+		}
+		if class.ExternalCommitment || class.MovesMoney || class.IdentityBound {
+			t.Errorf("%q must not be an external, monetary or identity-bound class: %+v", name, class)
+		}
+	}
+}
