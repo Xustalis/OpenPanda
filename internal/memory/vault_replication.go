@@ -352,6 +352,11 @@ func ApplyVaultFilesCAS(
 	if strings.TrimSpace(vaultRoot) != "" {
 		_ = NewVault(vaultRoot).EnsureScaffold()
 	}
+	// Conflict copies are the primary's instrument: there, a local edit that
+	// the last sync did not produce is a human edit and must survive. On a
+	// replica the curated tier is read-only — the file is the primary's, and
+	// the primary's version simply wins.
+	primary := NewLongTermStore(db).isPrimary()
 
 	readSyncedHash := func(rel string) string {
 		if db == nil {
@@ -414,7 +419,7 @@ func ApplyVaultFilesCAS(
 			// If local file already existed with non-default human edits and does not
 			// match the last synced baseline, preserve user's file and save conflict copy.
 			isStarterDefault := baseline == "" && isDefaultScaffoldProfile(cleanRel, string(existing))
-			if !isStarterDefault && baseline != localHash {
+			if !isStarterDefault && baseline != localHash && primary {
 				ts := now.UTC().Format("20060102T150405Z")
 				ext := filepath.Ext(target)
 				base := strings.TrimSuffix(target, ext)

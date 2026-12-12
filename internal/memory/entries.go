@@ -276,6 +276,12 @@ func (s *LongTermStore) AppendEntryToVaultCAS(ctx context.Context, v *Vault, e E
 	if v == nil {
 		return Entry{}, errors.New("memory: nil vault")
 	}
+	// The curated file is written by the primary brain alone. A replica
+	// receives the file through Vault replication and indexes it; a local
+	// write here would be overwritten by the next sync and could never win.
+	if !s.isPrimary() {
+		return Entry{}, ErrNotPrimaryBrain
+	}
 	if security.ClassifySensitivity(e.Content) == security.SensitivityS0 {
 		return Entry{}, security.ErrS0Blocked
 	}

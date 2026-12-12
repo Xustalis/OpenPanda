@@ -61,6 +61,9 @@ type Consolidator struct {
 	diary      *DreamDiary
 	unresolved *UnresolvedStore
 	now        func() time.Time
+	// primaryCheck overrides the process-wide primary-brain role for this
+	// consolidator; nil follows the process default.
+	primaryCheck func() bool
 }
 
 // lazyCompleter resolves the model at call time, so a node that starts before
@@ -98,6 +101,19 @@ func NewConsolidator(db *sql.DB, vault *Vault, completer PromptCompleter, modelT
 func (c *Consolidator) WithDiary(d *DreamDiary) *Consolidator {
 	c.diary = d
 	return c
+}
+
+// SetPrimaryFunc overrides the primary-brain check for this consolidator.
+func (c *Consolidator) SetPrimaryFunc(f func() bool) *Consolidator {
+	c.primaryCheck = f
+	return c
+}
+
+func (c *Consolidator) isPrimary() bool {
+	if c.primaryCheck != nil {
+		return c.primaryCheck()
+	}
+	return NewLongTermStore(c.db).isPrimary()
 }
 
 // WithUnresolved attaches the unresolved list. A sweep then records the two
@@ -144,6 +160,11 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 	rep := ConsolidationReport{Rejected: map[string]string{}, Themes: map[string]int{}}
 	if c.db == nil || c.vault == nil {
 		return rep, errors.New("memory: consolidator needs a database and a vault")
+	}
+	if !c.isPrimary() {
+		// A replica holds a read-only copy of the curated tier: the sweep
+		// would have nothing to write, so it does not read or call a model.
+		return rep, ErrNotPrimaryBrain
 	}
 	if err := c.vault.EnsureScaffold(); err != nil {
 		return rep, err

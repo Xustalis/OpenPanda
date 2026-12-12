@@ -31,6 +31,11 @@ func MigrateHermesToVault(ctx context.Context, s *LongTermStore, v *Vault, herme
 	if s == nil || v == nil {
 		return 0, errors.New("memory: hermes migration needs a store and a vault")
 	}
+	// A replica's curated files come from the primary; migrating here would
+	// write what the next sync overwrites.
+	if !s.isPrimary() {
+		return 0, nil
+	}
 	if err := v.EnsureScaffold(); err != nil {
 		return 0, err
 	}
