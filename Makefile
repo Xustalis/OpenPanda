@@ -370,7 +370,7 @@ race-dirsync:
 #   - 版本号从 internal/version/version.go 提取，禁止在 Makefile 中
 #     写死 VERSION 默认值，避免版本漂移。
 # ============================================================================
-gate: fmt-check vet staticcheck vuln build build-variants test race-focused
+gate: fmt-check vet staticcheck vuln build build-variants eval-assistant test race-focused
 
 # gate-all is gate + the web pipeline (one install, then typecheck + ui build +
 # web tests) + the TUI pty check. CI runs these as separate jobs (see

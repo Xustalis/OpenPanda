@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,6 +23,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/notify"
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
@@ -196,6 +198,8 @@ func runTrayStart(args []string) {
 	fs := flag.NewFlagSet("tray start", flag.ExitOnError)
 	cfgPath := fs.String("config", cliConfigPath, "path to config.yaml")
 	interval := fs.Duration("interval", 30*time.Second, "poll interval for new proactive cards")
+	withWeb := fs.Bool("with-web", false, "ensure local `panda web --daemon` is running before polling")
+	openUI := fs.Bool("open-browser", false, "open the web console in the default browser once reachable")
 	fs.Parse(reorderFlags(fs, args))
 
 	cfg, err := config.Load(*cfgPath)
@@ -204,6 +208,10 @@ func runTrayStart(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *withWeb {
+		ensureLocalWebRunning(ctx, cfg, *cfgPath, *openUI)
+	}
 
 	// On Windows, also launch a zero-CGO PowerShell System.Windows.Forms.NotifyIcon
 	// system tray icon in the background so the user gets a native tray menu.
@@ -343,18 +351,7 @@ func promptOSQuickCapture() (string, error) {
 }
 
 func notifyOS(title, body string) {
-	switch runtime.GOOS {
-	case "darwin":
-		script := fmt.Sprintf(`display notification %q with title %q`, body, title)
-		_ = exec.Command("osascript", "-e", script).Run()
-	case "linux":
-		if p, err := exec.LookPath("notify-send"); err == nil {
-			_ = exec.Command(p, title, body).Run()
-		}
-	case "windows":
-		ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(4000, %q, %q, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 4200; $n.Dispose()`, title, body)
-		_ = exec.Command("powershell", "-NoProfile", "-Command", ps).Run()
-	}
+	notify.OS(title, body)
 }
 
 func launchWindowsTrayIcon(ctx context.Context, exe, panelURL string) {
@@ -376,4 +373,55 @@ $icon.Visible = $true
 `, panelURL, exe)
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-STA", "-Command", ps)
 	_ = cmd.Run()
+}
+
+// ensureLocalWebRunning checks if the local web console is reachable; if not,
+// it spawns `panda web --daemon --no-browser` so desktop tray launches (macOS
+// .app Finder launch or Windows installer autostart) never poll a dead port.
+func ensureLocalWebRunning(ctx context.Context, cfg *config.Config, cfgPath string, openUI bool) {
+	base := trayPanelBaseURL(cfg)
+	cl := &http.Client{Timeout: 1500 * time.Millisecond}
+	reachable := func() bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/version", nil)
+		if err != nil {
+			return false
+		}
+		resp, err := cl.Do(req)
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode > 0 && resp.StatusCode < 500
+	}
+	if !reachable() {
+		if exe, err := os.Executable(); err == nil {
+			webArgs := []string{"web", "--daemon", "--no-browser"}
+			if strings.TrimSpace(cfgPath) != "" {
+				webArgs = append(webArgs, "--config", cfgPath)
+			}
+			cmd := exec.Command(exe, webArgs...)
+			if err := cmd.Start(); err == nil {
+				go func() { _ = cmd.Wait() }()
+			}
+			for i := 0; i < 16; i++ {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(300 * time.Millisecond):
+				}
+				if reachable() {
+					break
+				}
+			}
+		}
+	}
+	if openUI {
+		target := base
+		if reloaded, err := config.Load(cfgPath); err == nil && strings.TrimSpace(reloaded.Network.PanelToken) != "" {
+			target = base + "/?token=" + url.QueryEscape(reloaded.Network.PanelToken)
+		} else if strings.TrimSpace(cfg.Network.PanelToken) != "" {
+			target = base + "/?token=" + url.QueryEscape(cfg.Network.PanelToken)
+		}
+		openBrowser(target)
+	}
 }

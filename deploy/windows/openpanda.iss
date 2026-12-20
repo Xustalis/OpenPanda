@@ -55,16 +55,16 @@ Source: "{#SourceDir}\extensions\*"; DestDir: "{app}\extensions"; Flags: ignorev
 
 [Icons]
 Name: "{group}\OpenPanda 控制台"; Filename: "{app}\{#MyAppExeName}"; Parameters: "web"
-Name: "{group}\OpenPanda 托盘"; Filename: "{app}\{#MyAppExeName}"; Parameters: "tray"
+Name: "{group}\OpenPanda 托盘"; Filename: "{app}\{#MyAppExeName}"; Parameters: "tray --with-web"
 Name: "{group}\卸载 OpenPanda"; Filename: "{uninstallexe}"
 
 [Registry]
 ; The auto-start entry the task above installs. The name is the node's
 ; identifier, shared with the logon task scripts/install.ps1 registers.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OpenPandaNode"; ValueData: """{app}\{#MyAppExeName}"" tray"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OpenPandaNode"; ValueData: """{app}\{#MyAppExeName}"" tray --with-web"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "tray"; Description: "启动 OpenPanda 托盘"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "tray --with-web --open-browser"; Description: "启动 OpenPanda 托盘与控制台"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; What the app may have left inside the directories this installer created.

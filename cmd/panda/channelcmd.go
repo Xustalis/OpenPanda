@@ -246,7 +246,9 @@ func runChannelLogin(args []string) {
 						fatal("save config", err)
 					}
 					if st.UserID != "" {
-						_, _ = store.UpsertBinding(ctx, channel.PlatformWeixin, st.UserID, st.UserID, "微信本人")
+						if _, err := store.UpsertBinding(ctx, channel.PlatformWeixin, st.UserID, st.UserID, "微信本人"); err != nil {
+							fatal("bind weixin owner", err)
+						}
 					}
 					fmt.Println("✓ 微信已扫码连接并自动绑定本人账号！重启 panda daemon 或 panda web 即可开始对话。")
 					return
@@ -287,7 +289,9 @@ func runChannelLogin(args []string) {
 						fatal("save config", err)
 					}
 					if st.OpenID != "" {
-						_, _ = store.UpsertBinding(ctx, channel.PlatformFeishu, st.OpenID, st.OpenID, "飞书本人")
+						if _, err := store.UpsertBinding(ctx, channel.PlatformFeishu, st.OpenID, st.OpenID, "飞书本人"); err != nil {
+							fatal("bind feishu owner", err)
+						}
 					}
 					fmt.Printf("✓ 飞书机器人已自动创建并配置（AppID: %s）！\n", st.AppID)
 					return

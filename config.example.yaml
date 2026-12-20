@@ -835,9 +835,21 @@ channels:
 #   # source is always capped at sandboxed execution, and execute without every Grant in
 #   # allowed_actions falls back to draft. model is a name from `models:` (empty = primary).
 #   autonomy:
-#     enabled: false
+#     # off      = foreground replies and explicit reminders only; zero background model calls
+#     # light    = key schedule preparation + ephemeral state rechecks
+#     # balanced = adds daily care, journal, moderate roaming and consolidation
+#     # abundant = every autonomous purpose, including code_fix and active P2P sharing
+#     # A node with at most one registered model is forced to off (simple mode).
+#     tempo: off
+#     # Optional pools use names from models. Background work stops at the daily limit.
+#     # Slots include primary, fast, background, consolidator, embedding and multimodal.
+#     model_pools:
+#       background:
+#         members: [{model: light}]
+#         strategy: priority
+#         daily_limit_tokens: 20000
 #     slots:
-#       - purpose: sense_summarize            # sense_summarize | speculative_prep | campaign_pave | collision | code_fix | research | weekly_review
+#       - purpose: sense_summarize            # sense_summarize | speculative_prep | campaign_pave | collision | code_fix | research | weekly_review | dream | ephemeral_recheck | journal | curiosity
 #         model: light
 #         level: draft
 #         allowed_actions: []                 # registered action classes only, e.g. browser.read

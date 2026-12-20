@@ -42,6 +42,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/carddetect"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
@@ -2990,9 +2991,62 @@ func (r *repl) cmdWeb(arg string) {
 		Cfg:        r.cfg,
 		CfgMu:      &r.cfgMu,
 		ConfigPath: r.configPath,
-		CardPath:   r.cardPathNow(),
-		Token:      token,
-		Updater:    updateMgr,
+		OnMeshSync: func(sctx context.Context) int {
+			if eng := r.engine.Load(); eng != nil {
+				if n := eng.SyncMemoryFromMesh(sctx); n > 0 {
+					return n
+				}
+				if !eng.OwnsNodeRow() && r.db != nil {
+					if core.EnqueueMeshSyncRelay(sctx, r.db) == nil {
+						return 1
+					}
+				}
+			}
+			return 0
+		},
+		OnPeerNoteSend: func(sctx context.Context, note bus.PeerNote, targetPeerID string) (int, error) {
+			if eng := r.engine.Load(); eng != nil {
+				n, err := eng.BroadcastPeerNote(sctx, note, targetPeerID)
+				if err == nil && n > 0 {
+					return n, nil
+				}
+				if !eng.OwnsNodeRow() && r.db != nil {
+					if rerr := core.EnqueuePeerNoteRelay(sctx, r.db, note, targetPeerID); rerr == nil {
+						return 1, nil
+					}
+				}
+				return n, err
+			}
+			if r.db != nil {
+				if rerr := core.EnqueuePeerNoteRelay(sctx, r.db, note, targetPeerID); rerr == nil {
+					return 1, nil
+				}
+			}
+			return 0, nil
+		},
+		OnPeerGroupSend: func(sctx context.Context, event bus.PeerGroupEvent, targetPeerID string) (int, error) {
+			if eng := r.engine.Load(); eng != nil {
+				n, err := eng.BroadcastPeerGroupEvent(sctx, event, targetPeerID)
+				if err == nil && n > 0 {
+					return n, nil
+				}
+				if !eng.OwnsNodeRow() && r.db != nil {
+					if rerr := core.EnqueuePeerGroupRelay(sctx, r.db, event, targetPeerID); rerr == nil {
+						return 1, nil
+					}
+				}
+				return n, err
+			}
+			if r.db != nil {
+				if rerr := core.EnqueuePeerGroupRelay(sctx, r.db, event, targetPeerID); rerr == nil {
+					return 1, nil
+				}
+			}
+			return 0, nil
+		},
+		CardPath: r.cardPathNow(),
+		Token:    token,
+		Updater:  updateMgr,
 	})
 	// The same log file `panda web --daemon` fills with the tokenized LAN
 	// URLs — owner-only like the daemon path, and tighten whatever an older

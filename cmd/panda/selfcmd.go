@@ -202,7 +202,11 @@ func runSelfMint(args []string) {
 	if !ok {
 		fatal("node key", fmt.Errorf("no Ed25519 identity yet — run the daemon once"))
 	}
-	set, err := mgr.Mint(context.Background(), *base, *title,
+	mintCtx := context.Background()
+	if os.Getenv("OPENPANDA_SESSION_TAINTED") == "1" {
+		mintCtx = self.WithSessionTaint(mintCtx, "acting", true)
+	}
+	set, err := mgr.Mint(mintCtx, *base, *title,
 		mgr.NextVersion(versionpkg.Version), pub, priv, self.GateDigest{})
 	if err != nil {
 		fatal("mint", err)
@@ -244,7 +248,11 @@ func runSelfPropose(args []string) {
 	}
 	defer db.Close()
 	eng := selfCore(cfg, db, true)
-	t, err := eng.ProposeSelfMerge(context.Background(), id)
+	proposeCtx := context.Background()
+	if os.Getenv("OPENPANDA_SESSION_TAINTED") == "1" {
+		proposeCtx = self.WithSessionTaint(proposeCtx, "acting", true)
+	}
+	t, err := eng.ProposeSelfMerge(proposeCtx, id)
 	if err != nil {
 		fatal("propose", err)
 	}

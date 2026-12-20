@@ -44,7 +44,7 @@ echo "==> 交叉编译 $BIN"
 
 echo "==> 上传二进制与 unit 文件"
 scp -q "$HERE/bin/$BIN" "$TARGET:/tmp/panda.new"
-scp -q "$HERE/testdata/run/openpanda.service" "$TARGET:/tmp/openpanda.service"
+scp -q "$HERE/scripts/openpanda.service" "$TARGET:/tmp/openpanda.service"
 
 echo "==> 替换二进制并安装 systemd 服务"
 # 注意: 用 pgrep -x 精确匹配进程名；pkill -f 'panda daemon' 会匹配到
@@ -56,7 +56,7 @@ ssh "$TARGET" "
   [ -n \"\$PIDS\" ] && kill \$PIDS || true
   sleep 1
   install -m 755 /tmp/panda.new $REMOTE_DIR/panda
-  install -m 755 /tmp/panda.new /home/${USER_}/.local/bin/panda
+  install -m 755 /tmp/panda.new \$HOME/.local/bin/panda
   rm -f /tmp/panda.new
   sudo -n install -m 644 /tmp/openpanda.service /etc/systemd/system/openpanda.service
   rm -f /tmp/openpanda.service

@@ -53,10 +53,18 @@ func resolveMemoryTarget(cfg *config.Config, name string) (memoryTarget, error) 
 			load: hermes.LoadMemory, save: hermes.SaveMemory,
 		}, nil
 	case name == "dreams" || name == "DREAMS.md":
+		vaultDreams := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md")
+		legacyDreams := filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")
+		dreamsPath := vaultDreams
+		if _, err := os.Stat(vaultDreams); os.IsNotExist(err) {
+			if _, lerr := os.Stat(legacyDreams); lerr == nil {
+				dreamsPath = legacyDreams
+			}
+		}
 		return memoryTarget{
-			name: "dreams", path: filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"), writable: false,
+			name: "dreams", path: dreamsPath, writable: false,
 			load: func() (memory.MemFile, error) {
-				return loadMemFile(hermes, filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+				return loadMemFile(hermes, dreamsPath)
 			},
 		}, nil
 	case strings.HasPrefix(name, "topic:"):
@@ -198,9 +206,13 @@ func runMemoryList(args []string) {
 		}
 		rows = append(rows, row{Name: name, Path: f.Path, Entries: f.Entries, Chars: f.Chars, Summary: f.Summary})
 	}
-	// DREAMS.md (dream consolidation output), when present.
-	if m, err := loadMemFile(hermes, filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")); err == nil && len(m.Entries) > 0 {
-		rows = append(rows, row{Name: "dreams", Path: filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"), Entries: len(m.Entries), Chars: m.Chars(), Summary: summarizeFirst(m.Entries)})
+	// DREAMS.md (dream consolidation output — vault path preferred, legacy fallback).
+	dreamsPath := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md")
+	if _, err := os.Stat(dreamsPath); os.IsNotExist(err) {
+		dreamsPath = filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")
+	}
+	if m, err := loadMemFile(hermes, dreamsPath); err == nil && len(m.Entries) > 0 {
+		rows = append(rows, row{Name: "dreams", Path: dreamsPath, Entries: len(m.Entries), Chars: m.Chars(), Summary: summarizeFirst(m.Entries)})
 	}
 	// Project memories.
 	if names, err := projects.List(); err == nil {

@@ -37,6 +37,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
 )
@@ -239,10 +240,11 @@ func (s *rpcServer) ensureEngine() (*askengine.Engine, error) {
 // including the error side on failure).
 func (s *rpcServer) handleAsk(req *rpcRequest) {
 	var p struct {
-		Prompt    string `json:"prompt"`
-		SessionID string `json:"session_id"`
-		WorkDir   string `json:"work_dir"`
-		Authorize bool   `json:"authorize"`
+		Prompt                string `json:"prompt"`
+		SessionID             string `json:"session_id"`
+		WorkDir               string `json:"work_dir"`
+		Authorize             bool   `json:"authorize"`
+		IncludePersonalMemory bool   `json:"include_personal_memory"`
 	}
 	if !s.params(req, &p) {
 		return
@@ -302,12 +304,17 @@ func (s *rpcServer) handleAsk(req *rpcRequest) {
 		agents = sess.Team
 	}
 	out, err := engine.AskTurnsScoped(ctx, history, p.Prompt, askengine.AskScope{
-		PersonalMemory: true,
+		// External RPC embedders default to PersonalMemory=false per
+		// security-brain-and-clients.md section 1.4 unless explicitly requested.
+		PersonalMemory: p.IncludePersonalMemory,
 		WorkDir:        workDir,
 		SessionID:      sessID(sess),
 		Agents:         agents,
 		AmbientProject: true,
 	}, p.Authorize, cb)
+	if err == nil && out != nil && !p.IncludePersonalMemory && out.Answer != "" {
+		out.Answer = security.NewRedactionSession().SanitizeOutbound(out.Answer)
+	}
 	if err != nil {
 		if sess != nil {
 			_, _ = s.store.AppendTurn(sess.ID, sessions.Turn{Role: "assistant", Text: "⚠ " + err.Error(), Kind: "error"})

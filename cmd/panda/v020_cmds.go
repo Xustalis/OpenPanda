@@ -474,18 +474,25 @@ func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptComp
 			vaultMounts = append(vaultMounts, memory.VaultMount{Path: vm.Path, Mode: vm.Mode, Label: vm.Label, Sync: vm.Sync})
 		}
 	}
+	embEndpoint := strings.TrimSpace(cfg.Assistant.EmbeddingEndpoint)
+	embModel := strings.TrimSpace(cfg.Assistant.EmbeddingModel)
+	if poolEP, poolMod := cfg.Assistant.Autonomy.ResolveEmbeddingPool(cfg.Models); poolEP != "" && poolMod != "" {
+		embEndpoint, embModel = poolEP, poolMod
+	}
 	return proactive.SensoryRunnerConfig{
-		WatchDirs:         watchDirs,
-		WatchURLs:         watchURLs,
-		RSSFeeds:          rssFeeds,
-		VaultMounts:       vaultMounts,
-		Vault:             memory.NewVault(vaultDir),
-		IMAPAccounts:      imapAccounts,
-		SpeculativeRoot:   specRoot,
-		CalendarDir:       calDir,
-		ResolveCompleter:  resolve,
-		Browser:           browser,
-		EmbeddingEndpoint: strings.TrimSpace(cfg.Assistant.EmbeddingEndpoint),
-		EmbeddingModel:    strings.TrimSpace(cfg.Assistant.EmbeddingModel),
+		WatchDirs:          watchDirs,
+		WatchURLs:          watchURLs,
+		RSSFeeds:           rssFeeds,
+		VaultMounts:        vaultMounts,
+		Vault:              memory.NewVault(vaultDir),
+		IMAPAccounts:       imapAccounts,
+		SpeculativeRoot:    specRoot,
+		CalendarDir:        calDir,
+		ResolveCompleter:   resolve,
+		Browser:            browser,
+		EmbeddingEndpoint:  embEndpoint,
+		EmbeddingModel:     embModel,
+		EnableWebCuriosity: true,
+		NoveltyMaxNoDelta:  30,
 	}
 }

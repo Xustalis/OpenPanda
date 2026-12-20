@@ -34,6 +34,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/ledger"
 	"github.com/Xustalis/OpenPanda/internal/mcpserve"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/skills"
 )
 
@@ -79,7 +80,7 @@ func runMCP(args []string) {
 	}
 	self.browser = browser.NewClient(
 		browser.StateDirFor(filepath.Dir(cfg.Storage.DBPath)), self.exe)
-	tools := selfTools(&self)
+	tools := scrubMCPToolsOutput(selfTools(&self))
 	if *compact {
 		tools = mcpserve.Compact(tools, func(name string) bool {
 			return name == "panda_skill_search" || name == "panda_skill_read" || name == "panda_subtask_spawn" || name == "panda_subtask_await" || name == "panda_subtask_cancel"
@@ -111,6 +112,27 @@ type selfToolsDeps struct {
 	exe        string
 	browser    *browser.Client
 	submits    atomic.Int64
+}
+
+// scrubMCPToolsOutput wraps every `panda mcp` tool handler so S0 credentials
+// and S1 private PII never leak out over the external MCP stdio boundary
+// (security-brain-and-clients.md, section 1.4).
+func scrubMCPToolsOutput(in []mcpserve.Tool) []mcpserve.Tool {
+	out := make([]mcpserve.Tool, len(in))
+	for i, tool := range in {
+		orig := tool.Handle
+		if orig != nil {
+			tool.Handle = func(ctx context.Context, args map[string]any) (string, error) {
+				res, err := orig(ctx, args)
+				if res != "" {
+					res = security.NewRedactionSession().SanitizeOutbound(res)
+				}
+				return res, err
+			}
+		}
+		out[i] = tool
+	}
+	return out
 }
 
 // selfTools builds the advertised tool set. The set is deliberately

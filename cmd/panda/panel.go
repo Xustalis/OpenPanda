@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -1565,41 +1564,7 @@ func runMetrics(args []string) {
 	}
 
 	if *asCSV {
-		w := csv.NewWriter(os.Stdout)
-		_ = w.Write([]string{"id", "task_id", "delegator", "executor", "abilities", "success", "latency_ms", "tokens", "cost", "created_at"})
-		for _, m := range metrics {
-			abilities := ""
-			if m.AbilitiesJSON != "" {
-				var parsed []string
-				if err := json.Unmarshal([]byte(m.AbilitiesJSON), &parsed); err == nil {
-					abilities = strings.Join(parsed, ";")
-				} else {
-					abilities = m.AbilitiesJSON
-				}
-			}
-			tokens := ""
-			if m.Tokens.Valid {
-				tokens = strconv.FormatInt(m.Tokens.Int64, 10)
-			}
-			cost := ""
-			if m.Cost.Valid {
-				cost = strconv.FormatFloat(m.Cost.Float64, 'f', 6, 64)
-			}
-			_ = w.Write([]string{
-				strconv.FormatInt(m.ID, 10),
-				m.TaskID,
-				m.Delegator,
-				m.Executor,
-				abilities,
-				strconv.FormatBool(m.Success),
-				strconv.FormatInt(m.LatencyMs, 10),
-				tokens,
-				cost,
-				ts(m.CreatedAt),
-			})
-		}
-		w.Flush()
-		if err := w.Error(); err != nil {
+		if err := writeMetricsCSV(os.Stdout, metrics); err != nil {
 			fatal("write csv", err)
 		}
 		return
