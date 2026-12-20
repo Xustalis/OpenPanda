@@ -41,7 +41,7 @@ func plannerFixture(t *testing.T, slot config.AutonomySlot, reply string) (*Plan
 	lt := memory.NewLongTermStore(db)
 	stub := &plannerStub{reply: reply}
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
-	router := NewModelRouter(db, config.AutonomyConfig{Enabled: true, Slots: []config.AutonomySlot{slot}},
+	router := NewModelRouter(db, config.AutonomyConfig{Tempo: config.TempoAbundant, Slots: []config.AutonomySlot{slot}},
 		nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now }).
 		WithFallbackLocalCheck(func() bool { return true })
 	return NewPlanner(db, lt, memory.NewUnresolvedStore(t.TempDir()), router, func() time.Time { return now }), stub, lt
@@ -144,7 +144,7 @@ func TestPlannerDowngradesWithoutGrant(t *testing.T) {
 
 func TestPlannerRespectsRouterAvailability(t *testing.T) {
 	p, stub, _ := plannerFixture(t, codeFixSlot(), plannerReply)
-	if err := NewBudgetManager(p.db).Consume(context.Background(), BucketWork, DefaultWorkDailyTokens); err != nil {
+	if err := NewBudgetManager(p.db).WithNow(p.now).Consume(context.Background(), BucketWork, DefaultWorkDailyTokens); err != nil {
 		t.Fatalf("drain bucket: %v", err)
 	}
 	prop, ok, err := p.Propose(context.Background(), Trigger{Kind: TriggerRecurringFailure, Text: "CI 失败"})
@@ -201,7 +201,7 @@ func TestPlannerRefusesAFallbackThatIsNotLocal(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	slot := codeFixSlot()
 	slot.Model = "light"
-	router := NewModelRouter(db, config.AutonomyConfig{Enabled: true, Slots: []config.AutonomySlot{slot}},
+	router := NewModelRouter(db, config.AutonomyConfig{Tempo: config.TempoAbundant, Slots: []config.AutonomySlot{slot}},
 		map[string]func() memory.PromptCompleter{"light": func() memory.PromptCompleter { return named }},
 		func() memory.PromptCompleter { return &plannerStub{} }, func() time.Time { return now }).
 		WithFallbackLocalCheck(func() bool { return false })

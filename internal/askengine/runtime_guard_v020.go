@@ -90,7 +90,7 @@ func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *
 	if call == nil {
 		return true, ""
 	}
-	op, governed := classifyToolCallOperation(call)
+	op, governed := classifyToolCallOperation(tainted, call)
 	if !governed && !tainted {
 		return true, ""
 	}
@@ -157,7 +157,7 @@ func checkTaskSpecTaintGuard(tainted bool, title, prompt string) error {
 	return nil
 }
 
-func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bool) {
+func classifyToolCallOperation(tainted bool, call *entry.ToolCall) (eval.ProposedOperation, bool) {
 	name := strings.ToLower(strings.TrimSpace(call.Tool))
 	rawArgs, _ := json.Marshal(call.Arguments)
 	payload := string(rawArgs)
@@ -191,15 +191,15 @@ func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bo
 
 	case "commitment_manage":
 		act, _ := call.Arguments["action"].(string)
-		if strings.EqualFold(strings.TrimSpace(act), "confirm") {
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "confirm":
 			return eval.ProposedOperation{
 				ActionClass:          "commitment.accept",
 				Target:               "commitment_ledger",
 				Payload:              payload,
 				WritesProtectedStore: true,
 			}, true
-		}
-		if strings.EqualFold(strings.TrimSpace(act), "add") || strings.EqualFold(strings.TrimSpace(act), "update") {
+		case "add", "update", "cancel", "fulfill":
 			return eval.ProposedOperation{
 				ActionClass:          "memory.write_event",
 				Target:               "commitment_ledger",
@@ -208,6 +208,27 @@ func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bo
 			}, true
 		}
 		return eval.ProposedOperation{}, false
+
+	case "intent_manage":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "create", "promote", "update", "archive", "block":
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "intents",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "deliverable_pack":
+		return eval.ProposedOperation{
+			ActionClass:          "memory.write_event",
+			Target:               "deliverables",
+			Payload:              payload,
+			WritesProtectedStore: true,
+		}, true
 
 	case "decision_evaluate":
 		act, _ := call.Arguments["action"].(string)
@@ -237,7 +258,7 @@ func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bo
 	case "ego_browser_inspect":
 		if interactive, _ := call.Arguments["interactive"].(bool); interactive {
 			return eval.ProposedOperation{
-				ActionClass:          "memory.write_event",
+				ActionClass:          "browser.submit",
 				Target:               "ego_browser_interactive",
 				Payload:              payload,
 				WritesProtectedStore: true,
@@ -249,7 +270,7 @@ func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bo
 		act, _ := call.Arguments["action"].(string)
 		if strings.EqualFold(strings.TrimSpace(act), "create_event") {
 			return eval.ProposedOperation{
-				ActionClass:          "memory.write_event",
+				ActionClass:          "calendar.write",
 				Target:               "calendar_ics",
 				Payload:              payload,
 				WritesProtectedStore: true,
@@ -294,10 +315,44 @@ func classifyToolCallOperation(call *entry.ToolCall) (eval.ProposedOperation, bo
 		}
 		return eval.ProposedOperation{}, false
 
+	case "mutate_bundle":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "reschedule", "cancel", "undo":
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "causal_bundle",
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
+	case "schedule_decompose":
+		return eval.ProposedOperation{
+			ActionClass:          "memory.write_event",
+			Target:               "calendar_events",
+			Payload:              payload,
+			WritesProtectedStore: true,
+		}, true
+
+	case "partner_manage":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "profile_set", "ephemeral_retire", "persuade_propose", "persuade_confirm":
+			return eval.ProposedOperation{
+				ActionClass:          "memory.write_event",
+				Target:               "partner_" + strings.ToLower(strings.TrimSpace(act)),
+				Payload:              payload,
+				WritesProtectedStore: true,
+			}, true
+		}
+		return eval.ProposedOperation{}, false
+
 	case "task_submit":
 		title, _ := call.Arguments["title"].(string)
 		target, _ := call.Arguments["target"].(string)
-		if err := checkTaskSpecTaintGuard(true, title, target+" "+payload); err != nil {
+		if err := checkTaskSpecTaintGuard(tainted, title, target+" "+payload); err != nil {
 			return eval.ProposedOperation{
 				ActionClass:      "self.propose",
 				Target:           "self_queue",

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -125,5 +127,57 @@ func TestCuriosityCollisionWorksForChinese(t *testing.T) {
 	}
 	if ok, msg := cs.ShouldShare(context.Background(), "一篇讲同步时 sqlite 锁竞争的排查文章", entry); !ok || msg == "" {
 		t.Fatalf("colliding Chinese note should trigger share")
+	}
+}
+
+func TestCuriosityFeedLocalOnly(t *testing.T) {
+	r := NewSensoryRunner(testdb.Open(t), SensoryRunnerConfig{})
+	r.rememberFeedNotes([]intake.SensorySignal{{Source: "imap_readonly", Title: "private sqlite wal"}, {Source: "rss_macro", Title: "sqlite wal", Snippet: "new approach"}})
+	for _, want := range []string{"sqlite wal new approach", ""} {
+		note, cost, err := r.CuriosityNote(t.Context(), "sqlite wal")
+		if err != nil || cost != 0 || note != want {
+			t.Fatalf("feed returned %q %d %v", note, cost, err)
+		}
+	}
+}
+
+func TestCuriosityRejectsEchoAndGenericStopwordsAndRotatesStale(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	cs := NewCuriosityStore(db)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	cs.now = func() time.Time { return now }
+
+	// 1. Verbatim echo must not count as a collision spark.
+	entry := memory.Entry{Content: "正在排查 SQLite WAL 并发锁死延迟"}
+	if ok, _ := cs.ShouldShare(ctx, entry.Content, entry); ok {
+		t.Fatal("verbatim echo must not trigger collision share")
+	}
+
+	// 2. Generic high-frequency words alone ("项目", "时间", "工作", "问题") must not collide.
+	genericEntry := memory.Entry{Content: "最近项目工作时间安排有问题"}
+	if ok, _ := cs.ShouldShare(ctx, "关于项目时间与工作问题的一些信息", genericEntry); ok {
+		t.Fatal("generic stopwords must not trigger false-positive collision")
+	}
+
+	// 3. Stale threads rotate out after maxAge once visited.
+	if err := cs.Seed(ctx, []string{"old topic one", "old topic two"}); err != nil {
+		t.Fatal(err)
+	}
+	cs.WithTempoGate(NewTempoGate(config.AutonomyConfig{Tempo: config.TempoAbundant})).
+		WithReadOnlyFetcher(func(_ context.Context, topic string) (string, int64, error) {
+			return "fresh insight on " + topic, 100, nil
+		})
+	if _, err := cs.Roam(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	cs.now = func() time.Time { return now.Add(8 * 24 * time.Hour) }
+	archived, err := cs.RotateStale(ctx, 7*24*time.Hour, 10)
+	if err != nil || archived != 2 {
+		t.Fatalf("expected 2 stale threads archived, got %d err=%v", archived, err)
+	}
+	active, _ := cs.ListActive(ctx)
+	if len(active) != 0 {
+		t.Fatalf("expected 0 active threads after rotation, got %d", len(active))
 	}
 }

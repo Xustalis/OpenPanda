@@ -19,6 +19,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/eval"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // TaskSpec is one autonomous task handed to the existing task pipeline.
@@ -67,6 +68,7 @@ type Executor struct {
 	submit TaskSubmitter
 	now    func() time.Time
 	root   string
+	locale string
 	mu     sync.Mutex
 	evals  int
 }
@@ -84,6 +86,20 @@ func NewExecutor(db *sql.DB, loop *LoopStore, submitter TaskSubmitter, now func(
 func (x *Executor) WithSpeculativeRoot(root string) *Executor {
 	x.root = strings.TrimSpace(root)
 	return x
+}
+
+// WithLocale configures the UI/output locale used for rendered proposal drafts
+// and task prompts instead of hardcoding a single language.
+func (x *Executor) WithLocale(locale string) *Executor {
+	x.locale = strings.TrimSpace(locale)
+	return x
+}
+
+func (x *Executor) effectiveLocale() i18n.Locale {
+	if loc := i18n.Parse(x.locale); loc != "" {
+		return loc
+	}
+	return i18n.Detect()
 }
 
 // Evaluations reports how many proposed actions have been put to the kernel.
@@ -105,11 +121,11 @@ func (x *Executor) WithTempoGate(g *TempoGate) *Executor {
 }
 
 func (x *Executor) Run(ctx context.Context, prop WorkProposal) (ProactiveCard, error) {
-	if x.gate != nil && !x.gate.Allow(prop.Purpose) {
-		return ProactiveCard{}, ErrTempoOff
-	}
 	if x == nil || x.loop == nil {
 		return ProactiveCard{}, errors.New("proactive: executor needs a loop store")
+	}
+	if x.gate != nil && !x.gate.Allow(prop.Purpose) {
+		return ProactiveCard{}, ErrTempoOff
 	}
 	level := strings.ToLower(strings.TrimSpace(prop.Level))
 	if level == "" {
@@ -142,16 +158,19 @@ func (x *Executor) Run(ctx context.Context, prop WorkProposal) (ProactiveCard, e
 	}
 
 	downgraded := ""
-	switch {
-	case prop.Tainted && level != config.AutonomyLevelDraft:
-		level, downgraded = config.AutonomyLevelSandbox, "tainted_sandbox"
-	case missingGrant && level != config.AutonomyLevelDraft:
+	// Missing grants must always downgrade all the way to Draft, even when the
+	// proposal is also tainted (a switch would stop at tainted_sandbox).
+	if missingGrant && level != config.AutonomyLevelDraft {
 		level, downgraded = config.AutonomyLevelDraft, "missing_grant"
+	} else if prop.Tainted && level != config.AutonomyLevelDraft {
+		level, downgraded = config.AutonomyLevelSandbox, "tainted_sandbox"
 	}
 
 	why := map[string]any{
 		"proposal_id":      prop.ProposalID,
 		"purpose":          prop.Purpose,
+		"source_card_id":   prop.SourceCardID,
+		"intent_id":        prop.IntentID,
 		"level":            level,
 		"downgraded":       downgraded,
 		"required_actions": prop.RequiredActions,
@@ -190,7 +209,7 @@ func (x *Executor) Run(ctx context.Context, prop WorkProposal) (ProactiveCard, e
 		}
 		taskID, err := x.submit.SubmitAutonomous(ctx, TaskSpec{
 			Title:          boundLine(prop.Goal),
-			Prompt:         taskPrompt(prop, allowed),
+			Prompt:         taskPrompt(x.effectiveLocale(), prop, allowed),
 			Project:        prop.ProjectKey,
 			Isolated:       true,
 			AllowedActions: allowed,
@@ -227,7 +246,7 @@ func (x *Executor) writeProposal(prop WorkProposal, level string) (string, error
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	body := renderProposal(prop, level)
+	body := renderProposal(x.effectiveLocale(), prop, level)
 	path := filepath.Join(dir, "PROPOSAL.md")
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
@@ -240,27 +259,27 @@ func (x *Executor) writeProposal(prop WorkProposal, level string) (string, error
 	return dir, nil
 }
 
-func renderProposal(prop WorkProposal, level string) string {
+func renderProposal(loc i18n.Locale, prop WorkProposal, level string) string {
 	var b strings.Builder
 	b.WriteString("# " + boundLine(prop.Goal) + "\n\n")
-	b.WriteString("- " + i18n.T(i18n.ChineseSimp, "proactive.proposal.actions") + ": " + listOrNone(prop.RequiredActions) + "\n")
+	b.WriteString("- " + i18n.T(loc, "proactive.proposal.actions") + ": " + listOrNone(prop.RequiredActions) + "\n")
 	b.WriteString("- level: " + level + "\n")
 	if prop.Tainted {
 		b.WriteString("- tainted: true\n")
 	}
-	writeSection(&b, "proactive.proposal.rationale", []string{prop.Rationale})
-	writeSection(&b, "proactive.proposal.evidence", prop.Evidence)
-	writeSection(&b, "proactive.proposal.steps", prop.Steps)
-	writeSection(&b, "proactive.proposal.risks", prop.Risks)
-	writeSection(&b, "proactive.proposal.decisions", prop.NeedsUserDecision)
+	writeSection(&b, loc, "proactive.proposal.rationale", []string{prop.Rationale})
+	writeSection(&b, loc, "proactive.proposal.evidence", prop.Evidence)
+	writeSection(&b, loc, "proactive.proposal.steps", prop.Steps)
+	writeSection(&b, loc, "proactive.proposal.risks", prop.Risks)
+	writeSection(&b, loc, "proactive.proposal.decisions", prop.NeedsUserDecision)
 	return b.String()
 }
 
-func writeSection(b *strings.Builder, key string, lines []string) {
+func writeSection(b *strings.Builder, loc i18n.Locale, key string, lines []string) {
 	if len(lines) == 0 {
 		return
 	}
-	b.WriteString("\n## " + i18n.T(i18n.ChineseSimp, key) + "\n")
+	b.WriteString("\n## " + i18n.T(loc, key) + "\n")
 	for _, line := range lines {
 		if t := strings.TrimSpace(line); t != "" {
 			b.WriteString("- " + t + "\n")
@@ -276,21 +295,100 @@ func listOrNone(items []string) string {
 }
 
 // taskPrompt is the instruction the task pipeline receives.
-func taskPrompt(prop WorkProposal, allowed []string) string {
+func taskPrompt(loc i18n.Locale, prop WorkProposal, allowed []string) string {
 	var b strings.Builder
-	b.WriteString(i18n.T(i18n.ChineseSimp, "proactive.proposal.goal") + ": " + strings.TrimSpace(prop.Goal) + "\n")
+	b.WriteString(i18n.T(loc, "proactive.proposal.goal") + ": " + strings.TrimSpace(prop.Goal) + "\n")
 	if r := strings.TrimSpace(prop.Rationale); r != "" {
-		b.WriteString(i18n.T(i18n.ChineseSimp, "proactive.proposal.rationale") + ": " + r + "\n")
+		b.WriteString(i18n.T(loc, "proactive.proposal.rationale") + ": " + r + "\n")
 	}
 	if len(prop.Steps) > 0 {
-		b.WriteString("\n" + i18n.T(i18n.ChineseSimp, "proactive.proposal.steps") + ":\n")
+		b.WriteString("\n" + i18n.T(loc, "proactive.proposal.steps") + ":\n")
 		for i, step := range prop.Steps {
 			b.WriteString(fmt.Sprintf("%d. %s\n", i+1, strings.TrimSpace(step)))
 		}
 	}
-	b.WriteString("\n" + i18n.Tf(i18n.ChineseSimp, "proactive.proposal.constraint_actions", "actions", listOrNone(allowed)) + "\n")
+	b.WriteString("\n" + i18n.Tf(loc, "proactive.proposal.constraint_actions", "actions", listOrNone(allowed)) + "\n")
 	if prop.Tainted {
-		b.WriteString(i18n.T(i18n.ChineseSimp, "proactive.proposal.constraint_sandbox") + "\n")
+		b.WriteString(i18n.T(loc, "proactive.proposal.constraint_sandbox") + "\n")
 	}
 	return b.String()
+}
+
+// Calendar text may come from a screenshot. It is never an authorization to
+// invoke a CLI or a tool. Only publish an isolated draft for local review.
+func (x *Executor) calendarDraft(ctx context.Context, ev CalendarEvent, router *ModelRouter, currentGate func() *TempoGate, locale string) error {
+	purpose := "research"
+	if currentGate() != nil && !currentGate().Allow("research") {
+		if !currentGate().Allow("speculative_prep") {
+			return nil
+		}
+		purpose = "speculative_prep"
+	}
+	if x.root == "" || router == nil {
+		return nil
+	}
+	if security.ClassifySensitivity(ev.Title) != security.SensitivityS2 {
+		return nil
+	}
+	if _, _, available := router.For(purpose); !available {
+		return nil
+	}
+	decision := eval.EvaluateAutonomous(eval.SessionContext{Domain: eval.DomainSensing, Tainted: true}, eval.ProposedOperation{ActionClass: "sensing.emit_summary"})
+	if !decision.Allowed {
+		return errors.New("proactive: calendar draft denied")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	draft, _, err := router.Complete(cctx, purpose, "Draft a standalone document for review in "+locale+". Use only the supplied calendar description. Mark missing facts. Never claim to have performed actions or accessed external sources.", ev.Title)
+	if err != nil {
+		return err
+	}
+	draft = strings.TrimSpace(draft)
+	if draft == "" || security.ClassifySensitivity(draft) == security.SensitivityS0 {
+		return errors.New("proactive: invalid calendar draft")
+	}
+	if g := currentGate(); g != nil && !g.Allow(purpose) {
+		return ErrTempoOff
+	}
+	if paused, err := x.loop.IsGlobalPaused(ctx); err != nil || paused {
+		return err
+	}
+	if err := os.MkdirAll(x.root, 0700); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(x.root, "calendar-")
+	if err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(dir, "PREP_DRAFT.md"), []byte(draft), 0600); err != nil {
+		return err
+	}
+	tx, err := x.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := x.now().Unix()
+	res, err := tx.ExecContext(ctx, `UPDATE calendar_events SET prep_state='done',prep_summary=?,updated_at=? WHERE event_id=? AND revision=? AND status='active' AND kind='agent_block' AND prep_state='pending' AND start_at<=? AND end_at>?`, boundLine(draft), now, ev.EventID, ev.Revision, now, now)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return err
+	}
+	why, _ := json.Marshal(map[string]any{"event_id": ev.EventID, "bundle_id": ev.BundleID, "revision": ev.Revision, "level": "draft", "tainted": true})
+	if _, err := x.loop.createCard(ctx, tx, ProactiveCard{Kind: "speculative_draft", Title: boundLine(ev.Title), Summary: boundLine(draft), ArtifactPath: dir, WhyJSON: string(why)}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }

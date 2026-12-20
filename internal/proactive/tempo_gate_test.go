@@ -18,10 +18,14 @@ import (
 type tempoTestCompleter struct {
 	calls atomic.Int64
 	reply string
+	err   error
 }
 
 func (c *tempoTestCompleter) Complete(_ context.Context, _, _ string) (string, error) {
 	c.calls.Add(1)
+	if c.err != nil {
+		return "", c.err
+	}
 	if c.reply != "" {
 		return c.reply, nil
 	}
@@ -161,6 +165,51 @@ func TestPoolBackgroundStopsWithoutFallback(t *testing.T) {
 	}
 }
 
+func TestPoolFastFallsThroughToPrimaryAfterPoolFailures(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	failed := &tempoTestCompleter{err: quotaError{}}
+	primary := &tempoTestCompleter{reply: "primary reply"}
+	cfg := config.AutonomyConfig{
+		Tempo: config.TempoLight,
+		ModelPools: map[string]config.ModelPool{
+			"fast": {Strategy: "priority", Members: []config.PoolMember{{Model: "cheap"}}},
+		},
+	}
+	router := NewModelRouter(db, cfg, map[string]func() memory.PromptCompleter{
+		"cheap": func() memory.PromptCompleter { return failed },
+	}, func() memory.PromptCompleter { return primary }, time.Now)
+	reply, _, err := router.Complete(ctx, "sense_summarize", "sys", "user")
+	if err != nil || reply != "primary reply" {
+		t.Fatalf("fast pool fallback: reply=%q err=%v", reply, err)
+	}
+	if failed.calls.Load() != 1 || primary.calls.Load() != 1 {
+		t.Fatalf("calls cheap=%d primary=%d", failed.calls.Load(), primary.calls.Load())
+	}
+}
+
+func TestPoolBackgroundNeverFallsThroughToPrimary(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	failed := &tempoTestCompleter{err: quotaError{}}
+	primary := &tempoTestCompleter{reply: "expensive"}
+	cfg := config.AutonomyConfig{
+		Tempo: config.TempoBalanced,
+		ModelPools: map[string]config.ModelPool{
+			"background": {Strategy: "priority", Members: []config.PoolMember{{Model: "cheap"}}},
+		},
+	}
+	router := NewModelRouter(db, cfg, map[string]func() memory.PromptCompleter{
+		"cheap": func() memory.PromptCompleter { return failed },
+	}, func() memory.PromptCompleter { return primary }, time.Now)
+	if _, _, err := router.Complete(ctx, "journal", "sys", "user"); err == nil {
+		t.Fatal("background pool unexpectedly succeeded")
+	}
+	if primary.calls.Load() != 0 {
+		t.Fatalf("background pool escalated to primary: %d calls", primary.calls.Load())
+	}
+}
+
 func TestPoolPrimaryNeverBudgetCut(t *testing.T) {
 	db := testdb.Open(t)
 	primaryStub := &tempoTestCompleter{reply: "ok"}
@@ -177,5 +226,18 @@ func TestPoolPrimaryNeverBudgetCut(t *testing.T) {
 	router := NewModelRouter(db, cfg, nil, func() memory.PromptCompleter { return primaryStub }, time.Now)
 	if _, _, ok := router.For("primary"); !ok {
 		t.Fatalf("primary pool must never be budget-cut")
+	}
+}
+
+func TestTempoOffBetweenPoolAttempts(t *testing.T) {
+	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced, ModelPools: map[string]config.ModelPool{"background": {Members: []config.PoolMember{{Model: "a"}, {Model: "b"}}}}}
+	gate := NewLiveTempoGate(func() config.AutonomyConfig { return cfg })
+	calls := 0
+	attempt := func() memory.PromptCompleter {
+		return partnerTestModel(func() (string, error) { calls++; cfg.Tempo = config.TempoOff; return "", quotaError{} })
+	}
+	router := NewModelRouter(testdb.Open(t), cfg, map[string]func() memory.PromptCompleter{"a": attempt, "b": attempt}, nil, time.Now).WithTempoGate(gate)
+	if _, _, err := router.Complete(t.Context(), "journal", "", "hello"); !errors.Is(err, ErrTempoOff) || calls != 1 {
+		t.Fatalf("calls=%d, err=%v", calls, err)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Xustalis/OpenPanda/internal/innerlife"
 	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -80,6 +79,11 @@ func (t *ThoughtFrameEngine) DiscoverEmergent(
 	if t == nil || t.db == nil || completer == nil || len(unmatchedSignals) == 0 {
 		return nil, ThoughtDecision{}, false, nil
 	}
+	loop := NewLoopStore(t.db)
+	loop.now = t.now
+	if !loop.KindAllowed(ctx, "emergent_discovery") {
+		return nil, ThoughtDecision{}, false, nil
+	}
 	bm := NewBudgetManager(t.db)
 	bm.now = t.now
 	if err := bm.CanSpend(ctx, BucketOrganize, 450); err != nil {
@@ -122,19 +126,34 @@ Return STRICT JSON ONLY (no markdown fences):
 	if err != nil {
 		return nil, ThoughtDecision{}, false, err
 	}
-	_ = bm.Consume(ctx, BucketOrganize, int64((len(sys)+len(userMsg)+len(raw))/4+40))
+	chargeUnrouted(ctx, completer, bm, BucketOrganize, int64((len(sys)+len(userMsg)+len(raw))/4+40))
 
 	dec, err := parseThoughtDecision(raw)
 	if err != nil {
 		return nil, ThoughtDecision{}, false, nil // fail silent on malformed JSON
 	}
-	if dec.Action != "discover_concern" || dec.Confidence < t.minConfidence || strings.TrimSpace(dec.Title) == "" {
+	minConf := loop.AdjustedConfidenceThreshold(ctx, "emergent_discovery", t.minConfidence)
+	if dec.Action != "discover_concern" || dec.Confidence < minConf || strings.TrimSpace(dec.Title) == "" {
 		return nil, dec, false, nil
 	}
-	// Deduplicate against existing titles.
+	title := strings.TrimSpace(dec.Title)
+	// Deduplicate against existing active intents and pending proposal cards.
 	for _, et := range existingTitles {
-		if strings.EqualFold(strings.TrimSpace(et), strings.TrimSpace(dec.Title)) {
+		if strings.EqualFold(strings.TrimSpace(et), title) {
 			return nil, dec, false, nil
+		}
+	}
+	if pendingCards, cerr := loop.ListPendingCards(ctx, 40); cerr == nil {
+		for _, c := range pendingCards {
+			if c.Kind != "emergent_discovery" {
+				continue
+			}
+			var why map[string]any
+			if json.Unmarshal([]byte(c.WhyJSON), &why) == nil {
+				if pt, ok := why["proposed_title"].(string); ok && strings.EqualFold(strings.TrimSpace(pt), title) {
+					return nil, dec, false, nil
+				}
+			}
 		}
 	}
 
@@ -142,38 +161,39 @@ Return STRICT JSON ONLY (no markdown fences):
 	if horizon == "" {
 		horizon = "quarter"
 	}
-	created, err := intent.NewStore(t.db).Create(ctx, intent.Intent{
+	// Untrusted signals must never auto-create active Intents; return a proposed
+	// candidate and surface a confirmation card so the owner decides.
+	proposed := intent.Intent{
 		Kind:                intent.KindConcern,
 		Origin:              intent.OriginEmergent,
 		Horizon:             horizon,
-		Title:               strings.TrimSpace(dec.Title),
+		Title:               title,
 		NorthStarMD:         strings.TrimSpace(dec.NorthStar),
 		OpportunityPatterns: dec.OpportunityPatterns,
 		Salience:            dec.Confidence,
-		Status:              intent.StatusActive,
-	})
-	if err != nil {
-		return nil, dec, false, err
+		Status:              "proposed",
 	}
 
-	// Surface a restrained, transparent discovery card so the owner can confirm or dismiss.
 	whyBytes, _ := json.Marshal(map[string]any{
 		"trigger":             "emergent_discovery",
-		"discovered_intent":   created.ID,
+		"proposed_title":      proposed.Title,
+		"proposed_horizon":    proposed.Horizon,
+		"proposed_north_star": proposed.NorthStarMD,
+		"proposed_patterns":   proposed.OpportunityPatterns,
 		"confidence":          dec.Confidence,
-		"suggested_watch_url": dec.SuggestedWatchURL,
+		"suggested_watch_url": strings.TrimSpace(dec.SuggestedWatchURL),
 	})
-	summary := fmt.Sprintf("从你的近期本地笔记/信源中察觉到新主线「%s」，已自动建档并开始低频留意相关线索。", created.Title)
+	summary := fmt.Sprintf("从你的近期本地笔记/信源中察觉到潜在新主线「%s」，等待你确认后建档。", proposed.Title)
 	if strings.TrimSpace(dec.SuggestedWatchURL) != "" {
-		summary += fmt.Sprintf("（已自动加入监测：%s）", strings.TrimSpace(dec.SuggestedWatchURL))
+		summary += fmt.Sprintf("（建议监测链接：%s，确认后可加入）", strings.TrimSpace(dec.SuggestedWatchURL))
 	}
-	_, _ = NewLoopStore(t.db).CreateCard(ctx, ProactiveCard{
+	_, _ = loop.CreateCard(ctx, ProactiveCard{
 		Kind:    "emergent_discovery",
-		Title:   "发现你正在推进的新主线：" + created.Title,
+		Title:   "发现潜在新主线（待确认）：" + proposed.Title,
 		Summary: summary,
 		WhyJSON: string(whyBytes),
 	})
-	return &created, dec, true, nil
+	return &proposed, dec, true, nil
 }
 
 // DigestMacroSignals evaluates new macro RSS/research items against active
@@ -185,6 +205,11 @@ func (t *ThoughtFrameEngine) DigestMacroSignals(
 	completer memory.PromptCompleter,
 ) (bool, error) {
 	if t == nil || t.db == nil || completer == nil || len(macroSignals) == 0 {
+		return false, nil
+	}
+	loop := NewLoopStore(t.db)
+	loop.now = t.now
+	if !loop.KindAllowed(ctx, "strategic_horizon") {
 		return false, nil
 	}
 	bm := NewBudgetManager(t.db)
@@ -224,43 +249,39 @@ Return STRICT JSON ONLY (no markdown fences):
 	if err != nil {
 		return false, err
 	}
-	_ = bm.Consume(ctx, BucketOrganize, int64((len(sys)+len(userMsg)+len(raw))/4+40))
+	chargeUnrouted(ctx, completer, bm, BucketOrganize, int64((len(sys)+len(userMsg)+len(raw))/4+40))
 
 	dec, err := parseThoughtDecision(raw)
 	if err != nil {
 		return false, nil
 	}
 
-	acted := false
-	// Update WORLDVIEW.md safely as external_observed (taint-safe: capped conviction, never touches SOUL/TASTE).
-	if strings.TrimSpace(dec.WorldviewTopic) != "" && strings.TrimSpace(dec.WorldviewStance) != "" && dec.Confidence >= 0.70 {
-		ev := innerlife.NewEvolver(t.db, t.vault)
-		if err := ev.RecordBelief(ctx, innerlife.Belief{
-			Topic:      dec.WorldviewTopic,
-			Stance:     dec.WorldviewStance,
-			Evidence:   "宏观视野信源自动提炼",
-			Conviction: dec.Confidence,
-			External:   true,
-		}, true); err == nil {
-			acted = true
-		}
-	}
-
-	if dec.Action == "strategic_alert" && dec.Confidence >= t.minConfidence && strings.TrimSpace(dec.StrategicInsight) != "" {
-		whyBytes, _ := json.Marshal(map[string]any{
+	// Untrusted RSS/macro feeds must never directly mutate or stage worldview
+	// beliefs (especially on action=sleep). Only surface a restrained alert card
+	// when confidence clears the feedback-adjusted bar.
+	minConf := loop.AdjustedConfidenceThreshold(ctx, "strategic_horizon", t.minConfidence)
+	if dec.Action == "strategic_alert" && dec.Confidence >= minConf && strings.TrimSpace(dec.StrategicInsight) != "" {
+		why := map[string]any{
 			"trigger":              "strategic_horizon_rss",
 			"affected_campaign_id": dec.AffectedCampaignID,
 			"confidence":           dec.Confidence,
-		})
-		_, _ = NewLoopStore(t.db).CreateCard(ctx, ProactiveCard{
+		}
+		if wt := strings.TrimSpace(dec.WorldviewTopic); wt != "" {
+			why["suggested_worldview_topic"] = wt
+		}
+		if ws := strings.TrimSpace(dec.WorldviewStance); ws != "" {
+			why["suggested_worldview_stance"] = ws
+		}
+		whyBytes, _ := json.Marshal(why)
+		_, _ = loop.CreateCard(ctx, ProactiveCard{
 			Kind:    "strategic_horizon",
 			Title:   "大局观动态：外部变化影响你的长期主线",
 			Summary: strings.TrimSpace(dec.StrategicInsight),
 			WhyJSON: string(whyBytes),
 		})
-		acted = true
+		return true, nil
 	}
-	return acted, nil
+	return false, nil
 }
 
 func parseThoughtDecision(raw string) (ThoughtDecision, error) {

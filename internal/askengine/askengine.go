@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
+	"github.com/Xustalis/OpenPanda/internal/browser"
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/carddetect"
 	"github.com/Xustalis/OpenPanda/internal/commander"
@@ -47,6 +48,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodeidentity"
 	"github.com/Xustalis/OpenPanda/internal/plan"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/providers"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
@@ -175,6 +177,10 @@ type Engine struct {
 	skills *skills.Store
 	// browserDriver optionally overrides auto-discovered ego-browser in tests.
 	browserDriver work.BrowserDriver
+	// browserMu guards the lazily-started headless Chromium manager so CDP
+	// fallback reuses one process and Engine.Close cleans it up.
+	browserMu sync.Mutex
+	cdpMgr    *browser.Manager
 	// criticCompleter optionally overrides cross-model Devil's Advocate critic in tests.
 	criticCompleter decision.CritiqueCompleter
 	// semanticDistiller optionally overrides the LLM used for background semantic L1 distillation in tests.
@@ -186,7 +192,8 @@ type Engine struct {
 	// computerUseCtrl optionally overrides auto-resolved panda-screen/panda-input controller in tests.
 	computerUseCtrl *work.ComputerUseController
 	// webHTTPClient optionally overrides HTTP transport for web_fetch_extract in tests.
-	webHTTPClient *http.Client
+	webHTTPClient      *http.Client
+	scheduleRecognizer proactive.ImageScheduleRecognizer
 
 	mcp        *mcp.Client
 	mcpCommand string
@@ -258,6 +265,12 @@ type Engine struct {
 	// reaching the user.
 	onReviewMu sync.RWMutex
 	onReview   func(core.Task)
+
+	// partnerRead is the embedder's "the user read a reminder on another
+	// device" hook. Like onReview it lives on the engine so it is re-attached
+	// whenever the scheduler core is rebuilt.
+	partnerReadMu sync.RWMutex
+	partnerRead   func(context.Context, []string)
 
 	// project is the ambient project: the one the user entered, which every task
 	// this engine submits belongs to unless the classifier named a different one.
@@ -490,6 +503,7 @@ func (e *Engine) buildFallbacks(primary config.ModelConfig, db *sql.DB) []*entry
 			if db != nil {
 				fc.SetDiskCache(entry.NewDiskCache(db))
 			}
+			e.attachEgressHooks(fc)
 			fallbacks = append(fallbacks, fc)
 		}
 	}
@@ -835,6 +849,18 @@ func (e *Engine) SetOnReview(fn func(core.Task)) {
 	defer e.schedMu.Unlock()
 	if sched := e.sched.Load(); sched != nil && sched.TaskStore() != nil {
 		sched.TaskStore().SetOnReview(fn)
+	}
+}
+
+// SetPartnerReadHook installs the callback fired when a peer device reports
+// that the user already read a reminder. It is re-attached across scheduler
+// rebuilds. The callback must not block.
+func (e *Engine) SetPartnerReadHook(fn func(context.Context, []string)) {
+	e.partnerReadMu.Lock()
+	e.partnerRead = fn
+	e.partnerReadMu.Unlock()
+	if sched := e.sched.Load(); sched != nil {
+		sched.SetPartnerReadHook(fn)
 	}
 }
 
@@ -1208,21 +1234,39 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 	e.attachEgressHooks(client)
 	e.client.Store(client)
 
-	// The light slot: a models: row named "light" (by alias or model id). It
-	// is billed to the foreground bucket like the primary model.
-	for _, m := range cfg.Models {
-		name := strings.TrimSpace(m.Name)
-		if name == "" {
-			name = strings.TrimSpace(m.Model)
+	// The light slot for foreground association (query expansion, in-turn
+	// collision, Lane 2 deep recall): prefer ModelPools["fast"], then
+	// ModelPools["background"], then a models: row named "light", and finally
+	// fall back to the primary client when no dedicated light model is named.
+	var lightCandidates []string
+	if cfg != nil {
+		for _, slotName := range []string{"fast", "background"} {
+			if pool, ok := cfg.Assistant.Autonomy.ModelPools[slotName]; ok {
+				for _, mem := range pool.Members {
+					if m := strings.TrimSpace(mem.Model); m != "" {
+						lightCandidates = append(lightCandidates, m)
+					}
+				}
+			}
 		}
-		if name != "light" {
-			continue
+	}
+	lightCandidates = append(lightCandidates, "light")
+	for _, want := range lightCandidates {
+		if e.lightCompleter != nil {
+			break
 		}
-		if lc, err := entry.NewClient(m); err == nil {
-			e.attachEgressHooks(lc)
-			e.lightCompleter = lc
+		for _, m := range cfg.Models {
+			name := strings.TrimSpace(m.Name)
+			modelID := strings.TrimSpace(m.Model)
+			if name != want && modelID != want {
+				continue
+			}
+			if lc, err := entry.NewClient(m); err == nil {
+				e.attachEgressHooks(lc)
+				e.lightCompleter = lc
+				break
+			}
 		}
-		break
 	}
 
 	mcpCmd := opts.MCPCommand
@@ -1622,6 +1666,10 @@ func (e *Engine) initSchedulerLocked(cardPath string) error {
 	if fn != nil && sched.TaskStore() != nil {
 		sched.TaskStore().SetOnReview(fn)
 	}
+	e.partnerReadMu.RLock()
+	readFn := e.partnerRead
+	e.partnerReadMu.RUnlock()
+	sched.SetPartnerReadHook(readFn)
 
 	// Clean up stale leases from interrupted runs so tasks aren't stranded in
 	// running: with retry budget left they re-queue for another execution
@@ -3100,16 +3148,22 @@ rounds:
 
 		// Lane two: the classifier says this message asks about the past and
 		// lane one found nothing strong. One bounded deep recall per turn; its
-		// summary joins the memory the following rounds see.
-		if out.RecallIntent && !deepRecallDone && !lane1Strong {
+		// summary joins the memory and re-runs synthesis if this round produced
+		// a direct answer without having seen the recalled context.
+		deepRecallAdded := false
+		if out.RecallIntent && !deepRecallDone && !lane1Strong && scope.PersonalMemory && !sessionTainted {
 			deepRecallDone = true
-			if res, ok := e.maybeDeepRecall(withRecallIntent(ctx, true), e.associationCompleter(), prompt, lane1Strong, time.Now()); ok {
+			if res, ok := e.maybeDeepRecall(withRecallIntent(withAskTaint(ctx, sessionTainted), true), e.associationCompleter(), prompt, lane1Strong, time.Now()); ok {
 				conversationMemory += "\n\n" + renderDeepRecall(res)
+				deepRecallAdded = true
 			}
 		}
 
 		switch out.Kind {
 		case entry.KindAnswer:
+			if deepRecallAdded {
+				continue
+			}
 			if repositoryQuestion && !deepRepositoryAsk && !sourceRead && lastTask == nil {
 				if answerWithoutInvestigation == 0 {
 					answerWithoutInvestigation++
@@ -3565,27 +3619,60 @@ rounds:
 		e.recordModelSuccess(client.Key())
 	}
 	if final.Kind == entry.KindTask && final.Task != nil {
+		if err := checkTaskSpecTaintGuard(sessionTainted, final.Task.Title, final.Task.Spec.Target+" "+prompt); err != nil {
+			return nil, err
+		}
+		if budget.exhausted() {
+			// The loop exhausted the task budget and the model still wants
+			// another delegation: surface what ran instead of exceeding it.
+			budget.refuse(final.Task.Title)
+			if lastTask != nil {
+				return budgetAdvisory(finalizeLastTask(lastTask)), nil
+			}
+			return budgetAdvisory(&Result{Kind: "answer", Answer: budgetRefusalNote(budget, final.Task.Title, effectiveLocale)}), nil
+		}
 		if e.sched.Load() == nil {
 			e.tryAutoInitScheduler()
 		}
 		if e.sched.Load() == nil {
 			return &Result{Kind: "answer", Answer: i18n.Tf(effectiveLocale, "ask.loop.noConvergeTask", "n", strconv.Itoa(maxRounds), "title", final.Task.Title)}, nil
 		}
-		if lastTask != nil && budget.exhausted() {
-			// The loop exhausted the task budget and the model still wants
-			// another delegation: surface what ran instead of exceeding it.
-			budget.refuse(final.Task.Title)
-			return budgetAdvisory(finalizeLastTask(lastTask)), nil
+		submitScope := scope
+		if !confirmedPlan && clarifyRounds > 0 {
+			confirmedPlan = true
+		}
+		if !confirmedPlan && cb.OnQuestion != nil && planConfirmNeeded(final.Task) {
+			confirmedPlan = true
+			spec, execLabel, readOnlyLabel, cancelLabel := planConfirmSpec(final.Task, effectiveLocale)
+			cb.progress(Progress{Kind: ProgressClarify, Name: spec.Questions[0].Header})
+			answers, ok := cb.OnQuestion(spec)
+			if !ok {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
+			}
+			choice := clarifyChoice(answers, "go")
+			switch {
+			case choice == cancelLabel:
+				return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
+			case choice == readOnlyLabel:
+				final.Task.Spec.PermissionMode = defense.ModePlan
+				final.Task.Spec.Constraints = append(final.Task.Spec.Constraints, i18n.T(effectiveLocale, "confirm.readonlyConstraint"))
+				submitScope.PermissionMode = defense.ModePlan
+			case choice != "" && choice != execLabel:
+				final.Task.Spec.Constraints = append(final.Task.Spec.Constraints, choice)
+			}
 		}
 		cb.progress(Progress{Kind: ProgressTask, Name: final.Task.Title})
-		res := e.submitTask(ctx, final.Task, prompt, authorize, scope, accumulatedReasoning.String(), cb, e.awaitQueued)
+		res := e.submitTask(ctx, final.Task, prompt, authorize, submitScope, accumulatedReasoning.String(), cb, e.awaitQueued)
 		if !res.NeedsApproval && (!e.queueTasks || e.awaitQueued) && !incompleteTaskOutcome(res) {
 			// No rounds left to converge through, so produce the report in
 			// one shot rather than returning raw output.
 			if report, rerr := e.reportTaskOutcome(ctx, client, turns, devices, conversationMemory, classifyOpts, final.Task, res); rerr == nil {
 				res.Answer = report
 			} else {
-				e.logger.Warn("askengine: task report degraded", "task", res.TaskID, "err", rerr)
+				e.logWarn("askengine: task report degraded", "task", res.TaskID, "err", rerr)
 			}
 		}
 		return budgetAdvisory(res), nil
@@ -4826,6 +4913,13 @@ func (e *Engine) Close() {
 	}
 	if e.modelSyncCancel != nil {
 		e.modelSyncCancel()
+	}
+	e.browserMu.Lock()
+	cdp := e.cdpMgr
+	e.cdpMgr = nil
+	e.browserMu.Unlock()
+	if cdp != nil {
+		cdp.Close()
 	}
 	e.schedMu.Lock()
 	cancel := e.schedCancel

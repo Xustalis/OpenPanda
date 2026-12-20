@@ -5,11 +5,14 @@ package proactive
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/google/uuid"
@@ -63,6 +66,12 @@ func (s *LoopStore) RunTick(purpose string, fn func() error) error {
 }
 
 func (s *LoopStore) CreateCard(ctx context.Context, c ProactiveCard) (ProactiveCard, error) {
+	return s.createCard(ctx, s.db, c)
+}
+
+func (s *LoopStore) createCard(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, c ProactiveCard) (ProactiveCard, error) {
 	now := s.now()
 	if c.CardID == "" {
 		c.CardID = "card-" + uuid.NewString()
@@ -79,13 +88,20 @@ func (s *LoopStore) CreateCard(ctx context.Context, c ProactiveCard) (ProactiveC
 	c.CreatedAt = now.Unix()
 	c.UpdatedAt = now.Unix()
 
-	_, err := s.db.ExecContext(ctx,
+	_, err := db.ExecContext(ctx,
 		`INSERT INTO proactive_cards(card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.CardID, c.Kind, c.Title, c.Summary, c.ArtifactPath, c.HandOffSpaceID, c.WhyJSON, c.Status, c.ExpiresAt, c.CreatedAt, c.UpdatedAt,
 	)
 	return c, err
 }
+
+var (
+	// ErrCardNotFound is returned when resolving a proactive card ID that does not exist.
+	ErrCardNotFound = errors.New("proactive/loop: card not found")
+	// ErrCardAlreadyResolved is returned when resolving a card that is no longer pending.
+	ErrCardAlreadyResolved = errors.New("proactive/loop: card already resolved")
+)
 
 func (s *LoopStore) ListPendingCards(ctx context.Context, limit int) ([]ProactiveCard, error) {
 	if limit <= 0 {
@@ -94,6 +110,30 @@ func (s *LoopStore) ListPendingCards(ctx context.Context, limit int) ([]Proactiv
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
 		 FROM proactive_cards WHERE status = 'pending' ORDER BY created_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProactiveCard
+	for rows.Next() {
+		var c ProactiveCard
+		if err := rows.Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListResolvedCards returns recently accepted or dismissed proactive cards so
+// the console's Decided section reflects real history after reload.
+func (s *LoopStore) ListResolvedCards(ctx context.Context, limit int) ([]ProactiveCard, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
+		 FROM proactive_cards WHERE status IN ('accepted', 'dismissed') ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -119,17 +159,34 @@ func (s *LoopStore) GetCard(ctx context.Context, cardID string) (ProactiveCard, 
 	return c, err
 }
 
-// ResolveCard marks a card accepted or dismissed and feeds bounded implicit
-// feedback into proactive_policy (asymmetric red line: never raises ActionClass Grant).
+// ResolveCard marks a pending card accepted or dismissed idempotently and feeds
+// bounded implicit feedback into proactive_policy (asymmetric red line: never
+// raises ActionClass Grant).
 func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) error {
+	cardID = strings.TrimSpace(cardID)
 	if status != "accepted" && status != "dismissed" {
 		status = "dismissed"
 	}
 	now := s.now().Unix()
-	var kind string
-	_ = s.db.QueryRowContext(ctx, `SELECT kind FROM proactive_cards WHERE card_id = ?`, cardID).Scan(&kind)
-	if _, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = ?, updated_at = ? WHERE card_id = ?`, status, now, cardID); err != nil {
+	var kind, whyJSON, currentStatus string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, why_json, status FROM proactive_cards WHERE card_id = ?`, cardID).Scan(&kind, &whyJSON, &currentStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrCardNotFound
+		}
 		return err
+	}
+	if currentStatus != "pending" {
+		return ErrCardAlreadyResolved
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = ?, updated_at = ? WHERE card_id = ? AND status = 'pending'`, status, now, cardID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrCardAlreadyResolved
+	}
+	if status == "accepted" && kind == "emergent_discovery" && strings.TrimSpace(whyJSON) != "" {
+		s.materializeProposedIntent(ctx, whyJSON)
 	}
 	if kind != "" {
 		delta := -0.08
@@ -143,6 +200,47 @@ func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) erro
 	// the resolution look failed.
 	_ = s.RecordCardOutcome(ctx, memory.NewLongTermStore(s.db), cardID, status)
 	return nil
+}
+
+// materializeProposedIntent promotes an emergent_discovery proposal card into
+// an active Intent only after explicit user acceptance.
+func (s *LoopStore) materializeProposedIntent(ctx context.Context, whyJSON string) {
+	var payload struct {
+		ProposedTitle    string   `json:"proposed_title"`
+		ProposedHorizon  string   `json:"proposed_horizon"`
+		ProposedNorth    string   `json:"proposed_north_star"`
+		ProposedPatterns []string `json:"proposed_patterns"`
+		Confidence       float64  `json:"confidence"`
+	}
+	if json.Unmarshal([]byte(whyJSON), &payload) != nil {
+		return
+	}
+	title := strings.TrimSpace(payload.ProposedTitle)
+	if title == "" {
+		return
+	}
+	store := intent.NewStore(s.db)
+	if existing, err := store.List(ctx, intent.StatusActive, 50); err == nil {
+		for _, it := range existing {
+			if strings.EqualFold(strings.TrimSpace(it.Title), title) {
+				return
+			}
+		}
+	}
+	horizon := strings.TrimSpace(payload.ProposedHorizon)
+	if horizon == "" {
+		horizon = "quarter"
+	}
+	_, _ = store.Create(ctx, intent.Intent{
+		Kind:                intent.KindConcern,
+		Origin:              intent.OriginEmergent,
+		Horizon:             horizon,
+		Title:               title,
+		NorthStarMD:         strings.TrimSpace(payload.ProposedNorth),
+		OpportunityPatterns: payload.ProposedPatterns,
+		Salience:            payload.Confidence,
+		Status:              intent.StatusActive,
+	})
 }
 
 // RecordCardOutcome writes what the user did with a card into the episodic
@@ -252,12 +350,72 @@ func (s *LoopStore) RecordImplicitFeedback(ctx context.Context, key, dimension s
 	return err
 }
 
+// PolicySuppressThreshold is the PolicyWeight floor below which a proactive
+// kind is suppressed (e.g. after repeated user dismissals or an NL correction).
+const PolicySuppressThreshold = 0.25
+
 // PolicyWeight returns the current bounded weight in [0.1, 0.9] for a policy key
 // (defaulting to 0.5 when no samples exist yet).
 func (s *LoopStore) PolicyWeight(ctx context.Context, key string) float64 {
+	if s == nil || s.db == nil {
+		return 0.5
+	}
 	var w float64 = 0.5
 	_ = s.db.QueryRowContext(ctx, `SELECT weight FROM proactive_policy WHERE policy_key = ?`, strings.TrimSpace(key)).Scan(&w)
 	return w
+}
+
+// KindAllowed reports whether implicit user feedback still permits surfacing
+// proactive output of the given kind.
+func (s *LoopStore) KindAllowed(ctx context.Context, kind string) bool {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return true
+	}
+	return s.PolicyWeight(ctx, "kind:"+kind) >= PolicySuppressThreshold
+}
+
+// AdjustedConfidenceThreshold modulates a base confidence threshold using the
+// learned PolicyWeight for kind. At the neutral default (0.5) it returns base
+// unchanged; dismissals raise the bar aggressively while acceptances lower it
+// conservatively.
+func (s *LoopStore) AdjustedConfidenceThreshold(ctx context.Context, kind string, base float64) float64 {
+	w := s.PolicyWeight(ctx, "kind:"+strings.TrimSpace(kind))
+	if w < 0.5 {
+		adj := base + (0.5-w)*0.4
+		if adj > 0.98 {
+			return 0.98
+		}
+		return adj
+	}
+	if w > 0.5 {
+		adj := base - (w-0.5)*0.15
+		if adj < 0.55 {
+			return 0.55
+		}
+		return adj
+	}
+	return base
+}
+
+// AdjustedCooldown scales a base cooldown duration by learned PolicyWeight for
+// kind: dismissed kinds back off up to 2.6x while accepted kinds gently tighten
+// down to 0.75x.
+func (s *LoopStore) AdjustedCooldown(ctx context.Context, kind string, base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	w := s.PolicyWeight(ctx, "kind:"+strings.TrimSpace(kind))
+	mult := 1.0
+	if w < 0.5 {
+		mult = 1.0 + (0.5-w)*4.0
+	} else if w > 0.5 {
+		mult = 1.0 - (w-0.5)*0.625
+		if mult < 0.75 {
+			mult = 0.75
+		}
+	}
+	return time.Duration(float64(base) * mult)
 }
 
 // DraftEditOutcome summarizes the implicit learning derived from comparing an

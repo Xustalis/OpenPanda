@@ -119,7 +119,7 @@ func (e *Engine) collisionFragments(ctx context.Context, lt *memory.LongTermStor
 		return nil
 	}
 	rows, err := e.db.QueryContext(ctx,
-		`SELECT event_id, payload_json FROM memory_events WHERE deleted_at = 0 ORDER BY created_at DESC LIMIT ?`, collisionScanEvents)
+		`SELECT event_id, payload_json FROM memory_events WHERE deleted_at = 0 AND visibility != 'private' ORDER BY created_at DESC LIMIT ?`, collisionScanEvents)
 	if err != nil {
 		return nil
 	}
@@ -128,6 +128,10 @@ func (e *Engine) collisionFragments(ctx context.Context, lt *memory.LongTermStor
 	for rows.Next() {
 		var id, payload string
 		if rows.Scan(&id, &payload) != nil {
+			continue
+		}
+		lowerPayload := strings.ToLower(payload)
+		if strings.Contains(lowerPayload, `"visibility":"private"`) || strings.Contains(lowerPayload, `"visibility": "private"`) {
 			continue
 		}
 		if text := eventFragmentText(payload); text != "" {
@@ -144,22 +148,49 @@ func (e *Engine) collisionFragments(ctx context.Context, lt *memory.LongTermStor
 		text string
 		sim  float64
 	}
-	var pool []scored
-	for _, cand := range candidates {
-		if carriesProfileContent(cand.text, profile) {
+	filtered := make([]candidate, 0, len(candidates))
+	ids := make([]any, 0, len(candidates))
+	placeholders := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if carriesProfileContent(c.text, profile) {
 			continue
 		}
+		filtered = append(filtered, c)
+		ids = append(ids, c.id)
+		placeholders = append(placeholders, "?")
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	type vecRow struct {
+		vec  []byte
+		dims int
+		tag  string
+	}
+	vecs := make(map[string]vecRow, len(filtered))
+	vrows, err := e.db.QueryContext(ctx, `SELECT doc_id, vec, dims, model_tag FROM memory_vectors WHERE doc_id IN (`+strings.Join(placeholders, ",")+`)`, ids...)
+	if err != nil {
+		return nil
+	}
+	for vrows.Next() {
+		var id, tag string
 		var vec []byte
 		var dims int
-		var tag string
-		if err := e.db.QueryRowContext(ctx, `SELECT vec, dims, model_tag FROM memory_vectors WHERE doc_id = ?`, cand.id).
-			Scan(&vec, &dims, &tag); err != nil {
+		if vrows.Scan(&id, &vec, &dims, &tag) == nil {
+			vecs[id] = vecRow{vec: vec, dims: dims, tag: tag}
+		}
+	}
+	_ = vrows.Close()
+	var pool []scored
+	for _, cand := range filtered {
+		vr, ok := vecs[cand.id]
+		if !ok {
 			continue
 		}
-		if dims != len(queryVec) || len(vec) != len(queryVec) || (queryTag != "" && tag != queryTag) {
+		if vr.dims != len(queryVec) || len(vr.vec) != len(queryVec) || (queryTag != "" && vr.tag != queryTag) {
 			continue
 		}
-		pool = append(pool, scored{text: cand.text, sim: memory.CosineInt8(queryVec, vec)})
+		pool = append(pool, scored{text: cand.text, sim: memory.CosineInt8(queryVec, vr.vec)})
 	}
 	sort.SliceStable(pool, func(i, j int) bool { return pool[i].sim < pool[j].sim })
 	if len(pool) > collisionFragments {

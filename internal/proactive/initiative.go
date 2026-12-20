@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
+	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 )
 
@@ -30,15 +31,17 @@ type RhythmState struct {
 
 // Situation joins the four zero-token context dimensions used by the Inner Mind Loop.
 type Situation struct {
-	Ephemeral []memory.Entry   `json:"ephemeral"`
-	Upcoming  []CalendarEvent  `json:"upcoming"`
-	External  []ExternalSignal `json:"external"`
-	Rhythm    RhythmState      `json:"rhythm"`
+	Ephemeral     []memory.Entry   `json:"ephemeral"`
+	Upcoming      []CalendarEvent  `json:"upcoming"`
+	ActiveIntents []intent.Intent  `json:"active_intents,omitempty"`
+	External      []ExternalSignal `json:"external"`
+	Rhythm        RhythmState      `json:"rhythm"`
 }
 
-// BuildSituation reads active ephemeral states and the next 48 hours of
-// calendar events directly from SQLite and combines them with external signals
-// and interaction rhythm (zero LLM calls).
+// BuildSituation reads active ephemeral states (including local private
+// entries for local-only owner awareness), the next 48 hours of calendar
+// events, and active intents directly from SQLite and combines them with
+// external signals and interaction rhythm (zero LLM calls).
 func BuildSituation(ctx context.Context, db *sql.DB, now time.Time, external []ExternalSignal, rhythm RhythmState) (Situation, error) {
 	if now.IsZero() {
 		now = time.Now()
@@ -52,9 +55,10 @@ func BuildSituation(ctx context.Context, db *sql.DB, now time.Time, external []E
 	}
 	lt := memory.NewLongTermStore(db)
 	ephs, err := lt.ListEntries(ctx, memory.EntryFilter{
-		Status:    memory.EntryStatusActive,
-		Lifecycle: memory.LifecycleEphemeral,
-		Limit:     50,
+		Status:     memory.EntryStatusActive,
+		Lifecycle:  memory.LifecycleEphemeral,
+		Visibility: []memory.Visibility{memory.VisibilityPersonalCircle, memory.VisibilityShared, memory.VisibilityPrivate},
+		Limit:      50,
 	})
 	if err != nil {
 		return Situation{}, err
@@ -67,6 +71,10 @@ func BuildSituation(ctx context.Context, db *sql.DB, now time.Time, external []E
 		return Situation{}, err
 	}
 	sit.Upcoming = upcoming
+
+	if activeIntents, ierr := intent.NewStore(db).List(ctx, "", 12); ierr == nil {
+		sit.ActiveIntents = activeIntents
+	}
 	return sit, nil
 }
 

@@ -16,13 +16,19 @@ var ErrTempoOff = errors.New("proactive: tempo is off")
 // TempoGate wraps every background proactive entry point so that tempo=off
 // structurally guarantees zero background LLM calls.
 type TempoGate struct {
-	cfg config.AutonomyConfig
+	cfg     config.AutonomyConfig
+	current func() config.AutonomyConfig
 }
 
 // NewTempoGate creates a gate bound to the given autonomy config.
 func NewTempoGate(cfg config.AutonomyConfig) *TempoGate {
 	cfg.Normalize()
 	return &TempoGate{cfg: cfg}
+}
+
+// NewLiveTempoGate checks the latest policy even when a worker outlives a config change.
+func NewLiveTempoGate(current func() config.AutonomyConfig) *TempoGate {
+	return &TempoGate{current: current}
 }
 
 // Allow reports whether purpose is permitted under the active tempo tier.
@@ -33,6 +39,9 @@ func (g *TempoGate) Allow(purpose string) bool {
 	}
 	if g == nil {
 		return false
+	}
+	if g.current != nil {
+		return g.current().TempoAllows(purpose)
 	}
 	return g.cfg.TempoAllows(purpose)
 }

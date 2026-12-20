@@ -65,7 +65,7 @@ func TestPersuasionConsentRedactionAndRejection(t *testing.T) {
 
 	// Reject leaves zero trace.
 	p.Reject(ctx, prop.PersuasionID)
-	if err := p.Confirm(ctx, prop.PersuasionID); !errors.Is(err, ErrPersuasionNotFound) {
+	if err := p.Confirm(ctx, prop.PersuasionID, prop.Digest); !errors.Is(err, ErrPersuasionNotFound) {
 		t.Fatalf("rejected persuasion must not be confirmable, got %v", err)
 	}
 	if len(sentMsgs) != 0 {
@@ -74,7 +74,7 @@ func TestPersuasionConsentRedactionAndRejection(t *testing.T) {
 
 	// Explicit confirm sends redacted copy only.
 	prop2, _ := p.Propose(ctx, priv.EntryID, "peer-lin", "阿林")
-	if err := p.Confirm(ctx, prop2.PersuasionID); err != nil {
+	if err := p.Confirm(ctx, prop2.PersuasionID, prop2.Digest); err != nil {
 		t.Fatalf("Confirm: %v", err)
 	}
 	if len(sentMsgs) != 1 || strings.Contains(sentMsgs[0], "alice@example.com") {

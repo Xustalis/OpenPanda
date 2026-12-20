@@ -30,4 +30,15 @@ func TestMemoryWriteToolsDeclareUserRequested(t *testing.T) {
 			t.Fatalf("%s does not declare a boolean user_requested: %v", name, tool.Schema)
 		}
 	}
+
+	addTool, ok := reg.Lookup(memory.ToolAdd)
+	if !ok {
+		t.Fatalf("%s is not registered", memory.ToolAdd)
+	}
+	addProps, _ := addTool.Schema["properties"].(map[string]any)
+	for _, field := range []string{"visibility", "lifecycle", "recheck_at", "bundle_id"} {
+		if _, exists := addProps[field]; !exists {
+			t.Fatalf("memory_add schema missing living-partner field %q", field)
+		}
+	}
 }

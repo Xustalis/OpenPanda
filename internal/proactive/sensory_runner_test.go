@@ -303,16 +303,12 @@ func TestSensoryRunnerDeliverablePackDynamicWatchPavingAndNarrative(t *testing.T
 		t.Fatalf("expected >= 2 cards (emergent discovery + stagnant campaign pave), got %d", created)
 	}
 
-	// Verify suggested_watch_url was dynamically registered for 0-token WebWatcher polling.
+	// Verify suggested_watch_url from an untrusted signal is NOT auto-registered.
 	watches := runner.ActiveWatchURLs()
-	foundWatch := false
 	for _, w := range watches {
 		if w.URL == "https://oshw.example.org/cfp" {
-			foundWatch = true
+			t.Fatalf("untrusted suggested_watch_url must not be auto-registered, got %+v", watches)
 		}
-	}
-	if !foundWatch {
-		t.Fatalf("expected suggested_watch_url auto-registered, got %+v", watches)
 	}
 
 	// Verify stagnant campaign pave card + real .docx deliverable pack on disk.
@@ -366,4 +362,70 @@ type stubThoughtFunc func(sys, user string) string
 
 func (f stubThoughtFunc) Complete(_ context.Context, sys, user string) (string, error) {
 	return f(sys, user), nil
+}
+
+func TestSensoryRunnerCrossProcessLeaseAndPrimaryGate(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+	watchDir := filepath.Join(tmp, "notes")
+	specDir := filepath.Join(tmp, "speculative")
+	_ = os.MkdirAll(watchDir, 0o700)
+
+	if _, err := intent.NewStore(db).Create(ctx, intent.Intent{
+		Kind:                intent.KindCampaign,
+		Horizon:             "quarter",
+		Title:               "测试跨进程租约",
+		OpportunityPatterns: []string{"租约信号"},
+		Status:              intent.StatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(watchDir, "sig.md"), []byte("收到一条新的租约信号更新"), 0o600)
+
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	// Non-primary replica must skip sweeps completely.
+	replica := NewSensoryRunner(db, SensoryRunnerConfig{
+		WatchDirs:        []string{watchDir},
+		SpeculativeRoot:  specDir,
+		Primary:          func() bool { return false },
+		MinSweepInterval: 90 * time.Second,
+	})
+	replica.now = func() time.Time { return now }
+	if created, err := replica.RunOnce(ctx); err != nil || created != 0 {
+		t.Fatalf("replica should skip sweep: created=%d err=%v", created, err)
+	}
+
+	// Primary daemon runner runs once and holds the cooldown lease in partner_jobs.
+	daemon := NewSensoryRunner(db, SensoryRunnerConfig{
+		WatchDirs:        []string{watchDir},
+		SpeculativeRoot:  specDir,
+		Primary:          func() bool { return true },
+		MinSweepInterval: 90 * time.Second,
+	})
+	daemon.now = func() time.Time { return now }
+	if created, err := daemon.RunOnce(ctx); err != nil || created != 1 {
+		t.Fatalf("daemon first sweep: created=%d err=%v", created, err)
+	}
+
+	// Sibling web runner sharing the same DB within MinSweepInterval must skip
+	// rather than duplicate cards or model calls.
+	web := NewSensoryRunner(db, SensoryRunnerConfig{
+		WatchDirs:        []string{watchDir},
+		SpeculativeRoot:  specDir,
+		Primary:          func() bool { return true },
+		MinSweepInterval: 90 * time.Second,
+	})
+	web.now = func() time.Time { return now.Add(30 * time.Second) }
+	if created, err := web.RunOnce(ctx); err != nil || created != 0 {
+		t.Fatalf("sibling web runner should be leased out within MinSweepInterval: created=%d err=%v", created, err)
+	}
+
+	// After MinSweepInterval elapses, the lease expires and a new sweep can run.
+	_ = os.WriteFile(filepath.Join(watchDir, "sig2.md"), []byte("收到第二条租约信号更新"), 0o600)
+	web.now = func() time.Time { return now.Add(95 * time.Second) }
+	if created, err := web.RunOnce(ctx); err != nil || created < 1 {
+		t.Fatalf("expected sweep after cooldown expires: created=%d err=%v", created, err)
+	}
 }

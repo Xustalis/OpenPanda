@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
 
 // Lane two (memory-and-autonomy-redesign.md, "两车道"): when the classifier says the message asks about
@@ -62,6 +64,9 @@ func (e *Engine) maybeDeepRecall(ctx context.Context, c memory.PromptCompleter, 
 	if e == nil || c == nil || e.db == nil || lane1Strong {
 		return DeepRecallResult{}, false
 	}
+	if askTaintedFromContext(ctx) {
+		return DeepRecallResult{}, false
+	}
 	intent, classified := recallIntentFromContext(ctx)
 	if !classified || !intent {
 		return DeepRecallResult{}, false
@@ -95,12 +100,12 @@ func (e *Engine) maybeDeepRecall(ctx context.Context, c memory.PromptCompleter, 
 			return DeepRecallResult{Summary: cutRunes(summary, deepRecallMaxRunes), Sources: dedupeStrings(action.Sources)}, true
 		}
 		calls++
-		result := runDeepRecallTool(rctx, reg, action)
+		result := e.runDeepRecallTool(rctx, reg, action)
 		transcript.WriteString("\nTool request: " + strings.TrimSpace(raw) + "\nTool result:\n" + cutRunes(result, deepRecallToolResult) + "\n")
 	}
 }
 
-const deepRecallTools = `memory_search_10y (args {"query":"..."}) and vault_read (args {"name":"USER.md|SOUL.md|WORLDVIEW.md|TASTE.md|RELATIONSHIP.md"})`
+const deepRecallTools = `memory_search_10y (args {"query":"..."}), vault_read (args {"name":"USER.md|SOUL.md|WORLDVIEW.md|TASTE.md|RELATIONSHIP.md"}), and session_transcript_search (args {"query":"..."})`
 
 func deepRecallSystemPrompt(noToolsLeft bool) string {
 	var b strings.Builder
@@ -138,11 +143,15 @@ func parseDeepRecallAction(raw string) (deepRecallAction, bool) {
 	return action, true
 }
 
-// runDeepRecallTool runs one of the two read-only tools the lane allows. A
-// tool the model asked for that is not one of them is refused by name, and
-// the refusal goes back to the model as the result.
-func runDeepRecallTool(ctx context.Context, reg *entry.Registry, action deepRecallAction) string {
+// runDeepRecallTool runs one of the three read-only tools the lane allows
+// (memory_search_10y, vault_read, session_transcript_search). Any other tool is
+// refused by name, and the refusal goes back to the model as the result.
+func (e *Engine) runDeepRecallTool(ctx context.Context, reg *entry.Registry, action deepRecallAction) string {
 	name := strings.TrimSpace(action.Tool)
+	if name == "session_transcript_search" {
+		q, _ := action.Args["query"].(string)
+		return e.searchSessionTranscripts(q, 5)
+	}
 	if name != "memory_search_10y" && name != "vault_read" {
 		return fmt.Sprintf("tool %q is not available in deep recall", name)
 	}
@@ -162,6 +171,66 @@ func runDeepRecallTool(ctx context.Context, reg *entry.Registry, action deepReca
 		return "tool failed: " + err.Error()
 	}
 	return security.Redact(result)
+}
+
+func (e *Engine) searchSessionTranscripts(query string, limit int) string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || e == nil || e.cfg == nil || strings.TrimSpace(e.cfg.Storage.DBPath) == "" {
+		return "[]"
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	sessRoot := filepath.Join(filepath.Dir(e.cfg.Storage.DBPath), "sessions")
+	store := sessions.NewStore(sessRoot)
+	list, err := store.List()
+	if err != nil || len(list) == 0 {
+		return "[]"
+	}
+	tokens := strings.Fields(q)
+	type hit struct {
+		SessionID string `json:"session_id"`
+		Title     string `json:"title"`
+		Role      string `json:"role"`
+		Snippet   string `json:"snippet"`
+	}
+	var hits []hit
+	for _, meta := range list {
+		if len(hits) >= limit {
+			break
+		}
+		sess, gerr := store.Get(meta.ID)
+		if gerr != nil || sess == nil {
+			continue
+		}
+		for i := len(sess.Turns) - 1; i >= 0 && len(hits) < limit; i-- {
+			turn := sess.Turns[i]
+			if strings.TrimSpace(turn.Text) == "" || security.ClassifySensitivity(turn.Text) == security.SensitivityS0 {
+				continue
+			}
+			low := strings.ToLower(turn.Text)
+			matched := strings.Contains(low, q)
+			if !matched && len(tokens) > 1 {
+				matched = true
+				for _, tok := range tokens {
+					if !strings.Contains(low, tok) {
+						matched = false
+						break
+					}
+				}
+			}
+			if matched {
+				hits = append(hits, hit{
+					SessionID: sess.ID,
+					Title:     sess.Title,
+					Role:      turn.Role,
+					Snippet:   cutRunes(security.Redact(turn.Text), 240),
+				})
+			}
+		}
+	}
+	raw, _ := json.Marshal(hits)
+	return string(raw)
 }
 
 // renderDeepRecall is the context block the following rounds see.

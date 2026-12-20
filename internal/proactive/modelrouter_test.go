@@ -35,8 +35,8 @@ func routerFixture(t *testing.T, slot config.AutonomySlot, now time.Time) (*Mode
 	light := &countingCompleter{name: "light", reply: "from light"}
 	primary := &countingCompleter{name: "primary", reply: "from primary"}
 	r := NewModelRouter(db, config.AutonomyConfig{
-		Enabled: true,
-		Slots:   []config.AutonomySlot{slot},
+		Tempo: config.TempoAbundant,
+		Slots: []config.AutonomySlot{slot},
 	}, map[string]func() memory.PromptCompleter{
 		"light": func() memory.PromptCompleter { return light },
 	}, func() memory.PromptCompleter { return primary }, func() time.Time { return now })
@@ -123,7 +123,7 @@ func TestModelRouterStopsWhenBucketExhausted(t *testing.T) {
 	r, light, _, db := routerFixture(t, config.AutonomySlot{
 		Purpose: "research", Model: "light", Level: "draft", Bucket: BucketWork, DailyLimitTokens: 100000,
 	}, now)
-	bm := NewBudgetManager(db)
+	bm := NewBudgetManager(db).WithNow(func() time.Time { return now })
 	if err := bm.Consume(ctx, BucketWork, DefaultWorkDailyTokens); err != nil {
 		t.Fatalf("drain bucket: %v", err)
 	}

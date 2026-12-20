@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
@@ -99,5 +100,46 @@ func TestDraftEditDiffFeedbackAndMissedOpportunityAsymmetry(t *testing.T) {
 	}
 	if grantCount != 0 {
 		t.Fatalf("asymmetric red line violated: implicit feedback created %d action_grants", grantCount)
+	}
+}
+
+func TestPolicyWeightModulationAndSuppression(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	loop := NewLoopStore(db)
+
+	// Neutral default (0.5) leaves base threshold and cooldown unchanged.
+	if !loop.KindAllowed(ctx, "campaign_pave") {
+		t.Fatal("expected default kind allowed")
+	}
+	if got := loop.AdjustedConfidenceThreshold(ctx, "campaign_pave", 0.78); got != 0.78 {
+		t.Fatalf("default threshold = %v, want 0.78", got)
+	}
+	if got := loop.AdjustedCooldown(ctx, "campaign_pave", 14*24*time.Hour); got != 14*24*time.Hour {
+		t.Fatalf("default cooldown = %v, want 14d", got)
+	}
+
+	// Dismissals raise confidence threshold and lengthen cooldown.
+	_ = loop.RecordImplicitFeedback(ctx, "kind:campaign_pave", "kind", -0.15)
+	if got := loop.AdjustedConfidenceThreshold(ctx, "campaign_pave", 0.78); got <= 0.78 {
+		t.Fatalf("dismissed threshold should rise above 0.78, got %v", got)
+	}
+	if got := loop.AdjustedCooldown(ctx, "campaign_pave", 14*24*time.Hour); got <= 14*24*time.Hour {
+		t.Fatalf("dismissed cooldown should lengthen above 14d, got %v", got)
+	}
+
+	// Pushing below PolicySuppressThreshold suppresses the kind.
+	_ = loop.RecordImplicitFeedback(ctx, "kind:campaign_pave", "kind", -0.20)
+	if loop.KindAllowed(ctx, "campaign_pave") {
+		t.Fatalf("expected kind suppressed at weight %v", loop.PolicyWeight(ctx, "kind:campaign_pave"))
+	}
+
+	// Acceptances gently lower threshold and shorten cooldown without exceeding bounds.
+	_ = loop.RecordImplicitFeedback(ctx, "kind:strategic_horizon", "kind", 0.30)
+	if got := loop.AdjustedConfidenceThreshold(ctx, "strategic_horizon", 0.78); got >= 0.78 || got < 0.55 {
+		t.Fatalf("accepted threshold = %v, want in [0.55, 0.78)", got)
+	}
+	if got := loop.AdjustedCooldown(ctx, "strategic_horizon", 14*24*time.Hour); got >= 14*24*time.Hour || got < 10*24*time.Hour {
+		t.Fatalf("accepted cooldown = %v, want gently tightened", got)
 	}
 }

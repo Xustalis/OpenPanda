@@ -81,6 +81,15 @@ func (m *BudgetManager) WithEpoch(epoch int64) *BudgetManager {
 	return m
 }
 
+// WithNow overrides the clock used for daily window comparison and backoff
+// deadlines, keeping deterministic tests stable across UTC date rollovers.
+func (m *BudgetManager) WithNow(now func() time.Time) *BudgetManager {
+	if now != nil {
+		m.now = now
+	}
+	return m
+}
+
 // SetDailyLimit overrides the daily token ceiling for a bucket.
 func (m *BudgetManager) SetDailyLimit(bucket string, limit int64) {
 	m.limits[bucket] = limit
@@ -113,34 +122,65 @@ func (m *BudgetManager) CanSpend(ctx context.Context, bucket string, tokens int6
 
 // Consume atomically checks epoch fence, pause/quota state, and debits tokens.
 func (m *BudgetManager) Consume(ctx context.Context, bucket string, tokens int64) error {
-	if tokens < 0 {
-		tokens = 0
+	return debitBudgets(ctx, []charge{{m, bucket}}, max(tokens, 0), false)
+}
+
+type charge struct {
+	manager *BudgetManager
+	bucket  string
+}
+
+// Reserve prompt costs before egress. Reply costs already incurred must be
+// recorded even when they cross the cap, so the next call cannot repeat it.
+func debitBudgets(ctx context.Context, charges []charge, tokens int64, incurred bool) error {
+	if len(charges) == 0 || tokens == 0 {
+		return nil
 	}
-	effEpoch, err := defense.CheckBrainEpochFence(ctx, m.db, m.epoch)
-	if err != nil {
-		return err
-	}
-	if err := m.CanSpend(ctx, bucket, tokens); err != nil {
-		return err
-	}
-	st, err := m.Status(ctx, bucket)
+	m := charges[0].manager
+	epoch, err := defense.CheckBrainEpochFence(ctx, m.db, m.epoch)
 	if err != nil {
 		return err
 	}
 	now := m.now()
 	day := now.UTC().Format("2006-01-02")
-	_, err = m.db.ExecContext(ctx,
-		`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, epoch, backoff_step, last_failure_kind, last_probe_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(bucket) DO UPDATE SET
-		   daily_limit_tokens = excluded.daily_limit_tokens,
-		   used_today_tokens = excluded.used_today_tokens,
-		   window_day = excluded.window_day,
-		   epoch = excluded.epoch,
-		   updated_at = excluded.updated_at`,
-		bucket, st.DailyLimitTokens, st.UsedTodayTokens+tokens, day, st.PausedUntil, st.PauseReason, effEpoch, st.BackoffStep, st.LastFailureKind, st.LastProbeAt, now.Unix(),
-	)
-	return err
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, c := range charges {
+		limit := c.manager.limits[c.bucket]
+		_, err := tx.ExecContext(ctx, `INSERT INTO budget_buckets(bucket,daily_limit_tokens,used_today_tokens,window_day,epoch,updated_at) VALUES(?,?,0,?,?,?) ON CONFLICT DO NOTHING`, c.bucket, limit, day, epoch, now.Unix())
+		if err != nil {
+			return err
+		}
+		var used, paused, prevLimit int64
+		var prevDay string
+		if err := tx.QueryRowContext(ctx, `SELECT daily_limit_tokens,used_today_tokens,window_day,paused_until FROM budget_buckets WHERE bucket=?`, c.bucket).Scan(&prevLimit, &used, &prevDay, &paused); err != nil {
+			return err
+		}
+		if limit == 0 {
+			limit = prevLimit
+		}
+		if prevDay != day {
+			used = 0
+		}
+		if !incurred {
+			if paused > now.Unix() {
+				return ErrBucketPaused
+			}
+			if limit > 0 && tokens > limit-used {
+				if strings.HasPrefix(c.bucket, "pool:") {
+					return ErrPoolBudgetExhausted
+				}
+				return ErrBudgetExhausted
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE budget_buckets SET daily_limit_tokens=?,used_today_tokens=?,window_day=?,epoch=?,updated_at=? WHERE bucket=?`, limit, used+tokens, day, epoch, now.Unix(), c.bucket); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Compute429Backoff returns the exponential backoff duration for step >= 1:
@@ -222,10 +262,10 @@ func (m *BudgetManager) RecordProviderFailure(ctx context.Context, kind, reason 
 			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, last_failure_kind, updated_at)
 			 VALUES(?, ?, 0, ?, 0, ?, ?, ?)
 			 ON CONFLICT(bucket) DO UPDATE SET
-			   pause_reason = excluded.pause_reason,
+			   pause_reason = CASE WHEN budget_buckets.paused_until > ? THEN budget_buckets.pause_reason ELSE excluded.pause_reason END,
 			   last_failure_kind = excluded.last_failure_kind,
 			   updated_at = excluded.updated_at`,
-			b, lim, day, strings.TrimSpace(reason), kind, now.Unix(),
+			b, lim, day, strings.TrimSpace(reason), kind, now.Unix(), now.Unix(),
 		); err != nil {
 			return err
 		}
