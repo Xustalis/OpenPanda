@@ -1,6 +1,6 @@
 # Project status
 
-> 2026-12-12 (v0.2.0 memory and autonomous work, tag not cut: the database migrates to V92 — `memory_entries`, the event origin columns and the FTS `kind` column). Memory is split by subject into curated Vault files that a consolidator is the only regular writer of, and events carry their origin class and session kind; retrieval is vector plus BM25 with tiered decay, importance and diversity, events are searchable, and query expansion, relation spreading, open-question injection and a deep-recall lane sit on top; autonomous work is scheduled per purpose with a model, a level (draft / enqueue / execute), allowed actions, a budget and hours, a tainted source is capped at sandboxed execution and the executor reuses the existing authorization kernel (no discovery source feeds the planner yet, so the daemon proposes no work on its own); a node that is not the primary brain queues its episodic writes in the outbox, reads them locally and never writes the curated tier. `make eval-assistant` covers the provenance gate, the retrieval algorithm, deletion cascade, export round trip, autonomous authorization and the association benchmark. Not verified: the ten-year semantic benchmark against a real embedding endpoint, desktop artifacts under signing and notarization credentials, the Windows installer on a Windows runner, and a two-node replica flush.
+> 2026-12-14 (v0.2.0 implementation complete on this machine, not tagged or released): the schema is at V98. Memory tiers, three-level visibility, ephemeral state, hybrid retrieval and autonomous work are implemented. Living Partner adds node identity cards, quiet presence, four tempo tiers, six model-pool slots, causal calendar bundles with 24-hour Soft-Undo, inner-mind initiatives, journals, curiosity, relationship stages, PeerNote, consent-first redacted sharing, delivery deduplication and the mobile peer circle. Multi-Panda group chat sends direct events over the existing per-session AEAD bus with offline catch-up. The final `make gate-all` passed. Temporary-browser checks covered partner chat, reminder undo and mobile; two independent temporary nodes created a group and exchanged messages in both directions. The macOS `.app`/`.dmg` was built and checked with an ad-hoc signature, and the Windows amd64 release binary cross-compiled successfully. Not verified: distribution signing and notarization, a Windows installer and signing run, the public site after release, and an upgrade of the user's existing service.
 
 > 2026-11-23 · The v0.1.7 candidate includes resumable conversation goals, confirmed plans and opt-in TaskSync collaboration. Existing databases migrate to schema 77. See the [release notes](../CHANGELOG.md) for compatibility with older peers.
 
@@ -24,6 +24,7 @@
 
 
 English translation of [status.md](status.md)（中文版为准）· English
+
 
 > Recorded 2026-08-30 (`main`, v0.0.7 released); updated 2026-08-31 (a
 > full round of review fixes, merged into v0.0.7); 2026-09-02

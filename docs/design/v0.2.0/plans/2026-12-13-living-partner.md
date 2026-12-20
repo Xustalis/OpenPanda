@@ -16,12 +16,17 @@
 
 - **R 段必须先于 P 段全部完成。** R1–R7 是保密承诺、账单承诺与个体独立性成立的前提，P 段建立在它们之上。
 - 迁移编号：可见性用 **V93**，因果簇与日历用 **V94**，社交与好奇心用 **V95**。V93 必须在 V94 之前（因果簇的 `bundle_id` 要引用可见性）。
+- 实施增量：V96 增加提醒投递、同意记录、日历 revision/prep summary 与社交 seen 状态；V97 增加日历来源节点；V98 增加跨节点群组事件。V96–V98 均为向后兼容增量。
 - `private` 的过滤点是**四处**而非一处：`replication.go` 出站查询、`vault_replication.go` manifest 扫描、`PeerNote` / `SyncPull` 构造、导出包。漏掉任何一处，R1 的测试必须失败。
 - 自主档位 `tempo` 默认 `off`；`off` 时后台 LLM 调用恒为 0，这条由 R5 的入口白名单测试保证，不靠人工检查。
 - 日记是**本机独立存储**，不进 Open Vault（Vault 参与 P2P 复制，进 Vault 即等于跨节点同步，与「独立个体」矛盾）。
 - 所有对外副作用（发信、付款、删库、对外发帖、`PeerNote` 发送）继续走既有 `defense` / `eval` 授权内核，不开旁路。
 - 新增用户可见文本五语同步；新增面板路由登记进 `webui/panel/panel.go` 的 `mux.HandleFunc` 列表。
 - 记忆工具面新增的写入参数（`visibility`、`lifecycle`、`recheck_at`、`bundle_id`）要同步进 `internal/memory/tools_entries.go` 的 schema 与 `webui/panel` 的工具定义。
+
+## 实施状态（2026-12-14）
+
+R1–R7 与 P1–P14 已按顺序完成本机实现。群聊在 P14 的移动端入口之外补齐了真实跨节点事件、持久化、直接投递和离线补拉，不再只是本机静态成员介绍。最终门禁、临时浏览器验收和双节点双向消息实测均通过。正式签名、公证与 Windows 安装器仍属于发布环境验证，不在本机完成范围内。
 
 ## 与既有计划的边界
 
@@ -1107,6 +1112,27 @@ git commit -m "feat(core): arbitrate reminder delivery by owner peer with an ato
 
 ---
 
+### P14 实施扩展：真实跨节点群聊
+
+**Files:**
+- Create: `internal/bus/peergroup.go`、`internal/core/peergroup.go`、`internal/storage/v020_peer_group_migration.go`（V98）
+- Modify: `internal/core/peer_dispatch.go`、`internal/core/memsync.go`、`internal/askengine/living_partner_tools.go`、`webui/panel/living_partner.go`、`webui/panel/panel.go`、`cmd/panda/web.go`
+- Modify: `webui/app/src/views/mobile/peer-circle.tsx`、`webui/app/src/api/client.ts`
+- Test: `internal/bus/peergroup_test.go`、`internal/core/peergroup_test.go`、`webui/panel/living_partner_test.go`
+
+**语义:**
+- 群组创建与消息是直接、单跳的 `bus.PeerGroupEvent`，只发给事件成员表中有效的 `trust: mesh` 节点，接收端不再转发。
+- 每个事件携带完整成员表、作者、消息 id 与幂等哈希。节点不在成员表中时拒绝，消息 id 不同的相同文本仍是两条消息。
+- 群聊历史只进 `peer_group_events`，不进入记忆、Vault、FTS、向量或记忆复制包。
+- 离线补拉复用既有 social pull，只由事件作者提供，并只返回请求节点所属群组的事件。
+- 面板使用核心的有效信任解析，而不是直接读取目录行的原始 `trust`。
+- 手机端在同一页面提供伙伴与群聊切换、成员名片、消息流、提醒操作、审批和语音输入。
+
+**验证:**
+- 核心测试覆盖直接成员投递、trust、授权、幂等、成员外拒绝与离线补拉。
+- 面板测试覆盖群组创建、消息落库、成员投递与配置信任提示。
+- 两个独立临时节点完成群组创建和 A→B、B→A 双向消息实测。
+
 ## 全量验收
 
 **Files:** 无代码改动；产出验收记录
@@ -1118,7 +1144,7 @@ Expected: 全部通过。
 
 - [ ] **Step 2: 验收红线 1（隐私与展示）**
 
-Run: `LC_ALL=C LANG=C go test ./internal/memory/ ./internal/core/ -run 'TestPrivate|TestQuietPresence|TestSingleUnread' -v`
+Run: `LC_ALL=C LANG=C go test ./internal/memory/ ./internal/core/ -run 'TestPrivate' -v && cd webui/app && node --test --test-name-pattern='TestQuietPresence|TestSingleUnread' "src/**/*.test.ts"`
 Expected: private 记忆在注入测试集下跨节点外传数为 0；主对话无新消息或仅 1 条未读时视口零历史泄露。
 
 - [ ] **Step 3: 验收红线 2（账单与容灾）**

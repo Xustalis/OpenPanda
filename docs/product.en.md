@@ -20,14 +20,16 @@ Panda's choice is to **bring back cross-device work as one job, using agents you
 
 Desktop and mesh improvements are prioritized by how much they help that path. In the long run, we believe distributed intelligence emerges from collaboration across the nodes people actually own rather than a single cloud data center; satellites and larger intermittent-link networks represent the engineering limit of that same problem and remain long-term directions, not v0.1.x deployment commitments.
 
-## v0.2.0: memory and autonomous work (unreleased)
+## v0.2.0: memory, autonomous work and a living partner (unreleased)
 
-The v0.1.x line is define → execute → verify. v0.2.0 adds two things on top of it.
+The v0.1.x line is define → execute → verify. v0.2.0 adds four groups of capability on top of it.
 
-1. **Memory tiers.** What Panda knows about you, about itself, about the world and about each project is kept apart, in files you can read and edit. The episodic layer is the event log; only content that passes the origin gate and the consolidator reaches the curated tier. Retrieval is vector plus BM25 with time decay, importance and diversity, and no keyword table decides anything.
-2. **Autonomous work in levels.** Per purpose you set the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. Planning reads a work brief assembled from memory first, and execution goes through the existing authorization kernel: a missing Grant means a draft, a tainted source is capped at sandboxed execution, and an exhausted budget stops the work.
+1. **Memory tiers.** What Panda knows about you, about itself, about the world and about each project is kept apart in files you can read and edit. The episodic layer is the event log; only content that passes the origin gate and the consolidator reaches the curated tier. Retrieval is vector plus BM25 with time decay, importance and diversity, and no keyword table decides anything.
+2. **Autonomous work in levels.** Four tempo tiers default to off, and six semantic slots route through model pools, strategies and per-pool budgets. Planning reads a work brief assembled from memory first, and execution goes through the existing authorization kernel. A missing Grant downgrades the work, a tainted source is capped at sandboxed execution, and an exhausted budget stops it.
+3. **Causal calendar bundles.** Text and screenshot schedules become events, reminders and preparation tasks bound to one causal bundle. Rescheduling and cancellation are atomic and conflict-checked, with a 24-hour undo that never overwrites work finished during the undo window.
+4. **Living partner and peer circle.** Every device has a name and one-line bio, and the partner conversation does not expose old history by default. PeerNote, consent-first redacted sharing, delivery deduplication and cross-node group chat use the existing encrypted bus. The mobile view provides partner cards, reminders, approvals, group messages and voice input.
 
-The design is [`design/v0.2.0/memory-and-autonomy-redesign.md`](design/v0.2.0/memory-and-autonomy-redesign.md); its implementation plans are in `plans/` beside it.
+The designs are [`design/v0.2.0/memory-and-autonomy-redesign.md`](design/v0.2.0/memory-and-autonomy-redesign.md) and [`design/v0.2.0/living-partner-and-peer-society.md`](design/v0.2.0/living-partner-and-peer-society.md); their implementation plans are in `plans/` beside them. The local implementation and gate are complete, while release signing and the Windows installer still require release-environment verification.
 
 ## A task to judge the experience by
 

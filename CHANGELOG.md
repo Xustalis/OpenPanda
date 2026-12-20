@@ -47,20 +47,32 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 ## [Unreleased]
 
 ### Added
+- **Living Partner.** Each node has a name and one-line bio. The pinned partner conversation opens in quiet-presence mode without exposing earlier turns, and proactive arrivals carry their source and calendar actions.
+- **Causal calendar bundles.** Text and screenshot schedules become bundle-bound events, reminders and preparation tasks. Reschedule and cancel are atomic, conflict-checked and reversible for 24 hours.
+- **Peer circle and group chat.** Single-hop peer notes, consent-first redacted sharing, delivery deduplication and direct multi-Panda group events run over the existing encrypted bus. The mobile view adds partner cards, reminders, approvals, group messages and voice input.
 
 - **Memory tiers and provenance.** Curated memory is split by subject (user, self, world, project) into readable Vault files, and a consolidator is their only regular writer. Every event carries its origin class and session kind; untrusted and system content cannot be promoted.
 - **Hybrid retrieval.** Vector and BM25 recall are merged with time decay, importance and diversity. Events are searchable, a light model can expand a message into retrieval angles, related entries spread one hop, and open questions surface in the conversation.
-- **Autonomous work.** A per-purpose schedule (`assistant.autonomy`) sets the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. A planner reads a work brief assembled from memory, and an executor runs proposals through the existing authorization kernel; a tainted source is capped at sandboxed execution. The schedule, planner, executor and kernel are in place; no discovery source feeds them yet, so an installed daemon proposes no work on its own.
+- **Autonomous work.** A per-purpose schedule (`assistant.autonomy`) sets the model, the level (draft, enqueue, execute), the allowed actions, the budget and the hours. A planner reads a work brief assembled from memory, and an executor runs proposals through the existing authorization kernel; a tainted source is capped at sandboxed execution. The inner-mind runner now supplies calendar, peer-note, ephemeral and curiosity triggers behind the tempo gate; at `off`, no background work runs.
 - **Replica capture.** A node that is not the primary brain queues its episodic writes in the outbox, reads them locally before they are flushed, and never writes the curated tier.
 - **Desktop distribution.** macOS ships as a `.app` bundle and a `.dmg`; Windows as an Inno Setup installer. Signing and notarization happen only when the release environment carries the credentials; otherwise the macOS bundle is ad-hoc signed and the Windows installer is unsigned.
+- **Proactive desktop delivery.** A Panda-initiated partner turn now raises a desktop notification from both `panda daemon` and `panda web`, and the notification window lists unread proactive messages.
 
+- **Autonomous work outreach.** Pending autonomous drafts, proposals and insights now reach the user through the partner conversation and desktop notifications; confirmed commitments coming due feed high-confidence reminders; user-owned intents due for review become `user_wish` planning triggers and advance their review date after a plan is produced.
 ### Changed
+- **Tempo and model pools.** Autonomous work now has four tempo tiers that default to off and six semantic model-pool slots. A single-model node may run the light tier while balanced and abundant still require a second model; legacy `enabled` no longer bypasses a tier allowlist, and background pools never escalate to primary.
+- **Console rework for outreach, memory and models.** The proactive inbox is now a quiet fallback reached from the notification window and the conversation; the bell lists unread proactive messages; the peer circle is handheld-only and shows this Panda's own journal and inner-mind state; the memory page answers about you / about itself / about projects with the USER.md and MEMORY.md editors inline and moves egress to System; settings → models shows a default model with primary, fast and background role selectors, effective routing and an advanced six-slot editor; legacy slot and pool configs merge once on start-up with a backup; a first-run invitation offers the light cadence; diagnostics explain why Panda is quiet and a "Reach me now" button exercises delivery.
+- **Schema.** The v0.2.0 line now reaches V98. V96 adds delivery and consent state, V97 records calendar authorship and V98 persists cross-node group events.
 
 - **Toolchain floor.** The minimum Go version is 1.26.12: five standard-library advisories (GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039, GO-2026-7037) are fixed there.
 - **Memory tools.** `memory_add` writes the curated tier only as an explicit user request in a clean turn; anything else is an episodic event. The agent brief is compiled from curated entries by their relevance to the task.
 - **Hermes files.** `USER.md`, `MEMORY.md` and `topics/` are migrated into the Vault at start-up. The legacy importer stays for one release cycle.
 
 ### Fixed
+- **Soft-Undo ownership.** Undo now restores only rows that still match the mutation being undone. Work finished or edited during the undo window is preserved, and the latest safe undo token survives reopening the reminder view.
+- **Schedule parsing.** Date and time tokens must start the line, impossible dates and reversed ranges are rejected, and Chinese, English, Japanese, Spanish and German date forms share one validator.
+- **Routing and trust.** Fast and consolidator pools may fall through to primary after pool failures, while background pools stop. The console resolves effective peer trust exactly like the mesh before offering a group recipient.
+- **Console requests.** Partner and peer-group threads no longer request a nonexistent Git diff, and disabled Web Push is discovered without a browser-level 404.
 
 - **Deletion and export.** Deleting an event cascades to the entries it produced. An export carries events, entries and episodes, and an import re-chains them without the exporting device's key.
 - **Unresolved list.** Failed tasks, corrections, contradictions and recurring themes now write it, so the post-dream collision window has input.

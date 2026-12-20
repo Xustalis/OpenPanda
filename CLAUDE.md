@@ -87,9 +87,10 @@ human-approved tasks, and it brings its own memory — a curated tier it
 consolidates on its own, hybrid retrieval over the event log, and a
 schedule of autonomous work it may draft, enqueue or execute inside the
 existing authorization kernel (design:
-`docs/design/v0.2.0/memory-and-autonomy-redesign.md`). No discovery source
-feeds that schedule yet, so an installed daemon proposes no autonomous work
-on its own.
+`docs/design/v0.2.0/memory-and-autonomy-redesign.md`). `DiscoveryRunner`
+(`internal/proactive/discovery.go`) feeds that schedule from due commitments,
+collider insights, and pending proactive cards behind `TempoGate` (default
+`tempo: off`), `PolicyWeight` feedback, and the single-brain lease.
 
 Requires Go 1.26.12+ (the security floor in go.mod includes the
 GO-2026-6809 crypto/x509 fix, the GO-2026-6859 HTTP fix and the five
@@ -206,7 +207,8 @@ packages by subsystem.
   `model`/`mcp`/`limits`/`routing`/`injection`/`approval`/`sandbox`/
   `delegation`/`self_evolution`, comments preserved; `routing set` also edits the
   per-agent model and concurrency maps — see `docs/agent-execution.md`),
-  `agents`, `project`, `mcp` (exposes
+  `agents`, `project`, `channel`, `join`, `work`, `connection`, `browser`,
+  `hooks`, `mcp` (exposes
   the node's self-tools as an MCP stdio server), `rpc` (NDJSON-over-stdio
   embedding surface, experimental), `auth` (subscription OAuth,
   experimental), `self` (`status`/`queue`/`doctor`/`mint`/`propose`/
@@ -221,13 +223,14 @@ packages by subsystem.
   `--config`, `--card`, `--mcp`, `--json`.
   `memory` also carries `export`/`import`/`forget`/`verify` over the
   ten-year store, and `assistant.autonomy` in `config.yaml` is the model
-  schedule of autonomous work (`internal/config/autonomy.go`; the console
-  edits it at `#/autonomy`, the inbox is `#/inbox`). Nothing triggers it yet:
-  the planner and executor are built and tested, but no discovery source
-  calls them.
+  schedule of autonomous work (`internal/config/autonomy.go`; edited in
+  Settings / `#/autonomy`, inbox at `#/inbox`). With `tempo != off`,
+  `DiscoveryRunner` feeds configured slots from commitments, collider insights,
+  and pending proactive cards under `TempoGate` and `PolicyWeight` restraint.
 - `internal/` — all runtime code (see below).
 - `adapters/` — Python scripts, one per agent CLI (claude_code, codex,
-  opencode, generic, hermes, pi, antigravity, deepseek, grok, openclaw…),
+  opencode, generic, hermes, pi, antigravity, deepseek_harness, grok_build,
+  openclaw, zcode),
   plus `_harness.py` (the shared stdin/stdout JSON protocol they all
   speak). Installed next to the binary; pure stdlib, no pip deps.
 - `extensions/voice/` — the voice extension scripts (`stt.py`, `tts.py`,
@@ -296,12 +299,19 @@ packages by subsystem.
 - **Memory & skills**: `memory` (USER.md/MEMORY.md layers, isolation
   wall, daily logs, Dreaming consolidation engine, context injector),
   `skills` (SKILL.md progressive loading + self-evolution).
-- **Data & platform**: `storage` (SQLite WAL + migrations; schema 77 adds
+- **Data & platform**: `storage` (SQLite WAL + migrations; V76 adds
   `conversation_plan_goal` for durable goals, goal rounds and plan runs, and
-  `detach_cleared_goal_rounds` for the detach that survives a cleared goal, on
-  top of attempt-scoped child waits, artifact merge baselines and durable
-  coordination requests; V92 adds `memory_entries`, the event origin columns
-  and the FTS `kind` column), `ctxstore`,
+  V77 adds `detach_cleared_goal_rounds` for the detach that survives a cleared
+  goal, on top of attempt-scoped child waits, artifact merge baselines and
+  durable coordination requests; V78–V87 cover note sequence, peer offline
+  episodes, ask round dispatch/settlement/evidence, user-note handoff fencing,
+  side ask rounds, channel bindings/sessions, subplan and collider proposals;
+  V88–V91 add v0.2.0 cognitive actions, intents/brain lease, verification
+  hardening, and cross-subnet memory/vault sync; V92 adds `memory_entries`,
+  the event origin columns and the FTS `kind` column; V93–V98 add
+  living-partner profiles, peer notes, peer groups, calendar origin/revision,
+  partner push queue, and delivery receipts; V99 adds hot-path indexes on
+  `tasks`, `task_events`, `memory_vectors`, and `memory_entries`), `ctxstore`,
   `sessions`, `projects`, `config` (plus `execution.go` for per-agent
   model and concurrency defaults), `configsync` (polls the shared config
   and database so a model change in one process reaches the others —

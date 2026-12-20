@@ -114,6 +114,7 @@ Desde el código fuente: `git clone` y `make build` (Go ≥ 1.26.12, sin CGO). A
 - **Memoria curada por niveles** — lo que Panda sabe de ti, de sí mismo, del mundo y de cada proyecto vive como Markdown legible en un Vault; el consolidador es su único escritor habitual y el registro de eventos es la verdad que hay debajo.
 - **Recuperación híbrida** — vectores más BM25 con decaimiento temporal, importancia y diversidad, expansión de consultas y un salto por el grafo de relaciones; ninguna tabla de palabras clave decide nada.
 - **Trabajo autónomo en tres niveles** — borrador, encolar o ejecutar según el propósito, con su modelo, presupuesto y horario; una fuente contaminada se limita a ejecución aislada y cada acción pasa por el mismo núcleo de autorización que una conversación.
+- **Compañero vivo, calendario causal y círculo de pares** — cada nodo tiene nombre y una breve presentación; el chat silencioso del compañero, los grupos de calendario con detección de conflictos y deshacer durante 24 horas, el uso compartido con consentimiento, la deduplicación de avisos y el chat grupal entre varios Panda funcionan sobre la malla cifrada, con una vista móvil centrada en voz.
 - **Múltiples puntos de entrada** — TUI Bubble Tea, Consola Web sin configuración (SSE en vivo, topología, kanban, Web Push), CLI programable (`panda ask`), servidor stdio `panda mcp`, y `panda rpc` / `panda voice` experimentales.
 
 ---
@@ -184,7 +185,8 @@ De la más reciente a la anterior. Las notas completas están en [CHANGELOG.es.m
 
 | Versión | Tema |
 |---|---|
-| **v0.1.7** (actual) — "Constellation" | Objetivos persistentes entre rondas, planes con confirmación previa, TaskSync con autorización de dispositivos y entregas firmadas (esquema 77). |
+| **v0.2.0** (en desarrollo) — "Constellation" | Niveles de memoria curada con compuerta de origen, agenda autónoma y bandeja silenciosa, Living Partner, círculo y grupos entre nodos, consola renovada (esquema 98). |
+| **v0.1.7** — "Constellation" | Objetivos persistentes entre rondas, planes con confirmación previa, TaskSync con autorización de dispositivos y entregas firmadas (esquema 77). |
 | **v0.1.6** — "Constellation" | Integridad de finalización y recuperación, contratos de etapa, ruta crítica, descubrimiento de relés Claude Code, fijación estricta de nodos, consola unificada, Go 1.26.11. |
 | **v0.1.5** — "Constellation" | Interruptor único `network.exposure_mode` (loopback por defecto), etiqueta explícita `verification: unverified`, ruta rápida local, configuración en caliente por agente, sitio de nueve páginas. |
 | **v0.1.4** — "Constellation" | Exploración determinista del workspace, juicio de cierre basado en evidencia, clarificación estructurada, panel acoplado en consola, servicio de inicio automático, hooks de ciclo de vida. |

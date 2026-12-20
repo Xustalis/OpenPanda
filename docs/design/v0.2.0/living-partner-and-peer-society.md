@@ -242,6 +242,9 @@ flowchart LR
 - `sessions` 新增字段：`kind`（`primary_partner` | `work_thread` | `peer_group`）、`initiated_by`（`user` | `panda`）、`unread_count`、`last_read_turn_id`——**`sessions` 是 JSON 文件存储**（`internal/sessions/sessions.go` 的 `s.root/<id>.json`），不是 SQLite 表，按 JSON 字段实现，不建迁移
 - `memory_entries` 新增列（V93）：`lifecycle`（`durable` | `ephemeral`）、`recheck_at`、`visibility`（`private` | `personal_circle` | `shared`）、`source_peer_id`、`bundle_id`
 - 新表：`calendar_events` 与 `bundle_undo_log`（V94）、`peer_notes` / `curiosity_threads` / `delivery_ledger`（V95）
+- 实施增量（V96）：`peer_consents`、`social_seen`、`partner_jobs`、`partner_push`，并为 `calendar_events` 增加 `revision` 与 `prep_summary`
+- 实施增量（V97）：`calendar_events.origin_peer_id`，用于区分本机与对端作者
+- 实施增量（V98）：`peer_group_events`，保存群组创建与消息事件、完整成员表、作者和幂等键；群聊历史不进入记忆、Vault 或记忆复制包
 
 ### 9.2 仓库代码落点清单
 
@@ -250,7 +253,7 @@ flowchart LR
 | 配置与模型池 | `internal/config/autonomy.go`、`internal/proactive/modelrouter.go`、`internal/providers/` | 增加 `tempo` 档位（默认 `off`）与 `model_pools` 6 槽位编组路由（`priority`/`weighted`/`capability_match` + 组级预算熔断） |
 | 记忆与日记 | `internal/memory/entries.go`、`dream_diary.go`、`collider.go`、新增 `journal.go` | `ephemeral` 状态机、`visibility` 硬锁、日→月→年滚动归档及与梦境整合联动 |
 | 意识流与因果簇 | `internal/proactive/thought_frame.go`、`loop.go`、新增 `bundle.go`、`calendar.go` | 升级四维情境推演、Initiative Gate、`mutate_bundle` 单事务联动与 24h Soft-Undo |
-| P2P 社交同步 | `internal/bus/`、`internal/core/peer_dispatch.go`、`internal/trust/` | 新增 `PeerNote`（`max_hops=1` + `event_hash` 幂等）与 `SyncPull`、`owner_peer_id` 防重复提醒仲裁 |
+| P2P 社交同步 | `internal/bus/`、`internal/core/peer_dispatch.go`、`internal/trust/` | 新增 `PeerNote`（`max_hops=1` + `event_hash` 幂等）、`SyncPull`、直接群组事件与 `owner_peer_id` 防重复提醒仲裁 |
 | 前端控制台与手机端 | `webui/app/src/app.tsx`、`views/sessions.tsx`、`views/sessions/transcript.tsx`、`components/notifications.tsx`、`views/memory.tsx`、`views/settings.tsx`、`views/models.tsx`、`views/autonomy-settings.tsx`、`views/profile.tsx` | 主对话「安静在场感 + 上滑显史 + 日程束确认条」、`notif-dialog` 提醒束展开、`MemoryView → 日记` 年月日归档与审计条、`SettingsView` 弹窗内模型池与自主档位收口、`ProfileView` 节点名片（名字+Bio）及手机朋友圈视图 |
 
 ---
