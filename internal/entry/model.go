@@ -1141,9 +1141,7 @@ func (c *Client) CompleteTurnsWithTools(ctx context.Context, system string, turn
 	}
 	if err == nil {
 		c.recordEgressCall(c.Usage().Sub(beforeUsage), meta)
-		if len(mapping) > 0 && resp.Text != "" {
-			resp.Text = security.RestorePlaceholders(resp.Text, mapping)
-		}
+		restoreResponsePlaceholders(&resp, mapping)
 	}
 	return resp, err
 }
@@ -1543,6 +1541,8 @@ type retryableError struct {
 	body   string
 }
 
+func (e *retryableError) HTTPStatusCode() int { return e.status }
+
 func (e *retryableError) Error() string {
 	return fmt.Sprintf("entry: retryable status %d: %s", e.status, truncate(e.body, 200))
 }
@@ -1555,6 +1555,8 @@ type statusError struct {
 	status int
 	body   string
 }
+
+func (e *statusError) HTTPStatusCode() int { return e.status }
 
 func (e *statusError) Error() string {
 	return fmt.Sprintf("entry: api status %d: %s", e.status, truncate(e.body, 300))

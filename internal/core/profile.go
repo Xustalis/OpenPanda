@@ -112,17 +112,38 @@ var renamePhrases = []*regexp.Regexp{
 // candidate holding one is a parse miss, not a name.
 const renameStopRunes = "的了吗呢吧啊哦别不没你我这那他她它们时候什么怎样"
 
+// renameStopWords blocks English negation/function words from being captured
+// as display names ("Your name is NOT Bob" must never rename the node to NOT).
+var renameStopWords = map[string]bool{
+	"not": true, "no": true, "never": true, "maybe": true, "actually": true,
+	"now": true, "still": true, "just": true, "really": true, "also": true,
+	"the": true, "a": true, "an": true, "my": true, "your": true, "our": true,
+	"their": true, "this": true, "that": true, "it": true, "here": true,
+	"there": true, "unknown": true, "none": true, "null": true,
+}
+
 func plausibleDisplayName(name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" || utf8.RuneCountInString(name) > 20 {
 		return false
 	}
+	if renameStopWords[strings.ToLower(name)] {
+		return false
+	}
 	return !strings.ContainsAny(name, renameStopRunes)
 }
 
-// TryRenameFromConversation detects an explicit user rename request in natural
-// conversation (e.g. "以后叫你阿白吧") and persists the new display_name.
-func (c *Core) TryRenameFromConversation(ctx context.Context, text string) (string, bool, error) {
+// TryRenameNodeProfile detects an explicit user rename request in natural
+// conversation (e.g. "以后叫你阿白吧") and persists the new display_name into
+// node_profile and SOUL.md without requiring a live Core daemon instance.
+func TryRenameNodeProfile(ctx context.Context, db *sql.DB, nodeID, workDir, text string) (string, bool, error) {
+	if db == nil {
+		return "", false, nil
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		nodeID = "local"
+	}
 	text = strings.TrimSpace(text)
 	for _, re := range renamePhrases {
 		m := re.FindStringSubmatch(text)
@@ -133,20 +154,38 @@ func (c *Core) TryRenameFromConversation(ctx context.Context, text string) (stri
 		if !plausibleDisplayName(name) {
 			continue
 		}
-		cur, err := c.GetNodeProfile(ctx)
-		if err != nil {
+		var curName, curBio string
+		err := db.QueryRowContext(ctx,
+			`SELECT display_name, bio FROM node_profile WHERE node_id = ?`, nodeID,
+		).Scan(&curName, &curBio)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", false, err
 		}
-		if cur.DisplayName == name {
+		if strings.TrimSpace(curName) == name {
 			return name, false, nil
 		}
-		cur.DisplayName = name
-		if err := c.SetNodeProfile(ctx, cur); err != nil {
+		now := time.Now().UTC().Unix()
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO node_profile(node_id, display_name, bio, updated_at)
+			 VALUES(?, ?, ?, ?)
+			 ON CONFLICT(node_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at`,
+			nodeID, name, curBio, now,
+		); err != nil {
 			return "", false, err
 		}
+		SyncSoulName(workDir, name)
 		return name, true, nil
 	}
 	return "", false, nil
+}
+
+// TryRenameFromConversation detects an explicit user rename request in natural
+// conversation (e.g. "以后叫你阿白吧") and persists the new display_name.
+func (c *Core) TryRenameFromConversation(ctx context.Context, text string) (string, bool, error) {
+	if c == nil || c.db == nil {
+		return "", false, nil
+	}
+	return TryRenameNodeProfile(ctx, c.db, c.nodeID, c.workDir, text)
 }
 
 // GenerateBioFromCapabilities builds a concise (<= 60 runes) zero-token
@@ -227,6 +266,25 @@ func (c *Core) GenerateBio(_ context.Context) (string, error) {
 	return GenerateBioFromCapabilities(card.Device, abilities, adapters), nil
 }
 
+// EnsureInitialBio auto-generates and persists a zero-token bio from the
+// node's capability card when node_profile has no bio yet, without overwriting
+// any user-edited display_name or bio.
+func (c *Core) EnsureInitialBio(ctx context.Context) {
+	if c == nil || c.db == nil {
+		return
+	}
+	p, err := c.GetNodeProfile(ctx)
+	if err != nil || strings.TrimSpace(p.Bio) != "" {
+		return
+	}
+	bio, err := c.GenerateBio(ctx)
+	if err != nil || strings.TrimSpace(bio) == "" {
+		return
+	}
+	p.Bio = bio
+	_ = c.SetNodeProfile(ctx, p)
+}
+
 // SyncSoulName rewrites the name line of the local SOUL.md, leaving the rest of
 // the personality definition untouched. It is exported so the web console —
 // which writes node_profile without a Core — keeps the file in step. A
@@ -238,7 +296,10 @@ func SyncSoulName(workDir, displayName string) {
 	}
 	candidates := []string{
 		filepath.Join(workDir, "SOUL.md"),
+		filepath.Join(workDir, "profile", "SOUL.md"),
 		filepath.Join(workDir, "vault", "SOUL.md"),
+		filepath.Join(workDir, "vault", "profile", "SOUL.md"),
+		filepath.Join(filepath.Dir(workDir), "vault", "profile", "SOUL.md"),
 	}
 	for _, p := range candidates {
 		raw, err := os.ReadFile(p)
@@ -246,9 +307,22 @@ func SyncSoulName(workDir, displayName string) {
 			continue
 		}
 		lines := strings.Split(string(raw), "\n")
+		if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+			continue
+		}
+		endIdx := -1
+		for i := 1; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "---" {
+				endIdx = i
+				break
+			}
+		}
+		if endIdx < 0 {
+			continue
+		}
 		replaced := false
-		for i, ln := range lines {
-			trimmed := strings.TrimSpace(ln)
+		for i := 1; i < endIdx; i++ {
+			trimmed := strings.TrimSpace(lines[i])
 			if strings.HasPrefix(trimmed, "name:") || strings.HasPrefix(trimmed, "名字：") {
 				lines[i] = "name: " + displayName
 				replaced = true
@@ -256,9 +330,6 @@ func SyncSoulName(workDir, displayName string) {
 			}
 		}
 		if !replaced {
-			if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
-				continue
-			}
 			updated := make([]string, 0, len(lines)+1)
 			updated = append(updated, lines[0], "name: "+displayName)
 			updated = append(updated, lines[1:]...)

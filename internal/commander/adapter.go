@@ -286,6 +286,29 @@ func TaskID(ctx context.Context) string {
 	return ""
 }
 
+type projectNameKey struct{}
+
+// WithProjectName binds the logical OpenPanda project name onto ctx so
+// BriefCompiler resolves project:<name> memory even when execution runs inside
+// an isolated worktree whose directory basename is a task ID.
+func WithProjectName(ctx context.Context, project string) context.Context {
+	if ctx == nil || strings.TrimSpace(project) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, projectNameKey{}, strings.TrimSpace(project))
+}
+
+// ProjectName reads the logical project name attached by WithProjectName.
+func ProjectName(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(projectNameKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // resultSchemaKey carries the JSON Schema a run's result validates against.
 type resultSchemaKey struct{}
 
@@ -697,6 +720,9 @@ func (w *progressWriter) event(b []byte) {
 		return
 	}
 	clamp := func(s string) string {
+		if len(s) <= maxAgentEventText {
+			return s
+		}
 		if r := []rune(s); len(r) > maxAgentEventText {
 			return string(r[:maxAgentEventText]) + "…"
 		}

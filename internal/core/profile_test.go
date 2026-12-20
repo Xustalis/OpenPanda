@@ -159,4 +159,28 @@ func TestSyncSoulNameLeavesProseAlone(t *testing.T) {
 	if !strings.Contains(string(raw), "name: 阿白") || !strings.HasPrefix(string(raw), "---\n") {
 		t.Fatalf("frontmatter SOUL.md did not get a name line:\n%s", raw)
 	}
+
+	// Body lines starting with "name:" outside frontmatter must stay untouched.
+	bodyName := "---\nkind: soul\n---\n# SOUL\nname: example-in-body\n"
+	if err := os.WriteFile(path, []byte(bodyName), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	SyncSoulName(dir, "阿白")
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "name: example-in-body") {
+		t.Fatalf("body name line was overwritten:\n%s", raw)
+	}
+}
+
+func TestRenameRejectsEnglishStopWords(t *testing.T) {
+	db := testdb.Open(t)
+	c := &Core{db: db, nodeID: "node-a"}
+	for _, text := range []string{"Your name is NOT Bob", "Your name is never Bob"} {
+		if name, ok, err := c.TryRenameFromConversation(context.Background(), text); err != nil || ok || name != "" {
+			t.Fatalf("%q: expected rejected stop word, got (%q, %v, %v)", text, name, ok, err)
+		}
+	}
 }

@@ -904,7 +904,11 @@ func (r *Router) Execute(ctx context.Context, plan Plan, prompt string, cwd stri
 			ctx = WithAuthorized(ctx)
 		}
 		if r.briefCompiler != nil && !RemoteTask(ctx) && !strings.Contains(prompt, "<cognitive_proxy_brief>") {
-			if brief, _, err := r.briefCompiler.CompileWithAudit(ctx, TaskID(ctx), filepath.Base(cwd), prompt); err == nil && brief != "" {
+			projName := ProjectName(ctx)
+			if projName == "" {
+				projName = filepath.Base(cwd)
+			}
+			if brief, _, err := r.briefCompiler.CompileWithAudit(ctx, TaskID(ctx), projName, prompt); err == nil && brief != "" {
 				prompt = brief + "\n" + prompt
 			}
 		}

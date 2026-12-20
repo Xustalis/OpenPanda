@@ -102,7 +102,7 @@ func (r *PresenceRouter) Ack(ctx context.Context, bundleID string, clearUnread f
 		return errors.New("core/presence: nil db")
 	}
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE delivery_ledger SET receipt_at = ? WHERE bundle_id = ?`,
+		`UPDATE delivery_ledger SET receipt_at = ? WHERE bundle_id = ? AND receipt_at=0`,
 		r.now().UTC().Unix(), strings.TrimSpace(bundleID),
 	)
 	if err != nil {
@@ -112,4 +112,36 @@ func (r *PresenceRouter) Ack(ctx context.Context, bundleID string, clearUnread f
 		return clearUnread(ctx, strings.TrimSpace(bundleID))
 	}
 	return nil
+}
+
+// AckTurns retires queued notifications and advances the ledger together.
+// Keep the transaction independent of session file locks. A repeated call
+// can complete the session update after a crash without changing receipts.
+func (r *PresenceRouter) AckTurns(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := r.now().Unix()
+	for len(keys) > 0 {
+		n := min(len(keys), 256)
+		args := make([]any, 0, n+1)
+		args = append(args, now)
+		for _, key := range keys[:n] {
+			args = append(args, key)
+		}
+		params := strings.TrimSuffix(strings.Repeat("?,", n), ",")
+		if _, err := tx.ExecContext(ctx, `UPDATE delivery_ledger SET receipt_at=? WHERE receipt_at=0 AND bundle_id IN (`+params+")", args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM partner_push WHERE sent_at=0 AND turn_key IN (`+params+")", args[1:]...); err != nil {
+			return err
+		}
+		keys = keys[n:]
+	}
+	return tx.Commit()
 }

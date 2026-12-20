@@ -479,10 +479,13 @@ func isAPIVersionSegment(s string) bool {
 }
 
 // effectiveModelNameFor returns the target-appropriate model name for an agent.
+// Explicit non-pro model selections (e.g. deepseek-chat / deepseek-reasoner) are
+// preserved via effectiveModelName, which still enforces the deepseek-v4-pro ->
+// deepseek-flash cost constraint and provider defaults when empty.
 func effectiveModelNameFor(name, adapter string, model config.ModelConfig) string {
 	base, apiType := injectionEndpoint(model)
-	if isDeepSeekEndpoint(base) && agentDialect(name, adapter, apiType) == config.APITypeOpenAI {
-		return "deepseek-flash"
+	if isDeepSeekEndpoint(base) && agentDialect(name, adapter, apiType) == config.APITypeOpenAI && strings.TrimSpace(model.Model) == "" {
+		return deepseekFlashModel
 	}
 	return effectiveModelName(model)
 }

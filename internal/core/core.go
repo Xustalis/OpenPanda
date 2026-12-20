@@ -94,7 +94,10 @@ type Core struct {
 	// postTaskCompleter resolves the model used for post-task lesson
 	// distillation; nil falls back to the supervisor model.
 	postTaskCompleter func() memory.PromptCompleter
-	postTaskWG        sync.WaitGroup
+	// postTaskAllow gates background post-task LLM distillation behind TempoGate
+	// so tempo=off produces zero background model calls.
+	postTaskAllow func() bool
+	postTaskWG    sync.WaitGroup
 	// skills supplies progressive skill loading into agent execution context
 	// (docs/design/execution-and-defense.md). Nil disables skill injection.
 	skills *skills.Store
@@ -554,13 +557,6 @@ type Core struct {
 	// Nil until StartQueueScheduler runs; Enqueue still works without it (the
 	// task waits in queued for any scheduler instance to pick it up).
 	queueSched *queue.Scheduler
-
-	// progressMu + lastProgress throttle EvProgress recordings across ALL
-	// concurrently running tasks: they are one shared limiter, deliberately —
-	// progress events are a convenience view, not per-task state, and a node
-	// running several agents must not multiply its event writes.
-	progressMu   sync.Mutex
-	lastProgress time.Time
 
 	// outboxFlushing marks peers whose outbox flush is currently running so
 	// the monitor tick's sweep cannot stack a second flush on top of it.

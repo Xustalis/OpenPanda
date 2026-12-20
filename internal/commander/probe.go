@@ -75,7 +75,9 @@ var endpointClient = &http.Client{
 	Timeout: endpointProbeTimeout,
 	Transport: &http.Transport{
 		Proxy:                 security.ProxyForRequest,
-		DisableKeepAlives:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   endpointProbeTimeout,
 		ResponseHeaderTimeout: endpointProbeTimeout,
 	},

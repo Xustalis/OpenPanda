@@ -50,7 +50,7 @@ func TestPeerNoteSingleHopIdempotentTTLPrivateTrustAuth(t *testing.T) {
 		FromName: "阿白",
 		Summary:  "周六有比赛",
 		TTL:      time.Now().Add(time.Hour).Unix(),
-	}, []string{"peer-mesh", "peer-open"}, nil, func(_ context.Context, peerID string, note bus.PeerNote) error {
+	}, []string{"peer-mesh", "peer-open"}, func(context.Context, bus.PeerNote, []string) error { return nil }, func(_ context.Context, peerID string, note bus.PeerNote) error {
 		delivered = append(delivered, peerID)
 		deliveredNote = note
 		return nil

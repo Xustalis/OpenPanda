@@ -11,6 +11,17 @@ func init() {
 }
 
 var v020EN = map[string]string{
+	"partner.welcome":                "Hi, I’m {name}.",
+	"partner.firstQuestion":          "What would you like to work on together today?",
+	"partner.prep":                   "{time} · {title}. Check the time and what you need to bring.",
+	"partner.adjust":                 "Given how you’ve been feeling, do you want to adjust the plan?",
+	"partner.recheck":                "How are things since you mentioned “{state}”?",
+	"partner.peer":                   "{name} shared this update: {summary}",
+	"partner.push":                   "You have a new message.",
+	"partner.reachNow":               "I'm here — this is a test message to confirm proactive notifications reach you.",
+	"partner.commitment":             "{time} · {counterparty}: {summary}",
+	"partner.card":                   "I finished something in the background: {title}. {summary}",
+	"partner.overlap":                "Overlaps with {title}.",
 	"cli.help.d.intent":              "unified concerns, multi-year campaigns, and opportunity matching",
 	"cli.help.d.grant":               "manage user-confirmed ActionClass grants and commitments",
 	"cli.help.d.brain":               "single-brain lease status, failover mode (auto/manual), and promotion",
@@ -37,7 +48,18 @@ var v020EN = map[string]string{
 }
 
 var v020ZH = map[string]string{
-	"cli.help.d.intent":              "统一关切、跨十年长程战役与机会捕获",
+	"partner.welcome":                "你好，我是{name}。",
+	"partner.firstQuestion":          "今天想一起做点什么？",
+	"partner.prep":                   "{time} 有「{title}」，记得确认时间和随身物品。",
+	"partner.adjust":                 "考虑到你最近的状态，要不要调整安排？",
+	"partner.recheck":                "之前你提过「{state}」，现在怎么样了？",
+	"partner.peer":                   "「{name}」带来一条近况：{summary}",
+	"partner.push":                   "你有一条新消息。",
+	"partner.reachNow":               "我在这里——这是一条测试消息，用来确认主动通知能送达到你。",
+	"partner.commitment":             "{time} · 和{counterparty}约好的事：{summary}",
+	"partner.card":                   "我在后台准备好了一件事：{title}。{summary}",
+	"partner.overlap":                "和「{title}」时间重叠。",
+	"cli.help.d.intent":              "统一关切、长程目标与机会捕获",
 	"cli.help.d.grant":               "管理用户显式确认的 ActionClass 授权与承诺账本",
 	"cli.help.d.brain":               "单主脑租约状态、故障转移模式（auto/manual）与切主",
 	"cli.help.d.tray":                "轻量零 CGO 桌面托盘通知与全局极速投喂助手",
@@ -63,6 +85,17 @@ var v020ZH = map[string]string{
 }
 
 var v020JA = map[string]string{
+	"partner.welcome":                "こんにちは、{name}です。",
+	"partner.firstQuestion":          "今日は一緒に何をしましょうか？",
+	"partner.prep":                   "{time} に「{title}」があります。時間と持ち物を確認しましょう。",
+	"partner.adjust":                 "最近の体調に合わせて予定を調整しますか？",
+	"partner.recheck":                "以前「{state}」と話していましたね。その後どうですか？",
+	"partner.peer":                   "「{name}」からの近況です。{summary}",
+	"partner.push":                   "新しいメッセージがあります。",
+	"partner.reachNow":               "ここにいます。通知が届くか確認するためのテストメッセージです。",
+	"partner.commitment":             "{time} · {counterparty}との約束：{summary}",
+	"partner.card":                   "バックグラウンドで「{title}」を用意しました。{summary}",
+	"partner.overlap":                "「{title}」と時間が重なります。",
 	"cli.help.d.intent":              "統一された関心事・長期キャンペーン・機会マッチング",
 	"cli.help.d.grant":               "ユーザー確認済みの ActionClass 権限とコミットメント管理",
 	"cli.help.d.brain":               "単一ブレインリース状態・フェイルオーバー設定(auto/manual)・昇格",
@@ -89,6 +122,17 @@ var v020JA = map[string]string{
 }
 
 var v020ES = map[string]string{
+	"partner.welcome":                "Hola, soy {name}.",
+	"partner.firstQuestion":          "¿En qué trabajamos hoy?",
+	"partner.prep":                   "{time} · {title}. Revisa la hora y lo que necesitas llevar.",
+	"partner.adjust":                 "¿Quieres ajustar el plan según cómo te sientas?",
+	"partner.recheck":                "Mencionaste «{state}». ¿Cómo sigues?",
+	"partner.peer":                   "Novedades de {name}: {summary}",
+	"partner.push":                   "Tienes un mensaje nuevo.",
+	"partner.reachNow":               "Aquí estoy: este es un mensaje de prueba para confirmar que las notificaciones proactivas te llegan.",
+	"partner.commitment":             "{time} · {counterparty}: {summary}",
+	"partner.card":                   "Preparé algo en segundo plano: {title}. {summary}",
+	"partner.overlap":                "Coincide con «{title}».",
 	"cli.help.d.intent":              "inquietudes unificadas, campañas multianuales y detección de oportunidades",
 	"cli.help.d.grant":               "gestionar permisos ActionClass confirmados por el usuario y compromisos",
 	"cli.help.d.brain":               "estado del lease de cerebro único, modo failover (auto/manual) y promoción",
@@ -115,6 +159,17 @@ var v020ES = map[string]string{
 }
 
 var v020DE = map[string]string{
+	"partner.welcome":                "Hallo, ich bin {name}.",
+	"partner.firstQuestion":          "Woran wollen wir heute zusammen arbeiten?",
+	"partner.prep":                   "{time} · {title}. Prüfe die Uhrzeit und was du mitnehmen musst.",
+	"partner.adjust":                 "Wie geht es dir gerade? Möchtest du den Plan anpassen?",
+	"partner.recheck":                "Du hattest „{state}“ erwähnt. Wie geht es dir jetzt?",
+	"partner.peer":                   "Neuigkeiten von {name}: {summary}",
+	"partner.push":                   "Du hast eine neue Nachricht.",
+	"partner.reachNow":               "Ich bin da – dies ist eine Testnachricht, um zu prüfen, ob proaktive Benachrichtigungen dich erreichen.",
+	"partner.commitment":             "{time} · {counterparty}: {summary}",
+	"partner.card":                   "Ich habe im Hintergrund etwas vorbereitet: {title}. {summary}",
+	"partner.overlap":                "Überschneidung mit „{title}“.",
 	"cli.help.d.intent":              "vereinheitlichte Anliegen, Langzeit-Kampagnen und Chancen-Abgleich",
 	"cli.help.d.grant":               "benutzerbestätigte ActionClass-Freigaben und Zusagen verwalten",
 	"doctor.ego.ok":                  "ego-browser     gefunden unter {path} (TaskSpace & handOff bereit)",

@@ -737,6 +737,14 @@ func (c *Core) logFailedTask(title, project, failure string) {
 	}
 }
 
+// SetPostTaskDistillAllowed attaches a live TempoGate check for background
+// post-task lesson distillation.
+func (c *Core) SetPostTaskDistillAllowed(fn func() bool) {
+	if c != nil {
+		c.postTaskAllow = fn
+	}
+}
+
 // WaitPostTaskDistillation blocks until the background post-task distillation
 // started by logProjectTask has finished. Production never waits; tests do.
 func (c *Core) WaitPostTaskDistillation() {
@@ -754,6 +762,9 @@ func (c *Core) distillPostTaskLesson(project, title string) {
 	}
 	resolve := c.postTaskCompleter
 	if resolve == nil {
+		if c.postTaskAllow != nil && !c.postTaskAllow() {
+			return
+		}
 		resolve = func() memory.PromptCompleter {
 			if m := c.BusinessModel(); m != nil {
 				return m
@@ -782,7 +793,7 @@ func (c *Core) distillPostTaskLesson(project, title string) {
 	if strings.TrimSpace(lesson) == "" {
 		return
 	}
-	vault := memory.NewVault(filepath.Join(c.daily.Root(), "vault"))
+	vault := memory.NewVault(filepath.Join(filepath.Dir(c.daily.Root()), "vault"))
 	bc := commander.NewBriefCompiler(memory.NewLongTermStore(c.db))
 	if _, err := bc.DistillPostTaskLesson(ctx, vault, project, title, "success", []string{"task:" + title}, lesson); err != nil {
 		c.logger.Warn("post-task distillation", "err", err)
@@ -830,8 +841,21 @@ func trackTask(c *Core, project string, required []string, title string, ok bool
 	if c.tracker == nil {
 		return
 	}
-	if _, err := c.tracker.Record(project, required, title, ok); err != nil {
+	sk, err := c.tracker.Record(project, required, title, ok)
+	if err != nil {
 		c.logger.Warn("track task for skill", "err", err)
+		return
+	}
+	if sk != nil && c.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		why, _ := json.Marshal(map[string]any{"source": "l2_skill_distill", "skill_name": sk.Name, "scope": string(sk.Scope), "project": project})
+		_, _ = proactive.NewLoopStore(c.db).CreateCard(ctx, proactive.ProactiveCard{
+			Kind:    "speculative_draft",
+			Title:   "New skill candidate ready: " + sk.Name,
+			Summary: fmt.Sprintf("Repeated successful tasks in %s generated a pending skill (%s). Review and approve it in Skills.", project, sk.Name),
+			WhyJSON: string(why),
+		})
 	}
 }
 

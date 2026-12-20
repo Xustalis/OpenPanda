@@ -212,3 +212,16 @@ func TestDeltaGuardKeepsInlineXMLToolCallProse(t *testing.T) {
 		t.Errorf("inline prose corrupted: %q", joined)
 	}
 }
+
+func TestStripTextualToolCallsPreservesMiddleProseAndHandlesStrayClose(t *testing.T) {
+	in := "first\n<tool_call>a</tool_call>\nmiddle prose\n<tool_call>b</tool_call>\nlast"
+	got := StripTextualToolCalls(in)
+	if !strings.Contains(got, "first") || !strings.Contains(got, "middle prose") || !strings.Contains(got, "last") || strings.Contains(got, "<tool_call>") {
+		t.Fatalf("unexpected strip result: %q", got)
+	}
+	stray := "before</tool_call>after <tool_call>open"
+	gotStray := StripTextualToolCalls(stray)
+	if strings.Contains(gotStray, "<tool_call>") || !strings.Contains(gotStray, "before") {
+		t.Fatalf("stray close tag leaked markup: %q", gotStray)
+	}
+}

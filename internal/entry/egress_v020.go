@@ -69,6 +69,9 @@ func (c *Client) sanitizeOutboundRequest(system string, turns []Turn) (sanSystem
 					if bcp.Content != "" {
 						bcp.Content = sess.SanitizeOutbound(bcp.Content)
 					}
+					if len(bcp.Input) > 0 {
+						bcp.Input = sanitizeMapOutbound(sess, bcp.Input)
+					}
 					cp.Blocks[j] = bcp
 				}
 			}
@@ -78,6 +81,73 @@ func (c *Client) sanitizeOutboundRequest(system string, turns []Turn) (sanSystem
 	return sanSystem, sanTurns, sess.Mapping(), egressMeta{
 		sensitivity: sess.HighestSensitivity(),
 		redacted:    sess.Redacted(),
+	}
+}
+
+func sanitizeMapOutbound(sess *security.RedactionSession, in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = sanitizeAnyOutbound(sess, v)
+	}
+	return out
+}
+
+func sanitizeAnyOutbound(sess *security.RedactionSession, v any) any {
+	switch tv := v.(type) {
+	case string:
+		return sess.SanitizeOutbound(tv)
+	case map[string]any:
+		return sanitizeMapOutbound(sess, tv)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, item := range tv {
+			cp[i] = sanitizeAnyOutbound(sess, item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+// restoreResponsePlaceholders restores reversible S1 placeholders in BOTH prose
+// response text and structured tool call arguments so tools never receive raw
+// placeholders like 〈手机号1〉.
+func restoreResponsePlaceholders(resp *Response, mapping map[string]string) {
+	if resp == nil || len(mapping) == 0 {
+		return
+	}
+	if resp.Text != "" {
+		resp.Text = security.RestorePlaceholders(resp.Text, mapping)
+	}
+	for i := range resp.ToolUses {
+		if len(resp.ToolUses[i].Input) > 0 {
+			resp.ToolUses[i].Input = restoreMapPlaceholders(resp.ToolUses[i].Input, mapping)
+		}
+	}
+}
+
+func restoreMapPlaceholders(in map[string]any, mapping map[string]string) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = restoreAnyPlaceholders(v, mapping)
+	}
+	return out
+}
+
+func restoreAnyPlaceholders(v any, mapping map[string]string) any {
+	switch tv := v.(type) {
+	case string:
+		return security.RestorePlaceholders(tv, mapping)
+	case map[string]any:
+		return restoreMapPlaceholders(tv, mapping)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, item := range tv {
+			cp[i] = restoreAnyPlaceholders(item, mapping)
+		}
+		return cp
+	default:
+		return v
 	}
 }
 

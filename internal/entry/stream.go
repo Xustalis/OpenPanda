@@ -195,9 +195,7 @@ func (c *Client) StreamTurnsWithTools(ctx context.Context, system string, turns 
 	}
 	if err == nil {
 		c.recordEgressCall(c.Usage().Sub(beforeUsage), meta)
-		if len(mapping) > 0 && resp.Text != "" {
-			resp.Text = security.RestorePlaceholders(resp.Text, mapping)
-		}
+		restoreResponsePlaceholders(&resp, mapping)
 	}
 	return resp, err
 }

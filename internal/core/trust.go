@@ -5,9 +5,11 @@ package core
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -18,6 +20,16 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/trust"
 	"github.com/Xustalis/OpenPanda/internal/version"
 )
+
+// ResolvePeerTrust applies the same least-trusting merge used by the live
+// mesh to one directory id. Read-only surfaces use this instead of reading
+// employee_cache.trust directly: configured address hints bind only after a
+// signed hello recorded the address, so the raw row is not the effective tier.
+func ResolvePeerTrust(ctx context.Context, db *sql.DB, peerID string, hints map[string]string) trust.Level {
+	c := &Core{db: db, logger: slog.New(slog.DiscardHandler)}
+	c.SetPeerTrustHints(hints)
+	return c.peerTrustOf(ctx, peerID)
+}
 
 // Trust zones are an experimental feature. A fleet that never configures a
 // tier resolves every peer

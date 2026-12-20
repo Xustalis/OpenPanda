@@ -11,6 +11,8 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/trust"
 )
 
@@ -45,12 +47,11 @@ func (c *Core) SendPeerNote(
 	}}); err != nil {
 		return 0, err
 	}
-	if note.EventHash == "" {
-		note.EventHash = bus.ComputePeerNoteHash(note.Summary)
+	if c == nil || c.db == nil || send == nil || auth == nil {
+		return 0, ErrPeerNoteUnauthorized
 	}
-	if note.FromPeerID == "" && c != nil {
-		note.FromPeerID = c.nodeID
-	}
+	note.EventHash = bus.ComputePeerNoteHash(note.Summary)
+	note.FromPeerID = c.nodeID
 	if note.FromName == "" && c != nil {
 		if prof, err := c.GetNodeProfile(ctx); err == nil && prof.DisplayName != "" {
 			note.FromName = prof.DisplayName
@@ -71,20 +72,16 @@ func (c *Core) SendPeerNote(
 	if len(meshPeers) == 0 {
 		return 0, nil
 	}
-	if auth != nil {
-		if err := auth(ctx, note, meshPeers); err != nil {
-			return 0, ErrPeerNoteUnauthorized
-		}
+	if err := auth(ctx, note, meshPeers); err != nil {
+		return 0, ErrPeerNoteUnauthorized
 	}
 
 	// Mark hops = 1 on the wire so receivers never re-broadcast.
 	note.Hops = bus.PeerNoteMaxHops
 	sent := 0
 	for _, p := range meshPeers {
-		if send != nil {
-			if err := send(ctx, p, note); err != nil {
-				return sent, err
-			}
+		if err := send(ctx, p, note); err != nil {
+			return sent, err
 		}
 		sent++
 	}
@@ -98,12 +95,21 @@ func (c *Core) HandlePeerNote(ctx context.Context, note bus.PeerNote) (bool, err
 	if strings.EqualFold(strings.TrimSpace(note.Visibility), "private") {
 		return false, bus.ErrPeerNotePrivate
 	}
-	if note.TTL > 0 && now > note.TTL {
+	if note.TTL > 0 && now >= note.TTL {
 		return false, nil // drop expired silently
 	}
-	if note.EventHash == "" {
-		note.EventHash = bus.ComputePeerNoteHash(note.Summary)
+	if note.Hops != bus.PeerNoteMaxHops || strings.TrimSpace(note.FromPeerID) == "" {
+		return false, ErrPeerNoteUnauthorized
 	}
+	check := note
+	check.Hops = 0
+	if err := bus.ValidatePeerNoteForSend(check, now); err != nil {
+		return false, err
+	}
+	if security.ClassifySensitivity(note.Summary) == security.SensitivityS0 {
+		return false, security.ErrS0Blocked
+	}
+	note.EventHash = bus.ComputePeerNoteHash(note.Summary)
 	if c == nil || c.db == nil {
 		return false, errors.New("core/peernote: nil db")
 	}
@@ -129,8 +135,57 @@ func (c *Core) handlePeerNoteEnvelope(ctx context.Context, env bus.Envelope) {
 	if err := json.Unmarshal(env.Payload, &note); err != nil {
 		return
 	}
-	if note.FromPeerID == "" {
-		note.FromPeerID = env.From
+	if note.FromPeerID != "" && note.FromPeerID != env.From {
+		return
 	}
+	note.FromPeerID = env.From
 	_, _ = c.HandlePeerNote(ctx, note)
+}
+
+// BroadcastPeerNote sends a validated single-hop PeerNote to one target mesh
+// peer (when targetPeerID is non-empty) or all known trust:mesh peers.
+// All visibility (private hard lock), hops=1, and trust:mesh invariants are
+// enforced via SendPeerNote.
+func (c *Core) BroadcastPeerNote(ctx context.Context, note bus.PeerNote, targetPeerID string) (int, error) {
+	if c == nil {
+		return 0, errors.New("core/peernote: nil core")
+	}
+	var peers []string
+	if tid := strings.TrimSpace(targetPeerID); tid != "" {
+		peers = []string{tid}
+	} else if c.db != nil {
+		rows, err := c.db.QueryContext(ctx, `SELECT id FROM employee_cache WHERE id != ?`, c.nodeID)
+		if err == nil {
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) == nil && strings.TrimSpace(id) != "" {
+					peers = append(peers, strings.TrimSpace(id))
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	return c.SendPeerNote(ctx, note, peers, func(_ context.Context, n bus.PeerNote, peers []string) error {
+		for _, peer := range peers {
+			if err := proactive.CheckConfirmedPeerNote(peer, n.Summary); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, func(_ context.Context, peerID string, n bus.PeerNote) error {
+		msgID, err := newUUID()
+		if err != nil {
+			return err
+		}
+		env, err := bus.NewEnvelope(bus.MsgPeerNote, c.nodeID, msgID, n)
+		if err != nil {
+			return err
+		}
+		env.To = peerID
+		conn := c.connFor(peerID)
+		if conn == nil || !conn.Encrypted() || !c.receiptPeer(ctx, peerID) {
+			return proactive.ErrPeerUnavailable
+		}
+		return conn.Send(env)
+	})
 }

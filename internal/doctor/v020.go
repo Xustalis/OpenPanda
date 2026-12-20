@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/browser"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -26,6 +27,8 @@ func checkV020Assistant(cfg *config.Config) []Check {
 
 	if bin, err := work.DiscoverEgoBinary(); err == nil {
 		out = append(out, pass("doctor.ego.ok", "path", bin))
+	} else if chrome := browser.FindChrome(); chrome != "" {
+		out = append(out, pass("doctor.ego.fallback", "cdp", chrome))
 	} else {
 		out = append(out, pass("doctor.ego.fallback"))
 	}
@@ -113,7 +116,7 @@ func checkV020Assistant(cfg *config.Config) []Check {
 	// Cross-subnet memory & Vault replication health check.
 	var orphanCount, outboxCount, cursorCount int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM brain_orphan_segments`).Scan(&orphanCount)
-	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_sync_outbox WHERE flushed_at = 0`).Scan(&outboxCount)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_sync_outbox WHERE flushed_at = 0 AND idempotency_key NOT LIKE 'relay:%'`).Scan(&outboxCount)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM memory_sync_cursors`).Scan(&cursorCount)
 	if orphanCount > 0 {
 		out = append(out, fail("doctor.memsync.orphans", "count", strconv.Itoa(orphanCount)))
@@ -136,23 +139,50 @@ func checkV020Assistant(cfg *config.Config) []Check {
 func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 	auto := cfg.Assistant.Autonomy
 	auto.Normalize()
+	var out []Check
 	if !auto.IsEnabled() {
-		return []Check{pass("doctor.autonomy.disabled")}
-	}
-	if err := auto.Validate(); err != nil {
+		out = append(out, pass("doctor.autonomy.disabled"))
+	} else if err := auto.Validate(); err != nil {
 		return []Check{fail("doctor.autonomy.invalid", "err", err.Error())}
 	}
-	var out []Check
 	if auto.LegacyEnabled {
 		out = append(out, pass("doctor.autonomy.legacy_enabled"))
+	}
+	knownModels := make(map[string]bool, len(cfg.Models)*2)
+	for _, m := range cfg.Models {
+		if n := strings.TrimSpace(m.Name); n != "" {
+			knownModels[strings.ToLower(n)] = true
+		}
+		if id := strings.TrimSpace(m.Model); id != "" {
+			knownModels[strings.ToLower(id)] = true
+		}
+		if a := strings.TrimSpace(m.Alias()); a != "" {
+			knownModels[strings.ToLower(a)] = true
+		}
+	}
+	for poolName, pool := range auto.ModelPools {
+		for _, mem := range pool.Members {
+			ref := strings.TrimSpace(mem.Model)
+			if ref != "" && !knownModels[strings.ToLower(ref)] {
+				out = append(out, fail("doctor.autonomy.unknown_model", "purpose", "pool:"+poolName, "model", ref))
+			}
+		}
 	}
 	ctx := context.Background()
 	grants := defense.NewGrantStore(db)
 	for _, slot := range auto.Slots {
+		if slot.Pool != nil {
+			for _, mem := range slot.Pool.Members {
+				ref := strings.TrimSpace(mem.Model)
+				if ref != "" && !knownModels[strings.ToLower(ref)] {
+					out = append(out, fail("doctor.autonomy.unknown_model", "purpose", slot.Purpose, "model", ref))
+				}
+			}
+		}
 		if !slot.ModelKnown(cfg.Models) {
 			out = append(out, fail("doctor.autonomy.unknown_model", "purpose", slot.Purpose, "model", slot.Model))
 		}
-		if strings.ToLower(strings.TrimSpace(slot.Level)) != config.AutonomyLevelExecute {
+		if !auto.IsEnabled() || strings.ToLower(strings.TrimSpace(slot.Level)) != config.AutonomyLevelExecute {
 			continue
 		}
 		for _, action := range slot.AllowedActions {

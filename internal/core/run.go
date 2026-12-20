@@ -266,6 +266,9 @@ func (c *Core) runHere(ctx context.Context, taskID, intent string, required []st
 	defer c.renewLease(execCtx, taskID, task.Chain, attemptID)()
 	defer c.advertiseActivities(execCtx, task)()
 	execCtx = commander.WithTaskID(execCtx, taskID)
+	if task.Project != "" {
+		execCtx = commander.WithProjectName(execCtx, task.Project)
+	}
 	if withholdCreds {
 		execCtx = commander.WithModelCredsWithheld(execCtx)
 	}
@@ -1150,7 +1153,7 @@ func (c *Core) prepareRunDir(execCtx, ctx context.Context, task Task, taskID str
 		// a resumed task's baseline contains its restored mid-flight work.
 		// Cost is one scratch-index write-tree — cheap next to the run, and
 		// skipped entirely when workDir is not a repository.
-		if defense.IsGitRepo(workDir) {
+		if taskPermissionMode(task.SpecJSON) != defense.ModePlan && defense.IsGitRepo(workDir) {
 			if _, berr := defense.SaveGitBaseline(workDir, taskID); berr != nil {
 				c.logger.Warn("git baseline", "task", taskID, "err", berr)
 			}
@@ -1176,6 +1179,8 @@ func (c *Core) decorateExecCtx(execCtx, ctx context.Context, taskID string, task
 	if plan.Kind == "agent" {
 		var lastNote atomic.Value // string
 		lastNote.Store("")
+		var lastProgressMu sync.Mutex
+		var lastProgress time.Time
 		execCtx = commander.WithProgress(execCtx, func(note, kind string) {
 			// Sub-agent events are always recorded (never throttled):
 			// the delegation chain is too important to rate-limit.
@@ -1207,12 +1212,12 @@ func (c *Core) decorateExecCtx(execCtx, ctx context.Context, taskID string, task
 				return // identical consecutive note: skip
 			}
 			lastNote.Store(note)
-			c.progressMu.Lock()
-			due := time.Since(c.lastProgress) >= progressInterval
+			lastProgressMu.Lock()
+			due := time.Since(lastProgress) >= progressInterval
 			if due {
-				c.lastProgress = time.Now()
+				lastProgress = time.Now()
 			}
-			c.progressMu.Unlock()
+			lastProgressMu.Unlock()
 			if !due {
 				return
 			}
@@ -1734,7 +1739,18 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// more tokens are spent — agent B silently undoing agent A's fix can
 		// never converge, so it fails fast with a trace event instead.
 		if oscKey != "" {
-			h, n, herr := defense.HashDir(workDir, stateHashMaxFiles)
+			var h string
+			var n int
+			var herr error
+			if defense.IsGitRepo(workDir) {
+				if gh, gerr := defense.GitFingerprint(execCtx, workDir); gerr == nil {
+					h, n = gh, 1
+				} else {
+					h, n, herr = defense.HashDir(workDir, stateHashMaxFiles)
+				}
+			} else {
+				h, n, herr = defense.HashDir(workDir, stateHashMaxFiles)
+			}
 			if herr == nil && n > stateHashMaxFiles {
 				// Over the walk cap: a giant work tree still gets the check
 				// via the repo fingerprint — git reads its index, not every
@@ -1802,7 +1818,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// Resolved before the prompt is assembled: the self-command reference
 		// is withheld from a read-only run, so the builder needs the verdict,
 		// not just the trace and the adapter request do.
-		remoteOrigin := task.Remote || (len(task.Chain) > 0 && task.Chain[0] != c.nodeID)
+		remoteOrigin := task.Remote || (len(task.Chain) > 0 && !scheduler.SameRuntimeIdentity(task.Chain[0], c.nodeID))
 		restricted := commander.Restricted(execCtx) || (remoteOrigin && !task.Authorized)
 
 		// The node's own CLI surface is part of every round's prompt, so its
@@ -1854,8 +1870,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 			return base + p
 		}
 		rulesFingerprint := scout.RootRulesFingerprint(workDir)
-		staticPrompt := assemblePrompt(baseIntent, agentContextBudget(task))
-		prompt := assemblePrompt(fullIntent(), agentContextBudget(task))
+		basePrompt := assemblePrompt(baseIntent, agentContextBudget(task))
+		staticPrompt := basePrompt
+		prompt := basePrompt
+		if fi := fullIntent(); fi != baseIntent {
+			prompt = assemblePrompt(fi, agentContextBudget(task))
+		}
 		delta := ""
 		if deliveredSession != "" && sessionID == deliveredSession && sessionAdapter == deliveredAdapter && staticPrompt == deliveredStatic && rulesFingerprint == deliveredRules && deliveredSteers <= len(intentSteers) && deliveredNotes <= len(intentNotes) {
 			var updates []string
@@ -2551,10 +2571,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		allowPeer, _ := ctx.Value(peerFallbackKey{}).(bool)
 		collectFailureEvidence := !res.OK && (supervisor != nil || (allowPeer && res.NoProviderWork)) && execCtx.Err() == nil &&
 			!commander.IsAuthorizationRefusal(res.Stderr)
+		afterSnapshotFailed := false
 		if plan.Kind == "agent" && beforeOK && (res.OK || collectFailureEvidence) {
 			after, err := defense.SnapshotDir(workDir)
 			if err != nil {
 				c.logger.Warn("snapshot workdir after agent", "task", taskID, "err", err)
+				afterSnapshotFailed = true
 				if collectFailureEvidence {
 					filesTruncated = true
 				}
@@ -2582,11 +2604,32 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// A truncated diff is partial evidence: churn in the unrecorded tail
 		// cannot convict, and parking on prefix noise is a false positive —
 		// the intercept only runs on a complete diff.
-		if plan.Kind == "agent" && !scope.Empty() && res.OK && filesTruncated {
-			c.logger.Info("scope drift check skipped: workdir snapshot truncated",
-				"task", taskID, "dir", workDir)
+		if plan.Kind == "agent" && !scope.Empty() && res.OK && (filesTruncated || afterSnapshotFailed || !beforeOK) {
+			reason := "workdir snapshot incomplete (truncated)"
+			if !beforeOK {
+				reason = "baseline workdir snapshot unavailable"
+			} else if afterSnapshotFailed {
+				reason = "post-run workdir snapshot failed"
+			}
+			msg := "scope drift check could not complete: " + reason + "; paused for review"
+			c.audit(ctx, taskID, "scope:drift_unverified", plan.Agent, "review", msg)
+			if err := c.store.PauseDriftAttempt(ctx, taskID, c.nodeID, attemptID, msg, lastChanged, lastStats); err != nil {
+				if errors.Is(err, ErrConflict) || errors.Is(err, ErrIllegal) {
+					return roundOutcome{}, ErrCancelled
+				}
+				return roundOutcome{}, fmt.Errorf("pause on unverified scope drift: %w", err)
+			}
+			c.logProjectTask(task.Title, false, task.Project)
+			trackTask(c, task.Project, required, task.Title, false)
+			return roundOutcome{done: true, payload: bus.TaskResultPayload{
+				TaskID: taskID, AttemptID: attemptID, State: StateReview,
+				ApprovalDisposition: string(ApprovalAcceptWork),
+				OK:                  false, ExitCode: 1, Stderr: msg,
+				FilesChanged: lastChanged, FilesTruncated: filesTruncated,
+				Tokens: res.Tokens, Cost: res.Cost, Agent: res.Agent, Model: res.Model, Injected: res.Injected,
+			}}, nil
 		}
-		if plan.Kind == "agent" && !scope.Empty() && res.OK && !filesTruncated {
+		if plan.Kind == "agent" && !scope.Empty() && res.OK && !filesTruncated && !afterSnapshotFailed && beforeOK {
 			if drift := scope.DriftUnder(workDir, lastChanged); len(drift) > 0 {
 				msg := "scope drift: agent changed files outside declared scope: " + strings.Join(drift, ", ")
 				c.audit(ctx, taskID, "scope:drift", plan.Agent, "denied", msg)
@@ -3186,7 +3229,8 @@ func (c *Core) finalizeRun(ctx context.Context, taskID string, task Task, plan c
 	// unverified work.
 	// Honor the attempt's verdict even if its model was cleared meanwhile.
 	if (plan.Kind == "agent" || taskHasMaxObjectives(task)) &&
-		(verdict.Status == entry.VerdictContinue || verdict.Status == entry.VerdictReview || verdict.Status == entry.VerdictBlocked) {
+		(verdict.Status == entry.VerdictContinue || verdict.Status == entry.VerdictReview || verdict.Status == entry.VerdictBlocked ||
+			(verdict.Status != "" && verdict.Status != entry.VerdictDone)) {
 		wCtx, cancel := c.storeWriteCtx(ctx)
 		defer cancel()
 		disposition := ApprovalAcceptWork
@@ -3232,6 +3276,9 @@ func (c *Core) finalizeRun(ctx context.Context, taskID string, task Task, plan c
 	// unmet contract can never land in the shared tree. A run that already
 	// failed needs no verdict — the task is failed either way, and a full
 	// suite after it would only spend minutes confirming that.
+	if len(checks) > 0 && res.OK && ctx.Err() != nil {
+		return bus.TaskResultPayload{}, ctx.Err()
+	}
 	if len(checks) > 0 && res.OK && ctx.Err() == nil {
 		final := c.runAcceptance(ctx, taskID, acceptancePhaseFinal, workDir, checks)
 		v := contract.Evaluate(checks, baseline, final)

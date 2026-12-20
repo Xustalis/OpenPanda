@@ -12,6 +12,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/trust"
 )
 
@@ -35,6 +36,8 @@ const (
 	SocialSyncOfflineThreshold = 6 * time.Hour
 	// SocialSyncDefaultLimit caps the number of high-importance summaries returned.
 	SocialSyncDefaultLimit = 10
+	// SocialGroupDefaultLimit caps group events returned by one offline catch-up.
+	SocialGroupDefaultLimit = 200
 )
 
 // SocialSyncRequest is the dedicated payload for lightweight post-offline
@@ -61,8 +64,9 @@ type SocialSyncNote struct {
 // SocialSyncResponse carries bounded social catchup notes that land only in
 // peer_notes (never touching memory_events, memory_facts, or memory_episodes).
 type SocialSyncResponse struct {
-	Kind  string           `json:"kind"`
-	Notes []SocialSyncNote `json:"notes"`
+	Kind        string               `json:"kind"`
+	Notes       []SocialSyncNote     `json:"notes"`
+	GroupEvents []bus.PeerGroupEvent `json:"group_events,omitempty"`
 }
 
 type memSyncState struct {
@@ -75,6 +79,15 @@ type memSyncState struct {
 	recvPages   map[string]int
 	digest      string
 	digestAt    time.Time
+	// partner* carry the private partner section of the heartbeat: the last
+	// digest sent, the beat counter behind the periodic re-statement, and the
+	// hook that clears a partner thread's unread badge on a peer's read.
+	partnerConns   map[string]*bus.Conn
+	receiptCursor  string
+	calendarCursor string
+	partnerDigest  string
+	partnerBeat    uint64
+	partnerRead    func(context.Context, []string)
 }
 
 // SetVaultSyncConfig configures the Open Vault root and optional opt-in
@@ -454,8 +467,8 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 	}
 	st := memory.NewLongTermStore(c.db)
 	entries, err := st.ListEntries(ctx, memory.EntryFilter{
-		Status:     memory.EntryStatusActive,
-		Visibility: []memory.Visibility{memory.VisibilityPersonalCircle, memory.VisibilityShared},
+		Subjects: []string{"user"}, Status: memory.EntryStatusActive,
+		Visibility: []memory.Visibility{memory.VisibilityPersonalCircle},
 		Limit:      limit * 2,
 	})
 	if err != nil {
@@ -463,7 +476,7 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 	}
 	var outbound []memory.OutboundRow
 	for _, e := range entries {
-		if e.Visibility == memory.VisibilityPrivate {
+		if e.Visibility == memory.VisibilityPrivate || e.Importance < 5 || e.SourcePeerID != "" || e.OriginClass == string(memory.OriginUntrusted) || (e.ValidTo > 0 && e.ValidTo <= time.Now().Unix()) || security.ClassifySensitivity(e.Content) != security.SensitivityS2 || len(e.Content) > 4096 {
 			continue
 		}
 		if req.SinceTS > 0 && e.UpdatedAt < req.SinceTS {
@@ -476,7 +489,7 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 			Content:    e.Content,
 		})
 		resp.Notes = append(resp.Notes, SocialSyncNote{
-			EventHash:  e.ContentSHA256,
+			EventHash:  bus.ComputePeerNoteHash(e.Content),
 			FromPeerID: c.nodeID,
 			FromName:   c.nodeName(),
 			Summary:    e.Content,
@@ -491,6 +504,37 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 	if err := memory.AssertNoPrivate(outbound); err != nil {
 		return SocialSyncResponse{Kind: memSyncKindSocial}, err
 	}
+	// Group catch-up is served only by the event's author and only to a node
+	// named in that event's roster. Pre-filter membership in SQL so LIMIT does
+	// not hide rows from groups the requester belongs to.
+	quotedMember, _ := json.Marshal(req.RequesterNode)
+	rows, err := c.db.QueryContext(ctx, `
+		SELECT event_hash, group_id, kind, message_id, from_peer_id, from_name,
+		       title, text, members_json, sent_at, visibility
+		FROM peer_group_events
+		WHERE from_peer_id = ? AND received_at > ? AND instr(members_json, ?) > 0
+		ORDER BY received_at ASC
+		LIMIT ?`, c.nodeID, req.SinceTS, string(quotedMember), SocialGroupDefaultLimit)
+	if err != nil {
+		return SocialSyncResponse{Kind: memSyncKindSocial}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var event bus.PeerGroupEvent
+		var members string
+		if err := rows.Scan(&event.EventHash, &event.GroupID, &event.Kind, &event.MessageID,
+			&event.FromPeerID, &event.FromName, &event.Title, &event.Text, &members,
+			&event.SentAt, &event.Visibility); err != nil {
+			return SocialSyncResponse{Kind: memSyncKindSocial}, err
+		}
+		if json.Unmarshal([]byte(members), &event.Members) != nil || !containsGroupMember(event.Members, req.RequesterNode) {
+			continue
+		}
+		resp.GroupEvents = append(resp.GroupEvents, event)
+	}
+	if err := rows.Err(); err != nil {
+		return SocialSyncResponse{Kind: memSyncKindSocial}, err
+	}
 	return resp, nil
 }
 
@@ -498,7 +542,7 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 // summaries into the social channel (never touching memory_events, memory_facts,
 // or memory_episodes). Returns the accepted notes count.
 func (c *Core) ApplySocialSyncResponse(ctx context.Context, peerID string, resp SocialSyncResponse) (int, error) {
-	if resp.Kind != "" && resp.Kind != memSyncKindSocial {
+	if resp.Kind != memSyncKindSocial || len(resp.Notes) > SocialSyncDefaultLimit || len(resp.GroupEvents) > SocialGroupDefaultLimit {
 		return 0, fmt.Errorf("core/memsync: unexpected social sync kind %q", resp.Kind)
 	}
 	now := time.Now().Unix()
@@ -515,19 +559,54 @@ func (c *Core) ApplySocialSyncResponse(ctx context.Context, peerID string, resp 
 		}}); err != nil {
 			continue
 		}
-		accepted++
-		if c != nil && c.db != nil {
-			// Best-effort persist into peer_notes once V95 is migrated; never write memory_events/facts/episodes.
-			_, _ = c.db.ExecContext(ctx,
-				`INSERT OR IGNORE INTO peer_notes(note_id, event_hash, from_peer_id, from_name, summary, importance, hops, ttl, received_at)
-				 VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-				"pn-"+n.EventHash, n.EventHash, peerID, n.FromName, n.Summary, n.Importance, n.TTL, now)
+		if n.FromPeerID != peerID {
+			continue
 		}
+		inserted, err := c.HandlePeerNote(ctx, bus.PeerNote{FromPeerID: peerID, FromName: n.FromName, Summary: n.Summary, Importance: n.Importance, Hops: 1, TTL: n.TTL, Visibility: string(n.Visibility)})
+		if err != nil {
+			return accepted, err
+		}
+		if inserted {
+			accepted++
+		}
+	}
+	for _, event := range resp.GroupEvents {
+		if event.FromPeerID != peerID {
+			continue
+		}
+		inserted, err := c.HandlePeerGroupEvent(ctx, event)
+		if err != nil {
+			return accepted, err
+		}
+		if inserted {
+			accepted++
+		}
+	}
+	// Advance the peer watermark only after successfully applying the response
+	// so dropped frames or rate-limited pulls never skip an offline gap.
+	// Subtract a 5-minute clock-skew buffer so slightly ahead/behind peers
+	// never miss boundary events.
+	watermark := now - 300
+	for _, ev := range resp.GroupEvents {
+		if ev.SentAt > watermark {
+			watermark = ev.SentAt
+		}
+	}
+	if watermark > 0 {
+		_, _ = c.db.ExecContext(ctx,
+			`INSERT INTO social_seen(peer_id, seen_at) VALUES(?, ?)
+			 ON CONFLICT(peer_id) DO UPDATE SET seen_at = MAX(social_seen.seen_at, excluded.seen_at)`,
+			peerID, watermark)
 	}
 	return accepted, nil
 }
 
 func (c *Core) nodeName() string {
+	if c != nil && c.db != nil {
+		if p, err := c.GetNodeProfile(context.Background()); err == nil && p.DisplayName != "" {
+			return p.DisplayName
+		}
+	}
 	if c == nil {
 		return "Panda"
 	}
@@ -535,4 +614,64 @@ func (c *Core) nodeName() string {
 		return c.nodeID
 	}
 	return "Panda"
+}
+
+// Keep the social clock independent from the directory (hello refreshes the
+// directory before the first heartbeat) and from replication cursors.
+func (c *Core) maybeSocialPull(ctx context.Context, peer string, now time.Time) {
+	if c.db == nil || !c.memorySyncPeerAllowed(ctx, peer) {
+		return
+	}
+	var last int64
+	err := c.db.QueryRowContext(ctx, `SELECT seen_at FROM social_seen WHERE peer_id=?`, peer).Scan(&last)
+	since := last
+	if err != nil || last == 0 {
+		// On first contact, pull a bounded 7-day window so newly joined group
+		// members catch up instead of dropping all prior history.
+		since = now.Add(-7 * 24 * time.Hour).Unix()
+	} else if !c.ShouldSocialSyncPull(peer, time.Unix(last, 0), now) {
+		return
+	}
+	// Rate-limit pull attempts without advancing social_seen prior to receipt.
+	if !c.memSyncPullAllowed("social:"+peer, false) {
+		return
+	}
+	_ = c.sendSocial(peer, bus.MsgSocialPull, SocialSyncRequest{Kind: memSyncKindSocial, RequesterNode: c.nodeID, SinceTS: since, Limit: SocialSyncDefaultLimit})
+}
+
+func (c *Core) sendSocial(peer, kind string, payload any) bool {
+	id, err := newUUID()
+	if err != nil {
+		return false
+	}
+	env, err := bus.NewEnvelope(kind, c.nodeID, id, payload)
+	if err != nil {
+		return false
+	}
+	env.To = peer
+	if conn := c.connFor(peer); conn != nil && conn.Encrypted() && c.receiptPeer(context.Background(), peer) {
+		return conn.Send(env) == nil
+	}
+	return false
+}
+
+func (c *Core) handleSocialEnvelope(ctx context.Context, env bus.Envelope) {
+	if c.db == nil || env.To != c.nodeID || !c.memorySyncPeerAllowed(ctx, env.From) {
+		return
+	}
+	switch env.Type {
+	case bus.MsgSocialPull:
+		var req SocialSyncRequest
+		if env.PayloadInto(&req) != nil || req.Kind != memSyncKindSocial || req.RequesterNode != env.From || req.SinceTS <= 0 || !c.memSyncAnswerAllowed("social:"+env.From, false) {
+			return
+		}
+		if resp, err := c.handleSocialSyncPull(ctx, env.From, req); err == nil {
+			c.sendSocial(env.From, bus.MsgSocialPush, resp)
+		}
+	case bus.MsgSocialPush:
+		var resp SocialSyncResponse
+		if env.PayloadInto(&resp) == nil {
+			_, _ = c.ApplySocialSyncResponse(ctx, env.From, resp)
+		}
+	}
 }

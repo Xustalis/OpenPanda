@@ -97,7 +97,7 @@ func (c *Core) dispatch(ctx context.Context, conn *bus.Conn, env bus.Envelope) {
 	case bus.MsgArtifactPushDone:
 		c.handleArtifactPushDone(ctx, env)
 	case bus.MsgHeartbeat:
-		c.handleHeartbeat(ctx, env)
+		c.handleWireHeartbeat(ctx, conn, env)
 	case bus.MsgAgentNegotiate:
 		c.handleAgentNegotiate(ctx, env)
 	case bus.MsgAgentGrant:
@@ -120,8 +120,18 @@ func (c *Core) dispatch(ctx context.Context, conn *bus.Conn, env bus.Envelope) {
 		c.handleMemorySyncPull(ctx, env)
 	case bus.MsgMemorySyncPush:
 		c.handleMemorySyncPush(ctx, env)
+	case bus.MsgSocialPull, bus.MsgSocialPush:
+		if conn != nil && conn.Encrypted() && conn.PeerID() == env.From {
+			c.handleSocialEnvelope(ctx, env)
+		}
 	case bus.MsgPeerNote:
-		c.handlePeerNoteEnvelope(ctx, env)
+		if conn != nil && conn.Encrypted() && conn.PeerID() == env.From && env.To == c.nodeID {
+			c.handlePeerNoteEnvelope(ctx, env)
+		}
+	case bus.MsgPeerGroup:
+		if conn != nil && conn.Encrypted() && conn.PeerID() == env.From && env.To == c.nodeID {
+			c.handlePeerGroupEnvelope(ctx, env)
+		}
 	case bus.MsgPunchOffer, bus.MsgPunchReady:
 		// Coordination envelopes are relayable: To names the node that must
 		// punch, and an intermediate hop forwards rather than handling. The

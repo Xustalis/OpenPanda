@@ -80,6 +80,9 @@ func (c *BriefCompiler) CompileWithAudit(ctx context.Context, taskID, projectNam
 		// Defense-in-depth: NEVER allow sibling project:<other> entries into
 		// projectScope, and a personal entry reaches an external agent only
 		// when it is whitelisted. The current project's own entries always do.
+		if e.Visibility == memory.VisibilityPrivate || e.Status != memory.EntryStatusActive {
+			continue
+		}
 		if e.Subject == projectScope {
 			// current project: always allowed
 		} else if e.Subject == "user" || e.Subject == "self" || e.Subject == "world" {
