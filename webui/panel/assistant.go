@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,6 +43,19 @@ func (h *handler) calendarsDir() string {
 		return filepath.Join(filepath.Dir(h.cfg.Storage.DBPath), "calendars")
 	}
 	return ""
+}
+
+func (h *handler) memoryRoot() string {
+	var memPath string
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			memPath = strings.TrimSpace(c.Storage.MemoryPath)
+		}
+	})
+	if memPath != "" {
+		return memPath
+	}
+	return filepath.Join(".", "memory")
 }
 
 func (h *handler) vaultRoot() string {
@@ -594,7 +608,7 @@ func (h *handler) assistantCapture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	matched, _ := intent.NewStore(h.db).MatchOpportunity(ctx, text)
+	matched, _, _ := intent.NewStore(h.db).MatchOpportunityHybrid(ctx, lt, text, time.Now())
 	linkedIDs := make([]string, 0, len(matched))
 	for _, m := range matched {
 		linkedIDs = append(linkedIDs, m.ID)
@@ -947,16 +961,36 @@ func (h *handler) assistantUpdateFact(w http.ResponseWriter, r *http.Request) {
 		if _, uerr := h.db.ExecContext(r.Context(),
 			`UPDATE memory_entries SET content = ?, content_sha256 = ?, visibility = ?, shareable = ?, updated_at = ? WHERE entry_id = ? AND status = 'active'`,
 			updatedEntry.Content, updatedEntry.ContentSHA256, string(updatedEntry.Visibility), shareableInt, now, id); uerr != nil {
-			_ = memory.ReplaceEntryLineInVault(memory.NewVault(h.vaultRoot()), updatedEntry, existing)
+			if rerr := memory.ReplaceEntryLineInVault(memory.NewVault(h.vaultRoot()), updatedEntry, existing); rerr != nil {
+				slog.Warn("vault rollback failed after memory_entries update error", "entry_id", id, "err", rerr)
+				writeErr(w, http.StatusInternalServerError, fmt.Errorf("%w (vault rollback failed: %v)", uerr, rerr))
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, uerr)
 			return
 		}
-		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_fts WHERE doc_id = ?`, id)
-		_, _ = h.db.ExecContext(r.Context(),
+		if _, ferr := h.db.ExecContext(r.Context(), `DELETE FROM memory_fts WHERE doc_id = ?`, id); ferr != nil {
+			slog.Warn("delete memory_fts failed on entry update", "entry_id", id, "err", ferr)
+			writeErr(w, http.StatusInternalServerError, ferr)
+			return
+		}
+		if _, ferr := h.db.ExecContext(r.Context(),
 			`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'entry', ?, ?)`,
-			id, existing.Subject, memory.PreTokenizeFTS(existing.AttrKey+" "+content))
-		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
-		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, "trig:"+id)
+			id, existing.Subject, memory.PreTokenizeFTS(existing.AttrKey+" "+content)); ferr != nil {
+			slog.Warn("insert memory_fts failed on entry update", "entry_id", id, "err", ferr)
+			writeErr(w, http.StatusInternalServerError, ferr)
+			return
+		}
+		if _, verr := h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, id); verr != nil {
+			slog.Warn("delete memory_vectors failed on entry update", "entry_id", id, "err", verr)
+			writeErr(w, http.StatusInternalServerError, verr)
+			return
+		}
+		if _, verr := h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, "trig:"+id); verr != nil {
+			slog.Warn("delete trigger memory_vectors failed on entry update", "entry_id", id, "err", verr)
+			writeErr(w, http.StatusInternalServerError, verr)
+			return
+		}
 		writeJSON(w, map[string]any{
 			"ok":   true,
 			"fact": entryToFactResponse(updatedEntry),
@@ -1050,7 +1084,66 @@ func (h *handler) assistantDeleteEpisode(w http.ResponseWriter, r *http.Request)
 func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs {
 	var in memory.NarrativeInputs
 	ctx := r.Context()
+	seen := map[string]bool{}
+	appendUnique := func(dst *[]string, text string) {
+		norm := strings.ToLower(strings.TrimSpace(text))
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		*dst = append(*dst, text)
+	}
 
+	// Prefer curated non-private memory_entries first (never leak private
+	// entries into NARRATIVE.md since Vault files replicate across mesh).
+	if h.db != nil {
+		lt := memory.NewLongTermStore(h.db)
+		if entries, err := lt.ListEntries(ctx, memory.EntryFilter{Limit: 200}); err == nil {
+			for _, e := range entries {
+				if e.Visibility == memory.VisibilityPrivate {
+					continue
+				}
+				switch entryCategoryForUI(e) {
+				case "about":
+					appendUnique(&in.About, e.Content)
+				case "preferences":
+					appendUnique(&in.Preferences, e.Content)
+				case "projects":
+					appendUnique(&in.Projects, e.Content)
+				default:
+					appendUnique(&in.Recent, e.Content)
+				}
+			}
+		}
+		if facts, err := lt.ListActiveFacts(ctx, "", 200); err == nil {
+			for _, f := range facts {
+				switch memory.FactCategory(f.Scope, f.AttrKey) {
+				case "about":
+					appendUnique(&in.About, f.Content)
+				case "preferences":
+					appendUnique(&in.Preferences, f.Content)
+				case "projects":
+					appendUnique(&in.Projects, f.Content)
+				default:
+					appendUnique(&in.Recent, f.Content)
+				}
+			}
+		}
+		if eps, err := lt.RecentEpisodes(ctx, 20); err == nil {
+			for _, ep := range eps {
+				appendUnique(&in.Recent, ep.Summary)
+			}
+		}
+		if intents, err := intent.NewStore(h.db).List(ctx, "", 12); err == nil {
+			for _, it := range intents {
+				if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing) {
+					in.Campaigns = append(in.Campaigns, it.Title)
+				}
+			}
+		}
+	}
+
+	// Read legacy Hermes files for backwards compatibility, deduped behind Vault entries.
 	if hermes := h.memoryHermes(); hermes != nil {
 		skipPrivate := func(line string) bool {
 			return strings.Contains(strings.ToLower(line), "visibility:private")
@@ -1061,9 +1154,9 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 					continue
 				}
 				if fact, ferr := memory.ClassifyFact(e, "", ""); ferr == nil && (fact.Category == "preference" || fact.Category == "convention") {
-					in.Preferences = append(in.Preferences, fact.Text)
+					appendUnique(&in.Preferences, fact.Text)
 				} else {
-					in.About = append(in.About, e)
+					appendUnique(&in.About, e)
 				}
 			}
 		}
@@ -1073,9 +1166,9 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 					continue
 				}
 				if fact, ferr := memory.ClassifyFact(e, "", ""); ferr == nil && (fact.Category == "project" || fact.Category == "environment") {
-					in.Projects = append(in.Projects, fact.Text)
+					appendUnique(&in.Projects, fact.Text)
 				} else {
-					in.Preferences = append(in.Preferences, e)
+					appendUnique(&in.Preferences, e)
 				}
 			}
 		}
@@ -1084,55 +1177,9 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 				if tp, err := hermes.LoadTopic(name); err == nil {
 					for _, e := range tp.Entries {
 						if !skipPrivate(e) {
-							in.Projects = append(in.Projects, e)
+							appendUnique(&in.Projects, e)
 						}
 					}
-				}
-			}
-		}
-	}
-
-	if h.db != nil {
-		lt := memory.NewLongTermStore(h.db)
-		// Include non-private V92 curated entries first (never leak private
-		// entries into NARRATIVE.md since Vault files replicate across mesh).
-		if entries, err := lt.ListEntries(ctx, memory.EntryFilter{Limit: 200}); err == nil {
-			for _, e := range entries {
-				switch entryCategoryForUI(e) {
-				case "about":
-					in.About = append(in.About, e.Content)
-				case "preferences":
-					in.Preferences = append(in.Preferences, e.Content)
-				case "projects":
-					in.Projects = append(in.Projects, e.Content)
-				default:
-					in.Recent = append(in.Recent, e.Content)
-				}
-			}
-		}
-		if facts, err := lt.ListActiveFacts(ctx, "", 200); err == nil {
-			for _, f := range facts {
-				switch memory.FactCategory(f.Scope, f.AttrKey) {
-				case "about":
-					in.About = append(in.About, f.Content)
-				case "preferences":
-					in.Preferences = append(in.Preferences, f.Content)
-				case "projects":
-					in.Projects = append(in.Projects, f.Content)
-				default:
-					in.Recent = append(in.Recent, f.Content)
-				}
-			}
-		}
-		if eps, err := lt.RecentEpisodes(ctx, 20); err == nil {
-			for _, ep := range eps {
-				in.Recent = append(in.Recent, ep.Summary)
-			}
-		}
-		if intents, err := intent.NewStore(h.db).List(ctx, "", 12); err == nil {
-			for _, it := range intents {
-				if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing) {
-					in.Campaigns = append(in.Campaigns, it.Title)
 				}
 			}
 		}
@@ -1326,8 +1373,8 @@ func (h *handler) assistantCorrect(w http.ResponseWriter, r *http.Request) {
 
 // assistantResolveCard serves POST /api/assistant/cards/{id}/accept|dismiss.
 // Accepting a card with isolated draft files materializes them cleanly into
-// <work_path>/deliverables/<slug>/ and feeds a bounded outcome signal into the
-// anti-hijacking decision weights.
+// <work_path>/deliverables/<slug>/ without mutating decision weights with
+// synthetic scores (real deliberate outcomes flow through /decision/outcome).
 func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.db == nil {
@@ -1364,26 +1411,13 @@ func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 			return
 		}
 
-		// Bounded decision weight evolution from real user card acceptance/dismissal.
-		decEng := decision.NewEngine(h.db)
-		if status == "accepted" {
-			_ = decEng.LearnFromOutcome(ctx,
-				decision.Candidate{ID: id, Title: card.Title, CampaignProgress: 0.85, AsymmetricOptionValue: 0.70, SocialCapitalImpact: 0.40},
-				decision.Candidate{ID: "defer", Title: "Defer", CampaignProgress: 0.25, AsymmetricOptionValue: 0.20, SocialCapitalImpact: 0.30},
-				false,
-			)
-		} else {
-			_ = decEng.LearnFromOutcome(ctx,
-				decision.Candidate{ID: "defer", Title: "Defer", Efficiency: 0.75, EnergyFriction: 0.10, SocialCapitalImpact: 0.40},
-				decision.Candidate{ID: id, Title: card.Title, Efficiency: 0.40, EnergyFriction: 0.55, SocialCapitalImpact: 0.30},
-				false,
-			)
-		}
-
 		// Sync mirrored collider proposal when resolving "col-<id>" card.
+		// Decision weights are deliberately NOT updated here with synthetic
+		// scores; only real deliberate outcome telemetry (/decision/outcome)
+		// should move anti-hijacking weights.
 		if strings.HasPrefix(id, "col-") {
 			propID := strings.TrimPrefix(id, "col-")
-			col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.vaultRoot()), nil, memory.ColliderOptions{})
+			col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.memoryRoot()), nil, memory.ColliderOptions{})
 			_ = col.UpdateProposalStatus(ctx, propID, status)
 		}
 
@@ -1546,8 +1580,20 @@ func (h *handler) assistantEditCardDraft(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, readErr)
 		return
 	}
-	tmpPath := target + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(body.Content), 0o600); err != nil {
+	tmp, err := os.CreateTemp(card.ArtifactPath, ".draft-*.tmp")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.WriteString(body.Content); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1586,11 +1632,45 @@ func isConfinedUnder(target, root string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	rel, err := filepath.Rel(absRoot, absTarget)
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return false
+	}
+	realTarget, err := evalSymlinksDeepestAncestor(absTarget)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
 	if err != nil {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// evalSymlinksDeepestAncestor resolves symlinks along the deepest existing
+// ancestor of absPath and re-appends the non-existent suffix segments so
+// callers checking not-yet-created paths still get symlink-safe confinement.
+func evalSymlinksDeepestAncestor(absPath string) (string, error) {
+	cur := absPath
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func copyRegularFilesFlat(srcDir, dstDir string) ([]string, error) {

@@ -3,7 +3,7 @@
 /* Narrow sheets: keep the per-item menus inside the viewport. */
 @media (max-width: 720px) {
   .settings-pane-body {
-    padding: 0 16px 24px;
+    padding: 14px 16px 24px;
   }
   .settings-pane-head {
     padding: 14px 14px 14px 16px;

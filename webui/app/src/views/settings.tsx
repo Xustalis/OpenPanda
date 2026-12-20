@@ -108,6 +108,7 @@ const SECTIONS = GROUPS.flatMap((g) => g.items)
 function normalizeSection(raw?: string): Section {
   if (!raw) return 'general'
   if (raw === 'config' || raw === 'model') return 'models'
+  if (raw === 'execution') return 'agents'
   // Promoted views keep working when an old settings deep-link arrives.
   // (nodes/devices moved to the fleet rail; memory/skills used to be
   // redirected here and are now real tabs of this page.)
@@ -188,6 +189,11 @@ export function SettingsView(props: {
   useEffect(() => {
     const body = sheet.current?.querySelector<HTMLElement>('.settings-pane-body')
     if (body) body.scrollTop = 0
+    const raf = window.requestAnimationFrame(() => {
+      const activeTab = sheet.current?.querySelector<HTMLElement>('.settings-nav-item.active')
+      activeTab?.scrollIntoView({ inline: 'center', block: 'nearest' })
+    })
+    return () => window.cancelAnimationFrame(raf)
   }, [section])
 
   const handleSelect = (s: Section) => {
@@ -846,7 +852,7 @@ function SandboxCard(props: {
               ? t('policy.sandboxNoBackend')
               : t('policy.sandboxOff')}
         </span>
-        {sb.backend && <code class="policy-sandbox-mode">{sb.backend}</code>}
+        {sb.backend && <code class="policy-sandbox-mode">{t(`settings.sandboxBackend.${sb.backend}`, sb.backend)}</code>}
         <span class="policy-sandbox-pick">
           <PolicySegmented
             label={t('settings.sandbox')}

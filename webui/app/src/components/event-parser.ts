@@ -418,7 +418,7 @@ export function formatTaskEvent(type: string, rawData?: string): FormattedEvent 
     case 'exec_agent_start': {
       const agent = String(data?.agent ?? '')
       const adapter = String(data?.adapter ?? '')
-      if (agent) tags.push({ key: 'Agent', value: agent })
+      if (agent) tags.push({ key: t('events.tag.agent'), value: agent })
       if (adapter) tags.push({ key: t('events.tag.adapter'), value: adapter })
       if (data?.prompt_bytes !== undefined) tags.push({ key: t('events.tag.promptBytes'), value: String(data.prompt_bytes) + ' B' })
       if (Array.isArray(data?.loaded_skills)) {
@@ -429,6 +429,22 @@ export function formatTaskEvent(type: string, rawData?: string): FormattedEvent 
       return {
         type,
         label: t('events.exec_agent_start'),
+        badgeClass: 'info',
+        tags,
+        rawJson,
+      }
+    }
+    case 'adapter_execution_profile': {
+      const profile = (data?.profile && typeof data.profile === 'object') ? data.profile as Record<string, unknown> : data
+      const agent = str(profile?.agent) || str(data?.executor_id)
+      const adapter = str(profile?.adapter)
+      const model = str(profile?.model) || str(profile?.native_model)
+      if (agent) tags.push({ key: t('events.tag.agent'), value: agent })
+      if (adapter) tags.push({ key: t('events.tag.adapter'), value: adapter })
+      if (model) tags.push({ key: t('events.tag.model'), value: model })
+      return {
+        type,
+        label: t('events.adapter_execution_profile'),
         badgeClass: 'info',
         tags,
         rawJson,
@@ -712,7 +728,7 @@ export function formatTaskEvent(type: string, rawData?: string): FormattedEvent 
         type,
         label: t('events.context_overflow'),
         badgeClass: action === 'compact_retry' ? 'info' : 'warn',
-        summary: str(data?.note) || str(data?.reason) || (action === 'compact_retry' ? 'compact retry' : undefined),
+        summary: str(data?.note) || str(data?.reason) || (action === 'compact_retry' ? t('events.compactRetry') : undefined),
         tags,
         rawJson,
       }

@@ -10,6 +10,7 @@ package innerlife
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -44,10 +45,30 @@ func NewStore(db *sql.DB) *Store {
 	return &Store{db: db, now: time.Now, halfLifeHours: defaultHalfLifeHours}
 }
 
+func isValidEmotion(emotion string) bool {
+	switch emotion {
+	case EmotionExcitement, EmotionConcern, EmotionAmusement, EmotionPride:
+		return true
+	default:
+		return false
+	}
+}
+
 // ApplyImpulse adds a bounded event-driven impulse to an emotion (clamped to [0, 1]).
 func (s *Store) ApplyImpulse(ctx context.Context, emotion string, delta float64, trigger string) (EmotionLevel, error) {
 	emotion = strings.ToLower(strings.TrimSpace(emotion))
-	cur, err := s.Get(ctx, emotion)
+	if !isValidEmotion(emotion) {
+		return EmotionLevel{}, fmt.Errorf("innerlife: unknown emotion %q", emotion)
+	}
+	if math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return EmotionLevel{}, fmt.Errorf("innerlife: invalid emotion delta %v", delta)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return EmotionLevel{}, err
+	}
+	defer tx.Rollback()
+	cur, err := s.getQ(ctx, tx, emotion)
 	if err != nil {
 		return EmotionLevel{}, err
 	}
@@ -62,25 +83,31 @@ func (s *Store) ApplyImpulse(ctx context.Context, emotion string, delta float64,
 	if !cur.Enabled {
 		enabledInt = 0
 	}
-	_, err = s.db.ExecContext(ctx,
+	cleanTrigger := strings.TrimSpace(trigger)
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO innerlife_state(emotion, level, last_trigger, enabled, updated_at) VALUES(?, ?, ?, ?, ?)
 		 ON CONFLICT(emotion) DO UPDATE SET level=excluded.level, last_trigger=excluded.last_trigger, updated_at=excluded.updated_at`,
-		emotion, next, strings.TrimSpace(trigger), enabledInt, now,
+		emotion, next, cleanTrigger, enabledInt, now,
 	)
 	if err != nil {
 		return EmotionLevel{}, err
 	}
-	return EmotionLevel{Emotion: emotion, Level: next, LastTrigger: strings.TrimSpace(trigger), Enabled: cur.Enabled, UpdatedAt: now}, nil
+	if err := tx.Commit(); err != nil {
+		return EmotionLevel{}, err
+	}
+	return EmotionLevel{Emotion: emotion, Level: next, LastTrigger: cleanTrigger, Enabled: cur.Enabled, UpdatedAt: now}, nil
 }
 
-// Get returns the current time-decayed level for one emotion.
-func (s *Store) Get(ctx context.Context, emotion string) (EmotionLevel, error) {
-	emotion = strings.ToLower(strings.TrimSpace(emotion))
+type emotionRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *Store) getQ(ctx context.Context, q emotionRowQuerier, emotion string) (EmotionLevel, error) {
 	var rawLevel float64
 	var trigger string
 	var enabled int
 	var updatedAt int64
-	err := s.db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT level, last_trigger, enabled, updated_at FROM innerlife_state WHERE emotion = ?`, emotion,
 	).Scan(&rawLevel, &trigger, &enabled, &updatedAt)
 	if err == sql.ErrNoRows {
@@ -97,6 +124,12 @@ func (s *Store) Get(ctx context.Context, emotion string) (EmotionLevel, error) {
 		Enabled:     enabled != 0,
 		UpdatedAt:   updatedAt,
 	}, nil
+}
+
+// Get returns the current time-decayed level for one emotion.
+func (s *Store) Get(ctx context.Context, emotion string) (EmotionLevel, error) {
+	emotion = strings.ToLower(strings.TrimSpace(emotion))
+	return s.getQ(ctx, s.db, emotion)
 }
 
 // SetEnabled toggles functional emotional expression on or off globally.

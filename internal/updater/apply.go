@@ -222,8 +222,7 @@ func checkStagedSchema(ctx context.Context, m *Manager, newBin string) error {
 	}
 	floor, err := m.opts.SchemaFloor(ctx)
 	if err != nil {
-		m.opts.Logger.Warn("update: schema floor unavailable; skipping compatibility check", "err", err)
-		return nil
+		return fmt.Errorf("check schema floor: %w (use --force to override)", err)
 	}
 	if floor <= 0 {
 		return nil
@@ -351,17 +350,23 @@ func installResourceDir(s *stagedRelease, srcRel, dst, relFallback, manifest str
 	return os.WriteFile(filepath.Join(dst, manifest), []byte(strings.Join(names, "\n")+"\n"), 0o644)
 }
 
-// copyFile streams src to dst via a temp file + rename so a partial copy never
-// sits at the destination.
+// copyFile streams src to dst via an exclusive random temp file + rename so a
+// partial copy never sits at the destination and predictable temp names cannot
+// be pre-created as symlinks.
 func copyFile(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	if err := os.Chmod(tmp, mode); err != nil {
+		out.Close()
+		os.Remove(tmp)
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {

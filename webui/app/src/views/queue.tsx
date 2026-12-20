@@ -357,7 +357,7 @@ export function QueueView({
             type="button"
             class="icon-btn queue-chat"
             title={t('queue.chatHint')}
-            aria-label={t('sessions.new')}
+            aria-label={t('queue.chatHint')}
             onClick={() => onNewChat(projectFilter || null)}
           >
             <Icon name="square-pen" size={16} />

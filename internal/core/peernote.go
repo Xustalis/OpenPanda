@@ -4,6 +4,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -25,6 +27,13 @@ type PeerNoteTransport func(ctx context.Context, peerID string, note bus.PeerNot
 
 // PeerNoteAuthorizer checks outbound PeerNote sends against the authorization kernel.
 type PeerNoteAuthorizer func(ctx context.Context, note bus.PeerNote, peers []string) error
+
+// peerNoteHash binds the canonical summary hash to the sending peer ID so
+// distinct peers sending identical summary text never collide on event_hash.
+func peerNoteHash(fromPeerID, summary string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(fromPeerID) + "\x00" + bus.ComputePeerNoteHash(summary)))
+	return hex.EncodeToString(sum[:])
+}
 
 // SendPeerNote validates hops, visibility (private hard lock), authorization,
 // and trust:mesh membership before sending a single-hop PeerNote.
@@ -50,8 +59,12 @@ func (c *Core) SendPeerNote(
 	if c == nil || c.db == nil || send == nil || auth == nil {
 		return 0, ErrPeerNoteUnauthorized
 	}
-	note.EventHash = bus.ComputePeerNoteHash(note.Summary)
+	if security.ClassifySensitivity(note.Summary) == security.SensitivityS0 ||
+		security.ClassifySensitivity(note.FromName) == security.SensitivityS0 {
+		return 0, security.ErrS0Blocked
+	}
 	note.FromPeerID = c.nodeID
+	note.EventHash = peerNoteHash(note.FromPeerID, note.Summary)
 	if note.FromName == "" && c != nil {
 		if prof, err := c.GetNodeProfile(ctx); err == nil && prof.DisplayName != "" {
 			note.FromName = prof.DisplayName
@@ -106,10 +119,11 @@ func (c *Core) HandlePeerNote(ctx context.Context, note bus.PeerNote) (bool, err
 	if err := bus.ValidatePeerNoteForSend(check, now); err != nil {
 		return false, err
 	}
-	if security.ClassifySensitivity(note.Summary) == security.SensitivityS0 {
+	if security.ClassifySensitivity(note.Summary) == security.SensitivityS0 ||
+		security.ClassifySensitivity(note.FromName) == security.SensitivityS0 {
 		return false, security.ErrS0Blocked
 	}
-	note.EventHash = bus.ComputePeerNoteHash(note.Summary)
+	note.EventHash = peerNoteHash(note.FromPeerID, note.Summary)
 	if c == nil || c.db == nil {
 		return false, errors.New("core/peernote: nil db")
 	}

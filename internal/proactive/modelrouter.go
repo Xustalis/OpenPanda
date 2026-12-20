@@ -177,6 +177,9 @@ func (r *ModelRouter) resolve(purpose string) (memory.PromptCompleter, config.Au
 	if !r.cfg.TempoAllows(purpose) {
 		return completer, slot, fmt.Errorf("%w: %s blocked by tempo %s", ErrTempoOff, purpose, r.cfg.EffectiveTempo())
 	}
+	if r.gate != nil && !r.gate.Allow(purpose) {
+		return completer, slot, fmt.Errorf("%w: %s blocked by live tempo gate", ErrTempoOff, purpose)
+	}
 	if pool == nil {
 		if name := strings.TrimSpace(slot.Model); name != "" && name != "primary" {
 			if _, known := r.models[name]; !known {
@@ -273,15 +276,6 @@ func (r *ModelRouter) quotaWeightsForPool(pool *config.ModelPool) map[string]int
 			continue
 		}
 		used := spent[strings.ToLower(name)]
-		if used == 0 {
-			low := strings.ToLower(name)
-			for prov, tok := range spent {
-				if prov != "" && (strings.Contains(low, prov) || strings.Contains(prov, low)) {
-					used = tok
-					break
-				}
-			}
-		}
 		rem := ceiling - used
 		if rem < 1000 {
 			rem = 1000
@@ -427,10 +421,17 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 			model = slotName
 		}
 		pc, inPool := completer.(*poolClient)
+		triedKey := model
 		if inPool {
 			model = pc.name
+			triedKey = pc.name
+		} else if strings.TrimSpace(slot.Model) == "" || strings.TrimSpace(slot.Model) == "primary" {
+			triedKey = "primary"
 		}
 		if r.gate != nil && !r.gate.Allow(purpose) {
+			settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = debitBudgets(settle, charges, -prompt, true)
+			cancel()
 			return "", slot, ErrTempoOff
 		}
 		raw, callErr := completer.Complete(ctx, cleanSys, cleanUser)
@@ -456,16 +457,25 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 			cancel()
 			return "", slot, callErr
 		}
-		tried[model] = true
+		tried[triedKey] = true
 		remaining := *pool
 		remaining.Members = slices.DeleteFunc(slices.Clone(pool.Members), func(m config.PoolMember) bool { return tried[strings.TrimSpace(m.Model)] })
 		// Retry inside the configured pool first. Only fall back to slot.Model
-		// if it was not already tried during this call.
+		// or primary if it was not already tried during this call.
 		fallbackSlot := slot
 		if tried[strings.TrimSpace(fallbackSlot.Model)] {
 			fallbackSlot.Model = ""
 		}
-		completer = r.resolveFromPoolOrModel(slotName, fallbackSlot, &remaining)
+		if tried["primary"] && (strings.TrimSpace(fallbackSlot.Model) == "" || strings.TrimSpace(fallbackSlot.Model) == "primary") && len(remaining.Members) == 0 {
+			completer = nil
+		} else {
+			completer = r.resolveFromPoolOrModel(slotName, fallbackSlot, &remaining)
+			if completer != nil {
+				if _, isPool := completer.(*poolClient); !isPool && tried["primary"] && (strings.TrimSpace(fallbackSlot.Model) == "" || strings.TrimSpace(fallbackSlot.Model) == "primary") {
+					completer = nil
+				}
+			}
+		}
 		if completer == nil {
 			settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			_ = r.ledger.Record(settle, security.EgressEntry{Source: "autonomous", Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: prompt, RedactionApplied: redacted, Purpose: purpose})

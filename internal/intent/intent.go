@@ -97,6 +97,9 @@ func (s *Store) Create(ctx context.Context, it Intent) (Intent, error) {
 	if it.DomainSafety == "" {
 		it.DomainSafety = inferDomainSafety(it.Title + " " + it.NorthStarMD)
 	}
+	if err := CheckDomainGuardrail(it, it.Title+" "+it.NorthStarMD+" "+it.DoneCriteria+" "+strings.Join(it.OpportunityPatterns, " ")); err != nil {
+		return Intent{}, err
+	}
 	if it.Salience <= 0 {
 		it.Salience = 0.8
 	}
@@ -148,14 +151,31 @@ func (s *Store) List(ctx context.Context, status string, limit int) ([]Intent, e
 // PromoteToCampaign upgrades a Concern into a long-horizon Campaign with
 // explicit NorthStar and DoneCriteria.
 func (s *Store) PromoteToCampaign(ctx context.Context, id, horizon, northStarMD, doneCriteria string) error {
+	id = strings.TrimSpace(id)
+	cur, ok, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("intent: %q not found", id)
+	}
 	if horizon == "" {
 		horizon = "year"
 	}
+	safety := inferDomainSafety(cur.Title + " " + northStarMD)
+	if safety == SafetyGeneral && cur.DomainSafety != "" && cur.DomainSafety != SafetyGeneral {
+		safety = cur.DomainSafety
+	}
+	cand := cur
+	cand.DomainSafety = safety
+	if err := CheckDomainGuardrail(cand, cur.Title+" "+northStarMD+" "+doneCriteria); err != nil {
+		return err
+	}
 	now := s.now()
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE intents SET kind = ?, horizon = ?, north_star_md = ?, done_criteria = ?, status = ?, next_review_at = ?, updated_at = ?
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE intents SET kind = ?, horizon = ?, north_star_md = ?, done_criteria = ?, domain_safety = ?, status = ?, next_review_at = ?, updated_at = ?
 		 WHERE intent_id = ?`,
-		KindCampaign, horizon, northStarMD, doneCriteria, StatusActive, now.AddDate(0, 3, 0).Unix(), now.Unix(), id,
+		KindCampaign, horizon, northStarMD, doneCriteria, safety, StatusActive, now.AddDate(0, 3, 0).Unix(), now.Unix(), id,
 	)
 	return err
 }

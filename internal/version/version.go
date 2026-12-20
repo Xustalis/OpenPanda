@@ -90,7 +90,7 @@ func ProvenanceClass() string {
 // with no opt-out refuses downloads outright.
 var ReleasePubKey = "a84a556bd45ee7743437d7b9b0c4f6e0df34c496f639b5a045d5de484f128560"
 
-// Display returns the human-facing release identity — "v0.0.12-preview
+// Display returns the human-facing release identity — "v0.2.0
 // Constellation" —
 // for anywhere the build introduces itself to a user. Version alone stays
 // the semver used for comparisons, archive names, and wire fields.

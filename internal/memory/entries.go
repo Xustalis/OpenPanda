@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 	"github.com/google/uuid"
 )
 
@@ -107,9 +109,15 @@ func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) 
 		}
 		for rows.Next() {
 			var id string
-			if rows.Scan(&id) == nil {
-				staleIDs = append(staleIDs, id)
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return Entry{}, err
 			}
+			staleIDs = append(staleIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return Entry{}, err
 		}
 		_ = rows.Close()
 		if _, err := tx.ExecContext(ctx,
@@ -119,9 +127,15 @@ func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) 
 			return Entry{}, err
 		}
 		for _, id := range staleIDs {
-			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id)
-			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
-			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(id))
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id); err != nil {
+				return Entry{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id); err != nil {
+				return Entry{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(id)); err != nil {
+				return Entry{}, err
+			}
 		}
 	}
 
@@ -142,7 +156,17 @@ func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) 
 			source_ids, content_sha256, confidence, shareable, valid_from, valid_to, asserted,
 			recall_count, last_recalled_at, updated_at,
 			visibility, lifecycle, recheck_at, source_peer_id, bundle_id)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(entry_id) DO UPDATE SET
+			file=excluded.file, line_no=excluded.line_no, subject=excluded.subject, category=excluded.category,
+			attr_key=excluded.attr_key, content=excluded.content, status=excluded.status,
+			observed_at=excluded.observed_at, superseded_by=excluded.superseded_by, importance=excluded.importance,
+			triggers=excluded.triggers, project_keys=excluded.project_keys, origin_class=excluded.origin_class,
+			session_kind=excluded.session_kind, source_ids=excluded.source_ids, content_sha256=excluded.content_sha256,
+			confidence=excluded.confidence, shareable=excluded.shareable, valid_from=excluded.valid_from,
+			valid_to=excluded.valid_to, asserted=excluded.asserted, updated_at=excluded.updated_at,
+			visibility=excluded.visibility, lifecycle=excluded.lifecycle, recheck_at=excluded.recheck_at,
+			source_peer_id=excluded.source_peer_id, bundle_id=excluded.bundle_id`,
 		e.EntryID, e.File, e.LineNo, e.Subject, e.Category, e.AttrKey, e.Content, e.Status,
 		e.ObservedAt, e.SupersededBy, e.Importance, string(triggers), string(projects), e.OriginClass, e.SessionKind,
 		string(sources), e.ContentSHA256, e.Confidence, shareable, e.ValidFrom, e.ValidTo, asserted,
@@ -150,30 +174,44 @@ func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) 
 		string(e.Visibility), e.Lifecycle, e.RecheckAt, e.SourcePeerID, e.BundleID); err != nil {
 		return Entry{}, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, e.EntryID); err != nil {
+		return Entry{}, err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'entry', ?, ?)`,
 		e.EntryID, e.Subject, PreTokenizeFTS(e.AttrKey+" "+e.Content)); err != nil {
 		return Entry{}, err
 	}
-	// privacy boundary: only S2 content is vectorized; S1 PII stays local.
-	if s.embedder != nil && security.ClassifySensitivity(e.Content) == security.SensitivityS2 {
-		if vec, verr := s.embedder.EmbedInt8(ctx, e.AttrKey+" "+e.Content); verr == nil && len(vec) > 0 {
-			_, _ = tx.ExecContext(ctx,
+	// Privacy boundary: private entries and S0/S1 content are never vectorized.
+	embedText := e.AttrKey + " " + e.Content
+	if s.embedder != nil && e.Visibility != VisibilityPrivate &&
+		security.ClassifySensitivity(e.Content) == security.SensitivityS2 &&
+		security.ClassifySensitivity(e.AttrKey) == security.SensitivityS2 {
+		if vec, verr := s.embedder.EmbedInt8(ctx, embedText); verr == nil && len(vec) > 0 {
+			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
 				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				e.EntryID, s.embedder.ModelTag(), len(vec), vec, now)
+				e.EntryID, s.embedder.ModelTag(), len(vec), vec, now); err != nil {
+				return Entry{}, err
+			}
+		}
+	} else if e.Visibility == VisibilityPrivate {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, e.EntryID, triggerVectorDocID(e.EntryID)); err != nil {
+			return Entry{}, err
 		}
 	}
 	// Trigger phrases get their own vector so MatchTriggers can prefilter
 	// against the message without embedding the whole entry.
-	if s.embedder != nil && len(e.Triggers) > 0 {
+	if s.embedder != nil && e.Visibility != VisibilityPrivate && len(e.Triggers) > 0 {
 		triggerText := strings.Join(e.Triggers, " ")
 		if security.ClassifySensitivity(triggerText) == security.SensitivityS2 {
 			if vec, verr := s.embedder.EmbedInt8(ctx, triggerText); verr == nil && len(vec) > 0 {
-				_, _ = tx.ExecContext(ctx,
+				if _, err := tx.ExecContext(ctx,
 					`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
 					 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-					triggerVectorDocID(e.EntryID), s.embedder.ModelTag(), len(vec), vec, now)
+					triggerVectorDocID(e.EntryID), s.embedder.ModelTag(), len(vec), vec, now); err != nil {
+					return Entry{}, err
+				}
 			}
 		}
 	}
@@ -248,8 +286,8 @@ func (s *LongTermStore) ListEntries(ctx context.Context, f EntryFilter) ([]Entry
 		}
 	}
 	if f.ProjectKey != "" {
-		query += ` AND project_keys LIKE ?`
-		args = append(args, `%"`+f.ProjectKey+`"%`)
+		query += ` AND project_keys LIKE ? ESCAPE '\'`
+		args = append(args, `%"`+escapeLike(f.ProjectKey)+`"%`)
 	}
 	if f.Shareable != nil {
 		v := 0
@@ -347,7 +385,7 @@ func (s *LongTermStore) AppendEntryToVaultCAS(ctx context.Context, v *Vault, e E
 	if security.ClassifySensitivity(e.Content) == security.SensitivityS0 {
 		return Entry{}, security.ErrS0Blocked
 	}
-	if e.OriginClass != "" && !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind)) {
+	if !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind)) {
 		return Entry{}, fmt.Errorf("memory: origin %q / session %q cannot be written to curated vault", e.OriginClass, e.SessionKind)
 	}
 	path, err := v.CuratedPath(e.Subject, e.Category)
@@ -357,48 +395,60 @@ func (s *LongTermStore) AppendEntryToVaultCAS(ctx context.Context, v *Vault, e E
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return Entry{}, err
 	}
-	existing, rerr := os.ReadFile(path)
-	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		return Entry{}, rerr
+	if !isRealPathConfined(path, v.Root()) {
+		return Entry{}, errors.New("memory: curated entry path escapes vault root")
 	}
-	if expectedFileSHA256 != "" && rerr == nil && sha256Hex(existing) != expectedFileSHA256 {
-		conflict := strings.TrimSuffix(path, ".md") + ".conflict-" + v.now().UTC().Format("20060102T150405Z") + ".md"
-		_ = os.WriteFile(conflict, []byte(FormatEntryLine(e)+"\n"), 0o600)
-		return Entry{}, ErrVaultConflict
+	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return Entry{}, errors.New("memory: refusing symlink curated vault path")
 	}
+	release, err := lockRoot(v.Root())
+	if err != nil {
+		return Entry{}, err
+	}
+	lineNo, writeErr := func() (int, error) {
+		defer release()
+		existing, rerr := os.ReadFile(path)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return 0, rerr
+		}
+		if expectedFileSHA256 != "" && rerr == nil && sha256Hex(existing) != expectedFileSHA256 {
+			conflict := strings.TrimSuffix(path, ".md") + ".conflict-" + v.now().UTC().Format("20060102T150405Z") + ".md"
+			_ = util.WriteFileAtomic(conflict, []byte(FormatEntryLine(e)+"\n"), 0o600)
+			return 0, ErrVaultConflict
+		}
 
-	body := string(existing)
-	lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
-	if body == "" {
-		lines = nil
-	}
-	rendered := FormatEntryLine(e)
-	lineNo := 0
-	if e.AttrKey != "" {
-		for i, line := range lines {
-			parsed, ok := ParseEntryLine(line)
-			if !ok || parsed.Status != EntryStatusActive {
-				continue
-			}
-			if parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey {
-				lines[i] = rendered
-				lineNo = i + 1
-				break
+		body := string(existing)
+		lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
+		if body == "" {
+			lines = nil
+		}
+		rendered := FormatEntryLine(e)
+		ln := 0
+		if e.AttrKey != "" {
+			for i, line := range lines {
+				parsed, ok := ParseEntryLine(line)
+				if !ok || parsed.Status != EntryStatusActive {
+					continue
+				}
+				if parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey {
+					lines[i] = rendered
+					ln = i + 1
+					break
+				}
 			}
 		}
-	}
-	if lineNo == 0 {
-		lines = append(lines, rendered)
-		lineNo = len(lines)
-	}
-	next := strings.Join(lines, "\n") + "\n"
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(next), 0o600); err != nil {
-		return Entry{}, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return Entry{}, err
+		if ln == 0 {
+			lines = append(lines, rendered)
+			ln = len(lines)
+		}
+		next := strings.Join(lines, "\n") + "\n"
+		if err := util.WriteFileAtomic(path, []byte(next), 0o600); err != nil {
+			return 0, err
+		}
+		return ln, nil
+	}()
+	if writeErr != nil {
+		return Entry{}, writeErr
 	}
 
 	if rel, rerr := filepath.Rel(v.Root(), path); rerr == nil {
@@ -452,33 +502,64 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 			}
 			stored, uerr := s.UpsertEntry(ctx, parsed)
 			if uerr != nil {
+				if errors.Is(uerr, security.ErrS0Blocked) || strings.Contains(uerr.Error(), "memory: invalid") || strings.Contains(uerr.Error(), "must not be empty") {
+					log.Printf("memory: skipping malformed or blocked vault line %s:%d: %v", rel, i+1, uerr)
+					continue
+				}
 				return changed, uerr
 			}
 			seen[stored.EntryID] = true
 			changed++
 		}
 	}
-	active, err := s.ListEntries(ctx, EntryFilter{
-		Status:     EntryStatusActive,
-		Visibility: []Visibility{VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared},
-		Limit:      10000,
-	})
-	if err != nil {
-		return changed, err
-	}
-	now := s.now().Unix()
-	for _, a := range active {
-		if seen[a.EntryID] || strings.TrimSpace(a.File) == "" {
-			continue
+	const retirePageSize = 500
+	var retireIDs []string
+	lastID := ""
+	for {
+		rows, qerr := s.db.QueryContext(ctx,
+			`SELECT entry_id, file FROM memory_entries WHERE status = 'active' AND entry_id > ? ORDER BY entry_id ASC LIMIT ?`,
+			lastID, retirePageSize)
+		if qerr != nil {
+			return changed, qerr
 		}
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE memory_entries SET status = 'superseded', valid_to = ?, updated_at = ? WHERE entry_id = ?`,
-			now, now, a.EntryID); err != nil {
+		batch := 0
+		for rows.Next() {
+			batch++
+			var id, file string
+			if err := rows.Scan(&id, &file); err != nil {
+				_ = rows.Close()
+				return changed, err
+			}
+			lastID = id
+			if !seen[id] && strings.TrimSpace(file) != "" {
+				retireIDs = append(retireIDs, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
 			return changed, err
 		}
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, a.EntryID)
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, a.EntryID)
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(a.EntryID))
+		_ = rows.Close()
+		if batch < retirePageSize {
+			break
+		}
+	}
+	now := s.now().Unix()
+	for _, id := range retireIDs {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE memory_entries SET status = 'superseded', valid_to = ?, updated_at = ? WHERE entry_id = ?`,
+			now, now, id); err != nil {
+			return changed, err
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id); err != nil {
+			return changed, err
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id); err != nil {
+			return changed, err
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(id)); err != nil {
+			return changed, err
+		}
 		changed++
 	}
 	return changed, nil
@@ -494,6 +575,15 @@ func RemoveEntryFromVault(v *Vault, e Entry) {
 	removeEntryLines(v, []Entry{e})
 }
 
+func confinedVaultPath(v *Vault, rel string) (string, error) {
+	root := filepath.Clean(v.Root())
+	path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+	if !isRealPathConfined(path, root) {
+		return "", errors.New("memory: curated entry path escapes vault root")
+	}
+	return path, nil
+}
+
 // ReplaceEntryLineInVault rewrites an existing curated entry line in place,
 // matching against prev (so keyless entries whose content changed still match)
 // and enforcing path confinement inside the Vault root.
@@ -501,10 +591,9 @@ func ReplaceEntryLineInVault(v *Vault, prev, next Entry) error {
 	if v == nil || strings.TrimSpace(prev.File) == "" {
 		return nil
 	}
-	root := filepath.Clean(v.Root())
-	path := filepath.Clean(filepath.Join(root, filepath.FromSlash(prev.File)))
-	if path != root && !strings.HasPrefix(path, root+string(filepath.Separator)) {
-		return errors.New("memory: curated entry path escapes vault root")
+	path, err := confinedVaultPath(v, prev.File)
+	if err != nil {
+		return err
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -531,7 +620,7 @@ func ReplaceEntryLineInVault(v *Vault, prev, next Entry) error {
 	if !replaced {
 		return nil
 	}
-	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	return util.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
 // UpdateEntryLineInVault rewrites an existing curated entry line in place when
@@ -541,7 +630,10 @@ func UpdateEntryLineInVault(v *Vault, e Entry) error {
 	if v == nil || strings.TrimSpace(e.File) == "" {
 		return nil
 	}
-	path := filepath.Join(v.Root(), filepath.FromSlash(e.File))
+	path, err := confinedVaultPath(v, e.File)
+	if err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -567,7 +659,7 @@ func UpdateEntryLineInVault(v *Vault, e Entry) error {
 	if !replaced {
 		return nil
 	}
-	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	return util.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
 // RestoreEntryToVault ensures a restored curated entry is present in its
@@ -577,7 +669,10 @@ func RestoreEntryToVault(v *Vault, e Entry) error {
 	if v == nil || strings.TrimSpace(e.File) == "" {
 		return nil
 	}
-	path := filepath.Join(v.Root(), filepath.FromSlash(e.File))
+	path, err := confinedVaultPath(v, e.File)
+	if err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -586,7 +681,7 @@ func RestoreEntryToVault(v *Vault, e Entry) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
-		return writeFileAtomic(path, []byte(FormatEntryLine(e)+"\n"), 0o600)
+		return util.WriteFileAtomic(path, []byte(FormatEntryLine(e)+"\n"), 0o600)
 	}
 	trimmed := strings.TrimRight(string(raw), "\n")
 	var lines []string
@@ -602,11 +697,11 @@ func RestoreEntryToVault(v *Vault, e Entry) error {
 		if (e.AttrKey != "" && parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey) ||
 			(parsed.Subject == e.Subject && parsed.Content == e.Content) {
 			lines[i] = rendered
-			return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+			return util.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 		}
 	}
 	lines = append(lines, rendered)
-	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	return util.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
 // DeleteEntry removes one curated entry from the index for good: the row, its

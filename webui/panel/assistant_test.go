@@ -31,6 +31,8 @@ func TestAssistantPersonalityAndSensoryEndpoints(t *testing.T) {
 	cfg.Storage.DBPath = filepath.Join(tmp, "panda.db")
 	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
 	cfg.Storage.WorkPath = workDir
+	cfg.Models = []config.ModelConfig{{Name: "solo", Model: "solo-model"}}
+	cfg.Assistant.Autonomy.Tempo = config.TempoLight
 
 	h := New(Deps{DB: db, Cfg: cfg, Token: "test-token"})
 	auth := func(req *http.Request) *http.Request {

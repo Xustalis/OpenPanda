@@ -76,12 +76,16 @@ func NewEngine(db *sql.DB) *Engine {
 	return &Engine{db: db, now: time.Now}
 }
 
-func (e *Engine) LoadWeights(ctx context.Context) Weights {
+type weightQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func loadWeightsQ(ctx context.Context, q weightQuerier) Weights {
 	w := DefaultWeights()
-	if e == nil || e.db == nil {
+	if q == nil {
 		return w
 	}
-	rows, err := e.db.QueryContext(ctx, `SELECT dimension, weight FROM decision_weights`)
+	rows, err := q.QueryContext(ctx, `SELECT dimension, weight FROM decision_weights`)
 	if err != nil {
 		return w
 	}
@@ -114,6 +118,13 @@ func (e *Engine) LoadWeights(ctx context.Context) Weights {
 	return w
 }
 
+func (e *Engine) LoadWeights(ctx context.Context) Weights {
+	if e == nil || e.db == nil {
+		return DefaultWeights()
+	}
+	return loadWeightsQ(ctx, e.db)
+}
+
 // LearnFromOutcome performs a bounded weight update after a real user choice.
 // Tainted sessions are HARD-BLOCKED from mutating weights.
 func (e *Engine) LearnFromOutcome(ctx context.Context, chosen, rejected Candidate, tainted bool) error {
@@ -123,7 +134,12 @@ func (e *Engine) LearnFromOutcome(ctx context.Context, chosen, rejected Candidat
 	if e == nil || e.db == nil {
 		return nil
 	}
-	w := e.LoadWeights(ctx)
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	w := loadWeightsQ(ctx, tx)
 	const lr = 0.03
 	clamp := func(v, minV, maxV float64) float64 {
 		if v < minV {
@@ -152,7 +168,7 @@ func (e *Engine) LearnFromOutcome(ctx context.Context, chosen, rejected Candidat
 		"option_value":      w.OptionValue,
 	}
 	for dim, val := range pairs {
-		if _, err := e.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO decision_weights(dimension, weight, samples, updated_at) VALUES(?, ?, 1, ?)
 			 ON CONFLICT(dimension) DO UPDATE SET weight=excluded.weight, samples=samples+1, updated_at=excluded.updated_at`,
 			dim, val, now,
@@ -160,7 +176,7 @@ func (e *Engine) LearnFromOutcome(ctx context.Context, chosen, rejected Candidat
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // Rank evaluates candidates with deterministic Go hard constraints FIRST

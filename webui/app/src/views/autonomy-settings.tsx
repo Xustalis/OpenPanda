@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import {
   api,
   type AssistantAutonomy,
+  type AssistantProtectedRelationship,
   type AutonomyCapabilities,
   type AutonomyInterpretResponse,
   type AutonomyPolicy,
@@ -92,47 +93,84 @@ export function AutonomySettingsView() {
   const [grantTTL, setGrantTTL] = useState(168)
   const [grantScope, setGrantScope] = useState('')
   const [grantBusy, setGrantBusy] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const [relationships, setRelationships] = useState<AssistantProtectedRelationship[]>([])
+  const [relInput, setRelInput] = useState('')
+  const [relBusy, setRelBusy] = useState(false)
+  const aliveRef = useRef(true)
 
   useLocaleRerender()
 
   async function reloadAll() {
     try {
       const res = await api.assistantAutonomy()
+      if (!aliveRef.current) return
       const pol = fallbackPolicy(res)
+      setLoadError('')
       setMeta(res)
       setPolicy(pol)
       setCustomHours(pol.active_hours || '')
       setCustomBudgetK(pol.daily_budget > 0 ? String(Math.round(pol.daily_budget / 1000)) : '')
       setGrantClass((cur) => cur || res.action_classes?.[0] || '')
     } catch (err) {
+      if (!aliveRef.current) return
+      setLoadError(err instanceof Error ? err.message : t('autonomy.loadError'))
       toastError(err)
+    }
+  }
+
+  async function loadRelationships() {
+    try {
+      const res = await api.assistantProtectedRelationships()
+      if (aliveRef.current) setRelationships(res.relationships ?? [])
+    } catch {
+      /* additive panel */
     }
   }
 
   async function loadDiagnostics() {
     try {
-      setDiag(await api.assistantProactiveDiagnostics())
+      const res = await api.assistantProactiveDiagnostics()
+      if (aliveRef.current) setDiag(res)
     } catch {
       /* diagnostics are additive: a failure leaves the panel hidden */
     }
   }
 
   useEffect(() => {
+    aliveRef.current = true
     void reloadAll()
     void loadDiagnostics()
+    void loadRelationships()
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window) {
       navigator.serviceWorker.getRegistration().then((reg) => {
-        if (!reg) return
+        if (!aliveRef.current || !reg) return
         void reg.pushManager.getSubscription().then((sub) => {
-          if (sub?.endpoint) setPushEndpoint(sub.endpoint)
-        })
+          if (aliveRef.current && sub?.endpoint) setPushEndpoint(sub.endpoint)
+        }).catch(() => {})
       }).catch(() => {})
     }
+    return () => { aliveRef.current = false }
   }, [])
 
-  if (!meta || !policy) {
-    return <section class="memory-page"><p class="dim">{t('common.loading')}</p></section>
+  if (loadError && (!meta || !policy)) {
+    return (
+      <section class="memory-page autonomy-page" role="alert">
+        <p class="gate-error">{loadError}</p>
+        <button type="button" class="btn small" onClick={() => { setLoadError(''); void reloadAll(); void loadDiagnostics() }}>
+          {t('common.retry')}
+        </button>
+      </section>
+    )
   }
+  if (!meta || !policy) {
+    return <section class="memory-page autonomy-page"><p class="dim">{t('common.loading')}</p></section>
+  }
+
+  const registeredCount = (meta.registered_models ?? meta.models ?? []).length
+  const zeroModels = registeredCount === 0
+  const actionLabel = (ac: string) => t(`autonomy.action.${ac}`, ac)
+  const bucketLabel = (bucket: string) => t(`autonomy.bucket.${bucket}`, bucket)
 
   async function applyPolicy(next: AutonomyPolicy): Promise<boolean> {
     if (savingRef.current) return false
@@ -176,7 +214,7 @@ export function AutonomySettingsView() {
   function handleTempoClick(nextTempo: AutonomyTempo) {
     if (!policy || saving || policy.tempo === nextTempo) return
     if (meta?.simple_mode && nextTempo !== 'off' && nextTempo !== 'light') {
-      toast(t('autonomy.singleModelOnlyLight'), 'info')
+      toast(t(zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.singleModelOnlyLight'), 'info')
       return
     }
     const hadAnyCap = Object.values(policy.capabilities).some(Boolean)
@@ -201,7 +239,7 @@ export function AutonomySettingsView() {
       ? (meta?.simple_mode ? 'light' : 'balanced')
       : policy.tempo
     if (nextEnabled && !capabilityAllowed(key, nextTempo)) {
-      toast(t(meta?.simple_mode ? 'autonomy.singleModelOnlyLight' : 'autonomy.capLockedHint'), 'info')
+      toast(t(meta?.simple_mode ? (zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.singleModelOnlyLight') : 'autonomy.capLockedHint'), 'info')
       return
     }
     void applyPolicy({
@@ -332,23 +370,42 @@ export function AutonomySettingsView() {
     }
   }
 
+  async function confirmRelationship(personId: string) {
+    const clean = personId.trim()
+    if (!clean || relBusy) return
+    setRelBusy(true)
+    try {
+      await api.assistantConfirmProtectedRelationship(clean)
+      if (aliveRef.current) {
+        setRelInput('')
+        toast(t('autonomy.relationshipsConfirmed'), 'success')
+      }
+      await loadRelationships()
+    } catch (err) {
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setRelBusy(false)
+    }
+  }
+
   async function disablePush() {
     if (pushBusy || !pushEndpoint) return
     setPushBusy(true)
     try {
-      await api.pushUnsubscribe(pushEndpoint).catch(() => {})
+      await api.pushUnsubscribe(pushEndpoint)
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined)
         const sub = await reg?.pushManager.getSubscription().catch(() => null)
         if (sub) await sub.unsubscribe().catch(() => {})
       }
+      if (!aliveRef.current) return
       setPushEndpoint('')
       toast(t('autonomy.pushUnsubscribed'), 'success')
       await loadDiagnostics()
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     } finally {
-      setPushBusy(false)
+      if (aliveRef.current) setPushBusy(false)
     }
   }
 
@@ -361,9 +418,9 @@ export function AutonomySettingsView() {
       </header>
 
       <div class="memory-overview autonomy-stack">
-        {meta.simple_mode && (
+        {(zeroModels || meta.simple_mode) && (
           <div class="card memory-card autonomy-simple-notice" role="status">
-            <p>{t('autonomy.simpleModeNotice')}</p>
+            <p>{t(zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.simpleModeNotice')}</p>
             <button type="button" class="btn small primary" onClick={() => navigate({ view: 'settings', tab: 'models' })}>
               {t('autonomy.simpleModeAction')}
             </button>
@@ -455,7 +512,6 @@ export function AutonomySettingsView() {
                   type="button"
                   role="radio"
                   aria-checked={active}
-                  aria-pressed={active}
                   class={`autonomy-tempo-option${active ? ' active' : ''}`}
                   disabled={saving}
                   onClick={() => handleTempoClick(tier.id)}
@@ -684,19 +740,27 @@ export function AutonomySettingsView() {
                       if (e.key === 'Enter') {
                         e.preventDefault()
                         const k = Number(customBudgetK)
-                        if (Number.isFinite(k) && k >= 5) {
+                        if (Number.isFinite(k) && k >= 5 && k <= 10000) {
                           void applyPolicy({ ...policy, daily_budget_tier: 'custom', daily_budget: Math.round(k) * 1000 })
+                        } else {
+                          toast(t('autonomy.budgetCustomInvalid'), 'error')
+                          setCustomBudgetK(policy.daily_budget > 0 ? String(Math.round(policy.daily_budget / 1000)) : '')
                         }
                       }
                     }}
                     onBlur={() => {
                       const k = Number(customBudgetK)
-                      if (Number.isFinite(k) && k >= 5 && Math.round(k) * 1000 !== policy.daily_budget) {
+                      if (!Number.isFinite(k) || k < 5 || k > 10000) {
+                        if (customBudgetK.trim() !== '') toast(t('autonomy.budgetCustomInvalid'), 'error')
+                        setCustomBudgetK(policy.daily_budget > 0 ? String(Math.round(policy.daily_budget / 1000)) : '')
+                        return
+                      }
+                      if (Math.round(k) * 1000 !== policy.daily_budget) {
                         void applyPolicy({ ...policy, daily_budget_tier: 'custom', daily_budget: Math.round(k) * 1000 })
                       }
                     }}
                   />
-                  <span class="dim">k tok</span>
+                  <span class="dim">{t('autonomy.budgetUnit')}</span>
                 </label>
               </div>
             </div>
@@ -755,7 +819,7 @@ export function AutonomySettingsView() {
                 {activeGrants.map((g) => (
                   <li key={g.grant_id} class="autonomy-grant-row">
                     <div class="autonomy-grant-info">
-                      <span class="mono autonomy-grant-class">{g.action_class}</span>
+                      <span class="autonomy-grant-class" title={g.action_class}>{actionLabel(g.action_class)}</span>
                       <span class="dim autonomy-grant-meta">
                         {g.expires_at > 0
                           ? t('autonomy.grantExpires', { date: new Date(g.expires_at * 1000).toLocaleDateString() })
@@ -779,7 +843,7 @@ export function AutonomySettingsView() {
                   onChange={(e) => setGrantClass((e.target as HTMLSelectElement).value)}
                 >
                   {meta.action_classes.map((ac) => (
-                    <option key={ac} value={ac}>{ac}</option>
+                    <option key={ac} value={ac}>{actionLabel(ac)}</option>
                   ))}
                 </select>
                 <select
@@ -788,9 +852,9 @@ export function AutonomySettingsView() {
                   aria-label={t('autonomy.grantTTL')}
                   onChange={(e) => setGrantTTL(Number((e.target as HTMLSelectElement).value))}
                 >
-                  <option value={24}>24h</option>
-                  <option value={168}>7d</option>
-                  <option value={720}>30d</option>
+                  <option value={24}>{t('autonomy.grantTTL.24h')}</option>
+                  <option value={168}>{t('autonomy.grantTTL.7d')}</option>
+                  <option value={720}>{t('autonomy.grantTTL.30d')}</option>
                   <option value={0}>{t('autonomy.grantNoExpiry')}</option>
                 </select>
                 <input
@@ -806,6 +870,58 @@ export function AutonomySettingsView() {
                 </button>
               </form>
             )}
+          </div>
+        </div>
+
+        {/* 5c. Protected relationships confirmation */}
+        <div class="card memory-card autonomy-grants-card">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('autonomy.relationshipsTitle')}</span>
+            <span class="autonomy-count-pill">{relationships.length}</span>
+          </div>
+          <div class="autonomy-grants-body">
+            <p class="dim autonomy-grants-desc">{t('autonomy.relationshipsDesc')}</p>
+            {relationships.length === 0 ? (
+              <p class="dim autonomy-empty">{t('autonomy.relationshipsEmpty')}</p>
+            ) : (
+              <ul class="autonomy-grants-list">
+                {relationships.map((rel) => (
+                  <li key={rel.person_id} class="autonomy-grant-row">
+                    <div class="autonomy-grant-info">
+                      <span class="autonomy-grant-class">{rel.name || rel.person_id}</span>
+                      <span class="dim autonomy-grant-meta">
+                        {rel.relation} · {t(rel.status === 'confirmed' ? 'autonomy.relationshipsConfirmed' : 'autonomy.relationshipsProposed')}
+                        {rel.note ? ` · ${rel.note}` : ''}
+                      </span>
+                    </div>
+                    {rel.status !== 'confirmed' && (
+                      <button type="button" class="btn small primary" disabled={relBusy} onClick={() => void confirmRelationship(rel.person_id)}>
+                        {t('autonomy.relationshipsConfirm')}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <form
+              class="autonomy-grant-form"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void confirmRelationship(relInput)
+              }}
+            >
+              <input
+                type="text"
+                class="input autonomy-grant-scope mono"
+                value={relInput}
+                placeholder={t('autonomy.relationshipsAddId')}
+                aria-label={t('autonomy.relationshipsAddId')}
+                onInput={(e) => setRelInput((e.target as HTMLInputElement).value)}
+              />
+              <button type="submit" class="btn small" disabled={relBusy || !relInput.trim()}>
+                {t('autonomy.relationshipsAdd')}
+              </button>
+            </form>
           </div>
         </div>
 
@@ -837,7 +953,7 @@ export function AutonomySettingsView() {
                     <div class="autonomy-debug-meta">
                       <span>{slot.model || t('autonomy.modelPrimary')}</span>
                       <span>·</span>
-                      <span>{slot.bucket}</span>
+                      <span>{bucketLabel(slot.bucket)}</span>
                       <span>·</span>
                       <span class="autonomy-num">{slot.daily_limit_tokens.toLocaleString()} tok</span>
                       {slot.active_hours && (
@@ -848,7 +964,7 @@ export function AutonomySettingsView() {
                       )}
                       {slot.missing_grants && slot.missing_grants.length > 0 && (
                         <span class="autonomy-missing-grant">
-                          {t('autonomy.missingGrantPill', { grants: slot.missing_grants.join(', ') })}
+                          {t('autonomy.missingGrantPill', { grants: slot.missing_grants.map(actionLabel).join(', ') })}
                         </span>
                       )}
                     </div>

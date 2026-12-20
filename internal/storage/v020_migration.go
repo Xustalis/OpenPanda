@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -26,9 +27,17 @@ func backupBeforeV020(db *sql.DB, currentVersion int) error {
 	for rows.Next() {
 		var seq int
 		var name, file string
-		if scanErr := rows.Scan(&seq, &name, &file); scanErr == nil && name == "main" {
+		if scanErr := rows.Scan(&seq, &name, &file); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan database_list before pre-v0.2.0 snapshot: %w", scanErr)
+		}
+		if name == "main" {
 			dbPath = file
 		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate database_list before pre-v0.2.0 snapshot: %w", err)
 	}
 	_ = rows.Close()
 	if dbPath == "" || dbPath == ":memory:" {
@@ -38,19 +47,25 @@ func backupBeforeV020(db *sql.DB, currentVersion int) error {
 	if _, err := os.Stat(bakPath); err == nil {
 		return nil
 	}
-	tmpPath := bakPath + ".tmp"
-	_ = os.Remove(tmpPath)
+	// Create the temp snapshot inside a private 0700 directory so VACUUM INTO
+	// never briefly exposes a world-readable copy before chmod runs.
+	tmpDir, err := os.MkdirTemp(filepath.Dir(bakPath), ".pre-v0.2.0-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir for pre-v0.2.0 snapshot: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return fmt.Errorf("chmod temp dir for pre-v0.2.0 snapshot: %w", err)
+	}
+	tmpPath := filepath.Join(tmpDir, "snapshot.bak")
 	escaped := strings.ReplaceAll(tmpPath, "'", "''")
 	if _, err := db.Exec(fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("backup pre-v0.2.0 snapshot: %w", err)
 	}
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("chmod pre-v0.2.0 snapshot: %w", err)
 	}
 	if err := os.Rename(tmpPath, bakPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("commit pre-v0.2.0 snapshot: %w", err)
 	}
 	return nil

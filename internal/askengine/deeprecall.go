@@ -147,10 +147,13 @@ func parseDeepRecallAction(raw string) (deepRecallAction, bool) {
 // (memory_search_10y, vault_read, session_transcript_search). Any other tool is
 // refused by name, and the refusal goes back to the model as the result.
 func (e *Engine) runDeepRecallTool(ctx context.Context, reg *entry.Registry, action deepRecallAction) string {
+	if allowed, explicit := memory.PersonalMemoryAllowed(ctx); explicit && !allowed {
+		return "personal memory access is not allowed in this session"
+	}
 	name := strings.TrimSpace(action.Tool)
 	if name == "session_transcript_search" {
 		q, _ := action.Args["query"].(string)
-		return e.searchSessionTranscripts(q, 5)
+		return e.searchSessionTranscripts(ctx, q, 5)
 	}
 	if name != "memory_search_10y" && name != "vault_read" {
 		return fmt.Sprintf("tool %q is not available in deep recall", name)
@@ -168,12 +171,18 @@ func (e *Engine) runDeepRecallTool(ctx context.Context, reg *entry.Registry, act
 	}
 	result, err := tool.Run(ctx, args)
 	if err != nil {
-		return "tool failed: " + err.Error()
+		return "tool failed: " + security.Redact(err.Error())
+	}
+	if security.ClassifySensitivity(result) == security.SensitivityS0 {
+		return "result omitted (contains sensitive S0 content)"
 	}
 	return security.Redact(result)
 }
 
-func (e *Engine) searchSessionTranscripts(query string, limit int) string {
+func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, limit int) string {
+	if allowed, explicit := memory.PersonalMemoryAllowed(ctx); explicit && !allowed {
+		return "[]"
+	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" || e == nil || e.cfg == nil || strings.TrimSpace(e.cfg.Storage.DBPath) == "" {
 		return "[]"
@@ -203,6 +212,10 @@ func (e *Engine) searchSessionTranscripts(query string, limit int) string {
 		if gerr != nil || sess == nil {
 			continue
 		}
+		if security.ClassifySensitivity(sess.Title) == security.SensitivityS0 {
+			continue
+		}
+		safeTitle := security.Redact(sess.Title)
 		for i := len(sess.Turns) - 1; i >= 0 && len(hits) < limit; i-- {
 			turn := sess.Turns[i]
 			if strings.TrimSpace(turn.Text) == "" || security.ClassifySensitivity(turn.Text) == security.SensitivityS0 {
@@ -222,7 +235,7 @@ func (e *Engine) searchSessionTranscripts(query string, limit int) string {
 			if matched {
 				hits = append(hits, hit{
 					SessionID: sess.ID,
-					Title:     sess.Title,
+					Title:     safeTitle,
 					Role:      turn.Role,
 					Snippet:   cutRunes(security.Redact(turn.Text), 240),
 				})

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
@@ -52,6 +53,10 @@ type topicJSON struct {
 const maxDailyView = 31
 
 func listDaily(dir string) ([]topicJSON, error) {
+	return listDailyFor(dir, i18n.English)
+}
+
+func listDailyFor(dir string, loc i18n.Locale) ([]topicJSON, error) {
 	entries, err := memory.ReadDirOrAbsent(dir)
 	if err != nil {
 		return nil, err
@@ -85,7 +90,7 @@ func listDaily(dir string) ([]topicJSON, error) {
 	}
 	out := make([]topicJSON, 0, len(names))
 	for _, name := range names {
-		content, err := readDailyCapped(filepath.Join(dir, name+".md"))
+		content, err := readDailyCappedFor(filepath.Join(dir, name+".md"), loc)
 		if os.IsNotExist(err) { // concurrent delete/archive
 			continue
 		}
@@ -142,10 +147,21 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dreams := readDreams(dreamsDiaryPath(root))
-	daily, err := listDaily(hermes.WarmDir())
+	daily, err := listDailyFor(hermes.WarmDir(), h.requestLocale(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	curated := []factResponse{}
+	if h.db != nil {
+		if entries, eerr := memory.NewLongTermStore(h.db).ListEntries(r.Context(), memory.EntryFilter{Limit: 200}); eerr == nil {
+			for _, e := range entries {
+				if e.Visibility == memory.VisibilityPrivate {
+					continue
+				}
+				curated = append(curated, entryToFactResponse(e))
+			}
+		}
 	}
 	resp := map[string]any{
 		"user":             user,
@@ -157,12 +173,13 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 			"memory": memVersion,
 			"dreams": dreams.Version,
 		},
-		"time":          time.Now().Format(time.RFC3339),
-		"user_limit":    limits.User,
-		"mem_limit":     limits.Memory,
-		"project_limit": limits.Project,
-		"topics":        topics,
-		"daily":         daily,
+		"time":            time.Now().Format(time.RFC3339),
+		"user_limit":      limits.User,
+		"mem_limit":       limits.Memory,
+		"project_limit":   limits.Project,
+		"topics":          topics,
+		"daily":           daily,
+		"curated_entries": curated,
 	}
 	writeJSON(w, resp)
 }
@@ -528,11 +545,11 @@ func readDreams(path string) dreamsView {
 }
 
 func readFileCapped(path string) string {
-	content, _ := readDailyCapped(path)
+	content, _ := readDailyCappedFor(path, i18n.English)
 	return content
 }
 
-func readDailyCapped(path string) (string, error) {
+func readDailyCappedFor(path string, loc i18n.Locale) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -552,7 +569,7 @@ func readDailyCapped(path string) (string, error) {
 		for cut > 0 && !utf8.RuneStart(data[cut]) {
 			cut--
 		}
-		return string(data[:cut]) + "\n…（已截断）", nil
+		return string(data[:cut]) + "\n…" + i18n.T(loc, "web.memory.truncated"), nil
 	}
 	return string(data), nil
 }

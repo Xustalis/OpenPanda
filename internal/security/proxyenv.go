@@ -154,36 +154,66 @@ const (
 	proxyDeadTTL  = 5 * time.Second
 )
 
-// proxyProbe remembers the last verdict for one loopback address.
-type proxyProbe struct {
-	mu      sync.Mutex
-	addr    string
+const proxyProbeMaxEntries = 64
+
+type proxyProbeEntry struct {
 	alive   bool
 	checked time.Time
+}
+
+// proxyProbe caches the last verdict per loopback address so HTTP_PROXY and
+// HTTPS_PROXY pointing at different local ports do not thrash a single slot.
+type proxyProbe struct {
+	mu      sync.Mutex
+	entries map[string]proxyProbeEntry
 }
 
 func (p *proxyProbe) allows(addr string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ttl := proxyAliveTTL
-	if !p.alive {
-		ttl = proxyDeadTTL
-	}
-	if p.addr == addr && !p.checked.IsZero() && time.Since(p.checked) < ttl {
-		return p.alive
+	now := time.Now()
+	if entry, ok := p.entries[addr]; ok && !entry.checked.IsZero() {
+		ttl := proxyAliveTTL
+		if !entry.alive {
+			ttl = proxyDeadTTL
+		}
+		if now.Sub(entry.checked) < ttl {
+			return entry.alive
+		}
 	}
 	conn, err := net.DialTimeout("tcp", addr, localProxyDialTimeout)
 	alive := err == nil
 	if conn != nil {
 		_ = conn.Close()
 	}
-	p.addr, p.alive, p.checked = addr, alive, time.Now()
+	if p.entries == nil {
+		p.entries = make(map[string]proxyProbeEntry)
+	}
+	if _, exists := p.entries[addr]; !exists && len(p.entries) >= proxyProbeMaxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range p.entries {
+			ttl := proxyAliveTTL
+			if !e.alive {
+				ttl = proxyDeadTTL
+			}
+			if now.Sub(e.checked) >= ttl {
+				delete(p.entries, k)
+				continue
+			}
+			if oldestKey == "" || e.checked.Before(oldestTime) {
+				oldestKey, oldestTime = k, e.checked
+			}
+		}
+		if len(p.entries) >= proxyProbeMaxEntries && oldestKey != "" {
+			delete(p.entries, oldestKey)
+		}
+	}
+	p.entries[addr] = proxyProbeEntry{alive: alive, checked: now}
 	return alive
 }
 
-// defaultProxyProbe backs ProxyForRequest for the whole process. One cache is
-// enough: the environment resolves to a single loopback proxy per scheme in
-// practice, and a changed address simply invalidates the entry.
+// defaultProxyProbe backs ProxyForRequest for the whole process.
 var defaultProxyProbe proxyProbe
 
 // ProxyForRequest is the http.Transport.Proxy hook every model client should

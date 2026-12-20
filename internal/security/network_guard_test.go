@@ -5,7 +5,7 @@ package security
 import "testing"
 
 func TestNetworkGuardRequiresHTTPS(t *testing.T) {
-	g := NewNetworkGuard()
+	g := NewNetworkGuard("api.deepseek.com", "localhost", "127.0.0.1", "127.0.0.2", "::1", "192.168.1.10")
 	if err := g.CheckURL("https://api.deepseek.com/anthropic"); err != nil {
 		t.Fatalf("https endpoint should pass: %v", err)
 	}
@@ -25,6 +25,23 @@ func TestNetworkGuardRequiresHTTPS(t *testing.T) {
 	// A non-loopback literal IP still requires https.
 	if err := g.CheckURL("http://192.168.1.10:11434/v1"); err == nil {
 		t.Fatalf("cleartext non-loopback endpoint must be rejected")
+	}
+}
+
+func TestNetworkGuardRejectsEmptyAllowlistAndBadSchemes(t *testing.T) {
+	if err := NewNetworkGuard().CheckURL("https://api.deepseek.com/anthropic"); err == nil {
+		t.Fatal("empty allowlist must fail closed")
+	}
+	g := NewNetworkGuard("localhost", "api.deepseek.com")
+	for _, raw := range []string{
+		"file://localhost/etc/passwd",
+		"ftp://api.deepseek.com/x",
+		"https:///no-host",
+		"https://",
+	} {
+		if err := g.CheckURL(raw); err == nil {
+			t.Errorf("CheckURL(%q) succeeded, want rejection", raw)
+		}
 	}
 }
 
@@ -135,7 +152,7 @@ func TestCheckModelEndpointEnvAllowlist(t *testing.T) {
 }
 
 func TestCheckURLLoopbackHostNormalisation(t *testing.T) {
-	g := NewNetworkGuard()
+	g := NewNetworkGuard("localhost", "localhost.")
 	for _, raw := range []string{"http://LOCALHOST:11434/v1", "http://localhost.:11434/v1"} {
 		if err := g.CheckURL(raw); err != nil {
 			t.Fatalf("%q is loopback and must not need the plaintext opt-in: %v", raw, err)

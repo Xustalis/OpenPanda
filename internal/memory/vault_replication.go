@@ -193,6 +193,41 @@ func ScanVaultManifest(vaultRoot string, mounts []VaultMount) (string, map[strin
 	return FoldVaultDigest(stamps), stamps, nil
 }
 
+// hasPrivateAnnotation catches private visibility annotations even on lines
+// that omit a subject annotation (so ParseEntryLine declines them).
+func hasPrivateAnnotation(line string) bool {
+	if parsed, ok := ParseEntryLine(line); ok && parsed.Visibility == VisibilityPrivate {
+		return true
+	}
+	for _, comment := range htmlComments(line) {
+		var current string
+		var value []string
+		flush := func() bool {
+			if current == "visibility" && strings.EqualFold(strings.TrimSpace(strings.Join(value, " ")), string(VisibilityPrivate)) {
+				return true
+			}
+			return false
+		}
+		for _, tok := range strings.Fields(comment) {
+			name, rest, found := strings.Cut(tok, ":")
+			if found && annotationKeys[name] {
+				if flush() {
+					return true
+				}
+				current, value = name, []string{rest}
+				continue
+			}
+			if current != "" {
+				value = append(value, tok)
+			}
+		}
+		if flush() {
+			return true
+		}
+	}
+	return false
+}
+
 // isPrivateVaultContent reports whether a Vault file declares private
 // visibility via YAML frontmatter (`visibility: private`) or inline entry
 // annotations (`visibility:private` / `visibility: private`).
@@ -206,7 +241,7 @@ func isPrivateVaultContent(content string) bool {
 		if lower == "visibility: private" || lower == "visibility:private" {
 			return true
 		}
-		if parsed, ok := ParseEntryLine(line); ok && parsed.Visibility == VisibilityPrivate {
+		if hasPrivateAnnotation(line) {
 			return true
 		}
 	}
@@ -232,7 +267,7 @@ func sanitizeVaultContentForSync(content string) (string, bool) {
 		if lower == "visibility: private" || lower == "visibility:private" {
 			return "", false
 		}
-		if parsed, ok := ParseEntryLine(line); ok && parsed.Visibility == VisibilityPrivate {
+		if hasPrivateAnnotation(line) {
 			strippedAny = true
 			continue
 		}
@@ -338,6 +373,58 @@ func isPathConfined(target, root string) bool {
 		return false
 	}
 	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolveRealPathWithAncestors resolves p through symlinks by walking up to
+// the deepest existing ancestor for paths that do not exist yet. A dangling
+// symlink anywhere along the path is refused so writes cannot escape root.
+func resolveRealPathWithAncestors(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("memory: refusing dangling symlink %q", cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isRealPathConfined(target, root string) bool {
+	if !isPathConfined(target, root) {
+		return false
+	}
+	realRoot, err := resolveRealPathWithAncestors(root)
+	if err != nil {
+		return false
+	}
+	realTarget, err := resolveRealPathWithAncestors(target)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
 	if err != nil {
 		return false
 	}

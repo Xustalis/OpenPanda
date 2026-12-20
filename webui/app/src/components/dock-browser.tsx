@@ -103,7 +103,9 @@ export interface DockBrowserProps {
 function normalise(raw: string): string {
   const text = raw.trim()
   if (!text) return ''
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return text
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+    return /^https?:\/\//i.test(text) ? text : ''
+  }
   return `https://${text}`
 }
 
@@ -424,7 +426,7 @@ export function DockBrowser(props: DockBrowserProps) {
       // A link inside a proxied page. The pane, not the frame, owns the fetch:
       // navigating the frame directly would leave the proxy for the site and
       // most sites refuse to be framed.
-      if (data.source === 'openpanda-navigate' && data.url) {
+      if (data.source === 'openpanda-navigate' && typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) {
         go(data.url)
         return
       }

@@ -185,7 +185,7 @@ panda pair <对端地址>   # 在设备 B 运行 `panda pair confirm` 核对短�
 
 | 版本 | 主题 |
 |---|---|
-| **v0.2.0**（开发中）— "Constellation" | 策展记忆分层与来源闸门、自主工作日程与静默收件箱、Living Partner 陪伴界面、同行圈与同行群聊、控制台视觉体系重构（schema 98）。 |
+| **v0.2.0**（开发中）— "Constellation" | 策展记忆分层与来源闸门、自主工作日程与静默收件箱、Living Partner 陪伴界面、同行圈与同行群聊、控制台视觉体系重构（schema 100）。 |
 | **v0.1.7** — "Constellation" | 会话目标支持跨轮次恢复，计划经确认后执行；TaskSync 增加设备授权与签名交付（schema 77）。 |
 | **v0.1.6** — "Constellation" | 完成与恢复完整性、阶段验收契约与关键路径调度、Claude Code 中转发现、硬绑定与软偏好分离、统一控制台界面、Go 1.26.11 下限。 |
 | **v0.1.5** — "Constellation" | 单一 `network.exposure_mode` 开关（默认仅回环）、未核实运行显式标记 `verification: unverified`、本地快路径、热改 Agent 执行配置、九页官网。 |

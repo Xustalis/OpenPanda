@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, type CalendarEventItem, type CalendarUndoToken } from '../../api/client'
 import { PandaMark } from '../../brand/panda'
 import { CALENDAR_CHANGED_EVENT, notifyCalendarChanged } from '../../components/calendar-change'
@@ -47,6 +47,12 @@ export function QuietPresenceView({
   const [nextEvent, setNextEvent] = useState<CalendarEventItem | null>(null)
   const [changing, setChanging] = useState(false)
   const [undoTokens, setUndoTokens] = useState<CalendarUndoToken[]>([])
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -72,7 +78,16 @@ export function QuietPresenceView({
     window.addEventListener(CALENDAR_CHANGED_EVENT, reload)
     let lastAsst: string | undefined
     const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect') || ev.assistantFP !== lastAsst) {
+      if (ev.kinds.includes('reconnect')) {
+        lastAsst = ev.assistantFP
+        reload()
+        return
+      }
+      if (lastAsst === undefined) {
+        lastAsst = ev.assistantFP
+        return
+      }
+      if (ev.assistantFP !== lastAsst) {
         lastAsst = ev.assistantFP
         reload()
       }
@@ -98,6 +113,7 @@ export function QuietPresenceView({
     setChanging(true)
     try {
       const res = await api.assistantMutateBundle(bundleId, action, deltaSeconds, eventId, nextEvent.delivery_key)
+      if (!aliveRef.current) return
       if (res.receipt.conflicts?.length) {
         toast(t('partner.blockedConflict'), 'info')
         return
@@ -112,15 +128,16 @@ export function QuietPresenceView({
         setNextEvent(null)
       } else {
         const cal = await api.assistantCalendar()
+        if (!aliveRef.current) return
         setNextEvent(partnerSchedule(cal.events ?? [], proactiveMessage))
         setUndoTokens(cal.undo_tokens ?? [])
       }
       notifyCalendarChanged()
       toast(t('partner.bundleUndoHint'), 'success')
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     } finally {
-      setChanging(false)
+      if (aliveRef.current) setChanging(false)
     }
   }
 
@@ -129,15 +146,17 @@ export function QuietPresenceView({
     setChanging(true)
     try {
       await api.assistantUndoBundle(token.undo_id)
+      if (!aliveRef.current) return
       notifyCalendarChanged()
       const cal = await api.assistantCalendar()
+      if (!aliveRef.current) return
       setNextEvent(partnerSchedule(cal.events ?? [], proactiveMessage))
       setUndoTokens(cal.undo_tokens ?? [])
       toast(t('inbox.saved'), 'success')
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     } finally {
-      setChanging(false)
+      if (aliveRef.current) setChanging(false)
     }
   }
 

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api } from '../api/client'
 import { Icon } from '../components/icons'
+import { confirmDialog } from '../components/confirm'
 import { toast } from '../components/toast'
 import { useLocaleRerender } from '../hooks'
 import { t } from '../i18n'
@@ -55,6 +56,8 @@ export function ChannelsSection() {
   const [qrLoading, setQrLoading] = useState<'' | 'weixin' | 'feishu'>('')
   const [qrState, setQrState] = useState<QRModalState | null>(null)
   const pollTimer = useRef<number | null>(null)
+  const pollGen = useRef(0)
+  const pollInFlight = useRef(false)
 
   // Telegram quick connect
   const [tgToken, setTgToken] = useState('')
@@ -76,6 +79,8 @@ export function ChannelsSection() {
   const [savingAdv, setSavingAdv] = useState(false)
 
   function stopPolling() {
+    pollGen.current += 1
+    pollInFlight.current = false
     if (pollTimer.current !== null) {
       window.clearInterval(pollTimer.current)
       pollTimer.current = null
@@ -116,10 +121,12 @@ export function ChannelsSection() {
 
   async function startQR(platform: 'weixin' | 'feishu', domain = 'feishu') {
     stopPolling()
+    const gen = pollGen.current
     setQrLoading(platform)
     setError('')
     try {
       const res = await api.startChannelQR(platform, domain)
+      if (gen !== pollGen.current) return
       setQrState({
         platform,
         sessionId: res.session_id,
@@ -129,8 +136,11 @@ export function ChannelsSection() {
       })
       const ms = Math.max(2000, (res.interval ?? 2) * 1000)
       pollTimer.current = window.setInterval(async () => {
+        if (pollInFlight.current || gen !== pollGen.current) return
+        pollInFlight.current = true
         try {
           const st = await api.pollChannelQR(res.session_id)
+          if (gen !== pollGen.current) return
           if (st.status === 'confirmed') {
             stopPolling()
             setQrState(null)
@@ -147,12 +157,14 @@ export function ChannelsSection() {
           }
         } catch {
           // Keep polling on transient network errors.
+        } finally {
+          if (gen === pollGen.current) pollInFlight.current = false
         }
       }, ms)
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (gen === pollGen.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setQrLoading('')
+      if (gen === pollGen.current) setQrLoading('')
     }
   }
 
@@ -241,6 +253,17 @@ export function ChannelsSection() {
   }
 
   async function revokeBinding(bindingId: string) {
+    const row = bindings.find((b) => b.binding_id === bindingId)
+    const ok = await confirmDialog({
+      title: t('channels.confirmUnbindTitle'),
+      message: t('channels.confirmUnbindMsg', {
+        platform: row?.platform ?? '',
+        name: row?.display_name || row?.external_user_id || bindingId,
+      }),
+      confirmLabel: t('channels.action.unbind'),
+      danger: true,
+    })
+    if (!ok) return
     try {
       await api.revokeChannelBinding(bindingId)
       toast(t('channels.toast.unbound'), 'success')
@@ -274,9 +297,16 @@ export function ChannelsSection() {
             {t(qrState.platform === 'weixin' ? 'channels.qr.weixinTitle' : 'channels.qr.feishuTitle')}
           </div>
           {qrState.qrSvg ? (
-            <div class="channels-qr-frame" dangerouslySetInnerHTML={{ __html: qrState.qrSvg }} />
-          ) : (
+            <div class="channels-qr-frame">
+              <img
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrState.qrSvg)}`}
+                alt={t(qrState.platform === 'weixin' ? 'channels.qr.weixinTitle' : 'channels.qr.feishuTitle')}
+              />
+            </div>
+          ) : /^https?:\/\//i.test(qrState.qrUrl) ? (
             <a href={qrState.qrUrl} target="_blank" rel="noreferrer">{qrState.qrUrl}</a>
+          ) : (
+            <span>{qrState.qrUrl}</span>
           )}
           <p class="channels-qr-status">
             {t(qrState.status === 'scaned' ? 'channels.qr.scanned' : qrState.status === 'expired' ? 'channels.qr.expired' : 'channels.qr.waiting')}
@@ -373,14 +403,23 @@ export function ChannelsSection() {
         {tgConnected && (
           <div class="channels-callout">
             {tgConnected.qrSvg && (
-              <div class="channels-callout-qr" dangerouslySetInnerHTML={{ __html: tgConnected.qrSvg }} />
+              <div class="channels-callout-qr">
+                <img
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(tgConnected.qrSvg)}`}
+                  alt={`@${tgConnected.username}`}
+                />
+              </div>
             )}
             <div class="channels-callout-body">
               <span class="channels-callout-title">@{tgConnected.username}</span>
               <p class="channels-card-desc">{t('channels.tg.hint')}</p>
-              <a class="channels-callout-link" href={tgConnected.deepLink} target="_blank" rel="noreferrer">
-                {tgConnected.deepLink}
-              </a>
+              {/^https?:\/\//i.test(tgConnected.deepLink) ? (
+                <a class="channels-callout-link" href={tgConnected.deepLink} target="_blank" rel="noreferrer">
+                  {tgConnected.deepLink}
+                </a>
+              ) : (
+                <span class="channels-callout-link">{tgConnected.deepLink}</span>
+              )}
             </div>
           </div>
         )}

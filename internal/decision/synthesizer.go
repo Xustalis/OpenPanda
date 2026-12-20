@@ -67,6 +67,7 @@ Return STRICT JSON ONLY (no markdown fences):
 {
   "domain": "short_domain_name",
   "reversible": true,
+  "reversibility": "irreversible|partially_reversible|reversible",
   "blast_radius": "low|medium|high",
   "real_life_impact_3mo": "plain-language 3-month real-life impact without jargon",
   "undo_or_fallback_path": "concrete 1-line way to revert or pivot if wrong",
@@ -108,6 +109,7 @@ Be brutally honest on ruin_risk and breaks_commitment_or_relationship. Never ign
 	var synth struct {
 		Domain             string      `json:"domain"`
 		Reversible         bool        `json:"reversible"`
+		Reversibility      string      `json:"reversibility"`
 		BlastRadius        string      `json:"blast_radius"`
 		RealLifeImpact3Mo  string      `json:"real_life_impact_3mo"`
 		UndoOrFallbackPath string      `json:"undo_or_fallback_path"`
@@ -146,12 +148,21 @@ Be brutally honest on ruin_risk and breaks_commitment_or_relationship. Never ign
 
 	// Deterministic Go Hard Constraints + Learned Weights override raw LLM preferences.
 	evals := e.Rank(ctx, synth.Candidates)
-	mode := RouteInteraction(familiarity, synth.Reversible, synth.BlastRadius)
+	revTier := strings.ToLower(strings.TrimSpace(synth.Reversibility))
+	if revTier == "" {
+		if synth.Reversible {
+			revTier = "reversible"
+		} else {
+			revTier = "irreversible"
+		}
+	}
+	mode := RouteInteraction3Tier(familiarity, revTier, synth.BlastRadius)
+	isReversible := revTier == "reversible" || revTier == "fully_reversible" || revTier == "full"
 
 	advice := DecisionAdvice{
 		Domain:             domain,
 		DomainFamiliarity:  familiarity,
-		Reversible:         synth.Reversible,
+		Reversible:         isReversible,
 		BlastRadius:        synth.BlastRadius,
 		InteractionMode:    mode,
 		Evaluations:        evals,

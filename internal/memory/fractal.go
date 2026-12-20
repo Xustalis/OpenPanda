@@ -14,6 +14,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // FractalReport summarizes one fractal compaction run across day/week/month/year tiers.
@@ -141,16 +144,54 @@ func (f *FractalCompactor) Compact(ctx context.Context) (FractalReport, error) {
 	return rep, nil
 }
 
+func validateFractalPeriodKey(granularity, periodKey string) error {
+	switch granularity {
+	case "daily":
+		if _, err := time.Parse("2006-01-02", periodKey); err != nil || len(periodKey) != len("2006-01-02") {
+			return fmt.Errorf("memory/fractal: invalid daily period key %q", periodKey)
+		}
+	case "weekly":
+		if t, ok := parseISOWeekStart(periodKey); !ok {
+			return fmt.Errorf("memory/fractal: invalid weekly period key %q", periodKey)
+		} else {
+			y, w := t.ISOWeek()
+			if periodKey != fmt.Sprintf("%04d-W%02d", y, w) {
+				return fmt.Errorf("memory/fractal: invalid weekly period key %q", periodKey)
+			}
+		}
+	case "monthly":
+		if _, err := time.Parse("2006-01", periodKey); err != nil || len(periodKey) != len("2006-01") {
+			return fmt.Errorf("memory/fractal: invalid monthly period key %q", periodKey)
+		}
+	case "yearly":
+		if _, err := time.Parse("2006", periodKey); err != nil || len(periodKey) != len("2006") {
+			return fmt.Errorf("memory/fractal: invalid yearly period key %q", periodKey)
+		}
+	default:
+		return fmt.Errorf("memory/fractal: unsupported granularity %q", granularity)
+	}
+	return nil
+}
+
 // RebuildPeriod regenerates a derived daily/weekly/monthly/yearly episode from its
 // lower-tier sources (e.g. after upgrading to a stronger LLM or after true event
 // deletion cascade ), preventing multi-year telephone-game drift or lingering data.
 func (f *FractalCompactor) RebuildPeriod(ctx context.Context, granularity, periodKey string) (Episode, error) {
+	if err := validateFractalPeriodKey(granularity, periodKey); err != nil {
+		return Episode{}, err
+	}
 	if granularity == "daily" {
+		dayStart, err := time.Parse("2006-01-02", periodKey)
+		if err != nil {
+			return Episode{}, err
+		}
+		dayEnd := dayStart.AddDate(0, 0, 1)
 		rows, err := f.db.QueryContext(ctx,
 			`SELECT event_id, kind, scope, payload_json, created_at
 			 FROM memory_events
-			 WHERE deleted_at = 0
+			 WHERE deleted_at = 0 AND visibility != 'private' AND created_at >= ? AND created_at < ?
 			 ORDER BY created_at ASC`,
+			dayStart.UTC().Unix(), dayEnd.UTC().Unix(),
 		)
 		if err != nil {
 			return Episode{}, err
@@ -163,21 +204,24 @@ func (f *FractalCompactor) RebuildPeriod(ctx context.Context, granularity, perio
 			if err := rows.Scan(&id, &kind, &scope, &payload, &ts); err != nil {
 				return Episode{}, err
 			}
-			if time.Unix(ts, 0).UTC().Format("2006-01-02") == periodKey {
-				ids = append(ids, id)
-				lines = append(lines, formatEventSnippet(kind, scope, payload))
-			}
+			ids = append(ids, id)
+			lines = append(lines, formatEventSnippet(kind, scope, payload))
 		}
 		if err := rows.Err(); err != nil {
 			return Episode{}, err
 		}
-		_, _ = f.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = 'daily' AND period_key = ?)`, periodKey)
-		_, _ = f.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = 'daily' AND period_key = ?)`, periodKey)
-		_, _ = f.db.ExecContext(ctx, `DELETE FROM memory_episodes WHERE granularity = 'daily' AND period_key = ?`, periodKey)
 		if len(lines) == 0 {
-			return Episode{}, nil
+			tx, err := f.db.BeginTx(ctx, nil)
+			if err != nil {
+				return Episode{}, err
+			}
+			defer tx.Rollback()
+			if err := deleteEpisodesForPeriodTx(ctx, tx, "daily", periodKey); err != nil {
+				return Episode{}, err
+			}
+			return Episode{}, tx.Commit()
 		}
-		return f.buildAndPersistEpisode(ctx, "daily", periodKey, ids, lines)
+		return f.replacePeriodEpisode(ctx, "daily", periodKey, ids, lines)
 	}
 
 	childGran := ""
@@ -192,7 +236,7 @@ func (f *FractalCompactor) RebuildPeriod(ctx context.Context, granularity, perio
 		return Episode{}, fmt.Errorf("memory/fractal: unsupported rebuild granularity %q", granularity)
 	}
 	rows, err := f.db.QueryContext(ctx,
-		`SELECT episode_id, period_key, summary FROM memory_episodes WHERE granularity = ? ORDER BY period_key ASC`,
+		`SELECT episode_id, period_key, summary FROM memory_episodes WHERE granularity = ? AND visibility != 'private' ORDER BY period_key ASC`,
 		childGran,
 	)
 	if err != nil {
@@ -218,21 +262,67 @@ func (f *FractalCompactor) RebuildPeriod(ctx context.Context, granularity, perio
 	if len(parts) == 0 {
 		return Episode{}, fmt.Errorf("memory/fractal: no %s sources found for %s %s", childGran, granularity, periodKey)
 	}
-	// Remove previous derived rows for this (granularity, periodKey) before inserting fresh view.
-	_, _ = f.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = ? AND period_key = ?)`, granularity, periodKey)
-	_, _ = f.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = ? AND period_key = ?)`, granularity, periodKey)
-	_, _ = f.db.ExecContext(ctx, `DELETE FROM memory_episodes WHERE granularity = ? AND period_key = ?`, granularity, periodKey)
+	return f.replacePeriodEpisode(ctx, granularity, periodKey, sourceIDs, parts)
+}
 
-	return f.buildAndPersistEpisode(ctx, granularity, periodKey, sourceIDs, parts)
+func deleteEpisodesForPeriodTx(ctx context.Context, tx *sql.Tx, granularity, periodKey string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = ? AND period_key = ?)`, granularity, periodKey); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = ? AND period_key = ?)`, granularity, periodKey); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_episodes WHERE granularity = ? AND period_key = ?`, granularity, periodKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (f *FractalCompactor) replacePeriodEpisode(ctx context.Context, granularity, periodKey string, sourceIDs, parts []string) (Episode, error) {
+	ep, vaultPath, doc, err := f.prepareEpisode(ctx, granularity, periodKey, sourceIDs, parts)
+	if err != nil {
+		return Episode{}, err
+	}
+	if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
+		return Episode{}, security.ErrS0Blocked
+	}
+	tx, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Episode{}, err
+	}
+	defer tx.Rollback()
+	if err := deleteEpisodesForPeriodTx(ctx, tx, granularity, periodKey); err != nil {
+		return Episode{}, err
+	}
+	ep, err = f.store.recordEpisodeTx(ctx, tx, ep)
+	if err != nil {
+		return Episode{}, err
+	}
+	if vaultPath != "" {
+		if err := os.MkdirAll(filepath.Dir(vaultPath), 0o700); err != nil {
+			return Episode{}, err
+		}
+		if !isRealPathConfined(vaultPath, f.vault.Root()) {
+			return Episode{}, fmt.Errorf("memory/fractal: episode path escapes vault root")
+		}
+		if err := util.WriteFileAtomic(vaultPath, []byte(doc), 0o600); err != nil {
+			return Episode{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Episode{}, err
+	}
+	return ep, nil
 }
 
 func (f *FractalCompactor) compactDailyFromEvents(ctx context.Context, now time.Time) (int, error) {
-	todayKey := now.Format("2006-01-02")
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	rows, err := f.db.QueryContext(ctx,
 		`SELECT event_id, kind, scope, payload_json, created_at
 		 FROM memory_events
-		 WHERE deleted_at = 0
+		 WHERE deleted_at = 0 AND visibility != 'private' AND created_at < ?
 		 ORDER BY created_at ASC`,
+		todayStart.Unix(),
 	)
 	if err != nil {
 		return 0, err
@@ -251,9 +341,6 @@ func (f *FractalCompactor) compactDailyFromEvents(ctx context.Context, now time.
 			return 0, err
 		}
 		dayKey := time.Unix(ts, 0).UTC().Format("2006-01-02")
-		if dayKey >= todayKey {
-			continue // keep current day open until midnight UTC
-		}
 		b := buckets[dayKey]
 		if b == nil {
 			b = &dayBucket{}
@@ -296,7 +383,7 @@ func (f *FractalCompactor) compactTier(
 	parentKeyFn func(periodKey string) (string, bool),
 ) (int, error) {
 	rows, err := f.db.QueryContext(ctx,
-		`SELECT episode_id, period_key, summary FROM memory_episodes WHERE granularity = ? ORDER BY period_key ASC`,
+		`SELECT episode_id, period_key, summary FROM memory_episodes WHERE granularity = ? AND visibility != 'private' ORDER BY period_key ASC`,
 		fromGran,
 	)
 	if err != nil {
@@ -363,28 +450,31 @@ func (f *FractalCompactor) episodeExists(ctx context.Context, granularity, perio
 	return cnt > 0, err
 }
 
-func (f *FractalCompactor) buildAndPersistEpisode(
+func (f *FractalCompactor) prepareEpisode(
 	ctx context.Context,
 	granularity, periodKey string,
 	sourceIDs, parts []string,
-) (Episode, error) {
+) (Episode, string, string, error) {
+	if err := validateFractalPeriodKey(granularity, periodKey); err != nil {
+		return Episode{}, "", "", err
+	}
 	summary := f.synthesize(ctx, granularity, periodKey, parts)
 	srcJSON, _ := json.Marshal(sourceIDs)
 
 	vaultRel := ""
+	vaultPath := ""
+	doc := ""
 	if f.vault != nil {
 		dir := filepath.Join(f.vault.Root(), "episodes", granularity)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return Episode{}, err
-		}
 		filePath := filepath.Join(dir, periodKey+".md")
-		doc := fmt.Sprintf(
+		if !isRealPathConfined(filePath, f.vault.Root()) {
+			return Episode{}, "", "", fmt.Errorf("memory/fractal: episode path escapes vault root")
+		}
+		doc = fmt.Sprintf(
 			"---\nkind: episode/%s\nperiod: %s\ngenerator: %s\nsource_count: %d\n---\n# %s (%s)\n\n%s\n",
 			granularity, periodKey, f.modelTag, len(sourceIDs), periodKey, granularity, summary,
 		)
-		if err := os.WriteFile(filePath, []byte(doc), 0o600); err != nil {
-			return Episode{}, err
-		}
+		vaultPath = filePath
 		vaultRel = filepath.Join("episodes", granularity, periodKey+".md")
 	}
 
@@ -395,7 +485,31 @@ func (f *FractalCompactor) buildAndPersistEpisode(
 		Summary:        summary,
 		SourceEventIDs: string(srcJSON),
 		GeneratorModel: f.modelTag,
+		Visibility:     VisibilityPersonalCircle,
 		CreatedAt:      f.now().UTC().Unix(),
+	}
+	return ep, vaultPath, doc, nil
+}
+
+func (f *FractalCompactor) buildAndPersistEpisode(
+	ctx context.Context,
+	granularity, periodKey string,
+	sourceIDs, parts []string,
+) (Episode, error) {
+	ep, vaultPath, doc, err := f.prepareEpisode(ctx, granularity, periodKey, sourceIDs, parts)
+	if err != nil {
+		return Episode{}, err
+	}
+	if vaultPath != "" {
+		if err := os.MkdirAll(filepath.Dir(vaultPath), 0o700); err != nil {
+			return Episode{}, err
+		}
+		if !isRealPathConfined(vaultPath, f.vault.Root()) {
+			return Episode{}, fmt.Errorf("memory/fractal: episode path escapes vault root")
+		}
+		if err := util.WriteFileAtomic(vaultPath, []byte(doc), 0o600); err != nil {
+			return Episode{}, err
+		}
 	}
 	return f.store.RecordEpisode(ctx, ep)
 }
@@ -405,12 +519,13 @@ func (f *FractalCompactor) synthesize(ctx context.Context, granularity, periodKe
 	if len(joined) > 6000 {
 		joined = joined[:6000] + "\n..."
 	}
-	if f.completer != nil {
+	if f.completer != nil && security.ClassifySensitivity(joined) != security.SensitivityS0 {
+		redacted := security.Redact(joined)
 		sys := fmt.Sprintf(
 			"You are OpenPanda's 10-year fractal memory chronicler. Compress the following %s records for %s into a faithful, concise Chinese chronicle preserving key decisions, milestones, preference shifts, unfinished threads, and emotional highlights. Never invent facts not present in the source records.",
 			granularity, periodKey,
 		)
-		if out, err := f.completer.Complete(ctx, sys, joined); err == nil && strings.TrimSpace(out) != "" {
+		if out, err := f.completer.Complete(ctx, sys, redacted); err == nil && strings.TrimSpace(out) != "" {
 			return strings.TrimSpace(out)
 		}
 	}
@@ -472,25 +587,30 @@ func gzipFile(srcPath, dstPath string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dstPath + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	out, err := os.CreateTemp(filepath.Dir(dstPath), ".tmp-"+filepath.Base(dstPath)+"-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
 	gz := gzip.NewWriter(out)
 	if _, err := io.Copy(gz, in); err != nil {
 		_ = gz.Close()
 		_ = out.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := gz.Close(); err != nil {
 		_ = out.Close()
-		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
 		return err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, dstPath)

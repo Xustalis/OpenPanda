@@ -120,11 +120,12 @@ func (r *InnerMindRunner) deliver(ctx context.Context, id string, turn sessions.
 			return nil, err
 		}
 	}
-	sess, err := r.cfg.Sessions.AppendProactiveTurn(id, turn)
-	if err != nil {
+	// Commit the durable claim before external session append so concurrent
+	// web and daemon workers can never deliver the same proactive turn twice.
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return sess, tx.Commit()
+	return r.cfg.Sessions.AppendProactiveTurn(id, turn)
 }
 
 // Only the web process has a push service. Never replay a read, expired,
@@ -141,17 +142,28 @@ func (r *InnerMindRunner) flushPush(ctx context.Context, sess *sessions.Session,
 	if r.cfg.Push == nil || sess.UnreadCount == 0 || r.computeRhythm(sess, now).QuietHours {
 		return nil
 	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var key string
-	err := r.db.QueryRowContext(ctx, `SELECT turn_key FROM partner_push WHERE sent_at=0 ORDER BY created_at DESC LIMIT 1`).Scan(&key)
+	err = tx.QueryRowContext(ctx, `SELECT turn_key FROM partner_push WHERE sent_at=0 ORDER BY created_at DESC LIMIT 1`).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := r.cfg.Push(ctx, key); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE partner_push SET sent_at=? WHERE turn_key=? AND sent_at=0`, now.Unix(), key)
+	if err != nil {
 		return err
 	}
-	_, err = r.db.ExecContext(ctx, `UPDATE partner_push SET sent_at=? WHERE turn_key=?`, now.Unix(), key)
-	return err
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return r.cfg.Push(ctx, key)
 }

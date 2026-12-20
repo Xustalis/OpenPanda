@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,13 +41,20 @@ type ProactiveCard struct {
 // LoopStore manages proactive cards, Speculative Workspace GC, and the
 // Interruption Policy (global pause + bounded implicit feedback + 1-line NL correction).
 type LoopStore struct {
-	db   *sql.DB
-	gate *TempoGate
-	now  func() time.Time
+	db       *sql.DB
+	gate     *TempoGate
+	specRoot string
+	now      func() time.Time
 }
 
 func NewLoopStore(db *sql.DB) *LoopStore {
 	return &LoopStore{db: db, now: time.Now}
+}
+
+// WithSpeculativeRoot confines GCExpired removals strictly inside root.
+func (s *LoopStore) WithSpeculativeRoot(root string) *LoopStore {
+	s.specRoot = strings.TrimSpace(root)
+	return s
 }
 
 // WithTempoGate attaches a background tempo gate to the loop store.
@@ -193,12 +202,16 @@ func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) erro
 		if status == "accepted" {
 			delta = 0.05
 		}
-		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", delta)
+		if err := s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", delta); err != nil {
+			slog.Default().Warn("proactive: record card implicit feedback", "card_id", cardID, "err", err)
+		}
 	}
 	// The episodic write is best-effort, like the implicit feedback above: the
 	// card is already resolved, and a title that carries a secret must not make
 	// the resolution look failed.
-	_ = s.RecordCardOutcome(ctx, memory.NewLongTermStore(s.db), cardID, status)
+	if err := s.RecordCardOutcome(ctx, memory.NewLongTermStore(s.db), cardID, status); err != nil {
+		slog.Default().Warn("proactive: record card outcome", "card_id", cardID, "err", err)
+	}
 	return nil
 }
 
@@ -231,7 +244,7 @@ func (s *LoopStore) materializeProposedIntent(ctx context.Context, whyJSON strin
 	if horizon == "" {
 		horizon = "quarter"
 	}
-	_, _ = store.Create(ctx, intent.Intent{
+	if _, err := store.Create(ctx, intent.Intent{
 		Kind:                intent.KindConcern,
 		Origin:              intent.OriginEmergent,
 		Horizon:             horizon,
@@ -240,7 +253,9 @@ func (s *LoopStore) materializeProposedIntent(ctx context.Context, whyJSON strin
 		OpportunityPatterns: payload.ProposedPatterns,
 		Salience:            payload.Confidence,
 		Status:              intent.StatusActive,
-	})
+	}); err != nil {
+		slog.Default().Warn("proactive: materialize proposed intent", "title", title, "err", err)
+	}
 }
 
 // RecordCardOutcome writes what the user did with a card into the episodic
@@ -276,8 +291,27 @@ func (s *LoopStore) RecordCardOutcome(ctx context.Context, lt *memory.LongTermSt
 	return err
 }
 
+func isConfinedSpeculativeSubdir(target, root string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(root) == "" {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
+	if err != nil {
+		return false
+	}
+	realTarget, err := filepath.EvalSymlinks(filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
 // GCExpired archives expired speculative cards and removes their temporary
-// artifact files/directories when present (7-day TTL Speculative Workspace GC).
+// artifact directories when confined under the configured speculative root.
 func (s *LoopStore) GCExpired(ctx context.Context) (int, error) {
 	now := s.now().Unix()
 	rows, err := s.db.QueryContext(ctx,
@@ -296,9 +330,14 @@ func (s *LoopStore) GCExpired(ctx context.Context) (int, error) {
 	_ = rows.Close()
 
 	for _, it := range expired {
-		_, _ = s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = 'expired', updated_at = ? WHERE card_id = ?`, now, it.id)
-		if strings.TrimSpace(it.path) != "" {
-			_ = os.RemoveAll(it.path)
+		if _, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = 'expired', updated_at = ? WHERE card_id = ?`, now, it.id); err != nil {
+			slog.Default().Warn("proactive: expire card", "card_id", it.id, "err", err)
+			continue
+		}
+		if strings.TrimSpace(it.path) != "" && isConfinedSpeculativeSubdir(it.path, s.specRoot) {
+			if err := os.RemoveAll(it.path); err != nil {
+				slog.Default().Warn("proactive: remove expired draft", "card_id", it.id, "path", it.path, "err", err)
+			}
 		}
 	}
 	return len(expired), nil
@@ -447,21 +486,35 @@ func (s *LoopStore) RecordDraftEditFeedback(ctx context.Context, cardID, origina
 	switch {
 	case ratio < 0.15:
 		out.Classification = "adopted_verbatim"
-		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", 0.06)
-		_ = s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", 0.05)
+		if err := s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", 0.06); err != nil {
+			slog.Default().Warn("proactive: record draft edit feedback", "card_id", out.CardID, "err", err)
+		}
+		if err := s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", 0.05); err != nil {
+			slog.Default().Warn("proactive: record draft style feedback", "card_id", out.CardID, "err", err)
+		}
 	case ratio <= 0.55:
 		out.Classification = "moderately_edited"
-		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", 0.02)
-		_ = s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", -0.02)
+		if err := s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", 0.02); err != nil {
+			slog.Default().Warn("proactive: record draft edit feedback", "card_id", out.CardID, "err", err)
+		}
+		if err := s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", -0.02); err != nil {
+			slog.Default().Warn("proactive: record draft style feedback", "card_id", out.CardID, "err", err)
+		}
 	default:
 		out.Classification = "heavily_rewritten"
-		_ = s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", -0.07)
-		_ = s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", -0.08)
+		if err := s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", -0.07); err != nil {
+			slog.Default().Warn("proactive: record draft edit feedback", "card_id", out.CardID, "err", err)
+		}
+		if err := s.RecordImplicitFeedback(ctx, "style:draft_alignment", "style", -0.08); err != nil {
+			slog.Default().Warn("proactive: record draft style feedback", "card_id", out.CardID, "err", err)
+		}
 	}
 
 	// Record an L1 calibration episode when the user made meaningful edits,
-	// strictly dropping S0 secrets so sensitive edits never leak into episodes.
-	if ratio >= 0.15 && security.ClassifySensitivity(editedText) != security.SensitivityS0 {
+	// strictly dropping S0 secrets in either title or edited text.
+	if ratio >= 0.15 &&
+		security.ClassifySensitivity(title) != security.SensitivityS0 &&
+		security.ClassifySensitivity(editedText) != security.SensitivityS0 {
 		lt := memory.NewLongTermStore(s.db)
 		summary := fmt.Sprintf("[隐式草稿改写学习] 卡片「%s」用户改写幅度 %.0f%%（%s）。偏好校准摘录：%s",
 			strings.TrimSpace(title), ratio*100, out.Classification, truncateUTF8(strings.TrimSpace(editedText), 240))
@@ -471,10 +524,14 @@ func (s *LoopStore) RecordDraftEditFeedback(ctx context.Context, cardID, origina
 			Summary:     summary,
 		}); err == nil {
 			out.EpisodeRecorded = true
+		} else {
+			slog.Default().Warn("proactive: record draft edit episode", "card_id", out.CardID, "err", err)
 		}
 		// An edit is the user acting on the draft: the same evidence an
 		// accepted card leaves.
-		_ = s.RecordCardOutcome(ctx, lt, out.CardID, "edited")
+		if err := s.RecordCardOutcome(ctx, lt, out.CardID, "edited"); err != nil {
+			slog.Default().Warn("proactive: record draft edit card outcome", "card_id", out.CardID, "err", err)
+		}
 	}
 	return out, nil
 }
@@ -498,11 +555,13 @@ func (s *LoopStore) RecordMissedOpportunity(ctx context.Context, topic, kind str
 	}
 	if security.ClassifySensitivity(topic) != security.SensitivityS0 {
 		lt := memory.NewLongTermStore(s.db)
-		_, _ = lt.RecordEpisode(ctx, memory.Episode{
+		if _, err := lt.RecordEpisode(ctx, memory.Episode{
 			Granularity: "capture",
 			Valence:     -0.4,
 			Summary:     fmt.Sprintf("[漏报信号校准:%s] 主动感知未能提前捕捉：%s", kind, truncateUTF8(topic, 220)),
-		})
+		}); err != nil {
+			slog.Default().Warn("proactive: record missed opportunity episode", "kind", kind, "err", err)
+		}
 	}
 	return nil
 }

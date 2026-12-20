@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // Ranking constants (memory-and-autonomy-redesign.md, "排序算法"). The weights decide how a lexical and a
@@ -134,7 +136,7 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 	}
 	var outboxDocs map[string]docMeta
 	if opts.IncludeOutbox {
-		outboxDocs = s.outboxCandidates(ctx, opts.Query, queryVec, cands, &order)
+		outboxDocs = s.outboxCandidates(ctx, opts.Query, queryVec, cands, &order, opts.IncludePrivate)
 	}
 
 	type scored struct {
@@ -234,6 +236,22 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 	return out, nil
 }
 
+func outboxPayloadPrivate(raw string) bool {
+	if hasPrivatePayloadMarker(raw) {
+		return true
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(raw), &m) == nil {
+		if v, ok := m["visibility"].(string); ok && strings.EqualFold(strings.TrimSpace(v), string(VisibilityPrivate)) {
+			return true
+		}
+		if txt, ok := m["text"].(string); ok && hasPrivatePayloadMarker(txt) {
+			return true
+		}
+	}
+	return false
+}
+
 // outboxSearchLimit bounds how many unflushed local events one search reads.
 const outboxSearchLimit = 50
 
@@ -242,7 +260,7 @@ const outboxSearchLimit = 50
 // is the share of query tokens their payload carries — a scale of its own,
 // never mixed into the BM25 normalization of the indexed documents — and
 // their vector is computed now, for this search only.
-func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, queryVec []byte, cands map[string]*searchCand, order *[]string) map[string]docMeta {
+func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, queryVec []byte, cands map[string]*searchCand, order *[]string, includePrivate bool) map[string]docMeta {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT idempotency_key, op_kind, payload_json, created_at FROM memory_sync_outbox
 		 WHERE op_kind IN ('event', 'quick_capture') AND flushed_at = 0 ORDER BY created_at DESC LIMIT ?`, outboxSearchLimit)
@@ -279,6 +297,13 @@ func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, quer
 		if _, exists := cands[body.EventID]; exists {
 			continue
 		}
+		if !includePrivate && outboxPayloadPrivate(body.Payload) {
+			continue
+		}
+		sens := security.ClassifySensitivity(body.Payload)
+		if sens == security.SensitivityS0 {
+			continue
+		}
 		haystack := " " + PreTokenizeFTS(body.Payload) + " "
 		kw := 0.0
 		for _, tok := range queryTokens {
@@ -289,7 +314,8 @@ func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, quer
 		sem := 0.0
 		semKnown := false
 		var vec []byte
-		if len(queryVec) > 0 && s.embedder != nil {
+		// Privacy boundary: only S2 payloads are sent to the embedder.
+		if len(queryVec) > 0 && s.embedder != nil && sens == security.SensitivityS2 {
 			if v, verr := s.embedder.EmbedInt8(ctx, truncateRunes(body.Payload, 2000)); verr == nil && len(v) == len(queryVec) {
 				sem = CosineInt8(queryVec, v)
 				semKnown = true
@@ -471,7 +497,11 @@ func (s *LongTermStore) vectorRecall(ctx context.Context, queryVec []byte, cands
 	// A vector-only candidate must still clear the cosine floor, or a single
 	// shared character would make every document look related.
 	for _, id := range *order {
-		if c := cands[id]; c.ftsRank == 0 && c.sem < vectorMinCosine {
+		c := cands[id]
+		if c == nil {
+			continue
+		}
+		if c.ftsRank == 0 && c.sem < vectorMinCosine {
 			delete(cands, id)
 		}
 	}

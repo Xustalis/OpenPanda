@@ -246,6 +246,12 @@ func (h *handler) mutateCfgErr(fn func(*config.Config) error) error {
 	if eng := h.currentEngine(); eng != nil {
 		return eng.MutateConfigErr(fn)
 	}
+	if h.cfgMu == nil {
+		if h.cfg == nil {
+			return nil
+		}
+		return fn(h.cfg)
+	}
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
 	if h.cfg == nil {

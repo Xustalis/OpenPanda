@@ -11,7 +11,7 @@
 
 v0.2.0 的记忆与主动能力已经写完了骨架，但代码审计发现三处断流让它在生产里不成立：
 
-1. **梦境整合恒定空转**。daily 日志只有两个写入点，且都走 `AppendExternal`（[core/prompt.go:719](../../internal/core/prompt.go:719)、[askengine.go:4728](../../internal/askengine/askengine.go:4728)），全部被标为不可信；`trustedDaysWithin` 只数可信来源（[dream.go:349](../../internal/memory/dream.go:349)），生产里恒为 0，因此没有任何候选能晋升。
+1. **梦境整合恒定空转**。daily 日志只有两个写入点，且都走 `AppendExternal`（[core/prompt.go:719](../../internal/core/prompt.go:719)、[askengine.go:4728](../../internal/askengine/askengine.go:4728)），全部被标为不可信；`trustedDaysWithin` 只数可信来源（原 `internal/memory/dream.go:349`，现已删除并由 [`internal/memory/consolidate.go`](../../../internal/memory/consolidate.go) 的 `Consolidator` 取代），生产里恒为 0，因此没有任何候选能晋升。
 2. **10 年事件日志只写不读**。`AppendEvent` 不写 `memory_fts`（[longterm.go:277](../../internal/memory/longterm.go:277)），`SearchHybrid` 取内容时只查 facts 与 episodes（[longterm.go:826](../../internal/memory/longterm.go:826)）。日志只被链校验与复制读取。
 3. **记忆不参与工作**。助手自己做过什么（工具动作、任务结果、卡片反馈、用户纠正）一条都没进记忆；任务后蒸馏写的是 i18n 状态行（[core/prompt.go:718](../../internal/core/prompt.go:718)）；`BriefCompiler` 的注入审计在生产未接线（[core.go:746](../../internal/core/core.go:746)）。
 
@@ -340,7 +340,7 @@ assistant:
 
 - `make gate` 全绿；`make eval-assistant` 扩展后覆盖下列各项。
 - **来源门禁**：不可信与系统来源晋升数恒为 0；心跳与定时会话不产生长期候选。
-- **检索基准**：10 年合成库含近义、被覆盖、中英同义样本，Top-5 召回 ≥ 90%，时间感知 ≥ 85%，在衰减开启的情况下测。现有 `cmd/panda-bench10y` 用的是随机向量，只测到了 FTS，需要换成真实嵌入器重跑。
+- **检索基准**：10 年合成库含近义、被覆盖、中英同义样本，Top-5 召回 ≥ 90%，时间感知 ≥ 85%，在衰减开启的情况下测。`cmd/panda-bench10y`（[`cmd/panda-bench10y/main.go`](../../../cmd/panda-bench10y/main.go)）已不再使用随机向量：设置了 `OPENPANDA_EVAL_EMBED_ENDPOINT` 时使用 `memory.NewLocalHTTPEmbedder`，否则退回零依赖的 `memory.NewLocalSemanticEmbedder`（n-gram 语义回退向量）。
 - **基准运行环境**：语义质量基准需要回环嵌入端点，作为本地与夜间门禁；CI 没有端点时用确定性假嵌入器测算法本身（合并、衰减、重要度、MMR、`model_tag` 过滤），不测语义质量。兜底向量模式只断言一个更低的降级阈值。
 - **删除级联**：删除事件后，来源事实、派生摘要、向量、Vault 文件全部消失，回执可核对。
 - **导出往返**：导出再导入后事件、事实、情节数量一致，本地链校验通过。

@@ -833,6 +833,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+  padding-top: var(--sp-3);
 }
 .autonomy-page .memory-head-meta {
   white-space: normal;
@@ -1025,8 +1026,8 @@
 }
 
 .autonomy-slot-remove:hover {
-  color: var(--danger, #c62828);
-  background: color-mix(in srgb, var(--danger, #c62828) 10%, transparent);
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
 .autonomy-slot-grid {
@@ -1142,10 +1143,10 @@
 .autonomy-errors {
   margin: 0;
   padding: var(--sp-2) var(--sp-3);
-  border: 1px solid color-mix(in srgb, var(--danger, #c62828) 35%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--danger, #c62828) 6%, transparent);
-  color: var(--danger, #c62828);
+  background: color-mix(in srgb, var(--danger) 6%, transparent);
+  color: var(--danger);
   font-size: var(--text-xs);
   list-style: disc inside;
 }

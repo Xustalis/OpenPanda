@@ -7,14 +7,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/security"
+)
+
+const (
+	qqMaxHTTPBodyBytes = 1 << 20
+	qqMaxWSReadBytes   = 1 << 20
+	qqMaxMsgWorkers    = 8
+	qqDefaultTokenTTL  = 90 * time.Minute
+	qqMinTokenTTL      = 1 * time.Minute
+	qqMaxTokenTTL      = 24 * time.Hour
+	qqTokenMargin      = 60 * time.Second
 )
 
 // QQDriver connects to the official QQ Open Platform Bot API over WebSocket v2
@@ -31,8 +47,16 @@ type QQDriver struct {
 // NewQQDriver creates an official QQ Bot WebSocket driver.
 func NewQQDriver(cfg config.QQConfig) *QQDriver {
 	return &QQDriver{
-		cfg:    cfg,
-		client: newHTTPClient(30 * time.Second),
+		cfg: cfg,
+		client: &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               security.ProxyForRequest,
+				MaxIdleConns:        16,
+				IdleConnTimeout:     60 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+			},
+		},
 	}
 }
 
@@ -55,6 +79,57 @@ func (d *QQDriver) authURL() string {
 	return "https://bots.qq.com/app/getAppAccessToken"
 }
 
+func parseQQExpiresIn(v any) time.Duration {
+	var secs float64
+	switch t := v.(type) {
+	case float64:
+		secs = t
+	case int:
+		secs = float64(t)
+	case int64:
+		secs = float64(t)
+	case json.Number:
+		secs, _ = t.Float64()
+	case string:
+		secs, _ = strconv.ParseFloat(strings.TrimSpace(t), 64)
+	}
+	if secs <= 0 {
+		return qqDefaultTokenTTL
+	}
+	dur := time.Duration(secs * float64(time.Second))
+	if dur > 2*qqTokenMargin {
+		dur -= qqTokenMargin
+	}
+	if dur < qqMinTokenTTL {
+		return qqMinTokenTTL
+	}
+	if dur > qqMaxTokenTTL {
+		return qqMaxTokenTTL
+	}
+	return dur
+}
+
+func validateQQGatewayURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("qq gateway returned invalid url")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "wss" {
+		return nil
+	}
+	if scheme == "ws" {
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("qq gateway url must use wss (got %q)", u.Scheme)
+}
+
 func (d *QQDriver) accessToken(ctx context.Context) (string, error) {
 	d.tokMu.Lock()
 	defer d.tokMu.Unlock()
@@ -75,18 +150,22 @@ func (d *QQDriver) accessToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, qqMaxHTTPBodyBytes))
+		return "", fmt.Errorf("qq auth HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   any    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, qqMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 	if res.AccessToken == "" {
 		return "", fmt.Errorf("qq auth returned empty access_token")
 	}
 	d.token = res.AccessToken
-	d.tokenExp = time.Now().Add(90 * time.Minute)
+	d.tokenExp = time.Now().Add(parseQQExpiresIn(res.ExpiresIn))
 	return d.token, nil
 }
 
@@ -101,14 +180,21 @@ func (d *QQDriver) gatewayURL(ctx context.Context, tok string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, qqMaxHTTPBodyBytes))
+		return "", fmt.Errorf("qq gateway HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		URL string `json:"url"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, qqMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 	if res.URL == "" {
 		return "", fmt.Errorf("qq gateway returned empty url")
+	}
+	if err := validateQQGatewayURL(res.URL); err != nil {
+		return "", err
 	}
 	return res.URL, nil
 }
@@ -124,22 +210,27 @@ func (d *QQDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func
 	if err != nil {
 		return err
 	}
-	dialer := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 15 * time.Second}
+	dialer := websocket.Dialer{Proxy: security.ProxyForRequest, HandshakeTimeout: 15 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, gwURL, nil)
 	if err != nil {
 		return fmt.Errorf("qq ws dial: %w", err)
 	}
+	conn.SetReadLimit(qqMaxWSReadBytes)
 	defer conn.Close()
 
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+
 	go func() {
-		<-ctx.Done()
+		<-connCtx.Done()
 		_ = conn.Close()
 	}()
 
 	var writeMu sync.Mutex
-	var lastSeq int64
+	var lastSeq atomic.Int64
 	hbStop := make(chan struct{})
 	defer close(hbStop)
+	msgSem := make(chan struct{}, qqMaxMsgWorkers)
 
 	for {
 		var frame struct {
@@ -155,7 +246,7 @@ func (d *QQDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func
 			return fmt.Errorf("qq ws read: %w", err)
 		}
 		if frame.S > 0 {
-			lastSeq = frame.S
+			lastSeq.Store(frame.S)
 		}
 		switch frame.Op {
 		case 10: // Hello
@@ -173,6 +264,7 @@ func (d *QQDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func
 				},
 			}
 			writeMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			_ = conn.WriteJSON(ident)
 			writeMu.Unlock()
 
@@ -187,11 +279,12 @@ func (d *QQDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func
 					select {
 					case <-hbStop:
 						return
-					case <-ctx.Done():
+					case <-connCtx.Done():
 						return
 					case <-t.C:
 						writeMu.Lock()
-						_ = conn.WriteJSON(map[string]any{"op": 1, "d": lastSeq})
+						_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+						_ = conn.WriteJSON(map[string]any{"op": 1, "d": lastSeq.Load()})
 						writeMu.Unlock()
 					}
 				}
@@ -207,14 +300,23 @@ func (d *QQDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func
 					} `json:"author"`
 				}
 				if json.Unmarshal(frame.D, &ev) == nil && ev.Author.UserOpenID != "" {
-					onMsg(InboundMessage{
+					msg := InboundMessage{
 						Platform:  PlatformQQ,
 						MessageID: ev.ID,
 						ChatID:    ev.Author.UserOpenID,
 						UserID:    ev.Author.UserOpenID,
 						Text:      strings.TrimSpace(ev.Content),
 						Timestamp: time.Now(),
-					})
+					}
+					select {
+					case msgSem <- struct{}{}:
+						go func(m InboundMessage) {
+							defer func() { <-msgSem }()
+							onMsg(m)
+						}(msg)
+					case <-connCtx.Done():
+						return nil
+					}
 				}
 			}
 		}
@@ -231,7 +333,7 @@ func (d *QQDriver) SendText(ctx context.Context, chatID, text string) (string, e
 		"msg_type": 0,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		d.apiBase()+"/v2/users/"+chatID+"/messages", bytes.NewReader(body))
+		d.apiBase()+"/v2/users/"+url.PathEscape(chatID)+"/messages", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -243,12 +345,13 @@ func (d *QQDriver) SendText(ctx context.Context, chatID, text string) (string, e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, qqMaxHTTPBodyBytes))
 		return "", fmt.Errorf("qq send HTTP %d", resp.StatusCode)
 	}
 	var res struct {
 		ID string `json:"id"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&res)
+	_ = json.NewDecoder(io.LimitReader(resp.Body, qqMaxHTTPBodyBytes)).Decode(&res)
 	return res.ID, nil
 }
 

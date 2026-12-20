@@ -318,6 +318,9 @@ func (m *Manager) mintLocked(ctx context.Context, baseRef, title, version string
 	// the set look current forever (SameRef resolves it to the moving head), so
 	// the rebase sweep would never carry it forward and git apply would later
 	// reset to a different tree than the diff was produced against.
+	if strings.HasPrefix(strings.TrimSpace(baseRef), "-") {
+		return Set{}, fmt.Errorf("invalid base ref %q", baseRef)
+	}
 	base, err := gitOut(ctx, wt, "rev-parse", baseRef)
 	if err != nil {
 		return Set{}, fmt.Errorf("resolve base %s: %s", baseRef, base)
@@ -541,6 +544,9 @@ func (m *Manager) rebaseOntoLocked(ctx context.Context, id, newBase string, pub 
 	// will move out from under the archived manifest. Check the resolved sha
 	// BEFORE the worktree is rewritten, so a repo format the manifest cannot
 	// express (e.g. SHA-256) fails without leaving a half-rewritten set.
+	if strings.HasPrefix(strings.TrimSpace(newBase), "-") {
+		return fmt.Errorf("invalid base ref %q", newBase)
+	}
 	if out, err := gitOut(ctx, wt, "rev-parse", newBase); err != nil {
 		return fmt.Errorf("resolve base %s: %s", newBase, out)
 	} else {
@@ -665,6 +671,9 @@ func GitHead(ctx context.Context, repo string) (string, error) {
 // a patch set minted against a tag/branch name stays current while that ref
 // still points at the same sha.
 func SameRef(ctx context.Context, repo, ref, head string) bool {
+	if strings.HasPrefix(strings.TrimSpace(ref), "-") {
+		return false
+	}
 	out, err := gitOut(ctx, repo, "rev-parse", ref)
 	return err == nil && strings.TrimSpace(out) == head
 }

@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { PandaLockup, PandaMark } from './brand/panda'
-import { api, clearToken, currentToken, displayVersion, isHeaderSafeToken, onUnauthorized, setToken, type Session, type UpdateStatus } from './api/client'
+import { api, clearToken, currentToken, displayVersion, isHeaderSafeToken, onUnauthorized, setToken, type SelfInfo, type Session, type UpdateStatus } from './api/client'
+import { loadPartnerSession } from './utils/partner-session'
 import { onLocaleChange, t } from './i18n'
 import { busSubscribeChange, useAsync, useChangeSignal, useTeamFeature } from './hooks'
 import { isSelfNodeUp } from './format/node-status'
@@ -56,19 +57,6 @@ import { PaletteHost, openPalette } from './components/palette'
 import { NotificationBell, openNotifications } from './components/notifications'
 import { PairRequestHost } from './components/pair-request-host'
 import { AutonomyInvite } from './components/autonomy-invite'
-
-/** True on the narrow layout where the rail becomes a disclosure panel (and
- *  the handheld-only destinations are reachable). */
-function useNarrowViewport(): boolean {
-  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 720px)').matches)
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 720px)')
-    const on = () => setNarrow(mq.matches)
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-  return narrow
-}
 
 /** Re-render the subtree on locale change (the whole shell is cheap). */
 function useLocaleRerender(): void {
@@ -196,8 +184,7 @@ export function App() {
   // and prevent the sheet's close button from reopening it.
   if (!teamEnabled && isTeamRoute(lastView.current)) lastView.current = { view: 'sessions', id: null }
   const base: Route = route.view === 'settings' ? lastView.current : route
-  const narrow = useNarrowViewport()
-  void narrow
+  const { data: selfInfo } = useAsync<SelfInfo>(() => api.self(), [authed])
 
   useEffect(() => onUnauthorized(() => setAuthed(false)), [])
   // A route change means the reader picked a destination; the mobile panel
@@ -334,7 +321,7 @@ export function App() {
           </div>
         </div>
         <div class="sidebar-panel" id="sidebar-panel">
-        <div class="nav-quick">
+        <nav class="nav-quick" aria-label={t('nav.quickAria')}>
           <button
             type="button"
             class={`nav-item nav-new-chat${newChatActive ? ' active' : ''}`}
@@ -419,7 +406,7 @@ export function App() {
             <Icon name="message" />
             <span class="nav-label">{t('partner.circleTitle')}</span>
           </a>
-        </div>
+        </nav>
 
         <SidebarPartner
           activeId={route.view === 'sessions' ? route.id : null}
@@ -452,9 +439,9 @@ export function App() {
               run" read as one block. The no-model card is the same kind of
               standing fact and stacks there too, above the update chip. */}
           <ModelNotice state={onboarding} />
-          <UpdateNotice />
+          <UpdateNotice self={selfInfo} />
           <div class="sidebar-foot">
-            <SidebarNode current={active === 'profile'} />
+            <SidebarNode self={selfInfo} current={active === 'profile'} />
             <NotificationBell />
             <a
               href="#/settings"
@@ -552,8 +539,7 @@ export function App() {
  *  competing with the page the way a top banner was, and a notice that hides
  *  on its own is a notice nobody reads — so it stays until dismissed, and
  *  设置 → 系统 still owns the full state either way. */
-function UpdateNotice() {
-  const { data: self } = useAsync(() => api.self(), [])
+function UpdateNotice({ self }: { self: SelfInfo | null }) {
   const [dismissed, setDismissed] = useState(false)
   const up: UpdateStatus | undefined = self?.update
   if (!up || dismissed) return null
@@ -575,7 +561,7 @@ function UpdateNotice() {
           {close}
         </div>
         <p class="rail-update-sub">{up.error || t('ui.update.degraded.sub')}</p>
-        <a class="rail-update-cta" href="#/system">{t('ui.update.degraded.cta')}</a>
+        <a class="rail-update-cta" href="#/settings?tab=system">{t('ui.update.degraded.cta')}</a>
       </div>
     )
   }
@@ -594,7 +580,7 @@ function UpdateNotice() {
         {close}
       </div>
       <p class="rail-update-sub">{t('ui.update.available.sub')}</p>
-      <a class="rail-update-cta" href="#/system">{t('ui.update.available.cta')}</a>
+      <a class="rail-update-cta" href="#/settings?tab=system">{t('ui.update.available.cta')}</a>
     </div>
   )
 }
@@ -623,7 +609,7 @@ function SidebarPartner({
 
   useEffect(() => {
     let alive = true
-    api.partnerSession()
+    loadPartnerSession()
       .then((s) => {
         if (alive && s?.id) setPartner(s)
       })
@@ -641,30 +627,42 @@ function SidebarPartner({
   }, [])
 
   useEffect(() => {
+    let alive = true
     let lastSessionFP: string | undefined
     let lastAsstFP: string | undefined
-    return busSubscribeChange((ev) => {
+    const stop = busSubscribeChange((ev) => {
       const reconnect = ev.kinds.includes('reconnect')
-      const sessionChanged = reconnect || ev.sessionFP !== lastSessionFP
+      if (!reconnect && lastSessionFP === undefined && lastAsstFP === undefined) {
+        lastSessionFP = ev.sessionFP
+        lastAsstFP = ev.assistantFP
+        return
+      }
+      const sessionFPChanged = lastSessionFP !== undefined && ev.sessionFP !== lastSessionFP
+      const sessionChanged = reconnect || sessionFPChanged
       const asstChanged = reconnect || ev.assistantFP !== lastAsstFP
       lastSessionFP = ev.sessionFP
       lastAsstFP = ev.assistantFP
       if (sessionChanged) {
-        api.partnerSession()
+        loadPartnerSession(sessionFPChanged)
           .then((s) => {
-            if (s?.id) setPartner(s)
+            if (alive && s?.id) setPartner(s)
           })
           .catch(() => {})
       }
       if (asstChanged) {
         api.nodeProfile()
           .then((res) => {
+            if (!alive) return
             if (res.profile?.display_name) setName(res.profile.display_name)
             if (res.profile?.bio !== undefined) setBio(res.profile.bio)
           })
           .catch(() => {})
       }
     })
+    return () => {
+      alive = false
+      stop()
+    }
   }, [])
 
   async function openPartner() {
@@ -715,9 +713,8 @@ function SidebarPartner({
   )
 }
 
-function SidebarNode({ current }: { current: boolean }) {
+function SidebarNode({ self, current }: { self: SelfInfo | null; current: boolean }) {
   useLocaleRerender()
-  const { data: self } = useAsync(() => api.self(), [])
   if (!self) return null
   const name = self.node_name || self.hostname
   if (!name) return null

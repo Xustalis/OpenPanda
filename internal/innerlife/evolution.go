@@ -164,7 +164,9 @@ func (e *Evolver) RecordBelief(ctx context.Context, b Belief, tainted bool) erro
 	if topic == "" || stance == "" {
 		return nil
 	}
-	if security.ClassifySensitivity(stance) == security.SensitivityS0 {
+	if security.ClassifySensitivity(b.Topic) == security.SensitivityS0 ||
+		security.ClassifySensitivity(stance) == security.SensitivityS0 ||
+		security.ClassifySensitivity(b.Evidence) == security.SensitivityS0 {
 		return security.ErrS0Blocked
 	}
 	if tainted && !b.External {
@@ -197,7 +199,10 @@ func (e *Evolver) RecordTaste(ctx context.Context, ts TasteStandard, tainted boo
 	if domain == "" || principle == "" {
 		return nil
 	}
-	if security.ClassifySensitivity(principle) == security.SensitivityS0 {
+	if security.ClassifySensitivity(ts.Domain) == security.SensitivityS0 ||
+		security.ClassifySensitivity(principle) == security.SensitivityS0 ||
+		security.ClassifySensitivity(ts.AntiPattern) == security.SensitivityS0 ||
+		security.ClassifySensitivity(ts.Evidence) == security.SensitivityS0 {
 		return security.ErrS0Blocked
 	}
 	text := fmt.Sprintf("审美标准候选[%s]：%s", domain, principle)
@@ -222,7 +227,8 @@ func (e *Evolver) RecordMilestone(ctx context.Context, m Milestone, tainted bool
 	if summary == "" {
 		return nil
 	}
-	if security.ClassifySensitivity(summary) == security.SensitivityS0 {
+	if security.ClassifySensitivity(m.Key) == security.SensitivityS0 ||
+		security.ClassifySensitivity(summary) == security.SensitivityS0 {
 		return security.ErrS0Blocked
 	}
 	key := sanitizeKey(m.Key)

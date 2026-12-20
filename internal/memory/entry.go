@@ -144,8 +144,8 @@ var annotationKeys = map[string]bool{
 // ParseEntryLine parses one curated entry line. The content is everything
 // before the first HTML comment; annotations are `key:value` pairs inside the
 // comments, where a value may contain spaces (a new annotation starts at the
-// next `key:` token). Missing annotations are neutral: no subject, no key,
-// status active, importance 0.
+// next `key:` token). A line without a valid subject annotation is rejected so
+// unannotated markdown bullets never masquerade as curated entries.
 func ParseEntryLine(line string) (Entry, bool) {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "- ") {
@@ -164,7 +164,7 @@ func ParseEntryLine(line string) (Entry, bool) {
 	for _, comment := range htmlComments(body) {
 		applyAnnotations(&e, comment)
 	}
-	if e.Subject != "" && !ValidSubject(e.Subject) {
+	if !ValidSubject(e.Subject) {
 		return Entry{}, false
 	}
 	if e.Importance < 0 || e.Importance > 10 {
@@ -306,11 +306,68 @@ func ValidateEntryLineText(content string) error {
 	return nil
 }
 
+func stripHTMLCommentMarkers(s string) string {
+	for strings.Contains(s, "<!--") || strings.Contains(s, "-->") {
+		s = strings.ReplaceAll(s, "<!--", "")
+		s = strings.ReplaceAll(s, "-->", "")
+	}
+	return s
+}
+
 func sanitizeEntryLineContent(content string) string {
-	s := strings.Join(strings.Fields(content), " ")
-	s = strings.ReplaceAll(s, "<!--", "")
-	s = strings.ReplaceAll(s, "-->", "")
+	s := stripHTMLCommentMarkers(content)
+	s = strings.Join(strings.Fields(s), " ")
+	s = stripHTMLCommentMarkers(s)
 	return strings.TrimSpace(s)
+}
+
+// sanitizeAnnotationToken strips CR/LF, HTML comment markers, and all embedded
+// whitespace so a metadata field can never inject another annotation key (such
+// as origin:owner) or a second entry line.
+func sanitizeAnnotationToken(v string) string {
+	s := stripHTMLCommentMarkers(v)
+	s = strings.Join(strings.Fields(s), "")
+	return stripHTMLCommentMarkers(s)
+}
+
+func sanitizeAnnotationList(items []string, sep string) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		s := sanitizeAnnotationToken(it)
+		if sep != "" {
+			s = strings.ReplaceAll(s, sep, "")
+		}
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// sanitizeTriggerList preserves multi-word trigger phrases (e.g. "make gate")
+// while stripping newlines, HTML comment markers, commas, and any token that
+// begins with a known annotation key (`key:`) so triggers cannot spoof metadata.
+func sanitizeTriggerList(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		s := stripHTMLCommentMarkers(it)
+		s = strings.ReplaceAll(s, ",", " ")
+		toks := strings.Fields(s)
+		clean := make([]string, 0, len(toks))
+		for _, tok := range toks {
+			tok = stripHTMLCommentMarkers(tok)
+			if name, _, found := strings.Cut(tok, ":"); found && annotationKeys[name] {
+				continue
+			}
+			if tok != "" {
+				clean = append(clean, tok)
+			}
+		}
+		if len(clean) > 0 {
+			out = append(out, strings.Join(clean, " "))
+		}
+	}
+	return out
 }
 
 func FormatEntryLine(e Entry) string {
@@ -318,12 +375,12 @@ func FormatEntryLine(e Entry) string {
 	b.WriteString("- ")
 	b.WriteString(sanitizeEntryLineContent(e.Content))
 	b.WriteString(" <!--")
-	b.WriteString(" subject:" + e.Subject)
-	if e.Category != "" {
-		b.WriteString(" category:" + e.Category)
+	b.WriteString(" subject:" + sanitizeAnnotationToken(e.Subject))
+	if cat := sanitizeAnnotationToken(e.Category); cat != "" {
+		b.WriteString(" category:" + cat)
 	}
-	b.WriteString(" key:" + e.AttrKey)
-	status := e.Status
+	b.WriteString(" key:" + sanitizeAnnotationToken(e.AttrKey))
+	status := sanitizeAnnotationToken(e.Status)
 	if status == "" {
 		status = EntryStatusActive
 	}
@@ -334,14 +391,14 @@ func FormatEntryLine(e Entry) string {
 	if e.Importance > 0 {
 		b.WriteString(fmt.Sprintf(" importance:%d", e.Importance))
 	}
-	if len(e.Triggers) > 0 {
-		b.WriteString(" trigger:" + strings.Join(e.Triggers, ","))
+	if triggers := sanitizeTriggerList(e.Triggers); len(triggers) > 0 {
+		b.WriteString(" trigger:" + strings.Join(triggers, ","))
 	}
-	if len(e.SourceIDs) > 0 {
-		b.WriteString(" source:" + strings.Join(e.SourceIDs, ","))
+	if sources := sanitizeAnnotationList(e.SourceIDs, ","); len(sources) > 0 {
+		b.WriteString(" source:" + strings.Join(sources, ","))
 	}
-	if len(e.ProjectKeys) > 0 {
-		b.WriteString(" project:" + strings.Join(e.ProjectKeys, ";"))
+	if projects := sanitizeAnnotationList(e.ProjectKeys, ";"); len(projects) > 0 {
+		b.WriteString(" project:" + strings.Join(projects, ";"))
 	}
 	if e.Visibility == VisibilityPrivate || e.Visibility == VisibilityShared {
 		b.WriteString(" visibility:" + string(e.Visibility))
@@ -352,8 +409,8 @@ func FormatEntryLine(e Entry) string {
 	if e.RecheckAt > 0 {
 		b.WriteString(fmt.Sprintf(" recheck_at:%d", e.RecheckAt))
 	}
-	if e.BundleID != "" {
-		b.WriteString(" bundle:" + e.BundleID)
+	if bid := sanitizeAnnotationToken(e.BundleID); bid != "" {
+		b.WriteString(" bundle:" + bid)
 	}
 	if e.Shareable {
 		b.WriteString(" shareable:true")
@@ -364,8 +421,8 @@ func FormatEntryLine(e Entry) string {
 	if e.OriginClass != "" && e.OriginClass != string(OriginAgent) && ValidOrigin(OriginClass(e.OriginClass)) {
 		b.WriteString(" origin:" + e.OriginClass)
 	}
-	if e.SourcePeerID != "" {
-		b.WriteString(" source_peer:" + e.SourcePeerID)
+	if sp := sanitizeAnnotationToken(e.SourcePeerID); sp != "" {
+		b.WriteString(" source_peer:" + sp)
 	}
 	b.WriteString(" -->")
 	return b.String()

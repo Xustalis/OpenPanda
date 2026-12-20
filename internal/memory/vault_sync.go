@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // ErrMountReadOnly is returned when attempting to write back to a read_only vault mount.
@@ -83,7 +84,7 @@ func NewVaultSyncer(db *sql.DB, mounts []VaultMount) *VaultSyncer {
 		if label == "" {
 			label = filepath.Base(p)
 		}
-		norm = append(norm, VaultMount{Path: filepath.Clean(p), Mode: mode, Label: label})
+		norm = append(norm, VaultMount{Path: filepath.Clean(p), Mode: mode, Label: label, Sync: m.Sync})
 	}
 	return &VaultSyncer{
 		db:     db,
@@ -104,12 +105,26 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 	}
 	var changes []VaultNoteChange
 	for _, m := range s.mounts {
-		info, err := os.Stat(m.Path)
+		realRoot, err := filepath.EvalSymlinks(m.Path)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(realRoot)
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		err = filepath.WalkDir(m.Path, func(path string, d fs.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
+				return nil
+			}
+			// Never follow or index symlinks (files or directories).
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if !isRealPathConfined(path, realRoot) && path != realRoot {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			name := d.Name()
@@ -123,7 +138,7 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 				return nil
 			}
 			fi, err := d.Info()
-			if err != nil || fi.Size() == 0 || fi.Size() > 512*1024 {
+			if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.Size() > 512*1024 {
 				return nil
 			}
 			mtime := fi.ModTime().UnixNano()
@@ -160,7 +175,7 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 			if isPrivateVaultContent(text) {
 				vis = VisibilityPrivate
 			}
-			rel, _ := filepath.Rel(m.Path, path)
+			rel, _ := filepath.Rel(realRoot, path)
 			title, tags, links, excerpt := parseMarkdownMetadata(rel, text)
 			change := VaultNoteChange{
 				MountLabel: m.Label,
@@ -232,11 +247,17 @@ func (s *VaultSyncer) WriteNoteCAS(mountLabel, relPath, expectedSHA256, content 
 		return VaultDoc{}, fmt.Errorf("memory/vault_sync: invalid relative path %q", relPath)
 	}
 	target := filepath.Join(mount.Path, cleanRel)
-	if !strings.HasPrefix(target, mount.Path+string(os.PathSeparator)) {
+	if !isRealPathConfined(target, mount.Path) {
 		return VaultDoc{}, fmt.Errorf("memory/vault_sync: path escapes mount root")
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return VaultDoc{}, err
+	}
+	if !isRealPathConfined(target, mount.Path) {
+		return VaultDoc{}, fmt.Errorf("memory/vault_sync: path escapes mount root")
+	}
+	if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return VaultDoc{}, fmt.Errorf("memory/vault_sync: refusing symlink target")
 	}
 	existing, err := os.ReadFile(target)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -247,15 +268,10 @@ func (s *VaultSyncer) WriteNoteCAS(mountLabel, relPath, expectedSHA256, content 
 		ts := s.now().UTC().Format("20060102T150405Z")
 		base := strings.TrimSuffix(target, ".md")
 		conflictPath := fmt.Sprintf("%s.conflict-%s.md", base, ts)
-		_ = os.WriteFile(conflictPath, []byte(content), 0o600)
+		_ = util.WriteFileAtomic(conflictPath, []byte(content), 0o600)
 		return VaultDoc{Name: filepath.Base(conflictPath), Path: conflictPath, SHA256: sha256Hex([]byte(content)), Content: content}, ErrVaultConflict
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		return VaultDoc{}, err
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := util.WriteFileAtomic(target, []byte(content), 0o600); err != nil {
 		return VaultDoc{}, err
 	}
 	newHash := sha256Hex([]byte(content))

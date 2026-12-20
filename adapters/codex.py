@@ -85,7 +85,7 @@ def main():
         if base_url:
             cmd += [
                 "-c", 'model_provider="custom"',
-                "-c", f'model_providers.custom.base_url="{base_url}"',
+                "-c", f"model_providers.custom.base_url={json.dumps(base_url)}",
                 "-c", 'model_providers.custom.name="OpenPanda"',
                 "-c", 'model_providers.custom.wire_api="responses"',
             ]
@@ -98,7 +98,7 @@ def main():
                 os.environ["PANDA_CODEX_TOKEN"] = api_key
                 cmd += ["-c", 'model_providers.custom.env_key="PANDA_CODEX_TOKEN"']
         if inj_model:
-            cmd += ["-c", f'model="{inj_model}"']
+            cmd += ["-c", f"model={json.dumps(inj_model)}"]
     else:
         # Model selection is Codex-specific; Anthropic variables must not leak
         # into this provider contract.

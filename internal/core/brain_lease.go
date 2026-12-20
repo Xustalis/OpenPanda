@@ -9,11 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 const (
@@ -136,11 +140,21 @@ func (m *BrainLeaseManager) AcquireOrHeartbeat(ctx context.Context, nodeName str
 		cur.LastChainHash = localHash
 	}
 	cur.UpdatedAt = now
-	_, err = m.db.ExecContext(ctx,
-		`UPDATE brain_lease SET last_heartbeat_at = ?, last_sync_seq = ?, last_chain_hash = ?, updated_at = ? WHERE lease_id = ? AND epoch = ?`,
-		cur.LastHeartbeatAt, cur.LastSyncSeq, cur.LastChainHash, cur.UpdatedAt, primaryBrainLeaseID, cur.Epoch,
+	res, err := m.db.ExecContext(ctx,
+		`UPDATE brain_lease SET last_heartbeat_at = ?, last_sync_seq = ?, last_chain_hash = ?, updated_at = ?
+		 WHERE lease_id = ? AND epoch = ? AND owner_node = ?`,
+		cur.LastHeartbeatAt, cur.LastSyncSeq, cur.LastChainHash, cur.UpdatedAt, primaryBrainLeaseID, cur.Epoch, nodeName,
 	)
-	return cur, err
+	if err != nil {
+		return BrainLease{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if latest, ok, serr := m.Status(ctx); serr == nil && ok {
+			return latest, ErrStaleEpochDemoted
+		}
+		return cur, ErrStaleEpochDemoted
+	}
+	return cur, nil
 }
 
 // SetFailoverMode switches between "auto" (ADR-001 default) and "manual".
@@ -191,7 +205,7 @@ func (m *BrainLeaseManager) TryFailoverWithHash(ctx context.Context, candidateNo
 		if cur.LastSyncSeq-candidateSyncSeq > 0 {
 			return cur, ErrReplicaTooStale
 		}
-		if cur.LastChainHash != "" && strings.TrimSpace(candidateChainHash) != "" && strings.TrimSpace(candidateChainHash) != cur.LastChainHash {
+		if cur.LastChainHash != "" && (strings.TrimSpace(candidateChainHash) == "" || strings.TrimSpace(candidateChainHash) != cur.LastChainHash) {
 			return cur, ErrReplicaTooStale
 		}
 	}
@@ -311,8 +325,9 @@ func (m *BrainLeaseManager) LocalSyncSeq(ctx context.Context) int64 {
 }
 
 // SyncFromPeer adopts a peer BrainLease when the peer carries a strictly higher
-// monotonic epoch (or fresher heartbeat for the same epoch), ensuring a
-// reconnecting former primary immediately observes leadership transfer and demotes.
+// monotonic epoch (or fresher heartbeat from the SAME owner at the same epoch),
+// ensuring a reconnecting former primary observes leadership transfer and demotes
+// without letting wall-clock skew steal an active epoch.
 func (m *BrainLeaseManager) SyncFromPeer(ctx context.Context, peer BrainLease) (BrainLease, bool, error) {
 	if strings.TrimSpace(peer.OwnerNode) == "" || peer.Epoch <= 0 {
 		return BrainLease{}, false, nil
@@ -324,7 +339,7 @@ func (m *BrainLeaseManager) SyncFromPeer(ctx context.Context, peer BrainLease) (
 	if ok && peer.Epoch < cur.Epoch {
 		return cur, false, nil
 	}
-	if ok && peer.Epoch == cur.Epoch && peer.LastHeartbeatAt <= cur.LastHeartbeatAt {
+	if ok && peer.Epoch == cur.Epoch && (peer.OwnerNode != cur.OwnerNode || peer.LastHeartbeatAt <= cur.LastHeartbeatAt) {
 		return cur, false, nil
 	}
 	mode := peer.FailoverMode
@@ -333,20 +348,42 @@ func (m *BrainLeaseManager) SyncFromPeer(ctx context.Context, peer BrainLease) (
 	}
 	now := m.now().Unix()
 	if !ok {
-		_, err = m.db.ExecContext(ctx,
+		res, err := m.db.ExecContext(ctx,
 			`INSERT INTO brain_lease(lease_id, owner_node, epoch, failover_mode, last_heartbeat_at, last_sync_seq, last_chain_hash, updated_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(lease_id) DO UPDATE SET
+			   owner_node = excluded.owner_node,
+			   epoch = excluded.epoch,
+			   failover_mode = excluded.failover_mode,
+			   last_heartbeat_at = excluded.last_heartbeat_at,
+			   last_sync_seq = excluded.last_sync_seq,
+			   last_chain_hash = excluded.last_chain_hash,
+			   updated_at = excluded.updated_at
+			 WHERE brain_lease.epoch < excluded.epoch
+			    OR (brain_lease.epoch = excluded.epoch AND brain_lease.owner_node = excluded.owner_node AND brain_lease.last_heartbeat_at < excluded.last_heartbeat_at)`,
 			primaryBrainLeaseID, peer.OwnerNode, peer.Epoch, mode, peer.LastHeartbeatAt, peer.LastSyncSeq, peer.LastChainHash, now,
 		)
+		if err != nil {
+			return BrainLease{}, false, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			latest, _, _ := m.Status(ctx)
+			return latest, false, nil
+		}
 	} else {
-		_, err = m.db.ExecContext(ctx,
+		res, err := m.db.ExecContext(ctx,
 			`UPDATE brain_lease SET owner_node = ?, epoch = ?, failover_mode = ?, last_heartbeat_at = ?, last_sync_seq = ?, last_chain_hash = ?, updated_at = ?
-			 WHERE lease_id = ?`,
-			peer.OwnerNode, peer.Epoch, mode, peer.LastHeartbeatAt, peer.LastSyncSeq, peer.LastChainHash, now, primaryBrainLeaseID,
+			 WHERE lease_id = ? AND (epoch < ? OR (epoch = ? AND owner_node = ? AND last_heartbeat_at < ?))`,
+			peer.OwnerNode, peer.Epoch, mode, peer.LastHeartbeatAt, peer.LastSyncSeq, peer.LastChainHash, now,
+			primaryBrainLeaseID, peer.Epoch, peer.Epoch, peer.OwnerNode, peer.LastHeartbeatAt,
 		)
-	}
-	if err != nil {
-		return BrainLease{}, false, err
+		if err != nil {
+			return BrainLease{}, false, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			latest, _, _ := m.Status(ctx)
+			return latest, false, nil
+		}
 	}
 	peer.LeaseID = primaryBrainLeaseID
 	peer.FailoverMode = mode
@@ -414,6 +451,72 @@ func (m *BrainLeaseManager) attachHTTPAuth(req *http.Request, body []byte, token
 	}
 }
 
+func isLoopbackPeerHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func validateBrainPeerURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Hostname() == "" {
+		return fmt.Errorf("core/brain_lease: invalid peer URL %q", raw)
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+	case "http":
+		if !isLoopbackPeerHost(parsed.Hostname()) {
+			return fmt.Errorf("core/brain_lease: non-loopback peer URL must use https: %q", raw)
+		}
+	default:
+		return fmt.Errorf("core/brain_lease: unsupported peer URL scheme %q", parsed.Scheme)
+	}
+	if security.ProxyTargetMetadata(raw) {
+		return fmt.Errorf("core/brain_lease: metadata endpoint blocked: %q", raw)
+	}
+	return nil
+}
+
+func brainPeerHTTPClient(base *http.Client) *http.Client {
+	var cl http.Client
+	if base != nil {
+		cl = *base
+	} else {
+		cl = http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				Proxy:       security.ProxyForRequest,
+				DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
+			},
+		}
+	}
+	prevRedirect := cl.CheckRedirect
+	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("core/brain_lease: too many redirects")
+		}
+		if err := validateBrainPeerURL(req.URL.String()); err != nil {
+			return err
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+			req.Header.Del("X-Panda-Mesh-Auth")
+			req.Header.Del("X-Panda-Mesh-Timestamp")
+			req.Header.Del("X-Panda-Mesh-Nonce")
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		return nil
+	}
+	return &cl
+}
+
 // SyncFromHTTPPeer polls one remote peer's /api/assistant/brain status and,
 // whenever the peer holds authoritative brain state (higher epoch, or active
 // primary owner different from this node), pulls paged memory_events, facts,
@@ -424,10 +527,10 @@ func (m *BrainLeaseManager) SyncFromHTTPPeer(ctx context.Context, cfg BrainLease
 	if u == "" {
 		return memory.SyncApplyResult{}, BrainLease{}, fmt.Errorf("core/brain_lease: empty peer URL")
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+	if err := validateBrainPeerURL(u); err != nil {
+		return memory.SyncApplyResult{}, BrainLease{}, err
 	}
+	client := brainPeerHTTPClient(cfg.HTTPClient)
 	node := strings.TrimSpace(cfg.NodeName)
 	rep := memory.NewReplicator(m.db, cfg.VaultRoot, cfg.VaultMounts)
 	peerKey := "http:" + u
@@ -448,7 +551,7 @@ func (m *BrainLeaseManager) SyncFromHTTPPeer(ctx context.Context, cfg BrainLease
 		Lease       BrainLease `json:"lease"`
 	}
 	statusCode := statusResp.StatusCode
-	decodeErr := json.NewDecoder(statusResp.Body).Decode(&statusPayload)
+	decodeErr := json.NewDecoder(io.LimitReader(statusResp.Body, 1<<20)).Decode(&statusPayload)
 	_ = statusResp.Body.Close()
 	if statusCode != http.StatusOK || decodeErr != nil {
 		errMsg := fmt.Sprintf("peer status HTTP %d", statusCode)
@@ -537,7 +640,7 @@ func (m *BrainLeaseManager) SyncFromHTTPPeer(ctx context.Context, cfg BrainLease
 			return agg, finalLease, errors.New(errMsg)
 		}
 		var bundle memory.SyncPushBundle
-		derr = json.NewDecoder(pullResp.Body).Decode(&bundle)
+		derr = json.NewDecoder(io.LimitReader(pullResp.Body, 32<<20)).Decode(&bundle)
 		_ = pullResp.Body.Close()
 		if derr != nil {
 			rep.RecordCursorError(ctx, peerKey, agg.PeerName, "http", derr.Error())

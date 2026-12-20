@@ -43,10 +43,11 @@ const (
 // SocialSyncRequest is the dedicated payload for lightweight post-offline
 // social catchup (strictly separate from memory.SyncPullRequest).
 type SocialSyncRequest struct {
-	Kind          string `json:"kind"`
-	RequesterNode string `json:"requester_node"`
-	SinceTS       int64  `json:"since_ts"`
-	Limit         int    `json:"limit"`
+	Kind           string `json:"kind"`
+	RequesterNode  string `json:"requester_node"`
+	SinceTS        int64  `json:"since_ts"`
+	AfterEventHash string `json:"after_event_hash,omitempty"`
+	Limit          int    `json:"limit"`
 }
 
 // SocialSyncNote is one high-importance, non-private user summary returned by
@@ -64,9 +65,11 @@ type SocialSyncNote struct {
 // SocialSyncResponse carries bounded social catchup notes that land only in
 // peer_notes (never touching memory_events, memory_facts, or memory_episodes).
 type SocialSyncResponse struct {
-	Kind        string               `json:"kind"`
-	Notes       []SocialSyncNote     `json:"notes"`
-	GroupEvents []bus.PeerGroupEvent `json:"group_events,omitempty"`
+	Kind             string               `json:"kind"`
+	Notes            []SocialSyncNote     `json:"notes"`
+	GroupEvents      []bus.PeerGroupEvent `json:"group_events,omitempty"`
+	CursorReceivedAt int64                `json:"cursor_received_at,omitempty"`
+	CursorEventHash  string               `json:"cursor_event_hash,omitempty"`
 }
 
 type memSyncState struct {
@@ -82,12 +85,13 @@ type memSyncState struct {
 	// partner* carry the private partner section of the heartbeat: the last
 	// digest sent, the beat counter behind the periodic re-statement, and the
 	// hook that clears a partner thread's unread badge on a peer's read.
-	partnerConns   map[string]*bus.Conn
-	receiptCursor  string
-	calendarCursor string
-	partnerDigest  string
-	partnerBeat    uint64
-	partnerRead    func(context.Context, []string)
+	partnerConns     map[string]*bus.Conn
+	receiptCursor    string
+	calendarCursor   string
+	socialCursorHash map[string]string
+	partnerDigest    string
+	partnerBeat      uint64
+	partnerRead      func(context.Context, []string)
 }
 
 // SetVaultSyncConfig configures the Open Vault root and optional opt-in
@@ -361,16 +365,8 @@ func (c *Core) handleMemorySyncPull(ctx context.Context, env bus.Envelope) {
 
 	mgr := NewBrainLeaseManager(c.db)
 	localLease, ok, err := mgr.Status(ctx)
-	if err != nil {
+	if err != nil || !ok || localLease.OwnerNode != c.nodeID {
 		return
-	}
-	if !ok {
-		// Initialize local primary lease lazily if this node already holds memory.
-		localSeq := mgr.LocalSyncSeq(ctx)
-		localLease, err = mgr.AcquireOrHeartbeat(ctx, c.nodeID, 0, localSeq)
-		if err != nil {
-			return
-		}
 	}
 	// Do not serve stale lower-epoch state if requester already has a strictly higher epoch.
 	if req.RequesterEpoch > localLease.Epoch {
@@ -465,39 +461,63 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 	if c == nil || c.db == nil {
 		return resp, nil
 	}
-	st := memory.NewLongTermStore(c.db)
-	entries, err := st.ListEntries(ctx, memory.EntryFilter{
-		Subjects: []string{"user"}, Status: memory.EntryStatusActive,
-		Visibility: []memory.Visibility{memory.VisibilityPersonalCircle},
-		Limit:      limit * 2,
-	})
-	if err != nil {
-		return resp, err
-	}
+	nowUnix := time.Now().Unix()
+	fromName := c.nodeName()
 	var outbound []memory.OutboundRow
-	for _, e := range entries {
-		if e.Visibility == memory.VisibilityPrivate || e.Importance < 5 || e.SourcePeerID != "" || e.OriginClass == string(memory.OriginUntrusted) || (e.ValidTo > 0 && e.ValidTo <= time.Now().Unix()) || security.ClassifySensitivity(e.Content) != security.SensitivityS2 || len(e.Content) > 4096 {
-			continue
+	const pageSize = 100
+	const maxPages = 10
+	for page := 0; page < maxPages && len(resp.Notes) < limit; page++ {
+		erows, qerr := c.db.QueryContext(ctx, `
+			SELECT entry_id, content, importance, visibility, origin_class, source_peer_id, valid_to, updated_at
+			FROM memory_entries
+			WHERE subject = 'user' AND status = 'active' AND visibility = 'personal_circle'
+			  AND importance >= 5 AND source_peer_id = '' AND origin_class != ?
+			  AND (valid_to = 0 OR valid_to > ?) AND length(content) <= 4096
+			  AND updated_at >= ?
+			ORDER BY updated_at DESC, entry_id ASC
+			LIMIT ? OFFSET ?`,
+			string(memory.OriginUntrusted), nowUnix, req.SinceTS, pageSize, page*pageSize)
+		if qerr != nil {
+			return resp, qerr
 		}
-		if req.SinceTS > 0 && e.UpdatedAt < req.SinceTS {
-			continue
+		scanned := 0
+		for erows.Next() {
+			scanned++
+			var e memory.Entry
+			var vis string
+			if serr := erows.Scan(&e.EntryID, &e.Content, &e.Importance, &vis, &e.OriginClass, &e.SourcePeerID, &e.ValidTo, &e.UpdatedAt); serr != nil {
+				_ = erows.Close()
+				return resp, serr
+			}
+			e.Visibility = memory.Visibility(vis)
+			if e.Visibility == memory.VisibilityPrivate || security.ClassifySensitivity(e.Content) != security.SensitivityS2 {
+				continue
+			}
+			outbound = append(outbound, memory.OutboundRow{
+				Kind:       "social_note",
+				ID:         e.EntryID,
+				Visibility: e.Visibility,
+				Content:    e.Content,
+			})
+			resp.Notes = append(resp.Notes, SocialSyncNote{
+				EventHash:  peerNoteHash(c.nodeID, e.Content),
+				FromPeerID: c.nodeID,
+				FromName:   fromName,
+				Summary:    e.Content,
+				Importance: e.Importance,
+				TTL:        time.Now().Add(7 * 24 * time.Hour).Unix(),
+				Visibility: e.Visibility,
+			})
+			if len(resp.Notes) >= limit {
+				break
+			}
 		}
-		outbound = append(outbound, memory.OutboundRow{
-			Kind:       "social_note",
-			ID:         e.EntryID,
-			Visibility: e.Visibility,
-			Content:    e.Content,
-		})
-		resp.Notes = append(resp.Notes, SocialSyncNote{
-			EventHash:  bus.ComputePeerNoteHash(e.Content),
-			FromPeerID: c.nodeID,
-			FromName:   c.nodeName(),
-			Summary:    e.Content,
-			Importance: e.Importance,
-			TTL:        time.Now().Add(7 * 24 * time.Hour).Unix(),
-			Visibility: e.Visibility,
-		})
-		if len(resp.Notes) >= limit {
+		if rerr := erows.Err(); rerr != nil {
+			_ = erows.Close()
+			return resp, rerr
+		}
+		_ = erows.Close()
+		if scanned < pageSize {
 			break
 		}
 	}
@@ -510,11 +530,12 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 	quotedMember, _ := json.Marshal(req.RequesterNode)
 	rows, err := c.db.QueryContext(ctx, `
 		SELECT event_hash, group_id, kind, message_id, from_peer_id, from_name,
-		       title, text, members_json, sent_at, visibility
+		       title, text, members_json, sent_at, received_at, visibility
 		FROM peer_group_events
-		WHERE from_peer_id = ? AND received_at > ? AND instr(members_json, ?) > 0
-		ORDER BY received_at ASC
-		LIMIT ?`, c.nodeID, req.SinceTS, string(quotedMember), SocialGroupDefaultLimit)
+		WHERE from_peer_id = ? AND (received_at > ? OR (received_at = ? AND event_hash > ?))
+		  AND instr(members_json, ?) > 0
+		ORDER BY received_at ASC, event_hash ASC
+		LIMIT ?`, c.nodeID, req.SinceTS, req.SinceTS, req.AfterEventHash, string(quotedMember), SocialGroupDefaultLimit)
 	if err != nil {
 		return SocialSyncResponse{Kind: memSyncKindSocial}, err
 	}
@@ -522,10 +543,15 @@ func (c *Core) handleSocialSyncPull(ctx context.Context, _ string, req SocialSyn
 	for rows.Next() {
 		var event bus.PeerGroupEvent
 		var members string
+		var receivedAt int64
 		if err := rows.Scan(&event.EventHash, &event.GroupID, &event.Kind, &event.MessageID,
 			&event.FromPeerID, &event.FromName, &event.Title, &event.Text, &members,
-			&event.SentAt, &event.Visibility); err != nil {
+			&event.SentAt, &receivedAt, &event.Visibility); err != nil {
 			return SocialSyncResponse{Kind: memSyncKindSocial}, err
+		}
+		if receivedAt > resp.CursorReceivedAt || (receivedAt == resp.CursorReceivedAt && event.EventHash > resp.CursorEventHash) {
+			resp.CursorReceivedAt = receivedAt
+			resp.CursorEventHash = event.EventHash
 		}
 		if json.Unmarshal([]byte(members), &event.Members) != nil || !containsGroupMember(event.Members, req.RequesterNode) {
 			continue
@@ -582,17 +608,17 @@ func (c *Core) ApplySocialSyncResponse(ctx context.Context, peerID string, resp 
 			accepted++
 		}
 	}
-	// Advance the peer watermark only after successfully applying the response
-	// so dropped frames or rate-limited pulls never skip an offline gap.
-	// Subtract a 5-minute clock-skew buffer so slightly ahead/behind peers
-	// never miss boundary events.
-	watermark := now - 300
-	for _, ev := range resp.GroupEvents {
-		if ev.SentAt > watermark {
-			watermark = ev.SentAt
-		}
-	}
+	// Advance the receiver watermark solely from the sender-returned
+	// received_at cursor (plus event_hash tie-breaker) so receiver clock skew
+	// or partial pages never skip unseen events.
+	watermark := resp.CursorReceivedAt
 	if watermark > 0 {
+		c.memSync.mu.Lock()
+		if c.memSync.socialCursorHash == nil {
+			c.memSync.socialCursorHash = make(map[string]string)
+		}
+		c.memSync.socialCursorHash[peerID] = resp.CursorEventHash
+		c.memSync.mu.Unlock()
 		_, _ = c.db.ExecContext(ctx,
 			`INSERT INTO social_seen(peer_id, seen_at) VALUES(?, ?)
 			 ON CONFLICT(peer_id) DO UPDATE SET seen_at = MAX(social_seen.seen_at, excluded.seen_at)`,
@@ -636,7 +662,10 @@ func (c *Core) maybeSocialPull(ctx context.Context, peer string, now time.Time) 
 	if !c.memSyncPullAllowed("social:"+peer, false) {
 		return
 	}
-	_ = c.sendSocial(peer, bus.MsgSocialPull, SocialSyncRequest{Kind: memSyncKindSocial, RequesterNode: c.nodeID, SinceTS: since, Limit: SocialSyncDefaultLimit})
+	c.memSync.mu.Lock()
+	afterHash := c.memSync.socialCursorHash[peer]
+	c.memSync.mu.Unlock()
+	_ = c.sendSocial(peer, bus.MsgSocialPull, SocialSyncRequest{Kind: memSyncKindSocial, RequesterNode: c.nodeID, SinceTS: since, AfterEventHash: afterHash, Limit: SocialSyncDefaultLimit})
 }
 
 func (c *Core) sendSocial(peer, kind string, payload any) bool {

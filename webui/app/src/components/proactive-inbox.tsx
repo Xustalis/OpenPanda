@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, type AssistantCardPreviewFile, type ProactiveDiagnosticsResponse } from '../api/client'
-import { useLocaleRerender } from '../hooks'
+import { busSubscribeChange, useLocaleRerender } from '../hooks'
 import { t } from '../i18n'
 import { navigate } from '../nav'
 import { toast, toastError } from './toast'
@@ -23,8 +23,14 @@ export function ProactiveInbox() {
   const actions = useMemo(() => createInboxActions(api), [])
   const [cards, setCards] = useState<InboxCard[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [paused, setPaused] = useState(false)
   const [pauseBusy, setPauseBusy] = useState(false)
+  const [actionBusy, setActionBusy] = useState('')
+  const [captureBusy, setCaptureBusy] = useState(false)
+  const [correctBusy, setCorrectBusy] = useState(false)
+  const [editBusy, setEditBusy] = useState(false)
+  const [previewLoading, setPreviewLoading] = useState('')
   const [capture, setCapture] = useState('')
   const [correction, setCorrection] = useState('')
   const [preview, setPreview] = useState<{ cardId: string; files: AssistantCardPreviewFile[]; name: string; content: string; binary?: boolean } | null>(null)
@@ -41,11 +47,15 @@ export function ProactiveInbox() {
         api.assistantProactiveDiagnostics().catch(() => null),
       ])
       if (!aliveRef.current) return
+      setLoadError('')
       setCards([...(pulse.cards ?? []), ...(pulse.resolved_cards ?? [])])
       setPaused(pulse.paused)
       setDiag(diagnostics)
     } catch (err) {
-      if (aliveRef.current) toastError(err)
+      if (aliveRef.current) {
+        setLoadError(err instanceof Error ? err.message : String(err))
+        toastError(err)
+      }
     } finally {
       if (aliveRef.current) setLoading(false)
     }
@@ -54,7 +64,26 @@ export function ProactiveInbox() {
   useEffect(() => {
     aliveRef.current = true
     void load()
-    return () => { aliveRef.current = false }
+    let lastAsst: string | undefined
+    const stop = busSubscribeChange((ev) => {
+      if (ev.kinds.includes('reconnect')) {
+        lastAsst = ev.assistantFP
+        void load()
+        return
+      }
+      if (lastAsst === undefined) {
+        lastAsst = ev.assistantFP
+        return
+      }
+      if (ev.assistantFP !== lastAsst) {
+        lastAsst = ev.assistantFP
+        void load()
+      }
+    })
+    return () => {
+      aliveRef.current = false
+      stop()
+    }
   }, [])
 
   const groups = groupCards(cards, Math.floor(Date.now() / 1000))
@@ -62,20 +91,25 @@ export function ProactiveInbox() {
   async function run(what: () => Promise<unknown>, done?: () => void) {
     try {
       await what()
-      if (done) done()
+      if (aliveRef.current && done) done()
       await load()
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     }
   }
 
   async function openPreview(cardId: string) {
+    if (previewLoading) return
+    setPreviewLoading(cardId)
     try {
       const res = await api.assistantPreviewCard(cardId)
+      if (!aliveRef.current) return
       const first = res.files.find((f) => !f.binary) ?? res.files[0]
       setPreview({ cardId, files: res.files, name: first?.name ?? '', content: first?.content ?? '', binary: !!first?.binary })
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setPreviewLoading('')
     }
   }
 
@@ -157,12 +191,20 @@ export function ProactiveInbox() {
           </div>
           {loading ? (
             <p class="dim memory-empty">{t('common.loading')}</p>
+          ) : loadError && cards.length === 0 ? (
+            <div class="memory-empty" role="alert">
+              <p class="gate-error">{loadError}</p>
+              <button type="button" class="btn small" onClick={() => { setLoading(true); void load() }}>
+                {t('common.retry')}
+              </button>
+            </div>
           ) : groups.pending.length === 0 ? (
             <p class="dim memory-empty">{t('inbox.empty')}</p>
           ) : (
             <ul class="memory-entries">
               {groups.pending.map((card) => {
                 const whyFacts = why === card.card_id ? parseWhy(card.why_json) : []
+                const busy = actionBusy === card.card_id
                 return (
                 <li key={card.card_id} class="memory-entry">
                   <div class="memory-entry-main">
@@ -174,17 +216,39 @@ export function ProactiveInbox() {
                   </div>
                   <span class="memory-entry-actions">
                     {card.artifact_path && (
-                      <button type="button" class="btn small" onClick={() => void openPreview(card.card_id)}>
-                        {t('inbox.preview')}
+                      <button type="button" class="btn small" disabled={busy || previewLoading === card.card_id} onClick={() => void openPreview(card.card_id)}>
+                        {previewLoading === card.card_id ? t('common.loading') : t('inbox.preview')}
                       </button>
                     )}
                     <button type="button" class="btn small" onClick={() => setWhy(why === card.card_id ? null : card.card_id)}>
                       {t('inbox.why')}
                     </button>
-                    <button type="button" class="btn small primary" onClick={() => void run(() => actions.accept(card.card_id), () => toast(t('inbox.saved'), 'success'))}>
+                    <button
+                      type="button"
+                      class="btn small primary"
+                      disabled={busy || actionBusy !== ''}
+                      onClick={() => {
+                        setActionBusy(card.card_id)
+                        void run(() => actions.accept(card.card_id), () => {
+                          setPreview((cur) => (cur?.cardId === card.card_id ? null : cur))
+                          toast(t('inbox.saved'), 'success')
+                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
+                      }}
+                    >
                       {t('inbox.accept')}
                     </button>
-                    <button type="button" class="btn small ghost" onClick={() => void run(() => actions.dismiss(card.card_id), () => toast(t('inbox.saved'), 'success'))}>
+                    <button
+                      type="button"
+                      class="btn small ghost"
+                      disabled={busy || actionBusy !== ''}
+                      onClick={() => {
+                        setActionBusy(card.card_id)
+                        void run(() => actions.dismiss(card.card_id), () => {
+                          setPreview((cur) => (cur?.cardId === card.card_id ? null : cur))
+                          toast(t('inbox.saved'), 'success')
+                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
+                      }}
+                    >
                       {t('inbox.dismiss')}
                     </button>
                   </span>
@@ -227,13 +291,16 @@ export function ProactiveInbox() {
                 <button
                   type="button"
                   class="btn small primary"
-                  disabled={preview.binary || preview.files.length === 0 || !preview.name}
-                  onClick={() => void run(
-                    () => actions.editDraft(preview.cardId, preview.name, preview.content),
-                    () => { toast(t('inbox.saved'), 'success'); setPreview(null) },
-                  )}
+                  disabled={editBusy || preview.binary || preview.files.length === 0 || !preview.name}
+                  onClick={() => {
+                    setEditBusy(true)
+                    void run(
+                      () => actions.editDraft(preview.cardId, preview.name, preview.content),
+                      () => { toast(t('inbox.saved'), 'success'); setPreview(null) },
+                    ).finally(() => { if (aliveRef.current) setEditBusy(false) })
+                  }}
                 >
-                  {t('inbox.editSave')}
+                  {editBusy ? t('memory.saving') : t('inbox.editSave')}
                 </button>
                 <button type="button" class="btn small ghost" onClick={() => setPreview(null)}>{t('common.close')}</button>
               </div>
@@ -273,8 +340,10 @@ export function ProactiveInbox() {
             class="memory-search-bar"
             onSubmit={(e) => {
               e.preventDefault()
-              if (!capture.trim()) return
+              if (!capture.trim() || captureBusy) return
+              setCaptureBusy(true)
               void run(() => actions.capture(capture), () => { setCapture(''); toast(t('inbox.saved'), 'success') })
+                .finally(() => { if (aliveRef.current) setCaptureBusy(false) })
             }}
           >
             <input
@@ -282,6 +351,7 @@ export function ProactiveInbox() {
               type="text"
               class="input"
               value={capture}
+              disabled={captureBusy}
               placeholder={t('inbox.capturePlaceholder')}
               aria-label={t('inbox.capture')}
               onInput={(e) => setCapture((e.target as HTMLInputElement).value)}
@@ -289,7 +359,7 @@ export function ProactiveInbox() {
             <button
               type="submit"
               class="btn small primary"
-              disabled={!capture.trim()}
+              disabled={captureBusy || !capture.trim()}
             >
               {t('inbox.captureSend')}
             </button>
@@ -298,14 +368,17 @@ export function ProactiveInbox() {
             class="memory-search-bar"
             onSubmit={(e) => {
               e.preventDefault()
-              if (!correction.trim()) return
+              if (!correction.trim() || correctBusy) return
+              setCorrectBusy(true)
               void run(() => actions.correct(correction), () => { setCorrection(''); toast(t('inbox.saved'), 'success') })
+                .finally(() => { if (aliveRef.current) setCorrectBusy(false) })
             }}
           >
             <input
               type="text"
               class="input"
               value={correction}
+              disabled={correctBusy}
               placeholder={t('inbox.correctionPlaceholder')}
               aria-label={t('inbox.correction')}
               onInput={(e) => setCorrection((e.target as HTMLInputElement).value)}
@@ -313,7 +386,7 @@ export function ProactiveInbox() {
             <button
               type="submit"
               class="btn small"
-              disabled={!correction.trim()}
+              disabled={correctBusy || !correction.trim()}
             >
               {t('inbox.correctionSend')}
             </button>

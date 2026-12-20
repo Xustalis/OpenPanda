@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 const (
@@ -293,14 +293,21 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 			continue
 		}
 		path := filepath.Join(c.vault.Root(), filepath.FromSlash(rel))
-		if cur, rerr := os.ReadFile(path); rerr == nil && sha256Hex(cur) != snap.hash {
+		if cur, rerr := os.ReadFile(path); rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				// User deleted the file while the model was thinking: never resurrect it.
+				rep.Rejected["file:"+rel] = "file_deleted"
+				continue
+			}
+			return rep, rerr
+		} else if sha256Hex(cur) != snap.hash {
 			// Someone edited the file while the model was thinking: never
 			// overwrite it; append the new entries instead.
 			c.appendFallback(snap, newActive, &rep)
 			continue
 		}
 		c.writePreimage(snap)
-		if err := writeFileAtomic(path, []byte(f.Content), 0o600); err != nil {
+		if err := util.WriteFileAtomic(path, []byte(f.Content), 0o600); err != nil {
 			return rep, err
 		}
 		rep.Rewritten = append(rep.Rewritten, rel)
@@ -524,11 +531,11 @@ func (c *Consolidator) recordContradictions(ctx context.Context) {
 // and heartbeat, cron and imported runs are removed structurally, before any
 // prompt is built; they are not a score penalty.
 func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) string {
+	if len(cand.Origins) == 0 {
+		return "untrusted_origin"
+	}
 	for origin := range cand.Origins {
-		if origin == "" {
-			continue
-		}
-		if origin == OriginUntrusted || origin == OriginSystem {
+		if origin == "" || !ValidOrigin(origin) || origin == OriginUntrusted || origin == OriginSystem {
 			return "untrusted_origin"
 		}
 	}
@@ -600,6 +607,9 @@ func (c *Consolidator) cursor(ctx context.Context) int64 {
 }
 
 func (c *Consolidator) saveCursor(ctx context.Context, seq int64) error {
+	if cur := c.cursor(ctx); seq < cur {
+		seq = cur
+	}
 	_, err := c.db.ExecContext(ctx,
 		`INSERT INTO memory_meta(meta_key, meta_value, updated_at) VALUES(?, ?, ?)
 		 ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at`,
@@ -678,6 +688,9 @@ func (c *Consolidator) snapshot() (map[string]fileSnapshot, error) {
 func (c *Consolidator) appendFallback(snap fileSnapshot, entries []Entry, rep *ConsolidationReport) {
 	var fresh []Entry
 	for _, e := range entries {
+		if !ValidSubject(e.Subject) || !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind)) {
+			continue
+		}
 		if !snap.activeKeys[entryKey(e)] {
 			fresh = append(fresh, e)
 		}
@@ -688,7 +701,11 @@ func (c *Consolidator) appendFallback(snap fileSnapshot, entries []Entry, rep *C
 	}
 	path := filepath.Join(c.vault.Root(), filepath.FromSlash(snap.rel))
 	raw, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			rep.Rejected["file:"+snap.rel] = "file_deleted"
+			return
+		}
 		rep.Rejected["file:"+snap.rel] = "append_failed"
 		return
 	}
@@ -697,7 +714,7 @@ func (c *Consolidator) appendFallback(snap fileSnapshot, entries []Entry, rep *C
 		body += "\n" + FormatEntryLine(e)
 		rep.Promoted = append(rep.Promoted, entryKey(e))
 	}
-	if err := writeFileAtomic(path, []byte(body+"\n"), 0o600); err != nil {
+	if err := util.WriteFileAtomic(path, []byte(body+"\n"), 0o600); err != nil {
 		rep.Rejected["file:"+snap.rel] = "append_failed"
 		return
 	}
@@ -832,16 +849,4 @@ func canonicalCandidateKey(text string) string {
 		return strings.TrimSpace(text)
 	}
 	return s
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("memory: replace %s: %w", filepath.Base(path), err)
-	}
-	return nil
 }

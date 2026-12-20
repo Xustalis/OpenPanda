@@ -1025,3 +1025,73 @@ experimental_bearer_token = "private-config-token"
 		t.Fatalf("unexpected probe target: %+v", spec)
 	}
 }
+
+func TestProbeEnvKeyDeniesOpenPandaAndScopesOpencodeAuth(t *testing.T) {
+	for _, denied := range []string{"OPENPANDA_API_KEY", "OPENPANDA_AUTH_TOKEN", "STRIPE_API_KEY", "CUSTOM_SECRET_API_KEY", "GITHUB_TOKEN", ""} {
+		if probeEnvKeyAllowed(denied) {
+			t.Fatalf("probeEnvKeyAllowed accepted disallowed key %q", denied)
+		}
+	}
+	for _, allowed := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DEEPSEEK_API_KEY", "MINIMAX_CN_API_KEY"} {
+		if !probeEnvKeyAllowed(allowed) {
+			t.Fatalf("probeEnvKeyAllowed rejected legitimate provider key %q", allowed)
+		}
+	}
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(home, ".config", "opencode", "opencode.json"),
+		`{"model":"a/m","provider":{"a":{"options":{"baseURL":"https://a.example/v1"}}}}`)
+	mustWrite(t, filepath.Join(home, ".local", "share", "opencode", "auth.json"),
+		`{"b":{"apiKey":"secret-from-b"}}`)
+	ep, _, prov := opencodeConfigTarget(home)
+	if ep != "https://a.example/v1" || prov != "a" {
+		t.Fatalf("unexpected opencode target: ep=%q prov=%q", ep, prov)
+	}
+	if key := opencodeAuthKey(home, prov); key != "" {
+		t.Fatalf("opencodeAuthKey leaked provider b credential: %q", key)
+	}
+	// Fallback without provider prefix must pick deterministically (alphabetical).
+	home2 := t.TempDir()
+	mustWrite(t, filepath.Join(home2, ".config", "opencode", "opencode.json"),
+		`{"model":"m","provider":{"z":{"options":{"baseURL":"https://z.example/v1"}},"a":{"options":{"baseURL":"https://a.example/v1"}}}}`)
+	for range 10 {
+		ep, _, prov := opencodeConfigTarget(home2)
+		if ep != "https://a.example/v1" || prov != "a" {
+			t.Fatalf("opencodeConfigTarget non-deterministic: ep=%q prov=%q", ep, prov)
+		}
+	}
+}
+
+func TestProbeModelOnceRefusesMetadataAndStripsCrossHostHeaders(t *testing.T) {
+	if v := probeModelOnce(ProbeSpec{Endpoint: "https://169.254.169.254/v1", APIType: config.APITypeOpenAI}); v.OK || !strings.Contains(v.Detail, "metadata") {
+		t.Fatalf("expected metadata refusal, got %+v", v)
+	}
+	var dstHit bool
+	var srcAuth, srcAPIKey, dstAuth, dstAPIKey string
+	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dstHit = true
+		dstAuth = r.Header.Get("Authorization")
+		dstAPIKey = r.Header.Get("x-api-key")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dst.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srcAuth = r.Header.Get("Authorization")
+		srcAPIKey = r.Header.Get("x-api-key")
+		http.Redirect(w, r, dst.URL+"/v1/messages", http.StatusTemporaryRedirect)
+	}))
+	defer src.Close()
+	v := probeModelOnce(ProbeSpec{
+		Endpoint: src.URL,
+		APIType:  config.APITypeAnthropic,
+		APIKey:   "secret-redirect-key",
+	})
+	if !v.OK || !dstHit {
+		t.Fatalf("expected redirect probe to reach dst: verdict=%+v dstHit=%v", v, dstHit)
+	}
+	if srcAuth == "" || srcAPIKey == "" {
+		t.Fatalf("expected initial request to src to carry auth headers: auth=%q key=%q", srcAuth, srcAPIKey)
+	}
+	if dstAuth != "" || dstAPIKey != "" {
+		t.Fatalf("cross-host redirect retained credentials: auth=%q key=%q", dstAuth, dstAPIKey)
+	}
+}

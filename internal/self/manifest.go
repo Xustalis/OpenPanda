@@ -199,6 +199,8 @@ var CriticalPathPrefixes = []string{
 	"internal/proactive/",
 	"internal/decision/",
 	"internal/intent/",
+	"internal/core/",
+	"internal/askengine/",
 	// Executable payloads that leave this project's Go build: the Python
 	// adapters, voice sidecars and hardware drivers are installed next to the
 	// binary and run on every task, tests/ is executed by the gate itself,

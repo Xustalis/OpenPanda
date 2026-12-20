@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/channel"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/i18n"
 )
 
 type channelQRSession struct {
@@ -114,9 +116,10 @@ type panelChannelSink struct {
 }
 
 func (s *panelChannelSink) Ask(ctx context.Context, sessionID, text string, _ []string, onProgress func(channel.AskProgress)) (string, error) {
+	loc := s.h.locale()
 	eng := s.h.currentEngine()
 	if eng == nil {
-		return "", errors.New("未配置模型，请先在设置→模型中配置一个可用模型")
+		return "", errors.New(i18n.T(loc, "channel.err.noModel"))
 	}
 	res, err := eng.AskTurnsScoped(ctx, nil, text, askengine.AskScope{SessionID: sessionID}, false, askengine.StreamCallbacks{
 		OnProgress: func(ev askengine.Progress) {
@@ -135,12 +138,13 @@ func (s *panelChannelSink) Ask(ctx context.Context, sessionID, text string, _ []
 		return res.Answer, nil
 	}
 	if res.TaskID != "" {
-		return fmt.Sprintf("任务 `%s` 已提交。", res.TaskID), nil
+		return i18n.Tf(loc, "channel.reply.submitted", "id", res.TaskID), nil
 	}
-	return "已完成。", nil
+	return i18n.T(loc, "channel.reply.done"), nil
 }
 
 func (s *panelChannelSink) ResolveApproval(ctx context.Context, taskID, action, _ string) (string, error) {
+	loc := s.h.locale()
 	if s.h.db == nil {
 		return "", errors.New("database not attached")
 	}
@@ -152,7 +156,7 @@ func (s *panelChannelSink) ResolveApproval(ctx context.Context, taskID, action, 
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("已拒绝任务 `%s`。", taskID), nil
+		return i18n.Tf(loc, "channel.reply.rejected", "id", taskID), nil
 	}
 	_, err := s.h.db.ExecContext(ctx,
 		`UPDATE tasks SET state = 'queued', approval_disposition = 'approved', updated_at = ? WHERE task_id = ? AND state = 'review'`,
@@ -160,27 +164,36 @@ func (s *panelChannelSink) ResolveApproval(ctx context.Context, taskID, action, 
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("已批准任务 `%s`，正在恢复执行。", taskID), nil
+	return i18n.Tf(loc, "channel.reply.approved", "id", taskID), nil
 }
 
 func (s *panelChannelSink) StatusSummary(ctx context.Context) (string, error) {
+	loc := s.h.locale()
 	if s.h.db == nil {
-		return "OpenPanda 在线", nil
+		return i18n.T(loc, "channel.status.online"), nil
 	}
 	var queued, running, review int
 	_ = s.h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = 'queued'`).Scan(&queued)
 	_ = s.h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = 'running'`).Scan(&running)
 	_ = s.h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = 'review'`).Scan(&review)
 	name := "OpenPanda"
-	if s.h.cfg != nil && s.h.cfg.Node.Name != "" {
-		name = s.h.cfg.Node.Name
-	}
-	return fmt.Sprintf("节点：`%s`\n运行中：%d | 排队中：%d | 待审批：%d", name, running, queued, review), nil
+	s.h.readCfg(func(c *config.Config) {
+		if c.Node.Name != "" {
+			name = c.Node.Name
+		}
+	})
+	return i18n.Tf(loc, "channel.status.summary",
+		"name", name,
+		"running", strconv.Itoa(running),
+		"queued", strconv.Itoa(queued),
+		"review", strconv.Itoa(review),
+	), nil
 }
 
 func (s *panelChannelSink) NodesSummary(ctx context.Context) (string, error) {
+	loc := s.h.locale()
 	if s.h.db == nil {
-		return "- 本机在线", nil
+		return i18n.T(loc, "channel.nodes.localOnline"), nil
 	}
 	rows, err := s.h.db.QueryContext(ctx, `SELECT node_id, name, status FROM nodes ORDER BY name`)
 	if err != nil {
@@ -195,14 +208,15 @@ func (s *panelChannelSink) NodesSummary(ctx context.Context) (string, error) {
 		}
 	}
 	if len(lines) == 0 {
-		return "- 本机在线", nil
+		return i18n.T(loc, "channel.nodes.localOnline"), nil
 	}
 	return strings.Join(lines, "\n"), nil
 }
 
 func (s *panelChannelSink) CancelSession(ctx context.Context, sessionID string) (string, error) {
+	loc := s.h.locale()
 	if s.h.db == nil {
-		return "无活动任务", nil
+		return i18n.T(loc, "channel.cancel.none"), nil
 	}
 	res, err := s.h.db.ExecContext(ctx,
 		`UPDATE tasks SET state = 'canceled', updated_at = ? WHERE session_id = ? AND state IN ('queued','running','review')`,
@@ -211,7 +225,7 @@ func (s *panelChannelSink) CancelSession(ctx context.Context, sessionID string) 
 		return "", err
 	}
 	n, _ := res.RowsAffected()
-	return fmt.Sprintf("已取消 %d 个活动任务。", n), nil
+	return i18n.Tf(loc, "channel.cancel.done", "count", strconv.FormatInt(n, 10)), nil
 }
 
 func (s *panelChannelSink) TranscribeAudio(_ context.Context, _ string) (string, error) {
@@ -224,6 +238,8 @@ func (h *handler) reloadChannelGateway() {
 	if h.db == nil || h.cfg == nil {
 		return
 	}
+	var ch config.ChannelsConfig
+	h.readCfg(func(c *config.Config) { ch = c.Channels })
 	h.channelMu.Lock()
 	defer h.channelMu.Unlock()
 
@@ -232,12 +248,12 @@ func (h *handler) reloadChannelGateway() {
 		h.channelStop = nil
 		h.channelGW = nil
 	}
-	if !h.cfg.Channels.Enabled || len(h.cfg.Channels.ActivePlatforms()) == 0 {
+	if !ch.Enabled || len(ch.ActivePlatforms()) == 0 {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	gw := channel.NewGateway(channel.NewStore(h.db), &panelChannelSink{h: h}, slog.Default())
-	if channel.RegisterFromConfig(gw, h.cfg.Channels) == 0 {
+	if channel.RegisterFromConfig(gw, ch) == 0 {
 		cancel()
 		return
 	}
@@ -258,9 +274,11 @@ func (h *handler) pushChannelApproval(tk core.Task) {
 		return
 	}
 	nodeName := "OpenPanda"
-	if h.cfg != nil && h.cfg.Node.Name != "" {
-		nodeName = h.cfg.Node.Name
-	}
+	h.readCfg(func(c *config.Config) {
+		if c.Node.Name != "" {
+			nodeName = c.Node.Name
+		}
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = gw.PushApproval(ctx, channel.ApprovalRequest{
@@ -282,11 +300,57 @@ func (h *handler) persistChannels(next config.ChannelsConfig) error {
 			return err
 		}
 	}
-	if h.cfg != nil {
-		h.cfg.Channels = next
+	if err := h.mutateCfgErr(func(c *config.Config) error {
+		c.Channels = next
+		return nil
+	}); err != nil {
+		return err
 	}
 	h.reloadChannelGateway()
 	return nil
+}
+
+// mutateChannels applies a read-modify-write update to c.Channels under the
+// config write lock, persists to disk before committing in memory, and
+// hot-reloads the live gateway outside the lock.
+func (h *handler) mutateChannels(mutate func(*config.ChannelsConfig)) error {
+	var next config.ChannelsConfig
+	var mutated bool
+	if err := h.mutateCfgErr(func(c *config.Config) error {
+		mutated = true
+		next = c.Channels
+		mutate(&next)
+		if err := next.Validate(); err != nil {
+			return err
+		}
+		if h.configPath != "" {
+			if err := config.UpdateChannelsSection(h.configPath, next); err != nil {
+				return err
+			}
+		}
+		c.Channels = next
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !mutated {
+		mutate(&next)
+		return h.persistChannels(next)
+	}
+	h.reloadChannelGateway()
+	return nil
+}
+
+func (h *handler) requestLocale(r *http.Request) i18n.Locale {
+	if loc := h.locale(); loc != "" {
+		return loc
+	}
+	if r != nil {
+		if loc := parseAcceptLanguage(r.Header.Get("Accept-Language")); loc != "" {
+			return loc
+		}
+	}
+	return i18n.English
 }
 
 // getChannels serves GET /api/channels — returns configured mobile IM
@@ -303,9 +367,7 @@ func (h *handler) getChannels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ch config.ChannelsConfig
-	if h.cfg != nil {
-		ch = h.cfg.Channels
-	}
+	h.readCfg(func(c *config.Config) { ch = c.Channels })
 	platforms := ch.ActivePlatforms()
 	if platforms == nil {
 		platforms = []string{}
@@ -349,9 +411,7 @@ func (h *handler) startChannelQR(w http.ResponseWriter, r *http.Request) {
 	switch plat {
 	case channel.PlatformWeixin:
 		base := ""
-		if h.cfg != nil {
-			base = h.cfg.Channels.Weixin.BaseURL
-		}
+		h.readCfg(func(c *config.Config) { base = c.Channels.Weixin.BaseURL })
 		res, err := channel.StartWeixinQR(r.Context(), base)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
@@ -456,28 +516,25 @@ func (h *handler) pollChannelQR(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.deleteQRSession(sid)
-		var next config.ChannelsConfig
-		if h.cfg != nil {
-			next = h.cfg.Channels
-		}
 		baseURL := st.BaseURL
 		if baseURL == "" {
 			baseURL = sess.BaseOrDom
 		}
-		next.Enabled = true
-		next.Weixin = config.WeixinConfig{
-			Enabled:     true,
-			BotToken:    st.BotToken,
-			BotID:       st.BotID,
-			OwnerUserID: st.UserID,
-			BaseURL:     baseURL,
-		}
-		if err := h.persistChannels(next); err != nil {
+		if err := h.mutateChannels(func(ch *config.ChannelsConfig) {
+			ch.Enabled = true
+			ch.Weixin = config.WeixinConfig{
+				Enabled:     true,
+				BotToken:    st.BotToken,
+				BotID:       st.BotID,
+				OwnerUserID: st.UserID,
+				BaseURL:     baseURL,
+			}
+		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		if h.db != nil && st.UserID != "" {
-			_, _ = channel.NewStore(h.db).UpsertBinding(r.Context(), channel.PlatformWeixin, st.UserID, st.UserID, "微信本人")
+			_, _ = channel.NewStore(h.db).UpsertBinding(r.Context(), channel.PlatformWeixin, st.UserID, st.UserID, i18n.T(h.requestLocale(r), "channel.owner.weixin"))
 		}
 		writeJSON(w, map[string]any{
 			"status":    "confirmed",
@@ -496,18 +553,15 @@ func (h *handler) pollChannelQR(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.deleteQRSession(sid)
-		var next config.ChannelsConfig
-		if h.cfg != nil {
-			next = h.cfg.Channels
-		}
-		next.Enabled = true
-		next.Feishu = config.FeishuConfig{
-			Enabled:   true,
-			AppID:     st.AppID,
-			AppSecret: st.AppSecret,
-			Domain:    sess.BaseOrDom,
-		}
-		if err := h.persistChannels(next); err != nil {
+		if err := h.mutateChannels(func(ch *config.ChannelsConfig) {
+			ch.Enabled = true
+			ch.Feishu = config.FeishuConfig{
+				Enabled:   true,
+				AppID:     st.AppID,
+				AppSecret: st.AppSecret,
+				Domain:    sess.BaseOrDom,
+			}
+		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -515,7 +569,7 @@ func (h *handler) pollChannelQR(w http.ResponseWriter, r *http.Request) {
 		if h.db != nil {
 			store := channel.NewStore(h.db)
 			if st.OpenID != "" {
-				_, _ = store.UpsertBinding(r.Context(), channel.PlatformFeishu, st.OpenID, st.OpenID, "飞书本人")
+				_, _ = store.UpsertBinding(r.Context(), channel.PlatformFeishu, st.OpenID, st.OpenID, i18n.T(h.requestLocale(r), "channel.owner.feishu"))
 			} else if pc, err := store.CreatePairingCode(r.Context(), channel.PlatformFeishu, channel.DefaultPairingTTL); err == nil {
 				pairCode = pc.Code
 			}
@@ -547,8 +601,8 @@ func (h *handler) connectTelegramQuick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := strings.TrimSpace(req.BotToken)
-	if tok == "" && h.cfg != nil {
-		tok = strings.TrimSpace(h.cfg.Channels.Telegram.BotToken)
+	if tok == "" {
+		h.readCfg(func(c *config.Config) { tok = strings.TrimSpace(c.Channels.Telegram.BotToken) })
 	}
 	if tok == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("bot_token is required"))
@@ -557,17 +611,14 @@ func (h *handler) connectTelegramQuick(w http.ResponseWriter, r *http.Request) {
 	drv := channel.NewTelegramDriver(config.TelegramConfig{Enabled: true, BotToken: tok})
 	info, err := drv.GetMe(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("telegram token 校验失败：%w", err))
+		writeErr(w, http.StatusBadRequest, errors.New(i18n.Tf(h.requestLocale(r), "channel.err.telegramToken", "err", err.Error())))
 		return
 	}
 
-	var next config.ChannelsConfig
-	if h.cfg != nil {
-		next = h.cfg.Channels
-	}
-	next.Enabled = true
-	next.Telegram = config.TelegramConfig{Enabled: true, BotToken: tok}
-	if err := h.persistChannels(next); err != nil {
+	if err := h.mutateChannels(func(ch *config.ChannelsConfig) {
+		ch.Enabled = true
+		ch.Telegram = config.TelegramConfig{Enabled: true, BotToken: tok}
+	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -614,7 +665,7 @@ func (h *handler) connectQQQuick(w http.ResponseWriter, r *http.Request) {
 	if tok := strings.TrimSpace(req.Token); tok != "" && (appID == "" || appSecret == "") {
 		parts := strings.SplitN(tok, ":", 2)
 		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-			writeErr(w, http.StatusBadRequest, errors.New("请按 AppID:AppSecret 格式粘贴（中间用英文冒号分隔）"))
+			writeErr(w, http.StatusBadRequest, errors.New(i18n.T(h.requestLocale(r), "channel.err.qqFormat")))
 			return
 		}
 		appID = strings.TrimSpace(parts[0])
@@ -625,18 +676,15 @@ func (h *handler) connectQQQuick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var next config.ChannelsConfig
-	if h.cfg != nil {
-		next = h.cfg.Channels
-	}
-	next.Enabled = true
-	next.QQ = config.QQConfig{
-		Enabled:   true,
-		AppID:     appID,
-		AppSecret: appSecret,
-		Sandbox:   req.Sandbox,
-	}
-	if err := h.persistChannels(next); err != nil {
+	if err := h.mutateChannels(func(ch *config.ChannelsConfig) {
+		ch.Enabled = true
+		ch.QQ = config.QQConfig{
+			Enabled:   true,
+			AppID:     appID,
+			AppSecret: appSecret,
+			Sandbox:   req.Sandbox,
+		}
+	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -664,9 +712,7 @@ func (h *handler) disconnectChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var next config.ChannelsConfig
-	if h.cfg != nil {
-		next = h.cfg.Channels
-	}
+	h.readCfg(func(c *config.Config) { next = c.Channels })
 	switch strings.ToLower(strings.TrimSpace(req.Platform)) {
 	case channel.PlatformWeixin:
 		next.Weixin.Enabled = false
@@ -702,8 +748,13 @@ func (h *handler) saveChannelsConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
 		return
 	}
-	if h.cfg != nil {
-		prev := h.cfg.Channels
+	var prev config.ChannelsConfig
+	var hasCfg bool
+	h.readCfg(func(c *config.Config) {
+		prev = c.Channels
+		hasCfg = true
+	})
+	if hasCfg {
 		if strings.TrimSpace(req.Weixin.BotToken) == "" {
 			req.Weixin.BotToken = prev.Weixin.BotToken
 		}

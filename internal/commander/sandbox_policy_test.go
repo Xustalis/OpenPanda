@@ -181,3 +181,33 @@ func TestStrictModeDeniesNodeSecretReads(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxHardeningNilCfgSidecarsAndNoSliceMutation(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	prot := ProtectedPaths(nil, "/cfg/config.yaml", "/cfg/capabilities.yaml")
+	wantState := filepath.Join(stateDir, "openpanda")
+	wantAuth := filepath.Join(wantState, "auth.json")
+	if !contains(prot, wantState) || !contains(prot, wantAuth) || !contains(prot, "/cfg/config.yaml") {
+		t.Fatalf("ProtectedPaths(nil) missing state/auth/config: %v", prot)
+	}
+
+	for _, dbName := range []string{"/data/p.sqlite", "/data/p.sqlite3"} {
+		cfg := &config.Config{}
+		cfg.Storage.DBPath = dbName
+		secrets := SecretReadDenyPaths(cfg, "", "")
+		if !contains(secrets, dbName+"-wal") || !contains(secrets, dbName+"-shm") {
+			t.Fatalf("SecretReadDenyPaths missing sidecars for %s: %v", dbName, secrets)
+		}
+	}
+
+	backing := make([]string, 1, 4)
+	backing[0] = "/caller-deny"
+	SetSandboxConfig(config.SandboxConfig{Mode: "standard", DenyWritePaths: backing}, []string{"/protected"}, nil)
+	t.Cleanup(func() { security.SetBasePolicy(security.Policy{Mode: security.ModeOff, AllowNetwork: true}) })
+	full := backing[:cap(backing)]
+	if contains(full, "/protected") {
+		t.Fatalf("SetSandboxConfig mutated caller DenyWritePaths backing array: %v", full)
+	}
+}

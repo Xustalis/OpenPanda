@@ -108,6 +108,8 @@ def make_config():
             "  artifact_path: %s\n"
             "  context_path: %s\n"
             "  memory_path: %s\n"
+            "  projects_path: %s\n"
+            "  skills_path: %s\n"
             "ui:\n"
             "  onboarded: true\n"
             "  terms_accepted: true\n"
@@ -116,7 +118,7 @@ def make_config():
             "  terms_version: %s\n"
             "  locale: en\n"
             % tuple([os.path.join(tmp, n) for n in
-                     ("panda.db", "artifacts", "context", "memory")] + [version])
+                     ("panda.db", "artifacts", "context", "memory", "projects", "skills")] + [version])
         )
     return path
 
@@ -144,7 +146,9 @@ def run(env_overrides, keys):
     # to zero columns and there is nothing to read.
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
-    env = dict(os.environ, TERM="xterm-256color", OPENPANDA_LANG="en", NO_COLOR="1")
+    cfg_dir = os.path.dirname(os.path.abspath(CFG))
+    env = dict(os.environ, TERM="xterm-256color", OPENPANDA_LANG="en", NO_COLOR="1",
+               HOME=cfg_dir, XDG_STATE_HOME=cfg_dir, XDG_DATA_HOME=cfg_dir)
     env.pop("PANDA_MOUSE", None)
     env.update(env_overrides)
 

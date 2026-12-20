@@ -614,6 +614,7 @@ func (h *handler) assistantPromoteJournalEntry(w http.ResponseWriter, r *http.Re
 // personalized peer cards, recent single-hop peer_notes, and persistent group
 // rosters/messages reconstructed from peer_group_events.
 func (h *handler) assistantGetPeerCircle(w http.ResponseWriter, r *http.Request) {
+	loc := h.requestLocale(r)
 	peers := []peerCardView{}
 	notes := []peerNoteView{}
 	groups := []peerGroupView{}
@@ -624,7 +625,7 @@ func (h *handler) assistantGetPeerCircle(w http.ResponseWriter, r *http.Request)
 		localName, localBio := h.peerProfile(r.Context(), localID)
 		peers = append(peers, peerCardView{
 			NodeID: localID, DisplayName: localName, Bio: localBio,
-			StatusLine: "本机在线", Online: true,
+			StatusLine: i18n.T(loc, "partner.status.localOnline"), Online: true, IsSelf: true,
 		})
 
 		candidates := []peerCardView{}
@@ -640,9 +641,9 @@ func (h *handler) assistantGetPeerCircle(w http.ResponseWriter, r *http.Request)
 				if rows.Scan(&peer.NodeID, &peer.DisplayName, &peer.Bio, &status) == nil {
 					peer.Online = strings.EqualFold(status, "online")
 					if peer.Online {
-						peer.StatusLine = "在线"
+						peer.StatusLine = i18n.T(loc, "partner.status.online")
 					} else {
-						peer.StatusLine = "暂离"
+						peer.StatusLine = i18n.T(loc, "partner.status.away")
 					}
 					candidates = append(candidates, peer)
 				}
@@ -721,7 +722,7 @@ func (h *handler) assistantGetPeerCircle(w http.ResponseWriter, r *http.Request)
 				group.MemberIDs = append([]string(nil), rr.memberIDs...)
 			}
 			if _, known := byID[rr.fromID]; !known && strings.TrimSpace(rr.fromName) != "" {
-				byID[rr.fromID] = peerCardView{NodeID: rr.fromID, DisplayName: rr.fromName, StatusLine: "暂离"}
+				byID[rr.fromID] = peerCardView{NodeID: rr.fromID, DisplayName: rr.fromName, StatusLine: i18n.T(loc, "partner.status.away")}
 			}
 		}
 		// Keep newest maxMessagesPerGroup messages per group while preserving ASC order.
@@ -749,7 +750,7 @@ func (h *handler) assistantGetPeerCircle(w http.ResponseWriter, r *http.Request)
 					// The roster is authoritative even while a member is not in
 					// the local directory cache. Keep a neutral card instead of
 					// silently shrinking the group.
-					member = peerCardView{NodeID: memberID, DisplayName: memberID, StatusLine: "暂离"}
+					member = peerCardView{NodeID: memberID, DisplayName: memberID, StatusLine: i18n.T(loc, "partner.status.away")}
 				}
 				group.Members = append(group.Members, member)
 			}
@@ -773,6 +774,7 @@ type peerCardView struct {
 	Bio         string `json:"bio"`
 	StatusLine  string `json:"status_line"`
 	Online      bool   `json:"online"`
+	IsSelf      bool   `json:"is_self,omitempty"`
 	UnreadCount int    `json:"unread_count"`
 }
 
@@ -925,9 +927,10 @@ func (h *handler) assistantCreatePeerGroup(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	loc := h.requestLocale(r)
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
-		title = "Panda 同行群聊"
+		title = i18n.T(loc, "partner.group.defaultTitle")
 	}
 	localID := h.localNodeID()
 	remote, err := h.meshGroupMembers(r.Context(), localID, req.PeerIDs)
@@ -967,7 +970,7 @@ func (h *handler) assistantCreatePeerGroup(w http.ResponseWriter, r *http.Reques
 	}
 	sent, pending := h.fanOutPeerGroupEvent(r.Context(), event)
 	localName, _ := h.peerProfile(r.Context(), localID)
-	intro := "同行群聊已建好，成员：" + localName + " 等 " + strconv.Itoa(len(members)) + " 位 Panda。群消息会直接送达每位在线成员，离线成员上线后补拉。"
+	intro := i18n.Tf(loc, "partner.group.intro", "name", localName, "count", strconv.Itoa(len(members)))
 	if updated, aerr := h.sessions.AppendTurn(sess.ID, sessions.Turn{
 		Role: "assistant", Text: intro, Kind: "answer",
 		IdempotencyKey: "peer_group:intro:" + sess.ID, TS: time.Now().Unix(),
@@ -1385,11 +1388,12 @@ func (h *handler) resolveImageRecognizer() (proactive.ImageScheduleRecognizer, e
 	if !found {
 		return nil, errors.New("no multimodal vision model configured")
 	}
-	return panelVisionRecognizer{cfg: chosen}, nil
+	return panelVisionRecognizer{cfg: chosen, loc: h.locale()}, nil
 }
 
 type panelVisionRecognizer struct {
 	cfg config.ModelConfig
+	loc i18n.Locale
 }
 
 func (v panelVisionRecognizer) RecognizeSchedule(ctx context.Context, img []byte) (string, error) {
@@ -1409,7 +1413,7 @@ func (v panelVisionRecognizer) RecognizeSchedule(ctx context.Context, img []byte
 		"messages": []map[string]any{{
 			"role": "user",
 			"content": []map[string]any{
-				{"type": "text", "text": "请把这张日程表里的每一条日程按「HH:MM 事项名称」逐行提取出来，不要添加解释。"},
+				{"type": "text", "text": i18n.T(v.loc, "partner.vision.schedulePrompt")},
 				{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
 			},
 		}},

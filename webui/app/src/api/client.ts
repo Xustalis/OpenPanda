@@ -210,7 +210,7 @@ export function clearToken(): void {
 let sessionToken = ''
 
 /** The token for the current session — localStorage or the session fallback.
- *  Used by both header-based fetches and the ?token= EventSource URL. */
+ *  Sent in the `Authorization: Bearer <token>` header by fetches and SSE. */
 export function currentToken(): string {
   const token = getToken() || sessionToken
   if (token && !isHeaderSafeToken(token)) {
@@ -243,14 +243,38 @@ if (typeof location !== 'undefined') {
 
 const unauthorizedListeners = new Set<() => void>()
 
+function isAbortOrTimeout(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const name = (err as { name?: unknown }).name
+  return name === 'AbortError' || name === 'TimeoutError'
+}
+
+function combineSignals(timeoutMs: number, caller?: AbortSignal): AbortSignal | undefined {
+  if (timeoutMs <= 0) return caller
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (!caller) return timeout
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([caller, timeout])
+  return caller.aborted ? caller : timeout
+}
+
 /** Multipart variant of request(): the browser sets the boundary, so no
  *  Content-Type is set by hand. No retry — a streamed body cannot be re-read. */
-async function upload<T>(method: string, path: string, body: FormData): Promise<T> {
+async function upload<T>(
+  method: string,
+  path: string,
+  body: FormData,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<T> {
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
 
-  const res = await fetch(path, { method, headers, body })
+  const res = await fetch(path, {
+    method,
+    headers,
+    body,
+    signal: combineSignals(opts?.timeoutMs ?? 120_000, opts?.signal),
+  })
   if (!res.ok) {
     if (res.status === 401) {
       clearToken()
@@ -285,7 +309,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
-  opts?: { timeoutMs?: number; headers?: Record<string, string> },
+  opts?: { timeoutMs?: number; headers?: Record<string, string>; signal?: AbortSignal },
 ): Promise<T> {
   const headers: Record<string, string> = { ...opts?.headers }
   const token = currentToken()
@@ -305,7 +329,7 @@ async function request<T>(
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+        signal: combineSignals(timeoutMs, opts?.signal),
       })
       if (!res.ok) {
         if (res.status === 401) {
@@ -318,8 +342,8 @@ async function request<T>(
       return (await res.json()) as T
     } catch (err) {
       lastErr = err
-      // Fail fast on client errors (4xx) or non-retryable requests
-      if (err instanceof ApiError && err.status < 500) {
+      // Fail fast on client errors (4xx), timeouts, caller aborts, or non-retryable requests
+      if ((err instanceof ApiError && err.status < 500) || isAbortOrTimeout(err) || opts?.signal?.aborted) {
         throw err
       }
       if (attempt < maxAttempts) {
@@ -1526,11 +1550,20 @@ export const api = {
   assistantJournal(): Promise<AssistantJournalResponse> {
     return request('GET', '/api/assistant/journal')
   },
-  assistantPromoteJournal(body: { entry_id?: string; content?: string }): Promise<{ ok: boolean; entry_id: string }> {
+  assistantUpdateJournal(body: { granularity: 'daily' | 'monthly' | 'yearly'; period_key: string; content: string }): Promise<{ ok: boolean }> {
+    return request('PUT', '/api/assistant/journal', body)
+  },
+  assistantDeleteJournal(body: { granularity: 'daily' | 'monthly' | 'yearly'; period_key: string }): Promise<{ ok: boolean }> {
+    return request('DELETE', '/api/assistant/journal', body)
+  },
+  assistantPromoteJournal(body: { entry_id?: string; content?: string; subject?: string }): Promise<{ ok: boolean; entry_id: string }> {
     return request('POST', '/api/assistant/journal/promote', body)
   },
   assistantRevokeJournalPromotion(entryId: string): Promise<{ ok: boolean }> {
     return request('POST', '/api/assistant/journal/revoke', { entry_id: entryId })
+  },
+  assistantPersuadePropose(body: { entry_id: string; peer_id: string; peer_name?: string }): Promise<{ ok: boolean; proposal: { persuasion_id: string; digest: string; peer_id: string; proposed_summary: string } }> {
+    return request('POST', '/api/assistant/persuade/propose', body)
   },
   pendingShares(): Promise<{ persuasion_id: string; digest: string; peer_id: string; proposed_summary: string }[]> {
     return request('GET', '/api/assistant/persuade/pending')
@@ -1576,6 +1609,15 @@ export const api = {
   },
   assistantBrainStatus(): Promise<AssistantBrainStatus> {
     return request('GET', '/api/assistant/brain')
+  },
+  assistantBrainOrphans(): Promise<{ ok: boolean; orphans: AssistantOrphanSegment[] }> {
+    return request('GET', '/api/assistant/brain/orphans')
+  },
+  assistantProtectedRelationships(): Promise<{ ok: boolean; relationships: AssistantProtectedRelationship[] }> {
+    return request('GET', '/api/assistant/relationships')
+  },
+  assistantConfirmProtectedRelationship(personId: string): Promise<{ ok: boolean; person_id: string }> {
+    return request('POST', `/api/assistant/relationships/${encodeURIComponent(personId)}/confirm`)
   },
   assistantBrainSyncNow(peerUrl?: string): Promise<AssistantBrainSyncNowResponse> {
     return request('POST', '/api/assistant/brain/sync-now', peerUrl ? { peer_url: peerUrl } : {})
@@ -3804,12 +3846,14 @@ export async function askSessionStream(
  *  vocabulary — a side ask is the same engine with a different scope — so the
  *  decode lives once, next to neither caller. */
 function dispatchAskEvent(event: string, data: string, h: AskStreamHandlers): void {
-  let payload: any
+  let raw: unknown
   try {
-    payload = JSON.parse(data)
+    raw = JSON.parse(data)
   } catch {
     return
   }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+  const payload = raw as Record<string, any>
   if (event === 'reasoning') h.onReasoning(payload.text ?? '')
   else if (event === 'activity') h.onActivity?.(payload as OperationActivity)
   else if (event === 'delta') h.onDelta(payload.text ?? '')
@@ -3962,9 +4006,8 @@ export interface SubscribeEventsOptions {
  * happened while the link was down — the same "refetch after reconnect"
  * semantics the old EventSource path had.
  *
- * Authentication rides in an Authorization header via openSSE; the URL stays
- * token-free (the server still accepts ?token= for legacy clients, but this
- * client never puts the secret in a URL).
+ * Authentication rides in an Authorization: Bearer header via openSSE; the URL
+ * stays token-free.
  */
 export function subscribeEvents(opts: SubscribeEventsOptions): Promise<void> {
   const params = new URLSearchParams()
@@ -4593,6 +4636,26 @@ export interface CalendarUndoToken {
   expires_at?: string
 }
 
+export interface AssistantOrphanSegment {
+  orphan_id: string
+  epoch: number
+  node_name: string
+  start_seq: number
+  end_seq: number
+  chain_hash: string
+  summary: string
+  recorded_at: number
+}
+
+export interface AssistantProtectedRelationship {
+  person_id: string
+  name: string
+  relation: string
+  status: string
+  note?: string
+  updated_at: number
+}
+
 export interface LocalJournalItem {
   granularity: 'daily' | 'monthly' | 'yearly'
   period_key: string
@@ -4617,6 +4680,7 @@ export interface PeerCircleCard {
   status_line: string
   online: boolean
   unread_count: number
+  is_self?: boolean
 }
 
 export interface PeerCircleGroup {

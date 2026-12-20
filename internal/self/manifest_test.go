@@ -228,12 +228,13 @@ index 1..2 100644
 		"adapters/claude_code.py", "extensions/voice/tts.py",
 		"drivers/panda-input", "tests/adapter_contract_test.py",
 		"cmd/panda/main.go",
+		"internal/core/x.go", "internal/askengine/x.go",
 	} {
 		if !IsCriticalPath(p) {
 			t.Fatalf("%s must be critical", p)
 		}
 	}
-	for _, p := range []string{"internal/core/x.go", "webui/app/src/x.tsx", "docs/x.md"} {
+	for _, p := range []string{"internal/util/x.go", "webui/app/src/x.tsx", "docs/x.md"} {
 		if IsCriticalPath(p) {
 			t.Fatalf("%s must NOT be critical", p)
 		}

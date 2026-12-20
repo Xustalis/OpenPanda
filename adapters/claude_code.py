@@ -81,6 +81,11 @@ ALLOWED_TOOLS = "Read,Write,Edit,Bash,Grep,Glob"
 # against the same limit, and the margin costs nothing.
 WIN_CMDLINE_SAFE = 6000
 
+# Linux enforces MAX_ARG_STRLEN (128 KiB on 4 KiB-page kernels) per single argv
+# element. Prompts can reach 128 KiB+, so on POSIX pass prompts larger than
+# 100 KiB (UTF-8 bytes) via stdin instead of risking E2BIG.
+POSIX_PROMPT_ARG_SAFE = 100 * 1024
+
 # Read-only face for unconsented remote tasks: no Bash (arbitrary shell), no
 # Write/Edit (filesystem mutation), no WebFetch/WebSearch (egress). An agent
 # restricted to reads can still answer "what does this code do" — the class of
@@ -180,6 +185,9 @@ def main():
                      session_id=getattr(e, "session_id", "") or None)
         return
     except Unsupported:
+        if req.restricted:
+            harness.emit(False, "claude CLI does not support required --restricted flags", 1)
+            return
         # Middle tier: the CLI streams fine but lacks the v2 flags
         # (--forward-subagent-text, --permission-prompts, …). Retry the
         # stream with the v1 flag set so the event feed survives; only a
@@ -383,15 +391,17 @@ def _stream_argv(base, req, model, disable_settings, v2, shed=()):
     return cmd
 
 
-def _prompt_to_stdin(cmd):
+def _prompt_to_stdin(cmd, prompt=None):
     """Whether this command line has to shed the prompt to stay spawnable.
 
-    Only Windows has the problem: POSIX passes argv straight to execve, whose
-    per-argument ceiling is far above the prompt budget, and the CLI is spawned
-    directly rather than through a shell. See WIN_CMDLINE_SAFE for the rest.
+    On Windows the entire command line is capped at ~8191 chars. On POSIX a
+    single argv element is capped at MAX_ARG_STRLEN (typically 128 KiB on
+    Linux), so oversized prompts also move to stdin to avoid E2BIG.
     """
     if sys.platform != "win32":
-        return False
+        if prompt is None:
+            return False
+        return len(prompt.encode("utf-8")) > POSIX_PROMPT_ARG_SAFE
     return _line_len(cmd) > WIN_CMDLINE_SAFE
 
 
@@ -424,7 +434,7 @@ def _shed_to_fit(build):
     real command-line overflow, not an optional payload worth trading away.
     """
     cmd = build(())
-    if _line_len(cmd) <= WIN_CMDLINE_SAFE:
+    if sys.platform != "win32" or _line_len(cmd) <= WIN_CMDLINE_SAFE:
         return cmd, ()
     for i in range(1, len(SHED_ORDER) + 1):
         cmd = build(SHED_ORDER[:i])
@@ -459,6 +469,10 @@ def _fit_stream_argv(req, model, disable_settings, v2, max_turns):
                             req, model, disable_settings, v2, shed)
 
     cmd = build(())
+    if sys.platform != "win32":
+        if len((req.prompt or "").encode("utf-8")) > POSIX_PROMPT_ARG_SAFE:
+            return build((), prompt=False), req.prompt
+        return cmd, None
     if _line_len(cmd) <= WIN_CMDLINE_SAFE:
         return cmd, None
     # The prompt is the one element big enough to push the whole line past
@@ -758,7 +772,7 @@ def _run_plain(base, model, cwd, timeout, req=None, max_turns="30"):
     # Same overflow rule as the stream tiers: a prompt too big for the command
     # line is delivered on stdin, which this tier already supports.
     prompt_input = None
-    if req is not None and _prompt_to_stdin(cmd):
+    if req is not None and _prompt_to_stdin(cmd, req.prompt):
         cmd = _base_args(req, max_turns, False, prompt=False) + ["--output-format", "json"]
         if model:
             cmd += ["--model", model]
@@ -843,7 +857,11 @@ def _main_session(req, model, max_turns):
     # line here, so only the optional documents can be shed — a session that
     # cannot start is what pushed earlier runs onto the one-shot fallback,
     # where the line was refused outright.
-    cmd, shed = _shed_to_fit(lambda level: _session_argv(req, model, max_turns, level))
+    try:
+        cmd, shed = _shed_to_fit(lambda level: _session_argv(req, model, max_turns, level))
+    except ProviderFailure as e:
+        harness.emit(False, str(e), 1, session_dead=True)
+        return
     _note_shed(shed)
     if req.resume:
         # A task resuming on a fresh process (crash/restart with a persisted

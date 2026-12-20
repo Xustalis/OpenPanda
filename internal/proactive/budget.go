@@ -130,6 +130,24 @@ type charge struct {
 	bucket  string
 }
 
+func checkBrainEpochFenceTx(ctx context.Context, tx *sql.Tx, claimedEpoch int64) (int64, error) {
+	var curEpoch int64
+	err := tx.QueryRowContext(ctx, `SELECT epoch FROM brain_lease WHERE lease_id = 'primary'`).Scan(&curEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return claimedEpoch, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if claimedEpoch > 0 && claimedEpoch < curEpoch {
+		return curEpoch, defense.ErrStaleEpoch
+	}
+	if claimedEpoch == 0 {
+		return curEpoch, nil
+	}
+	return claimedEpoch, nil
+}
+
 // Reserve prompt costs before egress. Reply costs already incurred must be
 // recorded even when they cross the cap, so the next call cannot repeat it.
 func debitBudgets(ctx context.Context, charges []charge, tokens int64, incurred bool) error {
@@ -137,10 +155,6 @@ func debitBudgets(ctx context.Context, charges []charge, tokens int64, incurred 
 		return nil
 	}
 	m := charges[0].manager
-	epoch, err := defense.CheckBrainEpochFence(ctx, m.db, m.epoch)
-	if err != nil {
-		return err
-	}
 	now := m.now()
 	day := now.UTC().Format("2006-01-02")
 	tx, err := m.db.BeginTx(ctx, nil)
@@ -148,6 +162,10 @@ func debitBudgets(ctx context.Context, charges []charge, tokens int64, incurred 
 		return err
 	}
 	defer tx.Rollback()
+	epoch, err := checkBrainEpochFenceTx(ctx, tx, m.epoch)
+	if err != nil {
+		return err
+	}
 	for _, c := range charges {
 		limit := c.manager.limits[c.bucket]
 		_, err := tx.ExecContext(ctx, `INSERT INTO budget_buckets(bucket,daily_limit_tokens,used_today_tokens,window_day,epoch,updated_at) VALUES(?,?,0,?,?,?) ON CONFLICT DO NOTHING`, c.bucket, limit, day, epoch, now.Unix())
@@ -176,7 +194,11 @@ func debitBudgets(ctx context.Context, charges []charge, tokens int64, incurred 
 				return ErrBudgetExhausted
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE budget_buckets SET daily_limit_tokens=?,used_today_tokens=?,window_day=?,epoch=?,updated_at=? WHERE bucket=?`, limit, used+tokens, day, epoch, now.Unix(), c.bucket); err != nil {
+		nextUsed := used + tokens
+		if nextUsed < 0 {
+			nextUsed = 0
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE budget_buckets SET daily_limit_tokens=?,used_today_tokens=?,window_day=?,epoch=?,updated_at=? WHERE bucket=?`, limit, nextUsed, day, epoch, now.Unix(), c.bucket); err != nil {
 			return err
 		}
 	}
@@ -199,24 +221,35 @@ func Compute429Backoff(step int) time.Duration {
 	return d
 }
 
-// TriggerForeground429 pauses background organize & work buckets using // exponential backoff (15 minutes up to 24 hours cap) instead of fixed 24h silence.
+// TriggerForeground429 pauses background organize & work buckets using
+// exponential backoff (15 minutes up to 24 hours cap) instead of fixed 24h silence.
 func (m *BudgetManager) TriggerForeground429(ctx context.Context, reason string) error {
-	effEpoch, err := defense.CheckBrainEpochFence(ctx, m.db, m.epoch)
-	if err != nil {
-		return err
-	}
 	now := m.now()
 	day := now.UTC().Format("2006-01-02")
 	if strings.TrimSpace(reason) == "" {
 		reason = "foreground_429_rate_limit"
 	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	effEpoch, err := checkBrainEpochFenceTx(ctx, tx, m.epoch)
+	if err != nil {
+		return err
+	}
 	for _, b := range []string{BucketOrganize, BucketWork} {
-		st, _ := m.Status(ctx, b)
-		nextStep := st.BackoffStep + 1
+		var curStep int
+		var lastProbe int64
+		err := tx.QueryRowContext(ctx, `SELECT backoff_step, last_probe_at FROM budget_buckets WHERE bucket = ?`, b).Scan(&curStep, &lastProbe)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		nextStep := curStep + 1
 		dur := Compute429Backoff(nextStep)
 		until := now.Add(dur).Unix()
 		lim := m.limits[b]
-		if _, err := m.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, epoch, backoff_step, last_failure_kind, last_probe_at, updated_at)
 			 VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(bucket) DO UPDATE SET
@@ -226,12 +259,12 @@ func (m *BudgetManager) TriggerForeground429(ctx context.Context, reason string)
 			   backoff_step = excluded.backoff_step,
 			   last_failure_kind = excluded.last_failure_kind,
 			   updated_at = excluded.updated_at`,
-			b, lim, day, until, reason, effEpoch, nextStep, FailureKindRateLimit429, st.LastProbeAt, now.Unix(),
+			b, lim, day, until, reason, effEpoch, nextStep, FailureKindRateLimit429, lastProbe, now.Unix(),
 		); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // RecordProbeSuccess marks a successful provider probe / foreground recovery,
@@ -256,21 +289,31 @@ func (m *BudgetManager) RecordProviderFailure(ctx context.Context, kind, reason 
 	}
 	now := m.now()
 	day := now.UTC().Format("2006-01-02")
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	effEpoch, err := checkBrainEpochFenceTx(ctx, tx, m.epoch)
+	if err != nil {
+		return err
+	}
 	for _, b := range []string{BucketOrganize, BucketWork} {
 		lim := m.limits[b]
-		if _, err := m.db.ExecContext(ctx,
-			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, last_failure_kind, updated_at)
-			 VALUES(?, ?, 0, ?, 0, ?, ?, ?)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO budget_buckets(bucket, daily_limit_tokens, used_today_tokens, window_day, paused_until, pause_reason, epoch, last_failure_kind, updated_at)
+			 VALUES(?, ?, 0, ?, 0, ?, ?, ?, ?)
 			 ON CONFLICT(bucket) DO UPDATE SET
 			   pause_reason = CASE WHEN budget_buckets.paused_until > ? THEN budget_buckets.pause_reason ELSE excluded.pause_reason END,
+			   epoch = excluded.epoch,
 			   last_failure_kind = excluded.last_failure_kind,
 			   updated_at = excluded.updated_at`,
-			b, lim, day, strings.TrimSpace(reason), kind, now.Unix(), now.Unix(),
+			b, lim, day, strings.TrimSpace(reason), effEpoch, kind, now.Unix(), now.Unix(),
 		); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (m *BudgetManager) Status(ctx context.Context, bucket string) (BucketStatus, error) {

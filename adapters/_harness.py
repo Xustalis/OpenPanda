@@ -943,6 +943,35 @@ def _clamp_field(key, value):
     return value
 
 
+MAX_EVENT_LINE_BYTES = 24 * 1024
+
+
+def _fit_event_line(payload):
+    """Serialize payload to a UTF-8 NDJSON line within Go's maxProgressLine cap."""
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    if len(line.encode("utf-8")) <= MAX_EVENT_LINE_BYTES:
+        return line
+    shrink_keys = ("text", "thinking", "content", "input", "note")
+    for _ in range(8):
+        oversize = [k for k in shrink_keys if isinstance(payload.get(k), str) and len(payload[k]) > 64]
+        if not oversize:
+            oversize = [k for k, v in payload.items()
+                        if k not in ("type", "ev", "phase", "id", "tool_use_id", "name", "parent", "is_error")
+                        and isinstance(v, str) and len(v) > 64]
+        if not oversize:
+            break
+        key = max(oversize, key=lambda k: len(payload[k].encode("utf-8")))
+        half = max(32, len(payload[key].encode("utf-8")) // 2)
+        payload[key] = _clamp_str(payload[key], half)
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        if len(line.encode("utf-8")) <= MAX_EVENT_LINE_BYTES:
+            return line
+    minimal = {k: payload[k] for k in ("type", "ev", "phase", "id", "tool_use_id", "name", "parent", "is_error")
+               if k in payload}
+    minimal["truncated"] = True
+    return json.dumps(minimal, ensure_ascii=False) + "\n"
+
+
 def emit_event(ev, phase=None, **fields):
     """Emit one typed agent-activity event as NDJSON on stderr.
 
@@ -971,7 +1000,7 @@ def emit_event(ev, phase=None, **fields):
         payload["phase"] = phase
     for k, v in fields.items():
         payload[k] = _clamp_field(k, v)
-    sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stderr.write(_fit_event_line(payload))
     sys.stderr.flush()
 
 

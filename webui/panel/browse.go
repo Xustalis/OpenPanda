@@ -113,7 +113,10 @@ var browseHTTP = &http.Client{
 		if len(via) >= browseMaxHops {
 			return fmt.Errorf("stopped after %d redirects", browseMaxHops)
 		}
-		return checkBrowsableURL(req.URL)
+		if err := checkBrowsableURL(req.URL); err != nil {
+			return err
+		}
+		return checkProxyTarget(req.Context(), req.URL)
 	},
 }
 

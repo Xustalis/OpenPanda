@@ -48,6 +48,16 @@
   border-radius: 2px;
   background: var(--border-strong);
 }
+@media (max-width: 720px) {
+  .settings-nav-item.active::before {
+    left: 10px;
+    right: 10px;
+    top: auto;
+    bottom: 2px;
+    width: auto;
+    height: 2px;
+  }
+}
 /* An opaque head keeps scrolled content from ever reading as a clipped line
    immediately under the title. */
 .settings-pane-head {

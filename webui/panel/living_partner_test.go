@@ -166,7 +166,7 @@ func TestPeerCircleCreateGroupCreatesPersistentPeerGroupSession(t *testing.T) {
 	if len(resp.SentPeers) != 2 || len(resp.PendingPeers) != 0 || len(targets) != 2 {
 		t.Fatalf("group create was not fanned out: sent=%v pending=%v targets=%v", resp.SentPeers, resp.PendingPeers, targets)
 	}
-	if len(resp.Session.Turns) != 1 || !strings.Contains(resp.Session.Turns[0].Text, "同行群聊已建好") {
+	if len(resp.Session.Turns) != 1 || !strings.Contains(resp.Session.Turns[0].Text, "Peer group ready") {
 		t.Fatalf("expected opening roster turn, got %+v", resp.Session.Turns)
 	}
 }

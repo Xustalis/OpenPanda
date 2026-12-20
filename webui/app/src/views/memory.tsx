@@ -2281,7 +2281,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
           <div class="memory-vault-foot">
             {mind && (
               <span class="hint mono memory-rail-hint">
-                {mind.mind?.stage} · {t('assistant.mindChainOk', { n: mind.events_verified })}
+                {mind.mind?.stage ? t(`autonomy.stage.${mind.mind.stage}`, mind.mind.stage) : ''} · {t('assistant.mindChainOk', { n: mind.events_verified })}
               </span>
             )}
             {brain?.initialized && (
@@ -2385,6 +2385,8 @@ export function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
   const [pulse, setPulse] = useState<AssistantPulse | null>(null)
   const [mind, setMind] = useState<AssistantMindResponse | null>(null)
   const [failed, setFailed] = useState<unknown>(null)
+  const [ratingBusy, setRatingBusy] = useState<number | null>(null)
+  const [rated, setRated] = useState<Record<number, boolean>>({})
 
   useEffect(() => {
     let alive = true
@@ -2406,6 +2408,24 @@ export function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
 
   const egress = mind.egress_summary ?? []
   const weekly = mind.weekly_review
+
+  async function rateSuggestion(idx: number, valuable: boolean) {
+    if (ratingBusy !== null) return
+    setRatingBusy(idx)
+    try {
+      await api.assistantRateIdea({
+        card_id: `weekly-suggestion-${idx}`,
+        valuable,
+        novelty_rating: valuable ? 4 : 2,
+      })
+      setRated((prev) => ({ ...prev, [idx]: valuable }))
+      toast(t('memory.weeklyRated'), 'success')
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setRatingBusy(null)
+    }
+  }
 
   return (
     <div class="memory-overview">
@@ -2447,7 +2467,29 @@ export function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
               <span class="mono dim">{weekly.active_grants}</span>
             </li>
             {weekly.suggestions.map((s, i) => (
-              <li key={i} class="memory-entry"><span class="memory-entry-text">{s}</span></li>
+              <li key={i} class="memory-entry memory-kv-row">
+                <span class="memory-entry-text">{s}</span>
+                <span class="memory-entry-actions">
+                  <button
+                    type="button"
+                    class={`btn small${rated[i] === true ? ' primary' : ' ghost'}`}
+                    disabled={ratingBusy !== null}
+                    aria-label={t('memory.weeklyRateHelpful')}
+                    onClick={() => void rateSuggestion(i, true)}
+                  >
+                    {t('memory.weeklyRateHelpful')}
+                  </button>
+                  <button
+                    type="button"
+                    class={`btn small${rated[i] === false ? ' danger' : ' ghost'}`}
+                    disabled={ratingBusy !== null}
+                    aria-label={t('memory.weeklyRateNoisy')}
+                    onClick={() => void rateSuggestion(i, false)}
+                  >
+                    {t('memory.weeklyRateNoisy')}
+                  </button>
+                </span>
+              </li>
             ))}
           </ul>
         </div>
@@ -2459,7 +2501,7 @@ export function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
         <ul class="memory-entries">
           {pulse.budgets.map((b) => (
             <li key={b.bucket} class="memory-entry memory-kv-row">
-              <span>{b.bucket}</span>
+              <span>{t(`autonomy.bucket.${b.bucket}`, b.bucket)}</span>
               <span class="mono dim">{b.used_today_tokens} / {b.daily_limit_tokens} tok</span>
             </li>
           ))}
@@ -2467,7 +2509,7 @@ export function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
             <li class="memory-entry memory-kv-row">
               <span>{t('memory.brainNode')}</span>
               <span class="mono dim">
-                {pulse.brain_lease.owner_node} · #{pulse.brain_lease.epoch} ({pulse.brain_lease.failover_mode})
+                {pulse.brain_lease.owner_node} · #{pulse.brain_lease.epoch} ({t(`system.doctorFixMode.${pulse.brain_lease.failover_mode}`, pulse.brain_lease.failover_mode)})
               </span>
             </li>
           )}

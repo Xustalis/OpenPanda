@@ -286,12 +286,13 @@ func (e *Engine) runScheduleDecomposeTool(ctx context.Context, args map[string]a
 			}
 		}
 		parsed, err = proactive.ParseScheduleImage(ctx, imgBytes, now, rec)
-		if err != nil {
-			return "", err
-		}
 		if e.cfg != nil {
 			mr := proactive.NewModelRouter(e.db, e.cfg.Assistant.Autonomy, nil, nil, time.Now)
-			mr.RecordMultimodalUsage(ctx, "multimodal", "schedule_image", 1500, security.SensitivityS2, false)
+			// Unredacted screenshots are treated conservatively as S1.
+			mr.RecordMultimodalUsage(ctx, "multimodal", "schedule_image", 1500, security.SensitivityS1, false)
+		}
+		if err != nil {
+			return "", err
 		}
 	}
 
@@ -403,9 +404,12 @@ func (v multimodalVisionRecognizer) RecognizeSchedule(ctx context.Context, img [
 	if err != nil {
 		return "", err
 	}
-	endpoint := baseURL
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
-		endpoint += "/chat/completions"
+	endpoint := openAIChatCompletionsURL(baseURL)
+	if err := security.CheckModelEndpoint(endpoint, v.cfg.AllowPlaintext); err != nil {
+		return "", fmt.Errorf("multimodal recognizer endpoint blocked: %w", err)
+	}
+	if security.ProxyTargetMetadata(endpoint) {
+		return "", errors.New("multimodal recognizer: metadata endpoint blocked")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -415,10 +419,7 @@ func (v multimodalVisionRecognizer) RecognizeSchedule(ctx context.Context, img [
 	if key := strings.TrimSpace(v.cfg.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	cl := v.httpClient
-	if cl == nil {
-		cl = &http.Client{Timeout: 25 * time.Second}
-	}
+	cl := guardedMultimodalHTTPClient(v.httpClient, v.cfg.AllowPlaintext)
 	resp, err := cl.Do(req)
 	if err != nil {
 		return "", err
@@ -426,7 +427,7 @@ func (v multimodalVisionRecognizer) RecognizeSchedule(ctx context.Context, img [
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("multimodal recognizer HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", fmt.Errorf("multimodal recognizer HTTP %d: %s", resp.StatusCode, security.Redact(truncateString(strings.TrimSpace(string(raw)), 512)))
 	}
 	var parsed struct {
 		Choices []struct {
@@ -470,14 +471,14 @@ func (e *Engine) runPartnerManageTool(ctx context.Context, args map[string]any) 
 		_ = e.db.QueryRowContext(ctx,
 			`SELECT display_name, bio FROM node_profile WHERE node_id = ?`, nodeID,
 		).Scan(&curName, &curBio)
-		if v := strArg(args, "display_name"); v != "" {
+		if v := sanitizePartnerIdentityField(strArg(args, "display_name"), 64); v != "" {
 			curName = v
 		}
 		if strings.TrimSpace(curName) == "" {
 			curName = core.DefaultDisplayName
 		}
 		if _, hasBio := args["bio"]; hasBio {
-			curBio = strArg(args, "bio")
+			curBio = sanitizePartnerIdentityField(strArg(args, "bio"), 240)
 		}
 		now := time.Now().UTC().Unix()
 		if _, err := e.db.ExecContext(ctx,
@@ -557,4 +558,23 @@ func strArg(args map[string]any, key string) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+// sanitizePartnerIdentityField strips control chars, newlines, and angle
+// brackets so user-set display names/bios cannot inject or spoof XML prompt
+// tags such as </partner_identity>.
+func sanitizePartnerIdentityField(s string, maxRunes int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if r < 0x20 || r == 0x7f || r == '<' || r == '>' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.Join(strings.Fields(b.String()), " ")
+	runes := []rune(out)
+	if maxRunes > 0 && len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return out
 }

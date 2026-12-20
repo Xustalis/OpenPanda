@@ -3,8 +3,13 @@
 package panel
 
 import (
+	"fmt"
+	"html"
 	"io/fs"
 	"net/http"
+	"strings"
+
+	"github.com/Xustalis/OpenPanda/internal/i18n"
 )
 
 // staticHandler serves the web console: an explicit StaticDir (dev overrides,
@@ -41,22 +46,46 @@ func staticHandler(staticDir string) http.Handler {
 // carries no embedded console (lite build, or a missing dist).
 func liteNoticeHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loc := parseAcceptLanguage(r.Header.Get("Accept-Language"))
+		if loc == "" {
+			loc = i18n.Detect()
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(liteNoticeHTML))
+		_, _ = w.Write([]byte(renderLiteNoticeHTML(loc)))
 	})
 }
 
-const liteNoticeHTML = `<!doctype html>
-<html><head><meta charset="utf-8"><title>OpenPanda — lite</title>
+func parseAcceptLanguage(header string) i18n.Locale {
+	for _, part := range strings.Split(header, ",") {
+		tag := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
+		if tag == "" {
+			continue
+		}
+		if loc := i18n.Parse(tag); loc != "" {
+			return loc
+		}
+		if base, _, ok := strings.Cut(tag, "-"); ok {
+			if loc := i18n.Parse(base); loc != "" {
+				return loc
+			}
+		}
+	}
+	return ""
+}
+
+func renderLiteNoticeHTML(loc i18n.Locale) string {
+	title := html.EscapeString(i18n.T(loc, "web.lite.title"))
+	return fmt.Sprintf(`<!doctype html>
+<html lang="%s"><head><meta charset="utf-8"><title>%s</title>
 <style>body{font-family:system-ui,sans-serif;max-width:34em;margin:4em auto;padding:0 1em;color:#333;line-height:1.6}</style>
 </head><body>
-<h1>OpenPanda — lite build</h1>
-<p>此节点以精简版构建（<code>-tags lite</code>）运行，未内嵌 Web 控制台——
-适用于树莓派、嵌入式 Linux 和纯命令行环境，省内存省体积。</p>
-<p>This is a lite build: the embedded web console is not included.
-The API still answers on this port (<code>/api/*</code>), and the node is
-fully operable through <code>panda</code> CLI commands.</p>
-<p>需要控制台？Use the full build (<code>make build</code>), or point a full
-node's <code>panda web</code> at this node's API.</p>
+<h1>%s</h1>
+<p>%s</p>
+<p>%s</p>
+<p>%s</p>
 </body></html>
-`
+`, html.EscapeString(string(loc)), title, title,
+		i18n.T(loc, "web.lite.body1"),
+		i18n.T(loc, "web.lite.body2"),
+		i18n.T(loc, "web.lite.body3"))
+}

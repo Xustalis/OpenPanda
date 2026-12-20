@@ -185,7 +185,7 @@ Neueste zuerst. Vollständige Hinweise stehen in [CHANGELOG.de.md](CHANGELOG.de.
 
 | Version | Thema |
 |---|---|
-| **v0.2.0** (in Arbeit) — "Constellation" | Kuratierte Speicherebenen mit Herkunfts-Gate, autonomer Zeitplan & stiller Posteingang, Living Partner, Peer-Kreis & Gruppen, überarbeitete Konsole (Schema 98). |
+| **v0.2.0** (in Arbeit) — "Constellation" | Kuratierte Speicherebenen mit Herkunfts-Gate, autonomer Zeitplan & stiller Posteingang, Living Partner, Peer-Kreis & Gruppen, überarbeitete Konsole (Schema 100). |
 | **v0.1.7** — "Constellation" | Ziele lassen sich über Runden fortsetzen; Pläne erfordern Bestätigung; TaskSync ergänzt Geräteautorisierung und signierte Übergaben (Schema 77). |
 | **v0.1.6** — "Constellation" | Ehrliche Abschluss- und Wiederherstellungs-Integrität, Stufenverträge, kritischer Pfad, Claude-Code-Relay-Erkennung, harte Gerätebindung, vereinte Konsole, Go 1.26.11. |
 | **v0.1.5** — "Constellation" | Einheitlicher Schalter `network.exposure_mode` (Standard loopback), Kennzeichnung `verification: unverified`, lokaler Schnellpfad, Live-Agentenkonfiguration, neunseitige Website. |

@@ -519,3 +519,22 @@ func TestPermissionModes(t *testing.T) {
 		}
 	}
 }
+
+func TestCaseInsensitiveCommandAndSystemPath(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		args []string
+	}{
+		{"RM", []string{"-rf", "/"}},
+		{"SUDO", []string{"id"}},
+		{"BASH", []string{"-c", "rm -rf /"}},
+		{"POWERSHELL", []string{"-Command", "Remove-Item -Recurse C:\\tmp"}},
+	} {
+		if got := TierFromCommand(tc.cmd, tc.args...); got != TierIrreversible {
+			t.Errorf("TierFromCommand(%q, %v) = %d, want TierIrreversible", tc.cmd, tc.args, got)
+		}
+	}
+	if !isSystemPath("/ETC/passwd") {
+		t.Error("isSystemPath(/ETC/passwd) = false, want true")
+	}
+}

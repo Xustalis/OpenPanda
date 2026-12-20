@@ -179,20 +179,21 @@ Rules:
 			plan.DecisionForks = append(plan.DecisionForks, tr)
 		} else {
 			trackBrief := brief
+			if trackBrief != "" {
+				tr.PreparedPrompt = trackBrief + "\n\n" + tr.Instruction
+			} else {
+				tr.PreparedPrompt = tr.Instruction
+			}
 			if a.submitter != nil {
 				if taskID, serr := a.submitter(ctx, tr, project); serr == nil && strings.TrimSpace(taskID) != "" {
 					tr.DispatchedTaskID = strings.TrimSpace(taskID)
 					if a.compiler != nil {
 						if audited, _, aerr := a.compiler.CompileWithAudit(ctx, tr.DispatchedTaskID, project, tr.Instruction); aerr == nil && audited != "" {
 							trackBrief = audited
+							tr.PreparedPrompt = trackBrief + "\n\n" + tr.Instruction
 						}
 					}
 				}
-			}
-			if trackBrief != "" {
-				tr.PreparedPrompt = trackBrief + "\n\n" + tr.Instruction
-			} else {
-				tr.PreparedPrompt = tr.Instruction
 			}
 			plan.AutonomousTracks = append(plan.AutonomousTracks, tr)
 		}

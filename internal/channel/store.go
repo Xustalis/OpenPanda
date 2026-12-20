@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,8 +20,21 @@ const DefaultPairingTTL = 5 * time.Minute
 
 var (
 	ErrInvalidPairingCode = errors.New("channel: invalid or expired pairing code")
+	ErrPairingRateLimited = errors.New("channel: too many pairing attempts; generate a new code or retry later")
 	ErrBindingNotFound    = errors.New("channel: binding not found")
 )
+
+const (
+	pairingUserMaxFails   = 5
+	pairingGlobalMaxFails = 10
+	pairingFailWindow     = 10 * time.Minute
+	pairingFailMapCap     = 4096
+)
+
+type pairingFailBucket struct {
+	fails   int
+	resetAt time.Time
+}
 
 // Binding represents one paired owner account on an external IM platform.
 type Binding struct {
@@ -46,11 +60,20 @@ type PairingCode struct {
 type Store struct {
 	db  *sql.DB
 	now func() time.Time
+
+	pairMu            sync.Mutex
+	pairFails         map[string]*pairingFailBucket
+	pairGlobalFails   int
+	pairGlobalResetAt time.Time
 }
 
 // NewStore wraps an already-migrated OpenPanda SQLite handle.
 func NewStore(db *sql.DB) *Store {
-	return &Store{db: db, now: time.Now}
+	return &Store{
+		db:        db,
+		now:       time.Now,
+		pairFails: make(map[string]*pairingFailBucket),
+	}
 }
 
 // CreatePairingCode generates a cryptographically random 6-digit pairing code
@@ -73,6 +96,10 @@ func (s *Store) CreatePairingCode(ctx context.Context, platformHint string, ttl 
 			code, platformHint, now, exp,
 		)
 		if err == nil {
+			s.pairMu.Lock()
+			s.pairGlobalFails = 0
+			s.pairGlobalResetAt = time.Time{}
+			s.pairMu.Unlock()
 			return PairingCode{
 				Code:         code,
 				PlatformHint: platformHint,
@@ -84,12 +111,89 @@ func (s *Store) CreatePairingCode(ctx context.Context, platformHint string, ttl 
 	return PairingCode{}, fmt.Errorf("channel: failed to allocate unique pairing code")
 }
 
+func (s *Store) reservePairingAttempt(userKey string) (bool, bool) {
+	now := s.now()
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	if s.pairFails == nil {
+		s.pairFails = make(map[string]*pairingFailBucket)
+	}
+	if s.pairGlobalFails > 0 && !now.Before(s.pairGlobalResetAt) {
+		s.pairGlobalFails = 0
+		s.pairGlobalResetAt = time.Time{}
+	}
+	b := s.pairFails[userKey]
+	if b == nil {
+		if len(s.pairFails) >= pairingFailMapCap {
+			for k, bucket := range s.pairFails {
+				if !now.Before(bucket.resetAt) {
+					delete(s.pairFails, k)
+				}
+			}
+			if len(s.pairFails) >= pairingFailMapCap {
+				return false, false
+			}
+		}
+		b = &pairingFailBucket{resetAt: now.Add(pairingFailWindow)}
+		s.pairFails[userKey] = b
+	} else if !now.Before(b.resetAt) {
+		b = &pairingFailBucket{resetAt: now.Add(pairingFailWindow)}
+		s.pairFails[userKey] = b
+	}
+	if b.fails >= pairingUserMaxFails {
+		return false, false
+	}
+	if s.pairGlobalFails >= pairingGlobalMaxFails {
+		return false, true
+	}
+	if s.pairGlobalFails == 0 {
+		s.pairGlobalResetAt = now.Add(pairingFailWindow)
+	}
+	b.fails++
+	s.pairGlobalFails++
+	return true, s.pairGlobalFails >= pairingGlobalMaxFails
+}
+
+func (s *Store) refundPairingAttempt(userKey string) {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	if b := s.pairFails[userKey]; b != nil && b.fails > 0 {
+		b.fails--
+	}
+	if s.pairGlobalFails > 0 {
+		s.pairGlobalFails--
+		if s.pairGlobalFails == 0 {
+			s.pairGlobalResetAt = time.Time{}
+		}
+	}
+}
+
+func (s *Store) clearPairingFailures(userKey string) {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	delete(s.pairFails, userKey)
+	s.pairGlobalFails = 0
+	s.pairGlobalResetAt = time.Time{}
+}
+
 // ConsumePairingCode atomically consumes a valid unexpired pairing code and
 // upserts the owner's binding in the allowlist.
 func (s *Store) ConsumePairingCode(ctx context.Context, code, platform, userID, chatID, displayName string) (Binding, error) {
+	userKey := platform + ":" + userID
+	allowed, hitGlobal := s.reservePairingAttempt(userKey)
+	if !allowed {
+		if hitGlobal {
+			_, _ = s.db.ExecContext(ctx,
+				`UPDATE channel_pairing_codes SET consumed_at = ?, consumed_by = 'lockout' WHERE consumed_at = 0 AND expires_at >= ?`,
+				s.now().Unix(), s.now().Unix(),
+			)
+		}
+		return Binding{}, ErrPairingRateLimited
+	}
 	now := s.now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		s.refundPairingAttempt(userKey)
 		return Binding{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -99,16 +203,26 @@ func (s *Store) ConsumePairingCode(ctx context.Context, code, platform, userID, 
 		 SET consumed_at = ?, consumed_by = ?
 		 WHERE code = ? AND consumed_at = 0 AND expires_at >= ?
 		   AND (platform_hint = '' OR platform_hint = ?)`,
-		now, platform+":"+userID, code, now, platform,
+		now, userKey, code, now, platform,
 	)
 	if err != nil {
+		s.refundPairingAttempt(userKey)
 		return Binding{}, err
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
+		s.refundPairingAttempt(userKey)
 		return Binding{}, err
 	}
 	if affected == 0 {
+		if hitGlobal {
+			_, _ = tx.ExecContext(ctx,
+				`UPDATE channel_pairing_codes SET consumed_at = ?, consumed_by = 'lockout' WHERE consumed_at = 0 AND expires_at >= ?`,
+				now, now,
+			)
+			_ = tx.Commit()
+			return Binding{}, ErrPairingRateLimited
+		}
 		return Binding{}, ErrInvalidPairingCode
 	}
 
@@ -124,6 +238,7 @@ func (s *Store) ConsumePairingCode(ctx context.Context, code, platform, userID, 
 		bindingID, platform, userID, chatID, displayName, now,
 	)
 	if err != nil {
+		s.refundPairingAttempt(userKey)
 		return Binding{}, err
 	}
 
@@ -134,17 +249,22 @@ func (s *Store) ConsumePairingCode(ctx context.Context, code, platform, userID, 
 		platform, userID,
 	).Scan(&b.BindingID, &b.Platform, &b.ExternalUserID, &b.ExternalChatID, &b.DisplayName, &b.PairedAt, &b.RevokedAt)
 	if err != nil {
+		s.refundPairingAttempt(userKey)
 		return Binding{}, err
 	}
 	if err := tx.Commit(); err != nil {
+		s.refundPairingAttempt(userKey)
 		return Binding{}, err
 	}
+	s.clearPairingFailures(userKey)
 	return b, nil
 }
 
 // IsPaired reports whether (platform, userID) holds an active, unrevoked
-// binding. If chatID is non-empty and differs from the stored chat ID, it
-// refreshes external_chat_id so proactive pushes reach the latest DM thread.
+// binding. If the binding has no stored external_chat_id yet and chatID is
+// non-empty, it populates external_chat_id. An existing chat ID is preserved
+// so a paired owner messaging from a group chat never redirects proactive
+// approvals or pushes out of their paired DM thread.
 func (s *Store) IsPaired(ctx context.Context, platform, userID, chatID string) (bool, error) {
 	var existingChat string
 	err := s.db.QueryRowContext(ctx,
@@ -158,7 +278,7 @@ func (s *Store) IsPaired(ctx context.Context, platform, userID, chatID string) (
 	if err != nil {
 		return false, err
 	}
-	if chatID != "" && chatID != existingChat {
+	if existingChat == "" && chatID != "" {
 		_, _ = s.db.ExecContext(ctx,
 			`UPDATE channel_bindings SET external_chat_id = ?
 			 WHERE platform = ? AND external_user_id = ? AND revoked_at = 0`,

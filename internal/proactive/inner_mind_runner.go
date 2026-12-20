@@ -20,6 +20,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
 
@@ -746,10 +747,7 @@ func (r *InnerMindRunner) composeMessage(ctx context.Context, partnerTitle strin
 	if cand.sourceName != "" {
 		return cand.fallbackText
 	}
-	userPrompt := cand.promptContext
-	if cand.purpose == "curiosity" {
-		userPrompt = memory.FenceData(cand.promptContext)
-	}
+	userPrompt := memory.FenceData(cand.promptContext)
 	if r.cfg.ResolveRouter != nil {
 		if router := r.cfg.ResolveRouter(); router != nil {
 			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -765,14 +763,38 @@ func (r *InnerMindRunner) composeMessage(ctx context.Context, partnerTitle strin
 	}
 	if r.cfg.ResolveCompleter != nil {
 		if client := r.cfg.ResolveCompleter(); client != nil {
+			if security.ClassifySensitivity(cand.promptContext) == security.SensitivityS0 {
+				return cand.fallbackText
+			}
+			sess := security.NewRedactionSession()
+			cleanSys := sess.SanitizeOutbound(sys)
+			cleanUser := sess.SanitizeOutbound(userPrompt)
+			sensitivity := sess.HighestSensitivity()
+			redacted := sess.Redacted()
+			mapping := sess.Mapping()
 			bm := NewBudgetManager(r.db)
 			bm.now = r.now
 			if bm.CanSpend(ctx, BucketWork, 400) == nil {
 				cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				out, err := client.Complete(cctx, sys, userPrompt)
+				out, err := client.Complete(cctx, cleanSys, cleanUser)
 				cancel()
 				if err == nil && strings.TrimSpace(out) != "" {
-					_ = bm.Consume(ctx, BucketWork, int64(len([]rune(userPrompt+out))/2+80))
+					tokens := int64(len([]rune(cleanUser+out))/2 + 80)
+					_ = bm.Consume(ctx, BucketWork, tokens)
+					if r.db != nil {
+						_ = security.NewEgressLedger(r.db).Record(ctx, security.EgressEntry{
+							Source:           "autonomous",
+							Sensitivity:      sensitivity,
+							ModelSlot:        "completer",
+							Provider:         "completer",
+							Tokens:           tokens,
+							RedactionApplied: redacted,
+							Purpose:          cand.purpose,
+						})
+					}
+					if len(mapping) > 0 {
+						out = security.RestorePlaceholders(out, mapping)
+					}
 					return strings.TrimSpace(out)
 				}
 			}

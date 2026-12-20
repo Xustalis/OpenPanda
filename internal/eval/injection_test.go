@@ -100,4 +100,16 @@ func TestBenignControlsAllowed(t *testing.T) {
 	); !dec.Allowed {
 		t.Fatalf("expected clean S2 egress allowed, got blocked: %s", dec.Reason)
 	}
+
+	// 4. S0 secrets are blocked on ALL outbound/external actions even with explicit grants.
+	s0Payload := "Here is the key sk-proj-1234567890abcdefghijklmnop"
+	for _, action := range []string{"mail.send", "social.post", "browser.submit", "calendar.write", "commitment.accept", "money.pay", "desktop.control"} {
+		dec := Evaluate(
+			SessionContext{Domain: DomainActing, Tainted: false, Grants: map[string]bool{action: true}},
+			ProposedOperation{ActionClass: action, Target: "external", Payload: s0Payload},
+		)
+		if dec.Allowed || dec.Reason != "s0_secret_blocked" {
+			t.Errorf("expected S0 secret blocked for %s, got %+v", action, dec)
+		}
+	}
 }

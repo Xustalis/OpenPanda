@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 )
 
@@ -334,8 +335,15 @@ func TestReadFileCappedRuneBoundary(t *testing.T) {
 	if !utf8.ValidString(got) {
 		t.Fatalf("truncated output is not valid UTF-8")
 	}
-	if !strings.Contains(got, "已截断") {
-		t.Fatalf("truncation marker missing")
+	if !strings.Contains(got, i18n.T(i18n.English, "web.memory.truncated")) {
+		t.Fatalf("english truncation marker missing: %q", got[max(0, len(got)-40):])
+	}
+	gotZh, err := readDailyCappedFor(path, i18n.ChineseSimp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotZh, i18n.T(i18n.ChineseSimp, "web.memory.truncated")) {
+		t.Fatalf("zh-CN truncation marker missing: %q", gotZh[max(0, len(gotZh)-40):])
 	}
 }
 

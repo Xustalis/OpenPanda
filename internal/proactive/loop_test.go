@@ -30,10 +30,11 @@ func TestDailyScheduleAndProactiveLoopGC(t *testing.T) {
 	}
 
 	// 2. Speculative card creation, NL correction, global pause, and 7-day TTL GC
-	ls := NewLoopStore(db)
+	specRoot := t.TempDir()
+	ls := NewLoopStore(db).WithSpeculativeRoot(specRoot)
 	ls.now = func() time.Time { return now }
 
-	draftDir := filepath.Join(t.TempDir(), "speculative-draft")
+	draftDir := filepath.Join(specRoot, "speculative-draft")
 	_ = os.MkdirAll(draftDir, 0o700)
 	_ = os.WriteFile(filepath.Join(draftDir, "draft.md"), []byte("# Contest Prep"), 0o600)
 

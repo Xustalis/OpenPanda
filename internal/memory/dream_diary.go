@@ -15,7 +15,7 @@ import (
 
 // DreamDiary appends human-readable consolidation entries to DREAMS.md (OpenClaw
 // Dream Diary, docs/memory-lifecycle.md). The diary is for a human to read — it is not a
-// promotion source; only the Dreamer's Deep phase writes MEMORY.md.
+// promotion source; only Consolidator.Sweep writes curated Vault files.
 type DreamDiary struct {
 	path string
 }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   api,
   type AssistantJournalResponse,
+  type AssistantMemoryFact,
   type AssistantMindResponse,
   type AssistantPeerCircleResponse,
   type CalendarEventItem,
@@ -28,6 +29,8 @@ import { formatPeerCardSummary } from './peer-circle'
 export function MobilePeerCircleView() {
   useLocaleRerender()
   const [data, setData] = useState<AssistantPeerCircleResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [selfNodeId, setSelfNodeId] = useState('')
   const [loadError, setLoadError] = useState('')
   const [selection, setSelection] = useState('')
   const [creatingGroup, setCreatingGroup] = useState(false)
@@ -42,17 +45,33 @@ export function MobilePeerCircleView() {
   const [reviewing, setReviewing] = useState(false)
   const [journal, setJournal] = useState<AssistantJournalResponse | null>(null)
   const [mind, setMind] = useState<AssistantMindResponse | null>(null)
+  const [shareFacts, setShareFacts] = useState<AssistantMemoryFact[]>([])
+  const [selectedFactId, setSelectedFactId] = useState('')
+  const [proposing, setProposing] = useState(false)
+  const aliveRef = useRef(true)
+  const genRef = useRef(0)
 
   const refresh = useCallback(() => {
+    const gen = ++genRef.current
     void Promise.allSettled([
       api.pendingShares(),
       api.assistantPeerCircle(),
       api.assistantCalendar(),
       api.assistantJournal(),
       api.assistantMind(),
-    ]).then(([shareResult, circleResult, calendarResult, journalResult, mindResult]) => {
+      api.self(),
+      api.assistantMemoryFacts(),
+    ]).then(([shareResult, circleResult, calendarResult, journalResult, mindResult, selfResult, factsResult]) => {
+      if (!aliveRef.current || gen !== genRef.current) return
+      const localId = selfResult.status === 'fulfilled' ? (selfResult.value.node_id ?? '') : ''
+      if (localId) setSelfNodeId(localId)
       if (journalResult.status === 'fulfilled') setJournal(journalResult.value)
       if (mindResult.status === 'fulfilled') setMind(mindResult.value)
+      if (factsResult.status === 'fulfilled') {
+        const publicFacts = (factsResult.value.facts ?? []).filter((f) => f.visibility !== 'private')
+        setShareFacts(publicFacts)
+        setSelectedFactId((cur) => publicFacts.some((f) => f.fact_id === cur) ? cur : (publicFacts[0]?.fact_id ?? ''))
+      }
       setShares(shareResult.status === 'fulfilled' ? shareResult.value : [])
       if (circleResult.status === 'fulfilled') {
         setLoadError('')
@@ -62,8 +81,12 @@ export function MobilePeerCircleView() {
           const validPeer = res.peers?.some((peer) => `peer:${peer.node_id}` === current)
           const validGroup = res.groups?.some((group) => `group:${group.group_id}` === current)
           if (current && (validPeer || validGroup)) return current
-          const remote = res.peers?.find((peer) => peer.node_id !== res.peers?.[0]?.node_id)
-          return remote ? `peer:${remote.node_id}` : res.peers?.[0] ? `peer:${res.peers[0].node_id}` : ''
+          const selfId = localId || ''
+          const hasIsSelf = Boolean(res.peers?.some((peer) => peer.is_self === true))
+          const remote = res.peers?.find((peer) =>
+            hasIsSelf ? peer.is_self !== true : selfId !== '' && peer.node_id !== selfId,
+          )
+          return remote ? `peer:${remote.node_id}` : res.peers?.[0] ? `peer:${res.peers[0].node_id}` : res.groups?.[0] ? `group:${res.groups[0].group_id}` : ''
         })
       } else {
         setLoadError(circleResult.reason instanceof Error ? circleResult.reason.message : String(circleResult.reason))
@@ -74,20 +97,32 @@ export function MobilePeerCircleView() {
         setNextEvent(events.find((event) => event.status === 'active' && Date.parse(event.start_at) > nowMs && (event.node_kind === 'event' || event.node_kind === 'reminder')) ?? null)
         setUndoTokens(calendarResult.value.undo_tokens ?? [])
       }
+      setLoading(false)
     })
   }, [])
 
   useEffect(() => {
+    aliveRef.current = true
     refresh()
     window.addEventListener(CALENDAR_CHANGED_EVENT, refresh)
     let lastAsst: string | undefined
     const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect') || ev.assistantFP !== lastAsst) {
+      if (ev.kinds.includes('reconnect')) {
+        lastAsst = ev.assistantFP
+        refresh()
+        return
+      }
+      if (lastAsst === undefined) {
+        lastAsst = ev.assistantFP
+        return
+      }
+      if (ev.assistantFP !== lastAsst) {
         lastAsst = ev.assistantFP
         refresh()
       }
     })
     return () => {
+      aliveRef.current = false
       window.removeEventListener(CALENDAR_CHANGED_EVENT, refresh)
       stop()
     }
@@ -105,8 +140,10 @@ export function MobilePeerCircleView() {
     () => (data?.group_messages ?? []).filter((message) => message.group_id === activeGroup?.group_id),
     [data?.group_messages, activeGroup?.group_id],
   )
-  const recipients = activePeer && activePeer.node_id !== peers[0]?.node_id ? [activePeer] : []
-  const isSelfPeer = Boolean(activePeer && peers[0] && activePeer.node_id === peers[0].node_id)
+  const isSelfPeer = Boolean(
+    activePeer && (activePeer.is_self ?? (selfNodeId !== '' && activePeer.node_id === selfNodeId)),
+  )
+  const recipients = activePeer && !isSelfPeer ? [activePeer] : []
   const nextUndo = nextEvent ? undoTokens.find((token) => token.bundle_id === nextEvent.bundle_id) : undefined
   const latestJournal = journal?.daily && journal.daily.length > 0 ? journal.daily[0] : undefined
 
@@ -200,6 +237,21 @@ export function MobilePeerCircleView() {
     }
   }
 
+  async function proposeShare(peerId: string, peerName?: string) {
+    if (!selectedFactId || proposing) return
+    setProposing(true)
+    try {
+      await api.assistantPersuadePropose({ entry_id: selectedFactId, peer_id: peerId, peer_name: peerName })
+      if (!aliveRef.current) return
+      toast(t('partner.shareMemoryProposed'), 'success')
+      refresh()
+    } catch (err) {
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setProposing(false)
+    }
+  }
+
   async function undoReminder(token: CalendarUndoToken) {
     if (changing) return
     setChanging(true)
@@ -258,7 +310,7 @@ export function MobilePeerCircleView() {
           {mind?.mind.worldview && mind.mind.worldview.length > 0 && (
             <div class="pc-local-block">
               <span class="pc-privacy-pill">{t('partner.localWorldview')}</span>
-              <p class="pc-peer-bio">{mind.mind.worldview.slice(0, 2).join('；')}</p>
+              <p class="pc-peer-bio">{mind.mind.worldview.slice(0, 2).join(t('partner.listSep'))}</p>
             </div>
           )}
           {latestJournal && (
@@ -271,13 +323,25 @@ export function MobilePeerCircleView() {
       )}
 
       {shares.map((share) => (
-        <details key={share.digest} class="pc-peer-card">
+        <details key={share.persuasion_id || share.digest} class="pc-peer-card">
           <summary>{t('partner.preview')} · <bdi>{share.peer_id}</bdi></summary>
           <p dir="auto" class="pc-share-text">{share.proposed_summary}</p>
           <button type="button" class="btn small primary" disabled={reviewing} onClick={() => void review(share, true)}>{t('partner.approve')}</button>
           <button type="button" class="btn small" disabled={reviewing} onClick={() => void review(share, false)}>{t('common.cancel')}</button>
         </details>
       ))}
+
+      {loading && !data && !loadError && (
+        <p class="dim">{t('common.loading')}</p>
+      )}
+
+      {!loading && !loadError && peers.length === 0 && groups.length === 0 && (
+        <article class="pc-card">
+          <div class="pc-card-body">
+            <p class="dim">{t('partner.circleEmpty')}</p>
+          </div>
+        </article>
+      )}
 
       {(peers.length > 0 || groups.length > 0) && (
         <div class="pc-strip" role="tablist" aria-label={t('partner.circleTitle')}>
@@ -372,6 +436,32 @@ export function MobilePeerCircleView() {
                       <span>{sendingNote ? t('partner.sending') : t('partner.share')}</span>
                     </button>
                   </form>
+                  {shareFacts.length > 0 && activePeer && (
+                    <div class="pc-compose">
+                      <select
+                        class="input"
+                        value={selectedFactId}
+                        disabled={proposing}
+                        aria-label={t('partner.shareMemoryPick')}
+                        onChange={(e) => setSelectedFactId((e.currentTarget as HTMLSelectElement).value)}
+                      >
+                        {shareFacts.map((fact) => (
+                          <option key={fact.fact_id} value={fact.fact_id}>
+                            {fact.content.slice(0, 64)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        class="btn small"
+                        disabled={proposing || !selectedFactId}
+                        onClick={() => void proposeShare(activePeer.node_id, activePeer.display_name)}
+                      >
+                        <Icon name="shield" size={13} />
+                        <span>{t('partner.shareMemoryPropose')}</span>
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
               {(data?.notes ?? []).length === 0 ? (
@@ -399,7 +489,7 @@ function GroupChat(props: {
   messages: PeerCircleGroupMessage[]
   text: string
   sending: boolean
-  onText(value: string): void
+  onText(value: string | ((current: string) => string)): void
   onSend(e: Event): Promise<void>
 }) {
   return (
@@ -431,7 +521,7 @@ function GroupChat(props: {
         </div>
         <form class="pc-compose pc-group-composer" onSubmit={(e) => void props.onSend(e)}>
           <input type="text" class="input" placeholder={t('partner.groupCompose')} disabled={props.sending} value={props.text} onInput={(e) => props.onText((e.currentTarget as HTMLInputElement).value)} />
-          <VoiceInput disabled={props.sending} onText={(text) => props.onText(`${props.text}${props.text && !props.text.endsWith(' ') ? ' ' : ''}${text}`)} />
+          <VoiceInput disabled={props.sending} onText={(text) => props.onText((current) => `${current}${current && !current.endsWith(' ') ? ' ' : ''}${text}`)} />
           <button type="submit" class="btn small primary" disabled={props.sending || !props.text.trim()}>
             <Icon name="send" size={13} />
             <span>{props.sending ? t('partner.sending') : t('partner.groupSend')}</span>

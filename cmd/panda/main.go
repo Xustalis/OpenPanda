@@ -536,11 +536,11 @@ func runDaemon(args []string) {
 	coreNode.SetAcceptanceConfig(cfg.Execution.Acceptance)
 	coreNode.SetMessageBudget(cfg.Messages.Budget)
 
-	// Attach the memory layer (docs/memory-lifecycle.md): daily logging that feeds the
-	// Dreaming engine, and skill progressive loading. Project memory is no
-	// longer injected into agent prompts (A1); the injector instead supplies
-	// the A3 memory-file manifest for selective loading. Character caps come
-	// from config memory.limits. Load failures degrade gracefully and are
+	// Attach the memory layer (docs/memory-lifecycle.md): daily logging and
+	// Vault/Consolidator wiring, plus skill progressive loading. Project memory
+	// is no longer injected into agent prompts (A1); the injector instead
+	// supplies the A3 project manifest for selective loading. Character caps
+	// come from config memory.limits. Load failures degrade gracefully and are
 	// logged by the core, not fatal here.
 	limits := memoryLimits(cfg)
 	hermes := memory.NewHermesWithLimits(cfg.Storage.MemoryPath, limits)
@@ -644,12 +644,13 @@ func runDaemon(args []string) {
 		})
 	}
 
-	// Dreaming (docs/memory-lifecycle.md): consolidate the daily logs into long-term memory
-	// in the background — only while the node is idle, at most once per day.
+	// Dream consolidation (docs/memory-lifecycle.md): Consolidator.Sweep promotes
+	// eligible episodic events into curated Vault entries in the background —
+	// only while the node is idle, at most once per day.
 	// The same tick also enforces the daily-log retention windows (A4: the
 	// production wiring of daily.Prune, once per day, independently of the
-	// dream cadence). Promotions land in the audit log (EvMemoryPromotion) so
-	// the Web console can show — and correct or delete — what was memorized.
+	// consolidation cadence). Promotions land in the audit log (EvMemoryPromotion)
+	// so the Web console can show — and correct or delete — what was memorized.
 	vaultRoot := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
 	vault := memory.NewVault(vaultRoot)
 	autonomy := newAutonomyRuntime(cfg, db, coreNode, resolvedConfigPath)

@@ -4,6 +4,7 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -88,5 +89,53 @@ func TestStageLocalRefusesBareTree(t *testing.T) {
 	m := New(Options{Logger: testDiscardLogger()})
 	if err := m.StageLocal(t.TempDir(), "0.0.12+self.1"); err == nil {
 		t.Fatal("a tree without bin/<exe> must not stage")
+	}
+}
+
+func TestStageLocalRefusesSymlink(t *testing.T) {
+	root := stageTree(t)
+	if err := os.Symlink("/etc/passwd", filepath.Join(root, "adapters", "escape.py")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	m := New(Options{Logger: testDiscardLogger()})
+	if err := m.StageLocal(root, "0.2.0+self.1"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("StageLocal accepted symlink: err=%v", err)
+	}
+}
+
+func TestCheckStagedSchemaFailsClosedOnFloorError(t *testing.T) {
+	m := New(Options{
+		Logger: testDiscardLogger(),
+		SchemaFloor: func(context.Context) (int, error) {
+			return 0, errors.New("db locked")
+		},
+	})
+	if err := checkStagedSchema(context.Background(), m, filepath.Join(t.TempDir(), "panda")); err == nil {
+		t.Fatal("checkStagedSchema must fail closed when SchemaFloor returns an error")
+	}
+}
+
+func TestStatusAndApplyDoNotHoldLockDuringIdleCallback(t *testing.T) {
+	var m *Manager
+	m = New(Options{
+		Logger: testDiscardLogger(),
+		Idle: func(context.Context) bool {
+			// Re-entering Manager methods while Idle runs would deadlock if m.mu were held.
+			if !m.mu.TryLock() {
+				t.Error("m.mu held during Idle callback")
+			} else {
+				m.mu.Unlock()
+			}
+			return false
+		},
+	})
+	_ = m.Status()
+	root := stageTree(t)
+	if err := m.StageLocal(root, "0.2.0+self.2"); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Cancel()
+	if err := m.Apply(context.Background()); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("Apply = %v, want busy error", err)
 	}
 }

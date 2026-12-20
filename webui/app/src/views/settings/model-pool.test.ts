@@ -5,16 +5,12 @@ import assert from 'node:assert/strict'
 import {
   SEMANTIC_SLOTS,
   parsePoolMembers,
-  budgetCutHint,
   defaultTempo,
   groupPoolMembers,
-  tempoHint,
 } from './model-pool.ts'
 
-test('TestTempoSelectorDefaultsOff: defaults to off with 0 Token hint', () => {
-  const t = defaultTempo()
-  assert.equal(t, 'off')
-  assert.equal(tempoHint(t), '0 Token')
+test('TestTempoSelectorDefaultsOff: defaults to off', () => {
+  assert.equal(defaultTempo(), 'off')
 })
 
 test('TestPoolEditorGroupsMembers: groups two weighted models into background pool', () => {
@@ -32,15 +28,6 @@ test('TestPoolEditorGroupsMembers: groups two weighted models into background po
   assert.equal(pools.background?.members[0]?.weight, 80)
   assert.equal(pools.background?.members[1]?.weight, 20)
   assert.equal(SEMANTIC_SLOTS.length, 6)
-})
-
-test('TestPoolEditorShowsBudgetCutHint: background pool with cap displays sleep-without-fallback hint', () => {
-  const hint = budgetCutHint('background', {
-    members: [{ model: 'mimo-free', weight: 100 }],
-    strategy: 'weighted',
-    daily_limit_tokens: 100000,
-  })
-  assert.match(hint, /超预算立即休眠，不回退贵模型/)
 })
 
 test('preserves provider tags and capabilities when changing a weight', () => {

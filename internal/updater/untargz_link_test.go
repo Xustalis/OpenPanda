@@ -26,7 +26,7 @@ func writeTarGz(t *testing.T, path string, entries []*tar.Header) {
 		if err := tw.WriteHeader(h); err != nil {
 			t.Fatal(err)
 		}
-		if h.Typeflag == tar.TypeReg && h.Size > 0 {
+		if (h.Typeflag == tar.TypeReg || h.Typeflag == '\x00') && h.Size > 0 {
 			if _, err := tw.Write(make([]byte, h.Size)); err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +62,7 @@ func TestUntargzRejectsEscapingSymlink(t *testing.T) {
 	if err == nil {
 		t.Fatal("untargz accepted a symlink pointing outside the extraction root")
 	}
-	if !strings.Contains(err.Error(), "outside the extraction root") {
+	if !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if _, lerr := os.Lstat(filepath.Join(root, "escape")); lerr == nil {
@@ -70,9 +70,6 @@ func TestUntargzRejectsEscapingSymlink(t *testing.T) {
 	}
 }
 
-// TestUntargzRejectsAbsoluteSymlinkAndHardLink pins the two other link shapes an
-// archive can use to reach outside the root: an absolute target needs no
-// traversal at all, and a hard link names an inode that no path check can vet.
 func TestUntargzRejectsAbsoluteSymlinkAndHardLink(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -81,7 +78,7 @@ func TestUntargzRejectsAbsoluteSymlinkAndHardLink(t *testing.T) {
 	}{
 		{"absolute symlink",
 			&tar.Header{Name: "openpanda/abs", Typeflag: tar.TypeSymlink, Linkname: "/etc", Mode: 0o777},
-			"is absolute"},
+			"symlink"},
 		{"hard link",
 			&tar.Header{Name: "openpanda/hard", Typeflag: tar.TypeLink, Linkname: "/etc/passwd", Mode: 0o644},
 			"hard link"},
@@ -115,7 +112,6 @@ func TestUntargzAcceptsOrdinaryArchive(t *testing.T) {
 		{Name: "openpanda/panda", Typeflag: tar.TypeReg, Mode: 0o755, Size: 8},
 		{Name: "openpanda/adapters/", Typeflag: tar.TypeDir, Mode: 0o755},
 		{Name: "openpanda/adapters/a.py", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4},
-		{Name: "openpanda/adapters/link.py", Typeflag: tar.TypeSymlink, Linkname: "a.py", Mode: 0o777},
 	})
 
 	root := filepath.Join(dir, "out")
@@ -128,11 +124,23 @@ func TestUntargzAcceptsOrdinaryArchive(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "panda")); err != nil {
 		t.Errorf("binary not extracted: %v", err)
 	}
-	target, err := os.Readlink(filepath.Join(root, "adapters", "link.py"))
-	if err != nil {
-		t.Fatalf("in-tree symlink not created: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "adapters", "a.py")); err != nil {
+		t.Errorf("adapter not extracted: %v", err)
 	}
-	if target != "a.py" {
-		t.Errorf("symlink target = %q, want a.py", target)
+}
+
+func TestUntargzRejectsSymlinkChain(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "rel.tar.gz")
+	writeTarGz(t, archive, []*tar.Header{
+		{Name: "openpanda/a/b", Typeflag: tar.TypeSymlink, Linkname: "..", Mode: 0o777},
+		{Name: "openpanda/a/b/c", Typeflag: tar.TypeSymlink, Linkname: "../outside", Mode: 0o777},
+	})
+	root := filepath.Join(dir, "out")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := untargz(archive, root); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("untargz accepted symlink chain: err=%v", err)
 	}
 }

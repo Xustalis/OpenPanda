@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, type AssistantBlindEvalSummary } from '../api/client'
 import { t } from '../i18n'
 import { toast, toastError } from './toast'
@@ -15,18 +15,23 @@ export function EvalDiagnostics() {
   const [blindNotes, setBlindNotes] = useState('')
   const [chosen, setChosen] = useState('')
   const [rejected, setRejected] = useState('')
+  const [blindBusy, setBlindBusy] = useState(false)
+  const [decisionBusy, setDecisionBusy] = useState(false)
+  const aliveRef = useRef(true)
 
   async function refreshBlind() {
     try {
       const res = await api.assistantBlindEvalSummary()
-      setBlind(res.summary)
+      if (aliveRef.current) setBlind(res.summary)
     } catch {
       /* optional diagnostic summary */
     }
   }
 
   useEffect(() => {
+    aliveRef.current = true
     void refreshBlind()
+    return () => { aliveRef.current = false }
   }, [])
 
   function parseJSON(text: string): Record<string, unknown> | null {
@@ -39,32 +44,41 @@ export function EvalDiagnostics() {
   }
 
   async function recordBlind() {
-    if (!blindTask.trim()) return
+    if (!blindTask.trim() || blindBusy) return
+    setBlindBusy(true)
     try {
       await api.assistantRecordBlindEval({ task_summary: blindTask.trim(), winner: blindWinner, notes: blindNotes })
+      if (!aliveRef.current) return
       setBlindTask('')
       setBlindNotes('')
       await refreshBlind()
-      toast(t('inbox.saved'), 'success')
+      if (aliveRef.current) toast(t('inbox.saved'), 'success')
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setBlindBusy(false)
     }
   }
 
   async function recordDecision() {
+    if (decisionBusy) return
     const a = parseJSON(chosen)
     const b = parseJSON(rejected)
     if (!a || !b || (!a.id && !a.title) || (!b.id && !b.title)) {
       toast(t('inbox.decisionInvalid'), 'error')
       return
     }
+    setDecisionBusy(true)
     try {
       await api.assistantDecisionOutcome({ chosen: a, rejected: b })
+      if (!aliveRef.current) return
       setChosen('')
       setRejected('')
       toast(t('inbox.saved'), 'success')
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setDecisionBusy(false)
     }
   }
 
@@ -82,11 +96,12 @@ export function EvalDiagnostics() {
         <input
           type="text"
           value={blindTask}
+          disabled={blindBusy}
           placeholder={t('inbox.blindTask')}
           aria-label={t('inbox.blindTask')}
           onInput={(e) => setBlindTask((e.target as HTMLInputElement).value)}
         />
-        <select value={blindWinner} aria-label={t('inbox.blindWinner')} onChange={(e) => setBlindWinner((e.target as HTMLSelectElement).value as 'engine' | 'direct' | 'tie')}>
+        <select value={blindWinner} disabled={blindBusy} aria-label={t('inbox.blindWinner')} onChange={(e) => setBlindWinner((e.target as HTMLSelectElement).value as 'engine' | 'direct' | 'tie')}>
           <option value="engine">{t('inbox.blindWinner.engine')}</option>
           <option value="direct">{t('inbox.blindWinner.direct')}</option>
           <option value="tie">{t('inbox.blindWinner.tie')}</option>
@@ -94,11 +109,12 @@ export function EvalDiagnostics() {
         <input
           type="text"
           value={blindNotes}
+          disabled={blindBusy}
           placeholder={t('inbox.blindNotes')}
           aria-label={t('inbox.blindNotes')}
           onInput={(e) => setBlindNotes((e.target as HTMLInputElement).value)}
         />
-        <button type="button" class="btn small" disabled={!blindTask.trim()} onClick={() => void recordBlind()}>
+        <button type="button" class="btn small" disabled={blindBusy || !blindTask.trim()} onClick={() => void recordBlind()}>
           {t('inbox.blindRecord')}
         </button>
       </div>
@@ -109,6 +125,7 @@ export function EvalDiagnostics() {
       <textarea
         rows={4}
         value={chosen}
+        disabled={decisionBusy}
         placeholder={t('inbox.decisionChosen')}
         aria-label={t('inbox.decisionChosen')}
         onInput={(e) => setChosen((e.target as HTMLTextAreaElement).value)}
@@ -116,11 +133,12 @@ export function EvalDiagnostics() {
       <textarea
         rows={4}
         value={rejected}
+        disabled={decisionBusy}
         placeholder={t('inbox.decisionRejected')}
         aria-label={t('inbox.decisionRejected')}
         onInput={(e) => setRejected((e.target as HTMLTextAreaElement).value)}
       />
-      <button type="button" class="btn small" onClick={() => void recordDecision()}>
+      <button type="button" class="btn small" disabled={decisionBusy} onClick={() => void recordDecision()}>
         {t('inbox.decisionRecord')}
       </button>
     </div>

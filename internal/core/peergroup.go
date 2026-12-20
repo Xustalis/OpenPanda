@@ -116,7 +116,8 @@ func (c *Core) HandlePeerGroupEvent(ctx context.Context, event bus.PeerGroupEven
 		return false, bus.ErrPeerGroupInvalid
 	}
 	if security.ClassifySensitivity(event.Title) == security.SensitivityS0 ||
-		security.ClassifySensitivity(event.Text) == security.SensitivityS0 {
+		security.ClassifySensitivity(event.Text) == security.SensitivityS0 ||
+		security.ClassifySensitivity(event.FromName) == security.SensitivityS0 {
 		return false, security.ErrS0Blocked
 	}
 	members, err := json.Marshal(event.Members)

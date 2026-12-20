@@ -134,6 +134,38 @@ var migrations = []Migration{
 	{Version: 97, Name: "calendar_origin_peer", Apply: migrateV97},
 	{Version: 98, Name: "peer_group_events", Apply: migrateV98},
 	{Version: 99, Name: "add_hot_path_indexes", Apply: migrateV99},
+	{Version: 100, Name: "add_v020_partner_hot_path_indexes", Apply: migrateV100},
+}
+
+// migrateV100 adds missing hot-path indexes for living-partner, peer-note,
+// delivery-ledger, and consent tables introduced in V95–V96.
+func migrateV100(tx MigrationExec) error {
+	indexes := []struct {
+		table string
+		stmt  string
+	}{
+		{"peer_consents", `CREATE INDEX IF NOT EXISTS idx_peer_consents_entry_peer ON peer_consents(entry_id, peer_id)`},
+		{"peer_consents", `CREATE INDEX IF NOT EXISTS idx_peer_consents_expires ON peer_consents(expires_at)`},
+		{"partner_push", `CREATE INDEX IF NOT EXISTS idx_partner_push_sent_created ON partner_push(sent_at, created_at)`},
+		{"partner_push", `CREATE INDEX IF NOT EXISTS idx_partner_push_event_rev ON partner_push(event_id, revision)`},
+		{"partner_jobs", `CREATE INDEX IF NOT EXISTS idx_partner_jobs_expires ON partner_jobs(expires_at)`},
+		{"delivery_ledger", `CREATE INDEX IF NOT EXISTS idx_delivery_ledger_by_at ON delivery_ledger(delivered_by, delivered_at)`},
+		{"peer_notes", `CREATE INDEX IF NOT EXISTS idx_peer_notes_ttl ON peer_notes(ttl)`},
+		{"curiosity_threads", `CREATE INDEX IF NOT EXISTS idx_curiosity_threads_status ON curiosity_threads(status)`},
+	}
+	for _, idx := range indexes {
+		exists, err := tableExistsTx(tx, idx.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if _, err := tx.Exec(idx.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateV99(tx MigrationExec) error {
@@ -1653,7 +1685,7 @@ func migrateV61(tx MigrationExec) error {
 	return err
 }
 
-// migrateV63 adds the acceptance layer: tasks.verification carries the
+// migrateV64 adds the acceptance layer: tasks.verification carries the
 // contract verdict (verified / failed / partial / skipped, empty for tasks
 // that never had one), and task_checks records every check the orchestrator
 // ran, by phase. The rows are evidence, not a cache: the baseline phase is

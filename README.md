@@ -185,7 +185,7 @@ Newest first. Full release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 | Version | Theme |
 |---|---|
-| **v0.2.0** (in progress) — "Constellation" | Curated memory tiers with origin gate, autonomous work schedule & quiet inbox, Living Partner presence, Peer Circle & peer groups, unified console UI (schema 98). |
+| **v0.2.0** (in progress) — "Constellation" | Curated memory tiers with origin gate, autonomous work schedule & quiet inbox, Living Partner presence, Peer Circle & peer groups, unified console UI (schema 100). |
 | **v0.1.7** — "Constellation" | Durable goals resume across rounds; plans require confirmation before execution; TaskSync adds device authorization and signed delivery (schema 77). |
 | **v0.1.6** — "Constellation" | Honest completion and recovery integrity, stage acceptance contracts, critical-path scheduling, Claude Code relay discovery, hard device pins, unified console surface, Go 1.26.11 floor. |
 | **v0.1.5** — "Constellation" | Single `network.exposure_mode` switch (loopback by default), explicit `verification: unverified` labelling, local fast-path imperatives, live agent execution config, bounded tool loops, nine-page site. |

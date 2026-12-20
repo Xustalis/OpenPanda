@@ -48,7 +48,7 @@ func RunGate(ctx context.Context, dir string) GateDigest {
 		// mesh secret, model keys) and cloud credentials — the gate would then
 		// certify a patch that exfiltrated them. The sandbox allow-list is the
 		// same one every adapter gets.
-		cmd.Env = security.NewSandbox(dir).Env()
+		cmd.Env = security.NewSandbox(dir).Env(goToolchainEnv()...)
 		out, err := cmd.CombinedOutput()
 		cancel()
 		l := GateLeg{Name: leg, OK: err == nil, Sec: int64(time.Since(start).Seconds())}

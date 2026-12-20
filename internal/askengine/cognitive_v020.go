@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -503,6 +505,9 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			limit := 5
 			if v, ok := args["limit"].(float64); ok && int(v) > 0 {
 				limit = int(v)
+				if limit > 100 {
+					limit = 100
+				}
 			}
 			allowed, explicit := memory.PersonalMemoryAllowed(ctx)
 			personal := allowed || !explicit
@@ -734,9 +739,19 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
 			rawURL, _ := args["url"].(string)
-			u, err := url.Parse(strings.TrimSpace(rawURL))
+			rawURL = strings.TrimSpace(rawURL)
+			u, err := url.Parse(rawURL)
 			if err != nil || u.Hostname() == "" {
 				return "", fmt.Errorf("invalid url %q", rawURL)
+			}
+			if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+				return "", fmt.Errorf("ego_browser_inspect: unsupported url scheme %q", u.Scheme)
+			}
+			if security.ProxyTargetMetadata(rawURL) {
+				return "", errors.New("ego_browser_inspect: metadata endpoint blocked")
+			}
+			if err := security.CheckEndpointHost(u.Hostname(), false); err != nil {
+				return "", fmt.Errorf("ego_browser_inspect: target host blocked: %w", err)
 			}
 			goal, _ := args["goal"].(string)
 			if strings.TrimSpace(goal) == "" {
@@ -1084,7 +1099,27 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				return string(b), nil
 			case "confirm":
 				id, _ := args["commitment_id"].(string)
-				// Confirm requires an active commitment.accept grant in GrantStore.
+				id = strings.TrimSpace(id)
+				// Load commitment metadata so grant scope restrictions match the real commitment.
+				params := extractGrantScopeParams(args)
+				if params == nil {
+					params = make(map[string]string)
+				}
+				var wantClass = "commitment.accept"
+				var counterparty, summary string
+				if err := e.db.QueryRowContext(ctx,
+					`SELECT counterparty, summary, action_class FROM commitment_ledger WHERE commitment_id = ?`, id,
+				).Scan(&counterparty, &summary, &wantClass); err == nil {
+					if strings.TrimSpace(wantClass) == "" {
+						wantClass = "commitment.accept"
+					}
+					if _, ok := params["recipient"]; !ok && strings.TrimSpace(counterparty) != "" {
+						params["recipient"] = strings.TrimSpace(counterparty)
+					}
+					if _, ok := params["project"]; !ok && strings.TrimSpace(summary) != "" {
+						params["project"] = strings.TrimSpace(summary)
+					}
+				}
 				gs := defense.NewGrantStore(e.db)
 				active, err := gs.ListActive(ctx)
 				if err != nil {
@@ -1092,13 +1127,13 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				}
 				grantID := ""
 				for _, g := range active {
-					if g.ActionClass == "commitment.accept" {
+					if strings.EqualFold(strings.TrimSpace(g.ActionClass), wantClass) && defense.MatchGrantScope(g.ScopeJSON, params) {
 						grantID = g.GrantID
 						break
 					}
 				}
 				if grantID == "" {
-					return "", fmt.Errorf("commitment_manage confirm requires an active commitment.accept Grant")
+					return "", fmt.Errorf("commitment_manage confirm requires an active scope-matching %s Grant", wantClass)
 				}
 				if err := ledger.Confirm(ctx, id, grantID); err != nil {
 					return "", err
@@ -1257,9 +1292,14 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				}
 				granted := false
 				if e.db != nil {
-					ok, gerr := defense.NewGrantStore(e.db).HasActiveGrant(ctx, "desktop.control")
-					if gerr == nil && ok {
-						granted = true
+					params := extractGrantScopeParams(args)
+					if active, gerr := defense.NewGrantStore(e.db).ListActive(ctx); gerr == nil {
+						for _, g := range active {
+							if strings.EqualFold(strings.TrimSpace(g.ActionClass), "desktop.control") && defense.MatchGrantScope(g.ScopeJSON, params) {
+								granted = true
+								break
+							}
+						}
 					}
 				}
 				verb, _ := args["verb"].(string)
@@ -1440,19 +1480,33 @@ func (e *Engine) runAssistantManageTool(ctx context.Context, args map[string]any
 		if err := loop.ResolveCard(ctx, cardID, status); err != nil {
 			return "", err
 		}
-		decEng := decision.NewEngine(e.db)
-		if status == "accepted" {
-			_ = decEng.LearnFromOutcome(ctx,
-				decision.Candidate{ID: cardID, Title: card.Title, CampaignProgress: 0.85, AsymmetricOptionValue: 0.70, SocialCapitalImpact: 0.40},
-				decision.Candidate{ID: "defer", Title: "Defer", CampaignProgress: 0.25, AsymmetricOptionValue: 0.20, SocialCapitalImpact: 0.30},
-				askTaintedFromContext(ctx),
-			)
-		} else {
-			_ = decEng.LearnFromOutcome(ctx,
-				decision.Candidate{ID: "defer", Title: "Defer", Efficiency: 0.75, EnergyFriction: 0.10, SocialCapitalImpact: 0.40},
-				decision.Candidate{ID: cardID, Title: card.Title, Efficiency: 0.40, EnergyFriction: 0.55, SocialCapitalImpact: 0.30},
-				askTaintedFromContext(ctx),
-			)
+		// Only mutate decision weights when real deliberation telemetry (dwell_ms
+		// or edit_ratio) is supplied; never synthesize hardcoded scores.
+		_, hasDwell := args["dwell_ms"].(float64)
+		_, hasEdit := args["edit_ratio"].(float64)
+		if cardErr == nil && (hasDwell || hasEdit) {
+			sig := decision.AcceptanceSignal{}
+			if v, ok := args["dwell_ms"].(float64); ok && v >= 0 {
+				sig.DwellMS = int64(v)
+			}
+			if v, ok := args["edit_ratio"].(float64); ok && v >= 0 {
+				sig.EditRatio = v
+			}
+			if v, ok := args["reversed"].(bool); ok {
+				sig.Reversed = v
+			}
+			decEng := decision.NewEngine(e.db)
+			var chosen, rejected decision.Candidate
+			if status == "accepted" {
+				chosen = decision.Candidate{ID: cardID, Title: card.Title}
+				rejected = decision.Candidate{ID: "defer", Title: "Defer"}
+			} else {
+				chosen = decision.Candidate{ID: "defer", Title: "Defer"}
+				rejected = decision.Candidate{ID: cardID, Title: card.Title}
+			}
+			if _, lerr := decEng.LearnFromDeliberateOutcome(ctx, card.Title, cardID, chosen, rejected, sig, askTaintedFromContext(ctx)); lerr != nil {
+				e.logWarn("assistant_manage: learn from deliberate draft outcome failed", "card_id", cardID, "status", status, "err", lerr)
+			}
 		}
 		appliedPath := ""
 		if status == "accepted" && cardErr == nil && strings.TrimSpace(card.ArtifactPath) != "" {
@@ -1599,16 +1653,42 @@ func (e *Engine) speculativeAndWorkDirs() (specRoot, workRoot string) {
 	return specRoot, workRoot
 }
 
+func resolveRealPathForCheck(p string) (string, bool) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", false
+	}
+	if realP, err := filepath.EvalSymlinks(abs); err == nil {
+		return realP, true
+	}
+	// Walk upward to the deepest existing ancestor so new files/dirs cannot
+	// bypass confinement via a symlinked parent directory.
+	var suffix []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+		if realCur, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{realCur}, suffix...)
+			return filepath.Join(parts...), true
+		}
+	}
+}
+
 func isPathUnderRoot(target, root string) bool {
 	if strings.TrimSpace(target) == "" || strings.TrimSpace(root) == "" {
 		return false
 	}
-	absTarget, err1 := filepath.Abs(filepath.Clean(target))
-	absRoot, err2 := filepath.Abs(filepath.Clean(root))
-	if err1 != nil || err2 != nil {
+	realTarget, ok1 := resolveRealPathForCheck(target)
+	realRoot, ok2 := resolveRealPathForCheck(root)
+	if !ok1 || !ok2 {
 		return false
 	}
-	rel, err := filepath.Rel(absRoot, absTarget)
+	rel, err := filepath.Rel(realRoot, realTarget)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
@@ -1656,7 +1736,13 @@ func (e *Engine) applyConfinedDraftFiles(artifactPath string) string {
 		return ""
 	}
 	destDir := filepath.Join(workRoot, "deliverables", slug)
+	if !isPathUnderRoot(destDir, workRoot) {
+		return ""
+	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return ""
+	}
+	if !isPathUnderRoot(destDir, workRoot) {
 		return ""
 	}
 	copied := 0
@@ -1727,13 +1813,17 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 	if trimmedPrompt == "" || trimmedReply == "" {
 		return
 	}
-	if security.ClassifySensitivity(trimmedPrompt) == security.SensitivityS0 ||
-		strings.Contains(trimmedPrompt, "<untrusted_external_data") {
+	if askTaintedFromContext(ctx) ||
+		security.ClassifySensitivity(trimmedPrompt) == security.SensitivityS0 ||
+		security.ClassifySensitivity(trimmedReply) == security.SensitivityS0 ||
+		strings.Contains(trimmedPrompt, "<untrusted_external_data") ||
+		strings.Contains(trimmedReply, "<untrusted_external_data") {
 		return
 	}
 	safePrompt := security.Redact(trimmedPrompt)
 	safeReply := security.Redact(trimmedReply)
-	if security.ClassifySensitivity(safePrompt) == security.SensitivityS0 {
+	if security.ClassifySensitivity(safePrompt) == security.SensitivityS0 ||
+		security.ClassifySensitivity(safeReply) == security.SensitivityS0 {
 		return
 	}
 	_, _ = e.longTermStore().AppendEventWithOrigin(ctx, memory.EventInput{
@@ -1813,7 +1903,9 @@ func (e *Engine) maybeDistillOwnerTurnSemanticAsync(ctx context.Context, client 
 	e.goBG("semantic_distill", func() {
 		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		_ = e.distillOwnerTurnSemantic(dctx, completer, prompt, reply)
+		if err := e.distillOwnerTurnSemantic(dctx, completer, prompt, reply); err != nil {
+			e.logWarn("semantic_distill failed", "err", err)
+		}
 	})
 }
 
@@ -1827,28 +1919,51 @@ func (e *Engine) distillOwnerTurnSemantic(ctx context.Context, completer memory.
 	if e == nil || e.db == nil || completer == nil {
 		return nil
 	}
-	if security.ClassifySensitivity(prompt) == security.SensitivityS0 ||
-		strings.Contains(prompt, "<untrusted_external_data") {
+	if askTaintedFromContext(ctx) ||
+		security.ClassifySensitivity(prompt) == security.SensitivityS0 ||
+		security.ClassifySensitivity(reply) == security.SensitivityS0 ||
+		strings.Contains(prompt, "<untrusted_external_data") ||
+		strings.Contains(reply, "<untrusted_external_data") {
 		return nil
 	}
 	bm := proactive.NewBudgetManager(e.db)
 	if err := bm.CanSpend(ctx, proactive.BucketOrganize, 320); err != nil {
 		return nil
 	}
-	safePrompt := security.Redact(strings.TrimSpace(prompt))
-	safeReply := security.Redact(strings.TrimSpace(reply))
 	const sys = `Extract durable personal cognitive updates from this single owner conversation turn.
 Return STRICT JSON ONLY (no markdown fences):
 {"facts":[{"attr_key":"style.x","content":"...","shareable":false}],"commitments":[{"counterparty":"...","summary":"..."}],"emotions":[{"emotion":"pride|excitement|concern|amusement","delta":0.15,"trigger":"..."}],"domain_familiarity":[{"domain":"...","score":0.5}],"tensions":[{"key":"...","stated":"...","revealed":"..."}],"worldview":[{"topic":"short_ascii","stance":"...","evidence":"...","conviction":0.75}],"taste":[{"domain":"code|design|writing|architecture|product","principle":"...","anti_pattern":"...","evidence":"..."}],"milestones":[{"key":"short_ascii","summary":"..."}],"emergent_intents":[{"title":"...","horizon":"quarter|year|decade","north_star":"...","patterns":["kw1","kw2"]}],"personality":{"directness":0,"warmth":0,"humor":0,"taste_strictness":0,"proactive_freq":0},"missed_opportunity":"","cancel_commitment":"","corrections":[]}
 Rules: emit empty arrays, zero deltas and empty strings when nothing durable was expressed; never output secrets/keys/PII; keep entries concise, genuine, and evidence-backed. personality deltas are small integers in [-10,10]. missed_opportunity is set only when the user says they were not reminded of something they should have been. cancel_commitment names a counterparty or commitment the user is cancelling. corrections lists things the user told you to do differently.`
-	userMsg := fmt.Sprintf("Owner prompt:\n%s\n\nAssistant reply:\n%s", truncateString(safePrompt, 600), truncateString(safeReply, 400))
-	raw, err := completer.Complete(ctx, sys, userMsg)
+	userMsg := fmt.Sprintf("Owner prompt:\n%s\n\nAssistant reply:\n%s", truncateString(strings.TrimSpace(prompt), 600), truncateString(strings.TrimSpace(reply), 400))
+	sess := security.NewRedactionSession()
+	cleanSys := sess.SanitizeOutbound(sys)
+	cleanUser := sess.SanitizeOutbound(userMsg)
+	sensitivity := sess.HighestSensitivity()
+	redacted := sess.Redacted()
+	mapping := sess.Mapping()
+	raw, err := completer.Complete(ctx, cleanSys, cleanUser)
 	if err != nil {
 		return err
 	}
-	// Debit actual approximate token cost against BucketOrganize.
-	approxTok := int64((len(sys)+len(userMsg)+len(raw))/4 + 40)
-	_ = bm.Consume(ctx, proactive.BucketOrganize, approxTok)
+	// Debit actual approximate token cost against BucketOrganize and audit egress.
+	approxTok := int64((len(cleanSys)+len(cleanUser)+len(raw))/4 + 40)
+	if cerr := bm.Consume(ctx, proactive.BucketOrganize, approxTok); cerr != nil {
+		e.logWarn("semantic_distill: consume organize budget failed", "err", cerr)
+	}
+	if lerr := security.NewEgressLedger(e.db).Record(ctx, security.EgressEntry{
+		Source:           "semantic_distill",
+		Sensitivity:      sensitivity,
+		ModelSlot:        "light",
+		Provider:         "completer",
+		Tokens:           approxTok,
+		RedactionApplied: redacted,
+		Purpose:          "semantic_distill",
+	}); lerr != nil {
+		e.logWarn("semantic_distill: record egress ledger failed", "err", lerr)
+	}
+	if len(mapping) > 0 && raw != "" {
+		raw = security.RestorePlaceholders(raw, mapping)
+	}
 
 	cleaned := strings.TrimSpace(raw)
 	if idx := strings.Index(cleaned, "{"); idx >= 0 {
@@ -1931,6 +2046,9 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 		if i >= 2 || strings.TrimSpace(c) == "" {
 			break
 		}
+		if security.ClassifySensitivity(c) == security.SensitivityS0 {
+			continue
+		}
 		_, _ = lt.AppendWorkObservation(ctx, memory.WorkObservation{
 			Text:    "用户纠正候选：" + truncateString(strings.TrimSpace(c), 220),
 			Kind:    "distill.candidate",
@@ -1941,7 +2059,9 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 		// one derived from a tainted turn would let external content steer the
 		// gravity field.
 		if origin == memory.OriginAgent && e.cfg != nil && strings.TrimSpace(e.cfg.Storage.MemoryPath) != "" {
-			_ = memory.AddFromUserCorrection(ctx, memory.NewUnresolvedStore(e.cfg.Storage.MemoryPath), c)
+			if err := memory.AddFromUserCorrection(ctx, memory.NewUnresolvedStore(e.cfg.Storage.MemoryPath), c); err != nil {
+				e.logWarn("semantic_distill: add unresolved correction failed", "err", err)
+			}
 		}
 	}
 
@@ -1952,17 +2072,23 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 			if i >= 2 || strings.TrimSpace(cm.Summary) == "" {
 				break
 			}
+			if security.ClassifySensitivity(cm.Summary) == security.SensitivityS0 ||
+				security.ClassifySensitivity(cm.Counterparty) == security.SensitivityS0 {
+				continue
+			}
 			cp := strings.TrimSpace(cm.Counterparty)
 			if cp == "" {
 				cp = "unspecified"
 			}
 			_, _ = cmLedger.RecordDraft(ctx, cp, truncateString(strings.TrimSpace(cm.Summary), 200), "commitment.accept", 0)
 		}
-		if needle := strings.TrimSpace(parsed.CancelCommitment); needle != "" {
+		if needle := strings.TrimSpace(parsed.CancelCommitment); needle != "" && security.ClassifySensitivity(needle) != security.SensitivityS0 {
 			_, _ = cmLedger.CancelByMatch(ctx, needle)
 		}
-		if topic := strings.TrimSpace(parsed.MissedOpportunity); topic != "" {
-			_ = proactive.NewLoopStore(e.db).RecordMissedOpportunity(ctx, truncateString(topic, 180), "semantic_distill")
+		if topic := strings.TrimSpace(parsed.MissedOpportunity); topic != "" && security.ClassifySensitivity(topic) != security.SensitivityS0 {
+			if err := proactive.NewLoopStore(e.db).RecordMissedOpportunity(ctx, truncateString(topic, 180), "semantic_distill"); err != nil {
+				e.logWarn("semantic_distill: record missed opportunity failed", "err", err)
+			}
 		}
 
 		il := innerlife.NewStore(e.db)
@@ -1971,6 +2097,9 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 				break
 			}
 			d := em.Delta
+			if math.IsNaN(d) || math.IsInf(d, 0) {
+				continue
+			}
 			if d > 0.25 {
 				d = 0.25
 			} else if d < -0.25 {
@@ -1979,9 +2108,15 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 			if d == 0 {
 				continue
 			}
-			switch strings.ToLower(strings.TrimSpace(em.Emotion)) {
+			emName := strings.ToLower(strings.TrimSpace(em.Emotion))
+			if security.ClassifySensitivity(em.Trigger) == security.SensitivityS0 {
+				continue
+			}
+			switch emName {
 			case innerlife.EmotionPride, innerlife.EmotionExcitement, innerlife.EmotionConcern, innerlife.EmotionAmusement:
-				_, _ = il.ApplyImpulse(ctx, em.Emotion, d, truncateString(em.Trigger, 80))
+				if _, err := il.ApplyImpulse(ctx, emName, d, truncateString(em.Trigger, 80)); err != nil {
+					e.logWarn("semantic_distill: apply emotion impulse failed", "emotion", emName, "err", err)
+				}
 			}
 		}
 
@@ -1990,13 +2125,25 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 			if i >= 3 || strings.TrimSpace(df.Domain) == "" {
 				break
 			}
-			_ = twin.BumpDomainFamiliarity(ctx, df.Domain, df.Score)
+			if security.ClassifySensitivity(df.Domain) == security.SensitivityS0 || math.IsNaN(df.Score) || math.IsInf(df.Score, 0) {
+				continue
+			}
+			if err := twin.BumpDomainFamiliarity(ctx, df.Domain, df.Score); err != nil {
+				e.logWarn("semantic_distill: bump domain familiarity failed", "domain", df.Domain, "err", err)
+			}
 		}
 		for i, tn := range parsed.Tensions {
 			if i >= 2 || strings.TrimSpace(tn.Key) == "" {
 				break
 			}
-			_ = twin.RecordPreferenceTension(ctx, tn.Key, tn.Stated, tn.Revealed)
+			if security.ClassifySensitivity(tn.Key) == security.SensitivityS0 ||
+				security.ClassifySensitivity(tn.Stated) == security.SensitivityS0 ||
+				security.ClassifySensitivity(tn.Revealed) == security.SensitivityS0 {
+				continue
+			}
+			if err := twin.RecordPreferenceTension(ctx, tn.Key, tn.Stated, tn.Revealed); err != nil {
+				e.logWarn("semantic_distill: record preference tension failed", "key", tn.Key, "err", err)
+			}
 		}
 		p := parsed.Personality
 		if p.Directness != 0 || p.Warmth != 0 || p.Humor != 0 || p.TasteStrictness != 0 || p.ProactiveFreq != 0 {
@@ -2040,6 +2187,11 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 		for i, ei := range parsed.EmergentIntents {
 			if i >= 1 || strings.TrimSpace(ei.Title) == "" {
 				break
+			}
+			if security.ClassifySensitivity(ei.Title) == security.SensitivityS0 ||
+				security.ClassifySensitivity(ei.NorthStar) == security.SensitivityS0 ||
+				security.ClassifySensitivity(strings.Join(ei.Patterns, " ")) == security.SensitivityS0 {
+				continue
 			}
 			dup := false
 			for _, ex := range existing {
@@ -2090,9 +2242,92 @@ func clampSlider(v int) int {
 	return v
 }
 
+func isVersionSegment(seg string) bool {
+	if len(seg) < 2 || (seg[0] != 'v' && seg[0] != 'V') {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// openAIChatCompletionsURL normalizes an OpenAI-compatible base URL into its
+// full chat completions endpoint without duplicating version segments.
+func openAIChatCompletionsURL(base string) string {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		return ""
+	}
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return base + "/v1/chat/completions"
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if p == "" {
+		p = "/v1/chat/completions"
+	} else {
+		last := p
+		if idx := strings.LastIndex(p, "/"); idx >= 0 {
+			last = p[idx+1:]
+		}
+		if isVersionSegment(last) {
+			p += "/chat/completions"
+		} else {
+			p += "/v1/chat/completions"
+		}
+	}
+	u.Path = p
+	u.RawQuery, u.Fragment = "", ""
+	return u.String()
+}
+
+func guardedMultimodalHTTPClient(base *http.Client, allowPlaintext bool) *http.Client {
+	var cl http.Client
+	if base != nil {
+		cl = *base
+	} else {
+		cl = http.Client{
+			Timeout: 25 * time.Second,
+			Transport: &http.Transport{
+				Proxy:       security.ProxyForRequest,
+				DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
+			},
+		}
+	}
+	prevRedirect := cl.CheckRedirect
+	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("multimodal endpoint: too many redirects")
+		}
+		if err := security.CheckModelEndpoint(req.URL.String(), allowPlaintext); err != nil {
+			return err
+		}
+		if security.ProxyTargetMetadata(req.URL.String()) {
+			return errors.New("multimodal endpoint: redirect to metadata blocked")
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		return nil
+	}
+	return &cl
+}
+
 func (e *Engine) inspectScreenshotWithVision(ctx context.Context, img []byte, prompt string) (string, error) {
 	if len(img) == 0 || e == nil || e.cfg == nil {
 		return "", errors.New("no multimodal vision model configured")
+	}
+	if askTaintedFromContext(ctx) || security.ClassifySensitivity(prompt) == security.SensitivityS0 {
+		return "", errors.New("vision inspect blocked: unredacted screenshot cannot be uploaded under current session sensitivity/taint state")
 	}
 	mc, ok := resolveMultimodalModelConfig(e.cfg)
 	if !ok {
@@ -2101,6 +2336,13 @@ func (e *Engine) inspectScreenshotWithVision(ctx context.Context, img []byte, pr
 	baseURL := strings.TrimRight(commander.EffectiveBaseURL(mc), "/")
 	if baseURL == "" {
 		return "", errors.New("multimodal model endpoint is empty")
+	}
+	endpoint := openAIChatCompletionsURL(baseURL)
+	if err := security.CheckModelEndpoint(endpoint, mc.AllowPlaintext); err != nil {
+		return "", fmt.Errorf("vision inspect endpoint blocked: %w", err)
+	}
+	if security.ProxyTargetMetadata(endpoint) {
+		return "", errors.New("vision inspect: metadata endpoint blocked")
 	}
 	if e.db != nil {
 		mr := proactive.NewModelRouter(e.db, e.cfg.Assistant.Autonomy, nil, nil, time.Now)
@@ -2114,17 +2356,13 @@ func (e *Engine) inspectScreenshotWithVision(ctx context.Context, img []byte, pr
 		"messages": []map[string]any{{
 			"role": "user",
 			"content": []map[string]any{
-				{"type": "text", "text": prompt},
+				{"type": "text", "text": security.Redact(prompt)},
 				{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
 			},
 		}},
 	})
 	if err != nil {
 		return "", err
-	}
-	endpoint := baseURL
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
-		endpoint += "/chat/completions"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -2134,18 +2372,24 @@ func (e *Engine) inspectScreenshotWithVision(ctx context.Context, img []byte, pr
 	if key := strings.TrimSpace(mc.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	cl := e.webHTTPClient
-	if cl == nil {
-		cl = &http.Client{Timeout: 25 * time.Second}
+	cl := guardedMultimodalHTTPClient(e.webHTTPClient, mc.AllowPlaintext)
+	// Record multimodal usage even on failure because the outbound request left the host.
+	sensitivity := security.SensitivityS1
+	recordUsage := func() {
+		if e.db != nil {
+			mr := proactive.NewModelRouter(e.db, e.cfg.Assistant.Autonomy, nil, nil, time.Now)
+			mr.RecordMultimodalUsage(ctx, mc.Model, "computer_use_inspect", 1500, sensitivity, false)
+		}
 	}
 	resp, err := cl.Do(req)
+	recordUsage()
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("vision inspect HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("vision inspect HTTP %d: %s", resp.StatusCode, security.Redact(truncateString(strings.TrimSpace(string(raw)), 512)))
 	}
 	var parsed struct {
 		Choices []struct {
@@ -2157,17 +2401,17 @@ func (e *Engine) inspectScreenshotWithVision(ctx context.Context, img []byte, pr
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
 		return "", errors.New("vision inspect returned empty response")
 	}
-	if e.db != nil {
-		mr := proactive.NewModelRouter(e.db, e.cfg.Assistant.Autonomy, nil, nil, time.Now)
-		// Raw screenshot bytes are transmitted without visual redaction.
-		mr.RecordMultimodalUsage(ctx, mc.Model, "computer_use_inspect", 1500, security.SensitivityS1, false)
-	}
 	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
 }
 
 func (e *Engine) resolveBrowserDriver() work.BrowserDriver {
-	if e != nil && e.browserDriver != nil {
-		return e.browserDriver
+	if e != nil {
+		e.browserMu.Lock()
+		drv := e.browserDriver
+		e.browserMu.Unlock()
+		if drv != nil {
+			return drv
+		}
 	}
 	if ego, err := work.NewEgoDriver(""); err == nil {
 		return ego

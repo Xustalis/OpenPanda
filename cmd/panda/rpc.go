@@ -292,10 +292,20 @@ func (s *rpcServer) handleAsk(req *rpcRequest) {
 		engine.SetProject("", "")
 	}
 
+	var redact *security.RedactionSession
+	if !p.IncludePersonalMemory {
+		redact = security.NewRedactionSession()
+	}
+	scrub := func(s string) string {
+		if redact == nil || s == "" {
+			return s
+		}
+		return redact.SanitizeOutbound(s)
+	}
 	cb := askengine.StreamCallbacks{
-		OnDelta:     func(chunk string) { send("delta", map[string]string{"text": chunk}) },
-		OnReasoning: func(text string) { send("reasoning", map[string]string{"text": text}) },
-		OnStatus:    func(text string) { send("status", map[string]string{"text": text}) },
+		OnDelta:     func(chunk string) { send("delta", map[string]string{"text": scrub(chunk)}) },
+		OnReasoning: func(text string) { send("reasoning", map[string]string{"text": scrub(text)}) },
+		OnStatus:    func(text string) { send("status", map[string]string{"text": scrub(text)}) },
 	}
 	// Carry the bound session's roster: a thread continued from an embedding
 	// client must be bound by the same team pick the console and REPL honor.
@@ -312,8 +322,14 @@ func (s *rpcServer) handleAsk(req *rpcRequest) {
 		Agents:         agents,
 		AmbientProject: true,
 	}, p.Authorize, cb)
-	if err == nil && out != nil && !p.IncludePersonalMemory && out.Answer != "" {
-		out.Answer = security.NewRedactionSession().SanitizeOutbound(out.Answer)
+	if err == nil && out != nil && redact != nil {
+		out.Answer = scrub(out.Answer)
+		out.Stdout = scrub(out.Stdout)
+		out.Stderr = scrub(out.Stderr)
+		out.Report = scrub(out.Report)
+		out.Note = scrub(out.Note)
+		out.Question = scrub(out.Question)
+		out.Warning = scrub(out.Warning)
 	}
 	if err != nil {
 		if sess != nil {

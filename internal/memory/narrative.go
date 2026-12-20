@@ -23,8 +23,8 @@ import (
 const narrativeFileName = narrativeFile
 
 // NarrativeDoc represents the human-readable, paragraph-based living memory
-// portrait stored at <vault>/MEMORY.md (directly readable in Obsidian and the
-// console, protected by SHA-256 CAS optimistic locking).
+// portrait stored at <vault>/profile/NARRATIVE.md (directly readable in Obsidian
+// and the console, protected by SHA-256 CAS optimistic locking).
 type NarrativeDoc struct {
 	Path        string `json:"path"`
 	Content     string `json:"content"`

@@ -132,3 +132,45 @@ func TestGuardedDialContext(t *testing.T) {
 		_ = conn.Close()
 	}
 }
+
+func TestMetadataHostMappedAndIPv6IMDS(t *testing.T) {
+	for _, host := range []string{
+		"::ffff:100.100.100.200",
+		"::ffff:6464:64c8",
+		"[::ffff:100.100.100.200]:80",
+		"fd00:ec2::254",
+		"[fd00:ec2::254]:80",
+		"100.100.100.200.",
+		"169.254.169.254.",
+		// Non-canonical IPv4 (inet_aton forms) and IPv6 zone IDs.
+		"2852039166",
+		"0xa9fea9fe",
+		"0251.0376.0251.0376",
+		"169.254.43518",
+		"169.16689662",
+		"0x64.0x64.0x64.0xc8",
+		"fe80::1%eth0",
+		"[fe80::1%25eth0]:80",
+		"metadata.google.internal",
+		"metadata.aws.internal.",
+	} {
+		if !MetadataHost(host) {
+			t.Errorf("MetadataHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"08.08.08.08", "1_0.0.0.1", "api.example.com", "8.8.8.8"} {
+		if MetadataHost(host) {
+			t.Errorf("MetadataHost(%q) = true, want false", host)
+		}
+	}
+	if !PrivateHost("0x7f000001") || !PrivateHost("2130706433") {
+		t.Error("PrivateHost missed non-canonical loopback IPv4")
+	}
+	dial := GuardedDialContext(&net.Dialer{Timeout: 100 * time.Millisecond})
+	for _, addr := range []string{"[::ffff:100.100.100.200]:80", "[fd00:ec2::254]:80", "[fe80::1%eth0]:80", "0xa9fea9fe:80"} {
+		if conn, err := dial(context.Background(), "tcp", addr); err == nil {
+			_ = conn.Close()
+			t.Errorf("GuardedDialContext dialed %s, want refusal", addr)
+		}
+	}
+}

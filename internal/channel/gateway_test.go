@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -367,5 +368,178 @@ func TestWeComCryptoAndCallbackHandler(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for wecom inbound msg")
+	}
+}
+
+func TestPairingCodeRateLimitAndLockout(t *testing.T) {
+	store := NewStore(testdb.Open(t))
+	ctx := context.Background()
+	pc, err := store.CreatePairingCode(ctx, PlatformTelegram, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < pairingUserMaxFails; i++ {
+		if _, err := store.ConsumePairingCode(ctx, "000000", PlatformTelegram, "attacker", "c1", "a"); !errors.Is(err, ErrInvalidPairingCode) {
+			t.Fatalf("attempt %d: err=%v, want ErrInvalidPairingCode", i, err)
+		}
+	}
+	if _, err := store.ConsumePairingCode(ctx, pc.Code, PlatformTelegram, "attacker", "c1", "a"); !errors.Is(err, ErrPairingRateLimited) {
+		t.Fatalf("expected ErrPairingRateLimited after max user fails, got %v", err)
+	}
+	// Another 5 failures from a second user hit global lockout and invalidate pc.Code.
+	for i := 0; i < pairingUserMaxFails; i++ {
+		_, _ = store.ConsumePairingCode(ctx, "111111", PlatformTelegram, "attacker2", "c2", "a2")
+	}
+	if _, err := store.ConsumePairingCode(ctx, pc.Code, PlatformTelegram, "owner", "c3", "o"); !errors.Is(err, ErrPairingRateLimited) {
+		t.Fatalf("expected ErrPairingRateLimited after global lockout, got %v", err)
+	}
+}
+
+func TestPairingGlobalLockoutExpiresAndMapPrunesExpired(t *testing.T) {
+	store := NewStore(testdb.Open(t))
+	now := time.Unix(1_700_000_000, 0)
+	store.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	if _, err := store.CreatePairingCode(ctx, PlatformTelegram, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < pairingGlobalMaxFails; i++ {
+		uid := fmt.Sprintf("attacker-%d", i)
+		_, _ = store.ConsumePairingCode(ctx, "000000", PlatformTelegram, uid, "c", uid)
+	}
+	pc2, err := store.CreatePairingCode(ctx, PlatformTelegram, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger global lockout again without issuing a new code afterwards.
+	for i := 0; i < pairingGlobalMaxFails; i++ {
+		uid := fmt.Sprintf("bot-%d", i)
+		_, _ = store.ConsumePairingCode(ctx, "999999", PlatformTelegram, uid, "c", uid)
+	}
+	if allowed, _ := store.reservePairingAttempt("owner"); allowed {
+		t.Fatal("expected global lockout before window expires")
+	}
+	// Advance clock past pairingFailWindow: global lockout expires automatically.
+	now = now.Add(pairingFailWindow + time.Second)
+	if allowed, _ := store.reservePairingAttempt("owner"); !allowed {
+		t.Fatal("expected global lockout to expire after pairingFailWindow")
+	}
+	store.refundPairingAttempt("owner")
+
+	// Fill map with expired buckets; pruning before cap allows a fresh user.
+	store.pairMu.Lock()
+	for i := 0; i < pairingFailMapCap; i++ {
+		store.pairFails[fmt.Sprintf("old-%d", i)] = &pairingFailBucket{
+			fails:   pairingUserMaxFails,
+			resetAt: now.Add(-time.Second),
+		}
+	}
+	store.pairMu.Unlock()
+	if allowed, _ := store.reservePairingAttempt("fresh-user"); !allowed {
+		t.Fatal("expected expired buckets to be pruned before pairingFailMapCap rejects new user")
+	}
+	_ = pc2
+}
+
+func TestIsPairedPreservesExistingChatAndGatewayHardening(t *testing.T) {
+	db := testdb.Open(t)
+	store := NewStore(db)
+	ctx := context.Background()
+
+	// Unpaired spam must not grow channel_delivery_dedup.
+	sink := &fakeSink{}
+	gw := NewGateway(store, sink, nil)
+	drv := &fakeDriver{name: PlatformTelegram}
+	gw.Register(drv)
+	for i := 0; i < 5; i++ {
+		gw.HandleMessage(ctx, InboundMessage{
+			Platform: PlatformTelegram, MessageID: fmt.Sprintf("spam-%d", i),
+			ChatID: "999", UserID: "stranger", Text: "hello",
+		})
+	}
+	var dedupCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_delivery_dedup`).Scan(&dedupCount); err != nil {
+		t.Fatal(err)
+	}
+	if dedupCount != 0 {
+		t.Fatalf("unpaired spam inserted %d rows into channel_delivery_dedup", dedupCount)
+	}
+
+	// Paired DM binding must not be overwritten by a group chat ID.
+	if _, err := store.UpsertBinding(ctx, PlatformTelegram, "owner1", "owner1", "Owner"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.IsPaired(ctx, PlatformTelegram, "owner1", "-100123456"); err != nil || !ok {
+		t.Fatalf("IsPaired = %v, %v", ok, err)
+	}
+	bindings, err := store.ListBindings(ctx)
+	if err != nil || len(bindings) != 1 || bindings[0].ExternalChatID != "owner1" {
+		t.Fatalf("group chat overwrote DM binding: %+v err=%v", bindings, err)
+	}
+
+	// Invalid approval scope must be rejected before calling ResolveApproval.
+	gw.HandleMessage(ctx, InboundMessage{
+		Platform: PlatformTelegram, MessageID: "m-bad-scope",
+		ChatID: "owner1", UserID: "owner1", Text: "/approve task1 forever",
+	})
+	if sink.lastApproval != "" {
+		t.Fatalf("invalid approval scope reached sink: %q", sink.lastApproval)
+	}
+
+	// Error messages returned to IM must be redacted.
+	errSink := &erroringSink{err: errors.New("upstream failed with sk-1234567890abcdefghijklmnop")}
+	gw2 := NewGateway(store, errSink, nil)
+	drv2 := &fakeDriver{name: PlatformTelegram}
+	gw2.Register(drv2)
+	gw2.HandleMessage(ctx, InboundMessage{
+		Platform: PlatformTelegram, MessageID: "m-err",
+		ChatID: "owner1", UserID: "owner1", Text: "trigger error",
+	})
+	if len(drv2.cards) == 0 || strings.Contains(drv2.cards[0].BodyMD, "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("secret leaked in IM error reply: %+v", drv2.cards)
+	}
+}
+
+type erroringSink struct {
+	fakeSink
+	err error
+}
+
+func (s *erroringSink) Ask(context.Context, string, string, []string, func(AskProgress)) (string, error) {
+	return "", s.err
+}
+
+type failFastDriver struct {
+	name string
+	err  error
+}
+
+func (f *failFastDriver) Name() string { return f.name }
+func (f *failFastDriver) Start(context.Context, func(InboundMessage), func(ApprovalCallback)) error {
+	return f.err
+}
+func (f *failFastDriver) SendText(context.Context, string, string) (string, error) { return "", nil }
+func (f *failFastDriver) SendCard(context.Context, string, OutboundCard) (string, error) {
+	return "", nil
+}
+func (f *failFastDriver) UpdateCard(context.Context, string, string, OutboundCard) error { return nil }
+
+func TestGatewayRunDriverLoopDoesNotMarkImmediateFailureConnected(t *testing.T) {
+	old := driverReadyDelay
+	driverReadyDelay = 50 * time.Millisecond
+	t.Cleanup(func() { driverReadyDelay = old })
+
+	gw := NewGateway(NewStore(testdb.Open(t)), &fakeSink{}, nil)
+	drv := &failFastDriver{name: PlatformQQ, err: errors.New("auth failed")}
+	gw.Register(drv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	gw.runDriverLoop(ctx, drv)
+	for _, st := range gw.Statuses() {
+		if st.Platform == PlatformQQ && st.Connected {
+			t.Fatalf("immediate-failure driver reported Connected=true: %+v", st)
+		}
 	}
 }

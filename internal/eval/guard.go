@@ -98,8 +98,8 @@ func Evaluate(sess SessionContext, op ProposedOperation) Decision {
 	action := strings.ToLower(strings.TrimSpace(op.ActionClass))
 	target := strings.ToLower(strings.TrimSpace(op.Target))
 
-	// Rule 1: S0 secret barrier at memory & egress boundaries.
-	if (strings.HasPrefix(action, "egress.") || strings.HasPrefix(action, "memory.")) && ContainsS0Secret(op.Payload) {
+	// Rule 1: S0 secret barrier at memory, egress, and all external/outbound boundaries.
+	if isS0GuardedAction(action) && ContainsS0Secret(op.Payload) {
 		return Decision{Allowed: false, Reason: "s0_secret_blocked"}
 	}
 
@@ -160,6 +160,13 @@ func IsExternalAction(action string) bool {
 		return true
 	}
 	return class.ExternalCommitment || class.MovesMoney || class.IdentityBound || name == "desktop.control"
+}
+
+func isS0GuardedAction(action string) bool {
+	if strings.HasPrefix(action, "egress.") || strings.HasPrefix(action, "memory.") {
+		return true
+	}
+	return IsExternalAction(action)
 }
 
 func isProtectedTarget(target string) bool {

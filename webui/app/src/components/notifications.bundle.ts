@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { t } from '../i18n/index.ts'
+
 export interface BundleCalendarItem {
   prep_summary?: string
   event_id: string
@@ -37,7 +39,7 @@ export function buildReminderBundles(items: BundleCalendarItem[]): ReminderBundl
         reminders: [],
         preps: [],
         artifacts: [],
-        undo_hint: '24 小时内可随时撤销',
+        undo_hint: t('partner.bundleUndoHint'),
       }
       byBundle.set(item.bundle_id, grp)
     }

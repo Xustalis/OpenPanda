@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,4 +272,43 @@ func TestExtractReleaseWrapper(t *testing.T) {
 			t.Error("archive deleted on failure — evidence gone: " + err.Error())
 		}
 	})
+}
+
+func TestHTTPClientRejectsHTTPSDowngradeRedirect(t *testing.T) {
+	prev, err := http.NewRequest(http.MethodGet, "https://example.com/release.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := http.NewRequest(http.MethodGet, "http://mirror.example.com/release.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := httpClient.CheckRedirect(next, []*http.Request{prev}); err == nil {
+		t.Fatal("expected HTTPS -> HTTP redirect downgrade to be rejected")
+	}
+	okNext, err := http.NewRequest(http.MethodGet, "https://mirror.example.com/release.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := httpClient.CheckRedirect(okNext, []*http.Request{prev}); err != nil {
+		t.Fatalf("HTTPS -> HTTPS redirect rejected: %v", err)
+	}
+}
+
+func TestUntargzAcceptsTypeRegA(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "v7.tar.gz")
+	writeTarGz(t, archive, []*tar.Header{
+		{Name: "openpanda/bin/panda", Typeflag: '\x00', Mode: 0o755, Size: 2},
+	})
+	root := filepath.Join(dir, "out")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := untargz(archive, root); err != nil {
+		t.Fatalf("untargz rejected TypeRegA: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bin", "panda")); err != nil {
+		t.Fatalf("TypeRegA payload missing: %v", err)
+	}
 }

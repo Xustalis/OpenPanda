@@ -167,7 +167,6 @@ fetch_emails.py
 # Local design references and visual-companion drafts
 /.superpowers/
 
-.gocache-tmp
 /.gocache/
 
 /assets
@@ -182,7 +181,6 @@ fetch_emails.py
 # an external tool into whatever directory it was pointed at, so it lands in the
 # checkout whenever the repo *is* that directory. Never source.
 /.workbuddy-ai/
-/.workbuddy/
 
 # Local scratch runs: probe configs, daemon output, screenshots taken while
 # verifying the console. Regenerated every session, and large enough that a

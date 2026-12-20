@@ -42,15 +42,21 @@ func TestParseEntryLineFull(t *testing.T) {
 }
 
 func TestParseEntryLineNeutralDefaults(t *testing.T) {
-	e, ok := ParseEntryLine("  - 修 CI 前先跑 make gate。")
+	if _, ok := ParseEntryLine("  - 修 CI 前先跑 make gate。"); ok {
+		t.Fatal("ParseEntryLine must reject an entry without a valid subject annotation")
+	}
+	if _, ok := ParseEntryLine("  - 修 CI 前先跑 make gate。 <!-- subject: -->"); ok {
+		t.Fatal("ParseEntryLine must reject an entry with an empty subject annotation")
+	}
+	e, ok := ParseEntryLine("  - 修 CI 前先跑 make gate。 <!-- subject:user -->")
 	if !ok {
-		t.Fatal("ParseEntryLine returned false for an unannotated entry")
+		t.Fatal("ParseEntryLine returned false for a valid minimal entry")
 	}
 	if e.Importance != 0 || e.Status != "active" || e.Triggers != nil || e.SourceIDs != nil {
-		t.Errorf("unannotated entry is not neutral: %+v", e)
+		t.Errorf("minimal entry is not neutral: %+v", e)
 	}
-	if e.Subject != "" || e.AttrKey != "" {
-		t.Errorf("unannotated entry invented subject/key: %q %q", e.Subject, e.AttrKey)
+	if e.Subject != "user" || e.AttrKey != "" {
+		t.Errorf("minimal entry subject/key = %q %q", e.Subject, e.AttrKey)
 	}
 }
 

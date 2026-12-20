@@ -12,7 +12,20 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
+
+var driverReadyDelay = 250 * time.Millisecond
+
+func validApprovalScope(scope string) bool {
+	switch scope {
+	case "once", "session", "project":
+		return true
+	default:
+		return false
+	}
+}
 
 // Gateway coordinates all enabled IM platform drivers, enforces local pairing
 // allowlists, routes messages to RuntimeSink, and broadcasts approval/proposal
@@ -112,11 +125,31 @@ func (g *Gateway) runDriverLoop(ctx context.Context, d Driver) {
 			g.setStatus(d.Name(), false, nil)
 			return
 		}
-		g.setStatus(d.Name(), true, nil)
+		var readyMu sync.Mutex
+		finished := false
+		connected := false
+		readyTimer := time.AfterFunc(driverReadyDelay, func() {
+			readyMu.Lock()
+			if finished || ctx.Err() != nil {
+				readyMu.Unlock()
+				return
+			}
+			connected = true
+			readyMu.Unlock()
+			g.setStatus(d.Name(), true, nil)
+		})
 		err := d.Start(ctx,
 			func(msg InboundMessage) { g.HandleMessage(ctx, msg) },
 			func(cb ApprovalCallback) { g.HandleApprovalCallback(ctx, cb) },
 		)
+		readyTimer.Stop()
+		readyMu.Lock()
+		finished = true
+		wasConnected := connected
+		readyMu.Unlock()
+		if wasConnected {
+			backoff = 2 * time.Second
+		}
 		if ctx.Err() != nil {
 			g.setStatus(d.Name(), false, nil)
 			return
@@ -150,18 +183,11 @@ func (g *Gateway) HandleMessage(ctx context.Context, msg InboundMessage) {
 	if drv == nil {
 		return
 	}
-	first, err := g.store.ClaimDelivery(ctx, msg.Platform, msg.MessageID)
-	if err != nil {
-		g.logger.Warn("channel dedup error", "platform", msg.Platform, "err", err)
-		return
-	}
-	if !first {
-		return
-	}
-
 	text := strings.TrimSpace(msg.Text)
 
 	// Pairing flow is the ONLY command accepted from an unpaired user.
+	// Check pairing before ClaimDelivery so unpaired spam cannot grow
+	// channel_delivery_dedup unboundedly.
 	// Also accepts Telegram deep-link `/start pair_<6-digit>` so scanning a QR
 	// code and tapping Start pairs automatically with zero typing.
 	if strings.HasPrefix(text, "/pair ") || text == "/pair" {
@@ -183,6 +209,15 @@ func (g *Gateway) HandleMessage(ctx context.Context, msg InboundMessage) {
 		// Fail-closed: never reveal host internals to unpaired accounts.
 		g.logger.Info("channel dropped message from unpaired user",
 			"platform", msg.Platform, "user_id", msg.UserID)
+		return
+	}
+
+	first, err := g.store.ClaimDelivery(ctx, msg.Platform, msg.MessageID)
+	if err != nil {
+		g.logger.Warn("channel dedup error", "platform", msg.Platform, "err", err)
+		return
+	}
+	if !first {
 		return
 	}
 
@@ -243,7 +278,7 @@ func (g *Gateway) HandleMessage(ctx context.Context, msg InboundMessage) {
 	if err != nil {
 		errCard := OutboundCard{
 			Title:    "OpenPanda · 执行失败",
-			BodyMD:   fmt.Sprintf("错误：%v", err),
+			BodyMD:   fmt.Sprintf("错误：%s", security.Redact(err.Error())),
 			Severity: SeverityInfo,
 		}
 		if progressMsgID != "" {
@@ -275,6 +310,10 @@ func (g *Gateway) handlePairCommand(ctx context.Context, drv Driver, msg Inbound
 	}
 	b, err := g.store.ConsumePairingCode(ctx, code, msg.Platform, msg.UserID, msg.ChatID, msg.UserName)
 	if err != nil {
+		if errors.Is(err, ErrPairingRateLimited) {
+			_, _ = drv.SendText(ctx, msg.ChatID, "尝试次数过多，配对已锁定；请在本机重新运行 panda channel pair 或稍后再试。")
+			return
+		}
 		if errors.Is(err, ErrInvalidPairingCode) {
 			_, _ = drv.SendText(ctx, msg.ChatID, "配对码无效或已过期，请在本机重新运行 panda channel pair。")
 			return
@@ -299,7 +338,7 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 	case "/new":
 		newSID := fmt.Sprintf("im-%s-%s", msg.Platform, uuid.NewString()[:8])
 		if err := g.store.SetChatSession(ctx, msg.Platform, msg.ChatID, newSID); err != nil {
-			_, _ = drv.SendText(ctx, msg.ChatID, fmt.Sprintf("切换会话失败：%v", err))
+			_, _ = drv.SendText(ctx, msg.ChatID, fmt.Sprintf("切换会话失败：%s", security.Redact(err.Error())))
 			return true
 		}
 		_, _ = drv.SendText(ctx, msg.ChatID, fmt.Sprintf("已开启新会话：`%s`", newSID))
@@ -311,7 +350,7 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		}
 		summary, err := g.sink.StatusSummary(ctx)
 		if err != nil {
-			summary = fmt.Sprintf("获取状态失败：%v", err)
+			summary = fmt.Sprintf("获取状态失败：%s", security.Redact(err.Error()))
 		}
 		_, _ = drv.SendCard(ctx, msg.ChatID, OutboundCard{Title: "OpenPanda · 状态", BodyMD: summary, Severity: SeverityInfo})
 		return true
@@ -322,7 +361,7 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		}
 		summary, err := g.sink.NodesSummary(ctx)
 		if err != nil {
-			summary = fmt.Sprintf("获取节点列表失败：%v", err)
+			summary = fmt.Sprintf("获取节点列表失败：%s", security.Redact(err.Error()))
 		}
 		_, _ = drv.SendCard(ctx, msg.ChatID, OutboundCard{Title: "OpenPanda · 节点网格", BodyMD: summary, Severity: SeverityInfo})
 		return true
@@ -337,7 +376,7 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		}
 		note, err := g.sink.CancelSession(ctx, sid)
 		if err != nil {
-			note = fmt.Sprintf("取消失败：%v", err)
+			note = fmt.Sprintf("取消失败：%s", security.Redact(err.Error()))
 		}
 		_, _ = drv.SendText(ctx, msg.ChatID, note)
 		return true
@@ -356,7 +395,11 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		}
 		scope := "once"
 		if len(fields) >= 3 {
-			scope = fields[2]
+			scope = strings.ToLower(strings.TrimSpace(fields[2]))
+			if !validApprovalScope(scope) {
+				_, _ = drv.SendText(ctx, msg.ChatID, "无效的审批范围；仅支持 once、session 或 project。")
+				return true
+			}
 		}
 		g.HandleApprovalCallback(ctx, ApprovalCallback{
 			Platform: msg.Platform,
@@ -387,9 +430,17 @@ func (g *Gateway) HandleApprovalCallback(ctx context.Context, cb ApprovalCallbac
 	if g.sink == nil {
 		return
 	}
-	resText, err := g.sink.ResolveApproval(ctx, cb.TaskID, cb.Action, cb.Scope)
+	scope := strings.ToLower(strings.TrimSpace(cb.Scope))
+	if scope == "" {
+		scope = "once"
+	}
+	if !validApprovalScope(scope) {
+		_, _ = drv.SendText(ctx, cb.ChatID, "无效的审批范围；仅支持 once、session 或 project。")
+		return
+	}
+	resText, err := g.sink.ResolveApproval(ctx, cb.TaskID, cb.Action, scope)
 	if err != nil {
-		resText = fmt.Sprintf("审批处理失败：%v", err)
+		resText = fmt.Sprintf("审批处理失败：%s", security.Redact(err.Error()))
 	}
 	updated := OutboundCard{
 		Title:    fmt.Sprintf("OpenPanda · 审批已处理 (%s)", cb.Action),

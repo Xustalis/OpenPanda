@@ -34,6 +34,9 @@ func migrateV89(tx MigrationExec) error {
 			updated_at INTEGER NOT NULL
 		)`,
 
+		// Frozen V89 column default kept for upgrade compatibility; runtime
+		// lease initialization in core.AcquireOrHeartbeat explicitly writes
+		// failover_mode = 'manual' as the safe default.
 		`CREATE TABLE IF NOT EXISTS brain_lease (
 			lease_id TEXT PRIMARY KEY,
 			owner_node TEXT NOT NULL,

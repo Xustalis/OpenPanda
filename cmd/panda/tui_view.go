@@ -1147,11 +1147,19 @@ func (m tuiModel) statusRow() string {
 		}
 		return m.th.muted.Render(hints)
 	case hints == "":
-		return m.th.muted.Render(cliui.Truncate(state, w, m.th.unicode))
+		mark := "..."
+		if m.th.unicode {
+			mark = "…"
+		}
+		return m.th.muted.Render(ansi.Truncate(state, w, mark))
 	}
-	gap := w - cliui.DisplayWidth(hints) - cliui.DisplayWidth(state)
+	gap := w - ansi.StringWidth(hints) - ansi.StringWidth(state)
 	if gap < 2 {
-		return m.th.muted.Render(cliui.Truncate(state, w, m.th.unicode))
+		mark := "..."
+		if m.th.unicode {
+			mark = "…"
+		}
+		return m.th.muted.Render(ansi.Truncate(state, w, mark))
 	}
 	if m.mode == modeAsking {
 		return hints + strings.Repeat(" ", gap) + state
@@ -1237,7 +1245,7 @@ func (m tuiModel) hintLine() string {
 	}
 	budget := m.textWidth()
 	if state := m.contextLine(); state != "" {
-		budget -= cliui.DisplayWidth(state) + 2
+		budget -= ansi.StringWidth(state) + 2
 	}
 	if budget < 12 {
 		return ""

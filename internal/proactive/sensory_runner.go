@@ -38,6 +38,7 @@ type IMAPTarget struct {
 	Addr        string // host:port (defaults to :993 when port omitted)
 	Username    string
 	PasswordEnv string // env var holding IMAP password (never plaintext in config)
+	Folder      string // mailbox folder (defaults to INBOX)
 	MaxMessages int
 }
 
@@ -50,11 +51,12 @@ type SensoryRunnerConfig struct {
 	VaultMounts               []memory.VaultMount
 	Vault                     *memory.Vault
 	IMAPAccounts              []IMAPTarget
-	WebClient                 *http.Client                                                                                // optional override for tests
-	IMAPFetcher               func(ctx context.Context, addr, user, pass string, max int) ([]intake.SensorySignal, error) // defaults to intake.FetchIMAPReadOnlyHeaders
-	SpeculativeRoot           string                                                                                      // isolated draft output directory (<scratch>/speculative)
-	CalendarDir               string                                                                                      // optional directory containing read-only *.ics files
-	StagnantCampaignThreshold time.Duration                                                                               // defaults to 7 days before gentle 1-step path-paving
+	WebClient                 *http.Client                                                                                        // optional override for tests
+	IMAPFetcher               func(ctx context.Context, addr, user, pass string, max int) ([]intake.SensorySignal, error)         // defaults to IMAPFolderFetcher
+	IMAPFolderFetcher         func(ctx context.Context, addr, user, pass, folder string, max int) ([]intake.SensorySignal, error) // defaults to intake.FetchIMAPReadOnlyHeadersFolder
+	SpeculativeRoot           string                                                                                              // isolated draft output directory (<scratch>/speculative)
+	CalendarDir               string                                                                                              // optional directory containing read-only *.ics files
+	StagnantCampaignThreshold time.Duration                                                                                       // defaults to 7 days before gentle 1-step path-paving
 	ResolveRouter             func() *ModelRouter
 	ResolveCompleter          func() memory.PromptCompleter // optional live LLM to draft real tailored prep materials
 	Browser                   work.BrowserDriver            // optional ego-browser / chrome-cdp driver to fetch referenced URLs read-only
@@ -114,8 +116,8 @@ type SensoryRunner struct {
 }
 
 func NewSensoryRunner(db *sql.DB, cfg SensoryRunnerConfig) *SensoryRunner {
-	if cfg.IMAPFetcher == nil {
-		cfg.IMAPFetcher = intake.FetchIMAPReadOnlyHeaders
+	if cfg.IMAPFetcher == nil && cfg.IMAPFolderFetcher == nil {
+		cfg.IMAPFolderFetcher = intake.FetchIMAPReadOnlyHeadersFolder
 	}
 	if cfg.StagnantCampaignThreshold <= 0 {
 		cfg.StagnantCampaignThreshold = defaultStagnantThreshold
@@ -263,7 +265,7 @@ func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
 		r.runZeroLLMMaintenance(ctx)
 		return 0, ErrTempoOff
 	}
-	loop := NewLoopStore(r.db)
+	loop := NewLoopStore(r.db).WithSpeculativeRoot(r.cfg.SpeculativeRoot)
 	loop.now = r.now
 	_, _ = loop.GCExpired(ctx)
 
@@ -382,15 +384,25 @@ func (r *SensoryRunner) collectSensorySignals(ctx context.Context, gate *TempoGa
 		if pass == "" {
 			continue
 		}
-		if !strings.Contains(addr, ":") {
-			addr += ":993"
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			addr = net.JoinHostPort(strings.Trim(addr, "[]"), "993")
 		}
 		maxMsg := acc.MaxMessages
 		if maxMsg <= 0 {
 			maxMsg = 10
 		}
+		folder := strings.TrimSpace(acc.Folder)
+		if folder == "" {
+			folder = "INBOX"
+		}
 		ictx, icancel := context.WithTimeout(ctx, 15*time.Second)
-		mailSigs, ierr := r.cfg.IMAPFetcher(ictx, addr, user, pass, maxMsg)
+		var mailSigs []intake.SensorySignal
+		var ierr error
+		if r.cfg.IMAPFolderFetcher != nil {
+			mailSigs, ierr = r.cfg.IMAPFolderFetcher(ictx, addr, user, pass, folder, maxMsg)
+		} else if r.cfg.IMAPFetcher != nil {
+			mailSigs, ierr = r.cfg.IMAPFetcher(ictx, addr, user, pass, maxMsg)
+		}
 		icancel()
 		if ierr == nil && len(mailSigs) > 0 {
 			signals = append(signals, mailSigs...)
@@ -661,7 +673,7 @@ func (r *SensoryRunner) runPeriodicMaintenance(ctx context.Context, now time.Tim
 // embeddings, mounted Obsidian vaults, speculative GC, and browser leases stay
 // healthy even while background tempo is off.
 func (r *SensoryRunner) runZeroLLMMaintenance(ctx context.Context) {
-	loop := NewLoopStore(r.db)
+	loop := NewLoopStore(r.db).WithSpeculativeRoot(r.cfg.SpeculativeRoot)
 	loop.now = r.now
 	_, _ = loop.GCExpired(ctx)
 	if r.vaultSyncer != nil {

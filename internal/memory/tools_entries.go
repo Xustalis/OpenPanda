@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // The memory tools on the curated entry layer (memory-and-autonomy-redesign.md, "写入路径与来源"). The model may
@@ -180,7 +181,11 @@ func (t *Tool) addEntry(ctx context.Context, args map[string]any) (string, error
 		return "", err
 	}
 	prior := ""
-	if existing, lerr := t.longTerm.ListEntries(ctx, EntryFilter{Subjects: []string{subject}, Status: EntryStatusActive}); lerr == nil {
+	if existing, lerr := t.longTerm.ListEntries(ctx, EntryFilter{
+		Subjects:   []string{subject},
+		Status:     EntryStatusActive,
+		Visibility: []Visibility{VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared},
+	}); lerr == nil {
 		for _, e := range existing {
 			if e.AttrKey == key {
 				prior = e.Content
@@ -308,7 +313,7 @@ func (t *Tool) replaceEntry(ctx context.Context, args map[string]any) (string, e
 	}
 	prior := t.activeEntry(ctx, subject, parsed)
 	lines[idx] = FormatEntryLine(updated)
-	if err := writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+	if err := util.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	if _, err := t.longTerm.SyncEntriesFromVault(ctx, t.vault); err != nil {
@@ -368,7 +373,7 @@ func (t *Tool) removeEntry(ctx context.Context, args map[string]any) (string, er
 	if len(kept) > 0 {
 		body = strings.Join(kept, "\n") + "\n"
 	}
-	if err := writeFileAtomic(path, []byte(body), 0o600); err != nil {
+	if err := util.WriteFileAtomic(path, []byte(body), 0o600); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("已删除（%s）：%s", target, old), nil
@@ -377,7 +382,11 @@ func (t *Tool) removeEntry(ctx context.Context, args map[string]any) (string, er
 // activeEntry returns the indexed active entry that holds this line's key and
 // content, or nil when the file line is not indexed.
 func (t *Tool) activeEntry(ctx context.Context, subject string, line Entry) *Entry {
-	entries, err := t.longTerm.ListEntries(ctx, EntryFilter{Subjects: []string{subject}, Status: EntryStatusActive})
+	entries, err := t.longTerm.ListEntries(ctx, EntryFilter{
+		Subjects:   []string{subject},
+		Status:     EntryStatusActive,
+		Visibility: []Visibility{VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared},
+	})
 	if err != nil {
 		return nil
 	}
@@ -465,7 +474,7 @@ func validateCuratedLine(text string) error {
 	if utf8.RuneCountInString(text) > MemoryCharLimit {
 		return ErrOverLimit
 	}
-	if transientFact.MatchString(text) || security.Redact(text) != text {
+	if transientFact.MatchString(text) || security.Redact(text) != text || security.ClassifySensitivity(text) == security.SensitivityS0 {
 		return ErrNotDurable
 	}
 	return nil

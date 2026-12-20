@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, type AssistantAutonomy, type AssistantModelPool, type AssistantModelPoolsResponse, type ModelsResponse, type RegisteredModelView } from '../../api/client'
 import { t } from '../../i18n'
 import { toast, toastError } from '../../components/toast'
@@ -33,6 +33,7 @@ export function ModelPoolsCard() {
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const aliveRef = useRef(true)
 
   async function reload() {
     try {
@@ -41,6 +42,7 @@ export function ModelPoolsCard() {
         api.assistantAutonomy(),
         api.models(),
       ])
+      if (!aliveRef.current) return
       setMeta(poolRes)
       setPools(poolRes.model_pools ?? {})
       setAutonomy(autoRes)
@@ -48,14 +50,20 @@ export function ModelPoolsCard() {
       setLoadError('')
       setLoaded(true)
     } catch (err) {
+      if (!aliveRef.current) return
       setLoadError(err instanceof Error ? err.message : String(err))
       toastError(err)
     }
   }
 
   useEffect(() => {
+    aliveRef.current = true
     void reload()
-    return onModelSaved(() => { void reload() })
+    const stop = onModelSaved(() => { void reload() })
+    return () => {
+      aliveRef.current = false
+      stop()
+    }
   }, [])
 
   if (loadError && !meta) {
@@ -71,7 +79,18 @@ export function ModelPoolsCard() {
       </section>
     )
   }
-  if (!loaded || !meta) return null
+  if (!loaded || !meta) {
+    return (
+      <section class="panel-card model-roles">
+        <div class="panel-card-head">
+          <span class="panel-card-title">{t('modelRoles.title')}</span>
+        </div>
+        <div class="panel-card-body">
+          <p class="dim">{t('common.loading')}</p>
+        </div>
+      </section>
+    )
+  }
 
   const registered: RegisteredModelView[] = meta.registered_models ?? []
   const options: Array<{ id: string; label: string; local?: boolean }> = registered.map((m) => ({
@@ -100,18 +119,43 @@ export function ModelPoolsCard() {
     }
   }
 
-  async function savePools(next: Record<string, AssistantModelPool>, successCopy: string) {
+  async function savePools(
+    next: Record<string, AssistantModelPool>,
+    successCopy: string,
+    savedRole?: SemanticSlot,
+  ) {
     setSaving(true)
+    const prevPersisted = meta?.model_pools ?? {}
     try {
       const res = await api.assistantSaveModelPools({ model_pools: next })
+      if (!aliveRef.current) return
+      const resolved = res.model_pools ?? next
       setMeta(res)
-      setPools(res.model_pools ?? next)
+      if (savedRole) {
+        // Preserve unsaved Advanced edits on other slots instead of wiping `pools`.
+        setPools((current) => {
+          const merged: Record<string, AssistantModelPool> = { ...resolved }
+          for (const slot of SEMANTIC_SLOTS) {
+            if (slot === savedRole) continue
+            const curSlot = current[slot]
+            const oldSlot = prevPersisted[slot]
+            if (JSON.stringify(curSlot ?? null) !== JSON.stringify(oldSlot ?? null)) {
+              if (curSlot) merged[slot] = curSlot
+              else delete merged[slot]
+            }
+          }
+          return merged
+        })
+      } else {
+        setPools(resolved)
+      }
       toast(successCopy, 'success')
     } catch (err) {
+      if (!aliveRef.current) return
       toastError(err)
       void reload()
     } finally {
-      setSaving(false)
+      if (aliveRef.current) setSaving(false)
     }
   }
 
@@ -133,7 +177,7 @@ export function ModelPoolsCard() {
         daily_limit_tokens: prev?.daily_limit_tokens ?? 0,
       }
     }
-    void savePools(next, t('autonomy.saved'))
+    void savePools(next, t('autonomy.saved'), role)
   }
 
   function updatePool(slot: SemanticSlot, patch: Partial<AssistantModelPool>) {
@@ -245,6 +289,7 @@ export function ModelPoolsCard() {
                           class="input model-role-weight"
                           min={1}
                           max={100}
+                          disabled={saving}
                           value={m.weight ?? 100}
                           aria-label={t('modelRoles.weight')}
                           onChange={(e) => {
@@ -252,7 +297,7 @@ export function ModelPoolsCard() {
                             setWeight(slot, m.model, Number.isFinite(raw) ? raw : 100)
                           }}
                         />
-                        <button type="button" class="btn small ghost" aria-label={t('modelRoles.removeMember')} onClick={() => removeMember(slot, m.model)}>
+                        <button type="button" class="btn small ghost" disabled={saving} aria-label={t('modelRoles.removeMember')} onClick={() => removeMember(slot, m.model)}>
                           ×
                         </button>
                       </span>
@@ -260,6 +305,7 @@ export function ModelPoolsCard() {
                     <select
                       class="input model-role-add"
                       value=""
+                      disabled={saving}
                       aria-label={t('modelRoles.addMember')}
                       onChange={(e) => {
                         const el = e.target as HTMLSelectElement
@@ -276,6 +322,7 @@ export function ModelPoolsCard() {
                   <div class="model-role-controls">
                     <select
                       class="input"
+                      disabled={saving}
                       value={p.strategy ?? 'priority'}
                       aria-label={t('modelRoles.strategy')}
                       onChange={(e) => updatePool(slot, { strategy: (e.target as HTMLSelectElement).value as AssistantModelPool['strategy'] })}
@@ -289,6 +336,7 @@ export function ModelPoolsCard() {
                       type="number"
                       class="input model-role-limit"
                       min={0}
+                      disabled={saving}
                       value={p.daily_limit_tokens ?? 0}
                       aria-label={t('modelRoles.dailyLimit')}
                       placeholder={t('modelRoles.unlimited')}

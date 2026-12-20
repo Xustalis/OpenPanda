@@ -190,7 +190,7 @@ option for option: `-Version` / `-Prefix` / `-Yes` / `-NoService` /
 ## 4. From source / Go
 
 ```bash
-# Source build (Go 1.26.11+, Node.js/npm and Python 3)
+# Source build (Go 1.26.12+, Node.js/npm and Python 3)
 make web              # generate the current Web console
 make build            # → bin/panda, embedding that console
 

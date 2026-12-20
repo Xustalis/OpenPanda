@@ -218,6 +218,11 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if isModifiedEnter(msg) {
+			if m.sideShowing() {
+				m.side.ta.InsertString("\n")
+				m.side.ta.SetHeight(min(6, max(1, m.side.ta.LineCount())))
+				return m, nil
+			}
 			switch m.mode {
 			case modeIdle, modeAsking:
 				m.insertNewline()
@@ -296,7 +301,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.side.tools = append(m.side.tools, label)
 				}
 			} else {
-				m.side.status = askengine.StatusText(msg.progress)
+				m.side.status = progressNote(m.loc, msg.progress)
 			}
 			return m, waitForActivity(msg.stream)
 		}
@@ -1014,8 +1019,13 @@ func (m tuiModel) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				if text != "" {
 					return m.sendTurnInput(text)
 				}
-			case 2: // Thought
-				m.expandThought = !m.expandThought
+			case 2: // Drop last queued (queue non-empty) or Inject (queue empty), matching hintKeys()
+				if len(m.pendingInputs) > 0 {
+					return m.dropLastQueued()
+				}
+				if text := strings.TrimSpace(m.ta.Value()); text != "" {
+					return m.injectQueued(text)
+				}
 				return m, nil
 			}
 		}
@@ -1033,9 +1043,10 @@ func (m tuiModel) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				boxed := m.th.menuBox.Width(max(1, m.textWidth()-2)).Render(menuOutput)
 				menuLines := strings.Split(boxed, "\n")
 				menuCount := len(menuLines)
-				// The popup renders directly above statusRow (which is at m.height - 1).
-				startRow := m.height - 1 - menuCount
-				if msg.Y >= startRow && msg.Y <= m.height-2 && msg.X >= 0 {
+				// The popup renders directly above statusRow (at m.frameRows() - 1).
+				bottomRow := m.frameRows() - 1
+				startRow := bottomRow - menuCount
+				if msg.Y >= startRow && msg.Y < bottomRow && msg.X >= 0 {
 					lineIdx := msg.Y - startRow
 					start := 0
 					rows := m.menuRows()
@@ -1345,7 +1356,7 @@ func (m tuiModel) submitDuringTurn(text string) (tea.Model, tea.Cmd) {
 // long-lived stream no transcript commit could ever finish.
 func (m tuiModel) turnNeedsForeground(name, arg string) bool {
 	switch name {
-	case "new", "resume", "fork", "authorize", "project",
+	case "new", "resume", "fork", "authorize", "project", "pair", "team", "node",
 		"ask", "goal", "plan", "spec", "rewind", "edit":
 		return true
 	case "sessions", "projects", "model":

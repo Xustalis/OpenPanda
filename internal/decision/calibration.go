@@ -66,8 +66,13 @@ func (e *Engine) LoadEffectiveWeights(ctx context.Context) (w Weights, samples i
 	if e == nil || e.db == nil {
 		return DefaultWeights(), 0, false
 	}
-	_ = e.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(samples), 0) FROM decision_weights`).Scan(&samples)
-	if samples < MinSamplesForLearnedWeights {
+	// All five preference dimensions must exist and each meet the cold-start floor.
+	err := e.db.QueryRowContext(ctx,
+		`SELECT CASE WHEN COUNT(*) < 5 THEN 0 ELSE COALESCE(MIN(samples), 0) END
+		 FROM decision_weights
+		 WHERE dimension IN ('efficiency', 'energy_friction', 'campaign_progress', 'social_capital', 'option_value')`,
+	).Scan(&samples)
+	if err != nil || samples < MinSamplesForLearnedWeights {
 		return DefaultWeights(), samples, false
 	}
 	return e.LoadWeights(ctx), samples, true

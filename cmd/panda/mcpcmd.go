@@ -493,6 +493,9 @@ func (d *selfToolsDeps) toolStatus(ctx context.Context, _ map[string]any) (strin
 		}
 		counts[state] = n
 	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("count tasks: %w", err)
+	}
 	out := map[string]any{
 		"version":     version,
 		"node":        d.cfg.Node.Name,

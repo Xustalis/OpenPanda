@@ -388,10 +388,10 @@ func (c *Core) expireLeases(ctx context.Context) {
 		}
 	}
 	c.logger.Info("monitor expired tasks", "count", failedN+reroutedN, "failed", failedN, "rerouted", reroutedN)
-	if reroutedN > 0 && c.queueSched != nil {
+	if reroutedN > 0 {
 		// Re-queued rows are scheduled-ready now; without the nudge the
 		// idle-backoff poll (up to 2s) is the only thing that picks them up.
-		c.queueSched.Wake()
+		c.queueWake()
 	}
 }
 

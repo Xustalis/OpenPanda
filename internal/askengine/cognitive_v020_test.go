@@ -310,7 +310,7 @@ func TestRuntimeGuardsGrantStoreCommitmentsComputerUseAndSemanticDistillation(t 
 
 	// Grant desktop.control -> now clean session is allowed!
 	gs := defense.NewGrantStore(db)
-	if _, err := gs.CreateUserGrant(ctx, "desktop.control", `{"scope":"local"}`, time.Hour, "user_confirmed"); err != nil {
+	if _, err := gs.CreateUserGrant(ctx, "desktop.control", `{}`, time.Hour, "user_confirmed"); err != nil {
 		t.Fatalf("CreateUserGrant: %v", err)
 	}
 	if allowed, msg := e.checkRuntimeToolGuard(ctx, false, inputCall); !allowed {

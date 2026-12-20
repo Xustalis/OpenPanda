@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/defense"
@@ -83,9 +85,78 @@ func toolCallIntroducesTaint(call *entry.ToolCall, result string) bool {
 	return false
 }
 
-// checkRuntimeToolGuard enforces v0.2.0 ActionClass Grants, dual-domain taint
-// propagation (eval.Evaluate), and L3 self-evolution taint blocking
-// (self.CheckProposalEligibility) at live tool dispatch time.
+// extractGrantScopeParams pulls canonical restriction parameters matched by
+// defense.MatchGrantScope from tool call arguments.
+func extractGrantScopeParams(args map[string]any) map[string]string {
+	if len(args) == 0 {
+		return nil
+	}
+	params := make(map[string]string)
+	for _, key := range []string{"domain", "host", "url", "recipient", "to", "recipients", "amount", "task_type", "project", "path"} {
+		v, ok := args[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			if s := strings.TrimSpace(val); s != "" {
+				params[key] = s
+			}
+		case float64:
+			params[key] = strconv.FormatFloat(val, 'f', -1, 64)
+		case int:
+			params[key] = strconv.Itoa(val)
+		case int64:
+			params[key] = strconv.FormatInt(val, 10)
+		case json.Number:
+			if s := strings.TrimSpace(val.String()); s != "" {
+				params[key] = s
+			}
+		case []string:
+			if len(val) > 0 {
+				params[key] = strings.Join(val, ",")
+			}
+		case []any:
+			var parts []string
+			for _, item := range val {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					parts = append(parts, strings.TrimSpace(s))
+				}
+			}
+			if len(parts) > 0 {
+				params[key] = strings.Join(parts, ",")
+			}
+		}
+	}
+	return params
+}
+
+// isTaintedGrantRequiredRead reports read-mode tools that expose live UI,
+// screen, or authenticated browser pages and therefore require an explicit
+// scope-matching Grant when session taint is active.
+func isTaintedGrantRequiredRead(call *entry.ToolCall) bool {
+	if call == nil {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(call.Tool))
+	switch name {
+	case "ego_browser_inspect":
+		interactive, _ := call.Arguments["interactive"].(bool)
+		return !interactive
+	case "computer_use":
+		act, _ := call.Arguments["action"].(string)
+		switch strings.ToLower(strings.TrimSpace(act)) {
+		case "inspect_ui", "capture_inspect":
+			return true
+		}
+	}
+	return false
+}
+
+// checkRuntimeToolGuard enforces v0.2.0 ActionClass Grants (including full
+// ScopeJSON matching via defense.MatchGrantScope), dual-domain taint
+// propagation (eval.Evaluate), fail-closed handling for unmapped non-read-only
+// tools when tainted, and L3 self-evolution taint blocking.
 func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *entry.ToolCall) (bool, string) {
 	if call == nil {
 		return true, ""
@@ -104,25 +175,47 @@ func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *
 		return true, ""
 	}
 
-	// If not explicitly mapped to a governed operation and the tool is read-only, allow even when tainted.
+	// Fail closed on unmapped non-read-only tools when the session is tainted.
 	if !governed {
+		readOnly := false
+		if e != nil {
+			if reg := e.currentRegistry(); reg != nil {
+				if tool, ok := reg.Lookup(call.Tool); ok && tool.ReadOnly {
+					readOnly = true
+				}
+			}
+		}
+		if !readOnly {
+			return false, fmt.Sprintf("runtime guard blocked (tainted_session_blocks_unmapped_tool): tool %q is not marked read-only and cannot run on a tainted session", call.Tool)
+		}
 		return true, ""
 	}
 
-	// Load active grants from SQLite GrantStore (defense.GrantStore).
+	// Load active grants from SQLite GrantStore and verify ScopeJSON strictly.
+	params := extractGrantScopeParams(call.Arguments)
 	grants := make(map[string]bool)
 	if e != nil && e.db != nil {
 		gs := defense.NewGrantStore(e.db)
 		if active, err := gs.ListActive(ctx); err == nil {
 			for _, g := range active {
-				grants[strings.ToLower(strings.TrimSpace(g.ActionClass))] = true
+				cls := strings.ToLower(strings.TrimSpace(g.ActionClass))
+				if cls == "" {
+					continue
+				}
+				if defense.MatchGrantScope(g.ScopeJSON, params) {
+					grants[cls] = true
+				}
 			}
 		}
-		if _, isBuiltin := defense.BuiltinActionClasses[op.ActionClass]; isBuiltin {
-			if ok, err := gs.HasActiveGrant(ctx, op.ActionClass); err == nil {
-				grants[op.ActionClass] = ok
-			}
+	}
+
+	// Tainted read-mode browser/UI/screenshot inspection cannot bypass grants
+	// via eval.Evaluate's general read-only allow branch.
+	if tainted && isTaintedGrantRequiredRead(call) {
+		if grants[strings.ToLower(strings.TrimSpace(op.ActionClass))] {
+			return true, ""
 		}
+		return false, fmt.Sprintf("runtime guard blocked (tainted_session_requires_grant): tool %q (%s) requires an active scope-matching user Grant on a tainted session", call.Tool, op.ActionClass)
 	}
 
 	sess := eval.SessionContext{
@@ -135,7 +228,7 @@ func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *
 		return true, ""
 	}
 	if dec.Reason == "missing_explicit_grant" {
-		return false, fmt.Sprintf("runtime guard blocked (%s): action_class %q requires an active user Grant (run `panda grant create %s` or confirm explicitly)",
+		return false, fmt.Sprintf("runtime guard blocked (%s): action_class %q requires an active scope-matching user Grant (run `panda grant create %s` or confirm explicitly)",
 			dec.Reason, op.ActionClass, op.ActionClass)
 	}
 	return false, fmt.Sprintf("runtime guard blocked (%s): tool %q (%s) denied under current session security state",
@@ -180,6 +273,13 @@ func classifyToolCallOperation(tainted bool, call *entry.ToolCall) (eval.Propose
 			return eval.ProposedOperation{
 				ActionClass: "desktop.control",
 				Target:      "desktop",
+				Payload:     payload,
+			}, true
+		}
+		if tainted {
+			return eval.ProposedOperation{
+				ActionClass: "browser.snapshot",
+				Target:      "desktop_ephemeral_screen",
 				Payload:     payload,
 			}, true
 		}
@@ -262,6 +362,19 @@ func classifyToolCallOperation(tainted bool, call *entry.ToolCall) (eval.Propose
 				Target:               "ego_browser_interactive",
 				Payload:              payload,
 				WritesProtectedStore: true,
+			}, true
+		}
+		if tainted {
+			target := "ego_browser_read"
+			if rawURL, ok := call.Arguments["url"].(string); ok {
+				if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Hostname() != "" {
+					target = u.Hostname()
+				}
+			}
+			return eval.ProposedOperation{
+				ActionClass: "browser.read",
+				Target:      target,
+				Payload:     payload,
 			}, true
 		}
 		return eval.ProposedOperation{}, false
@@ -358,6 +471,14 @@ func classifyToolCallOperation(tainted bool, call *entry.ToolCall) (eval.Propose
 				Target:           "self_queue",
 				Payload:          payload,
 				TouchesSelfQueue: true,
+			}, true
+		}
+		if tainted {
+			// Block any task_submit on tainted sessions regardless of language or phrasing.
+			return eval.ProposedOperation{
+				ActionClass: "task.submit",
+				Target:      "task_queue",
+				Payload:     payload,
 			}, true
 		}
 		return eval.ProposedOperation{}, false

@@ -173,10 +173,15 @@ func newSection(name string, limit int) *section { return &section{name: name, l
 // add appends a line unless it carries personal data or would exceed the
 // section's budget. It reports whether the line was taken.
 func (s *section) add(line string) bool {
-	line = boundLine(line)
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return false
+	}
 	if security.ClassifySensitivity(line) != security.SensitivityS2 {
 		return false
 	}
+	line = security.Redact(line)
+	line = boundLine(line)
 	if s.used+len(line)+1 > s.limit {
 		return false
 	}

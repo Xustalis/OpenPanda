@@ -40,29 +40,6 @@ export function defaultTempo(): AutonomyTempo {
   return 'off'
 }
 
-export function tempoHint(tempo: AutonomyTempo): string {
-  switch (tempo) {
-    case 'off':
-      return '0 Token'
-    case 'light':
-      return '关键日程行前准备 + 时效状态复查'
-    case 'balanced':
-      return '日常关怀 + 预备 + 每日日记 + 适度漫游'
-    case 'abundant':
-      return '高频推演 + 深度漫游 + 积极 P2P 交流'
-  }
-}
-
-export function budgetCutHint(slot: SemanticSlot, pool?: ModelPoolConfig): string {
-  if (slot === 'primary') {
-    return '前台主槽位永不受后台预算熔断影响'
-  }
-  if (slot === 'background' && (pool?.daily_limit_tokens ?? 0) > 0) {
-    return '超预算立即休眠，不回退贵模型'
-  }
-  return '组内顺延回退'
-}
-
 export function groupPoolMembers(
   pools: Partial<Record<SemanticSlot, ModelPoolConfig>>,
   slot: SemanticSlot,

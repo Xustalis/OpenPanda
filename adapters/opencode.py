@@ -990,7 +990,7 @@ def main():
         cfg = _injected_provider_config(bare, ibase, ikey, itype)
         if cfg:
             os.environ[INJECTED_CONFIG_ENV] = cfg
-            atexit.register(_drop, cfg)
+            harness.at_cleanup(_drop, cfg)
             model = INJECTED_PROVIDER_ID + "/" + bare
             injected = True
             _injected_provider = True

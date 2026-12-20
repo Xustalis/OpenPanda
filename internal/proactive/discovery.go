@@ -33,6 +33,8 @@ const (
 type DiscoveryRunner struct {
 	DB         *sql.DB
 	Unresolved *memory.UnresolvedStore
+	LongTerm   *memory.LongTermStore
+	Embedder   memory.Embedder
 	Router     func() *ModelRouter
 	Executor   *Executor
 	Gate       *TempoGate
@@ -84,6 +86,9 @@ func isTransientDiscoveryErr(err error) bool {
 }
 
 func (r DiscoveryRunner) RunOnce(ctx context.Context) (bool, error) {
+	if r.DB == nil || r.Router == nil || r.Executor == nil {
+		return false, nil
+	}
 	if r.Primary != nil && !r.Primary() {
 		return false, nil
 	}
@@ -192,7 +197,14 @@ func (r DiscoveryRunner) RunOnce(ctx context.Context) (bool, error) {
 		if d.kind == TriggerSignal || d.kind == TriggerStagnantCampaign {
 			trigger.Evidence = append(trigger.Evidence, "card:"+d.id)
 		}
-		planner := NewPlanner(r.DB, memory.NewLongTermStore(r.DB), r.Unresolved, router, router.now).WithTempoGate(r.Gate)
+		lt := r.LongTerm
+		if lt == nil {
+			lt = memory.NewLongTermStore(r.DB)
+			if r.Embedder != nil {
+				lt.WithEmbedder(r.Embedder)
+			}
+		}
+		planner := NewPlanner(r.DB, lt, r.Unresolved, router, router.now).WithTempoGate(r.Gate)
 		workCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		prop, ok, err := planner.Propose(workCtx, trigger)
 		if err != nil {
@@ -336,7 +348,7 @@ func (r DiscoveryRunner) inferProjectKey(ctx context.Context, d discovery) strin
 		}
 	}
 	hay := strings.ToLower(d.body)
-	rows, err := r.DB.QueryContext(ctx, `SELECT DISTINCT subject FROM memory_entries WHERE subject LIKE 'project:%' AND status='active' LIMIT 64`)
+	rows, err := r.DB.QueryContext(ctx, `SELECT DISTINCT subject FROM memory_entries WHERE subject LIKE 'project:%' AND status='active' AND visibility!='private' LIMIT 64`)
 	if err != nil {
 		return ""
 	}

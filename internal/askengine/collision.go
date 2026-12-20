@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // The in-turn cross-domain collision (memory-and-autonomy-redesign.md, "两车道", lane one): once per turn,
@@ -41,21 +42,22 @@ type CollisionNote struct {
 // fragments, a low confidence, a reply that is not the requested JSON — is
 // silence.
 func (e *Engine) maybeCollide(ctx context.Context, c memory.PromptCompleter, message string, now time.Time) (CollisionNote, bool) {
-	if e == nil || c == nil || e.db == nil {
+	if e == nil || c == nil || e.db == nil || askTaintedFromContext(ctx) {
 		return CollisionNote{}, false
 	}
 	msg := strings.TrimSpace(message)
-	if msg == "" || strings.Contains(msg, "<untrusted_external_data") {
+	if msg == "" || strings.Contains(msg, "<untrusted_external_data") || security.ClassifySensitivity(msg) == security.SensitivityS0 {
 		return CollisionNote{}, false
 	}
-	fragments := e.CollisionFragments(ctx, msg)
+	safeMsg := security.Redact(msg)
+	fragments := e.CollisionFragments(ctx, safeMsg)
 	if len(fragments) == 0 {
 		return CollisionNote{}, false
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, collisionTimeout)
 	defer cancel()
-	raw, err := c.Complete(cctx, collisionSystemPrompt, collisionUserPrompt(msg, fragments))
+	raw, err := c.Complete(cctx, collisionSystemPrompt, collisionUserPrompt(safeMsg, fragments))
 	if err != nil {
 		return CollisionNote{}, false
 	}
@@ -134,8 +136,8 @@ func (e *Engine) collisionFragments(ctx context.Context, lt *memory.LongTermStor
 		if strings.Contains(lowerPayload, `"visibility":"private"`) || strings.Contains(lowerPayload, `"visibility": "private"`) {
 			continue
 		}
-		if text := eventFragmentText(payload); text != "" {
-			candidates = append(candidates, candidate{id: id, text: text})
+		if text := eventFragmentText(payload); text != "" && security.ClassifySensitivity(text) != security.SensitivityS0 {
+			candidates = append(candidates, candidate{id: id, text: security.Redact(text)})
 		}
 	}
 	_ = rows.Close()
@@ -207,6 +209,9 @@ func (e *Engine) collisionFragments(ctx context.Context, lt *memory.LongTermStor
 func eventFragmentText(payload string) string {
 	var fields map[string]any
 	if json.Unmarshal([]byte(payload), &fields) != nil {
+		return ""
+	}
+	if vis, ok := fields["visibility"].(string); ok && strings.EqualFold(strings.TrimSpace(vis), "private") {
 		return ""
 	}
 	if text, ok := fields["text"].(string); ok && strings.TrimSpace(text) != "" {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // unclassifiedHeading names the section of the curated world file that keeps
@@ -139,5 +140,5 @@ func appendUnclassified(v *Vault, lines []string) error {
 	for _, line := range add {
 		b.WriteString(line + "\n")
 	}
-	return writeFileAtomic(path, []byte(b.String()), 0o600)
+	return util.WriteFileAtomic(path, []byte(b.String()), 0o600)
 }

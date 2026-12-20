@@ -2,6 +2,8 @@
 
 [中文](memory-lifecycle.md)
 
+> **v0.2.0 note**: Starting in v0.2.0, the curated long-term memory tier moved from the legacy Hermes files (`USER.md` / `MEMORY.md` / `topics/*.md`) and legacy Dreamer (former `internal/memory/dream.go`) to the **Vault** (`vault/profile/*.md`, `vault/MEMORY.md`, `vault/projects/<name>/MEMORY.md`), the SQLite **`memory_entries`** index (schema V92+), and **`Consolidator`** (`internal/memory/consolidate.go`, where `Consolidator.Sweep` is the sole regular writer of curated files). `MigrateHermesToVault` (`internal/memory/hermes_migrate.go`) stays for one release cycle for idempotent migration and legacy import; the sections below preserve the historical v0.1.x Hermes/Dreamer contract and migration context.
+
 The graph shows retained long-term facts and the files that own them. A name needs only one confirmed mention. Daily history, task output, skill descriptions and dream-report prose do not create knowledge nodes.
 
 ## Admission and categories
@@ -38,6 +40,8 @@ Files remain §-separated. New entries include readable metadata:
 Web and CLI editors can still maintain legacy prose. The graph projects only admitted entries without deleting source files. Unclear legacy entries need explicit category/key before appearing. Node identity comes from the owning file and attribute key, so value changes update the existing node. Word frequency and co-occurrence do not infer relationships.
 
 ## Daily history, dreams and projects
+
+> **v0.2.0 update**: The episodic source of truth lives in `memory_events` (covered by the HMAC hash chain), and `vault/episodes/YYYY-MM-DD.md` is a rendered readable view (retained for 10 years rather than the legacy `memory/daily/` 30-day archive / 90-day delete window described below); legacy `memory/daily/` is frozen read-only. Regular curated-tier consolidation is performed by `Consolidator.Sweep`, replacing the legacy Dreamer.
 
 Daily logs record operational history, deduplicate identical same-day content, ignore empty entries and preserve provenance. Task titles and model-generated summaries are external evidence. Rephrasing task output with a model does not turn it into a trusted observation.
 

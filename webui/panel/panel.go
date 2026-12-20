@@ -642,20 +642,27 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 		// tab unframeable — the CSP frame-src directive replaces default-src,
 		// it does not add to it.
 		frameOrigins := []string{"'self'"}
+		// Validate request host before interpolating into CSP directives so a
+		// crafted Host header cannot inject extra directives.
 		if h.preview != nil {
 			if origin := h.preview.OriginFor(r.Host); origin != "" {
-				imgSrc += " " + origin
-				frameOrigins = append(frameOrigins, origin)
+				if uHost, _, _ := net.SplitHostPort(trimOriginScheme(origin)); isSafeCSPHost(uHost) {
+					imgSrc += " " + origin
+					frameOrigins = append(frameOrigins, origin)
+				}
 			}
 		}
 		// Project dev servers listen on ephemeral ports, one per running
-		// project. Their origin is not known when the console document is
-		// loaded, so the frame policy admits any port on the host the console
-		// was reached on; the console itself decides which URL to frame, and
-		// script-src 'self' leaves no injection path to another one.
+		// project. Keep the validated-host port wildcard required by
+		// TestConsoleCSPAdmitsDevPorts (starting a dev server does not reload
+		// the console document); only emit origins whose host passes validation.
 		if h.dev != nil {
-			frameOrigins = append(frameOrigins, h.dev.Origins(r.Host)...)
-			if host, _, err := net.SplitHostPort(r.Host); err == nil && host != "" {
+			for _, origin := range h.dev.Origins(r.Host) {
+				if uHost, _, _ := net.SplitHostPort(trimOriginScheme(origin)); isSafeCSPHost(uHost) {
+					frameOrigins = append(frameOrigins, origin)
+				}
+			}
+			if host, _, err := net.SplitHostPort(r.Host); err == nil && isSafeCSPHost(host) {
 				frameOrigins = append(frameOrigins, "http://"+net.JoinHostPort(host, "*"))
 			}
 		}
@@ -670,6 +677,34 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", csp)
 		next.ServeHTTP(w, r)
 	})
+}
+
+func trimOriginScheme(origin string) string {
+	if s, ok := strings.CutPrefix(origin, "https://"); ok {
+		return s
+	}
+	return strings.TrimPrefix(origin, "http://")
+}
+
+// isSafeCSPHost reports whether host is safe to place in a CSP source
+// expression (an IP literal or an ASCII hostname label set — never whitespace,
+// semicolons, quotes, or scheme/path delimiters).
+func isSafeCSPHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isBrainSyncRoute(path string) bool {
@@ -723,15 +758,29 @@ func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAu
 			if isBrainSyncRoute(r.URL.Path) && brainAuth != nil && sharedSecretFn != nil && r.Header.Get(core.BrainAuthHeader) != "" {
 				if secret := strings.TrimSpace(sharedSecretFn()); secret != "" {
 					var body []byte
+					okBody := true
 					if r.Body != nil {
-						b, rerr := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes+1))
-						_ = r.Body.Close()
-						if rerr == nil && int64(len(b)) <= maxAPIBodyBytes {
-							body = b
-							r.Body = io.NopCloser(bytes.NewReader(body))
+						if r.ContentLength > maxAPIBodyBytes {
+							// Leave r.Body untouched when declared oversized.
+							okBody = false
+						} else {
+							rc := http.NewResponseController(w)
+							if derr := rc.SetReadDeadline(time.Now().Add(readBodyTimeout)); derr == nil {
+								defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+							}
+							b, rerr := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes+1))
+							if rerr == nil && int64(len(b)) <= maxAPIBodyBytes {
+								_ = r.Body.Close()
+								body = b
+								r.Body = io.NopCloser(bytes.NewReader(body))
+							} else {
+								// Preserve the already-read prefix and underlying stream without closing it.
+								r.Body = &replayedReadCloser{Reader: io.MultiReader(bytes.NewReader(b), r.Body), Closer: r.Body}
+								okBody = false
+							}
 						}
 					}
-					if brainAuth.Verify(r, body, secret) {
+					if okBody && brainAuth.Verify(r, body, secret) {
 						limiter.reset(ip)
 						next.ServeHTTP(w, r)
 						return
@@ -748,6 +797,11 @@ func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAu
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type replayedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 // maxAuthFailures is the number of failed Bearer attempts one client IP may
@@ -1662,10 +1716,10 @@ func classifyReviewCause(dataRaw string) string {
 }
 
 // visibleTraceTypes is the track set the decision-orbit component paints.
-// Mirrors the map in events.go (same package, kept here so getTask's filter
-// is obvious without chasing a separate file). user_msg belongs here: the
-// whole point of the strip is "what is happening to this task right now", and
-// a queued or injected user note that never shows up reads as dropped input.
+// Subset of traceEventTypes in events.go (same package — keep both in sync
+// when adding orbit trace types). core.EvUserMsg belongs here: the whole point
+// of the strip is "what is happening to this task right now", and a queued or
+// injected user note that never shows up reads as dropped input.
 var visibleTraceTypes = map[string]bool{
 	"reasoning":                 true,
 	"classify_result":           true,
@@ -1684,8 +1738,8 @@ var visibleTraceTypes = map[string]bool{
 	"plan_intervention":         true,
 	"plan_adjustment_read":      true,
 	"artifact_transfer":         true,
-	"user_msg":                  true,
-	"user_msg_consumed":         true,
+	core.EvUserMsg:              true,
+	core.EvUserMsgConsumed:      true,
 }
 
 // afterCursor reads the ?after=<eventID> cursor an incremental read carries.

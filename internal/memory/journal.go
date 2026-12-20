@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // JournalRetentionPolicies are the supported daily-file retention strategies
@@ -91,7 +93,7 @@ func (j *JournalStore) WriteDaily(_ context.Context, day string, body string) (s
 		return "", err
 	}
 	target := filepath.Join(dir, day+".md")
-	if err := atomicWriteFile(target, []byte(body)); err != nil {
+	if err := util.WriteFileAtomic(target, []byte(body), 0o600); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -130,7 +132,7 @@ func (j *JournalStore) UpdateEntry(granularity, periodKey, body string) error {
 	if !strings.HasSuffix(body, "\n") {
 		body += "\n"
 	}
-	return atomicWriteFile(target, []byte(body))
+	return util.WriteFileAtomic(target, []byte(body), 0o600)
 }
 
 // DeleteEntry removes a journal entry from disk so deleted observations never
@@ -265,7 +267,7 @@ func (j *JournalStore) rollUpMonthFor(ctx context.Context, monthKey string, dail
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := atomicWriteFile(target, []byte(distilled)); err != nil {
+	if err := util.WriteFileAtomic(target, []byte(distilled), 0o600); err != nil {
 		return "", err
 	}
 	if j.retention == "compress" || j.retention == "prune" {
@@ -309,7 +311,7 @@ func (j *JournalStore) rollUpYearFor(ctx context.Context, yearKey string, monthl
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := atomicWriteFile(target, []byte(distilled)); err != nil {
+	if err := util.WriteFileAtomic(target, []byte(distilled), 0o600); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -507,14 +509,6 @@ func (j *JournalStore) List(granularity string) ([]JournalEntry, error) {
 	}
 	sort.Slice(out, func(i, k int) bool { return out[i].PeriodKey > out[k].PeriodKey })
 	return out, nil
-}
-
-func atomicWriteFile(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 // ErrExternalOriginPromotion is returned when an external/untrusted roaming

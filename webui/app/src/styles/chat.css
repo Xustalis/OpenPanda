@@ -515,140 +515,6 @@
   --panel-lane: 0px;
 }
 
-/* ---- The thread's task rail ---------------------------------------------
-   The web twin of the TUI's Ctrl+B sidebar: the thread's unfinished work as a
-   column beside the transcript, running first and the queue last. It occupies
-   the same right lane as the header cards, so opening it slides the reading
-   block left exactly the way a card does. */
-.task-rail {
-  position: absolute;
-  top: 56px;
-  right: 0;
-  bottom: 0;
-  z-index: 18;
-  width: min(360px, 100%);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--bg-raised);
-  border-left: 1px solid var(--border-soft);
-  box-shadow: var(--shadow-md);
-  animation: task-rail-in var(--dur-fast) var(--ease-enter);
-}
-@keyframes task-rail-in {
-  from {
-    opacity: 0;
-    transform: translateX(8px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.task-rail-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  padding: 10px 12px 8px;
-  border-bottom: 1px solid var(--border-soft);
-  color: var(--text-secondary);
-}
-.task-rail-title {
-  font-weight: 600;
-}
-.task-rail-count {
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-inset);
-  color: var(--text-tertiary);
-  font-size: var(--text-xs);
-}
-.task-rail-close {
-  margin-left: auto;
-}
-.task-rail-body {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 10px 10px 14px;
-}
-.task-rail-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.task-rail-group-label {
-  display: flex;
-  justify-content: space-between;
-  margin: 0;
-  padding: 0 4px;
-  color: var(--text-tertiary);
-  font-size: var(--text-sm);
-}
-.task-rail-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-lg);
-  background: var(--bg-inset);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
-}
-.task-rail-item:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-raised);
-}
-.task-rail-item-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.task-rail-agent {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-tertiary);
-  font-size: var(--text-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.task-rail-jump {
-  margin-left: auto;
-  color: var(--accent);
-  font-size: var(--text-xs);
-  opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease);
-}
-.task-rail-item:hover .task-rail-jump,
-.task-rail-item:focus-visible .task-rail-jump {
-  opacity: 1;
-}
-.task-rail-item-title {
-  overflow: hidden;
-  font-size: var(--text-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.task-rail-empty {
-  margin: 12px 6px;
-}
-/* A phone has no room for a column: the task rail covers the transcript, and
-   the close button is the way back. */
-@media (max-width: 720px) {
-  .task-rail {
-    width: 100%;
-  }
-}
 /* The landing flash after a rail jump — the card you asked for, once. */
 .msg-batch-item.task-jump-flash {
   border-radius: var(--radius-lg);
@@ -6945,8 +6811,9 @@
 }
 @media (max-width: 520px) {
   .new-chat-pane .model-select {
-    flex: 1 1 38px;
+    flex: 0 1 auto;
     min-width: 0;
+    max-width: 100%;
     justify-content: flex-end;
   }
   .new-chat-pane .model-select-btn {

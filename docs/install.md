@@ -108,7 +108,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # 强制降级�
 ## 4. 从源码 / Go
 
 ```bash
-# 源码构建（Go 1.26.11+、Node.js/npm、Python 3）
+# 源码构建（Go 1.26.12+、Node.js/npm、Python 3）
 make web              # 生成当前 Web 控制台
 make build            # → bin/panda，嵌入刚生成的控制台
 

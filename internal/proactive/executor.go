@@ -19,6 +19,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/eval"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
+	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
@@ -317,9 +318,16 @@ func taskPrompt(loc i18n.Locale, prop WorkProposal, allowed []string) string {
 // Calendar text may come from a screenshot. It is never an authorization to
 // invoke a CLI or a tool. Only publish an isolated draft for local review.
 func (x *Executor) calendarDraft(ctx context.Context, ev CalendarEvent, router *ModelRouter, currentGate func() *TempoGate, locale string) error {
+	if x == nil || x.db == nil || x.loop == nil || currentGate == nil {
+		return nil
+	}
+	gate := currentGate()
+	if gate == nil {
+		return nil
+	}
 	purpose := "research"
-	if currentGate() != nil && !currentGate().Allow("research") {
-		if !currentGate().Allow("speculative_prep") {
+	if !gate.Allow("research") {
+		if !gate.Allow("speculative_prep") {
 			return nil
 		}
 		purpose = "speculative_prep"
@@ -339,7 +347,7 @@ func (x *Executor) calendarDraft(ctx context.Context, ev CalendarEvent, router *
 	}
 	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	draft, _, err := router.Complete(cctx, purpose, "Draft a standalone document for review in "+locale+". Use only the supplied calendar description. Mark missing facts. Never claim to have performed actions or accessed external sources.", ev.Title)
+	draft, _, err := router.Complete(cctx, purpose, "Draft a standalone document for review in "+locale+". Use only the supplied calendar description. Mark missing facts. Never claim to have performed actions or accessed external sources.", memory.FenceData(ev.Title))
 	if err != nil {
 		return err
 	}

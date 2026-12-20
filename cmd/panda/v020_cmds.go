@@ -127,7 +127,7 @@ func runIntent(args []string) {
 		text := strings.TrimSpace(strings.Join(fs.Args(), " "))
 		_, db, closeDB := openV020DB(*cfgPath)
 		defer closeDB()
-		hits, err := intent.NewStore(db).MatchOpportunity(context.Background(), text)
+		hits, _, err := intent.NewStore(db).MatchOpportunityHybrid(context.Background(), memory.NewLongTermStore(db), text, time.Now())
 		if err != nil {
 			fatal("match intents", err)
 		}
@@ -152,7 +152,7 @@ func runIntent(args []string) {
 		}
 		fmt.Printf("updated %s -> %s\n", fs.Arg(0), fs.Arg(1))
 	default:
-		intentUsage()
+		failUsage(2, fmt.Sprintf("panda: unknown intent verb %q", verb), intentUsage)
 	}
 }
 
@@ -221,7 +221,7 @@ func runGrant(args []string) {
 		}
 		fmt.Printf("revoked grant %s\n", fs.Arg(0))
 	default:
-		grantUsage()
+		failUsage(2, fmt.Sprintf("panda: unknown grant verb %q", verb), grantUsage)
 	}
 }
 
@@ -317,6 +317,7 @@ func runBrain(args []string) {
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+			os.Exit(1)
 		}
 	case "orphans":
 		fs := flag.NewFlagSet("brain orphans", flag.ExitOnError)
@@ -373,7 +374,7 @@ func runBrain(args []string) {
 		}
 		fmt.Printf("brain failover mode set to %s\n", fs.Arg(0))
 	default:
-		brainUsage()
+		failUsage(2, fmt.Sprintf("panda: unknown brain verb %q", verb), brainUsage)
 	}
 }
 
@@ -458,6 +459,7 @@ func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptComp
 				Addr:        addr,
 				Username:    a.Username,
 				PasswordEnv: a.PasswordEnv,
+				Folder:      a.Folder,
 				MaxMessages: 10,
 			})
 		}
@@ -493,6 +495,6 @@ func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptComp
 		EmbeddingEndpoint:  embEndpoint,
 		EmbeddingModel:     embModel,
 		EnableWebCuriosity: true,
-		NoveltyMaxNoDelta:  30,
+		NoveltyMaxNoDelta:  2,
 	}
 }

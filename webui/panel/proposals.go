@@ -58,7 +58,7 @@ func (h *handler) listColliderProposals(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 		return
 	}
-	col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.vaultRoot()), nil, memory.ColliderOptions{})
+	col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.memoryRoot()), nil, memory.ColliderOptions{})
 	list, err := col.ListProposals(r.Context(), 30)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -78,7 +78,7 @@ func (h *handler) resolveColliderProposal(status string) http.HandlerFunc {
 			return
 		}
 		id := strings.TrimSpace(r.PathValue("id"))
-		col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.vaultRoot()), nil, memory.ColliderOptions{})
+		col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.memoryRoot()), nil, memory.ColliderOptions{})
 		if err := col.UpdateProposalStatus(r.Context(), id, status); err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return

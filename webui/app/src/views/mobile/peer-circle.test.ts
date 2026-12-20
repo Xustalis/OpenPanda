@@ -2,6 +2,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { setLocale } from '../../i18n/index.ts'
 import { createPeerGroup, formatPeerCardSummary, type PeerCard } from './peer-circle.ts'
 
 const peers: PeerCard[] = [
@@ -30,6 +31,18 @@ test('TestMobilePeerCircleListsCards: renders name + one-line bio + current stat
   assert.equal(card.name, '阿白')
   assert.match(card.bio, /MacBook Pro/)
   assert.equal(card.status, '刚帮你核对完周六天气')
+})
+
+test('TestMobilePeerCircleFallbacksAreLocalized', async () => {
+  const bare: PeerCard = { node_id: 'x', display_name: '', bio: '', status_line: '', online: false, unread_count: 0 }
+  await setLocale('en')
+  const en = formatPeerCardSummary(bare)
+  assert.equal(en.status, 'Away')
+  assert.equal(createPeerGroup('g', '', []).title, 'Panda Group')
+  await setLocale('zh-CN')
+  const zh = formatPeerCardSummary(bare)
+  assert.equal(zh.status, '暂离')
+  assert.equal(createPeerGroup('g', '', []).title, 'Panda 群聊')
 })
 
 test('TestMobileGroupChat: group chat members carry individual names and bios', () => {

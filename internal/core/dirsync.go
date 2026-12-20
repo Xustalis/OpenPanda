@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -347,15 +348,17 @@ func (s *dirRowSynthesis) scan(rows interface {
 // in this node's live view.
 func (s *dirRowSynthesis) synth() *bus.DirRow {
 	r := &bus.DirRow{ID: s.ID, PubKey: s.Pub, XPub: s.XPub, Ver: s.Ver}
-	if s.Addrs != "" {
-		_ = json.Unmarshal([]byte(s.Addrs), &r.Addrs)
+	unmarshalField := func(field, raw string, dst any) {
+		if raw == "" {
+			return
+		}
+		if err := json.Unmarshal([]byte(raw), dst); err != nil {
+			slog.Default().Debug("dirsync: unmarshal synthesized column failed", "id", s.ID, "field", field, "err", err)
+		}
 	}
-	if s.Neighbors != "" {
-		_ = json.Unmarshal([]byte(s.Neighbors), &r.Neighbors)
-	}
-	if s.Links != "" {
-		_ = json.Unmarshal([]byte(s.Links), &r.Links)
-	}
+	unmarshalField("addrs", s.Addrs, &r.Addrs)
+	unmarshalField("neighbors", s.Neighbors, &r.Neighbors)
+	unmarshalField("links", s.Links, &r.Links)
 	if s.Relay != "" {
 		r.Relay = json.RawMessage(s.Relay)
 	}
@@ -370,48 +373,42 @@ func (s *dirRowSynthesis) synth() *bus.DirRow {
 	sum.Neighbors = r.Neighbors
 	sum.Addrs = r.Addrs
 	var native []ledger.NativeAbility
-	if s.Native != "" {
-		_ = json.Unmarshal([]byte(s.Native), &native)
-	}
+	unmarshalField("native", s.Native, &native)
 	for _, n := range native {
 		sum.NativeIDs = append(sum.NativeIDs, n.ID)
 	}
 	if s.Agents != "" {
 		var agents map[string]ledger.Agent
-		if json.Unmarshal([]byte(s.Agents), &agents) == nil && len(agents) > 0 {
+		if err := json.Unmarshal([]byte(s.Agents), &agents); err == nil && len(agents) > 0 {
 			sum.AgentCaps = make(map[string][]string, len(agents))
 			for name, ag := range agents {
 				sum.AgentCaps[name] = ag.Capabilities
 			}
+		} else if err != nil {
+			slog.Default().Debug("dirsync: unmarshal agents failed", "id", s.ID, "err", err)
 		}
 	}
 	if s.Manual != "" {
 		var manual []ledger.ManualAbility
-		if json.Unmarshal([]byte(s.Manual), &manual) == nil {
+		if err := json.Unmarshal([]byte(s.Manual), &manual); err == nil {
 			for _, m := range manual {
 				sum.ManualIDs = append(sum.ManualIDs, m.ID)
 			}
+		} else {
+			slog.Default().Debug("dirsync: unmarshal manual failed", "id", s.ID, "err", err)
 		}
 	}
-	if s.Cap != "" {
-		_ = json.Unmarshal([]byte(s.Cap), &sum.Capacity)
-	}
-	if s.Res != "" {
-		_ = json.Unmarshal([]byte(s.Res), &sum.ResourceProfile)
-	}
-	if s.Links != "" {
-		_ = json.Unmarshal([]byte(s.Links), &sum.Links)
-	}
-	if s.Contacts != "" {
-		_ = json.Unmarshal([]byte(s.Contacts), &sum.Contacts)
-	}
-	if s.Projects != "" {
-		_ = json.Unmarshal([]byte(s.Projects), &sum.Projects)
-	}
+	unmarshalField("capacity", s.Cap, &sum.Capacity)
+	unmarshalField("resource_profile", s.Res, &sum.ResourceProfile)
+	unmarshalField("links", s.Links, &sum.Links)
+	unmarshalField("contacts", s.Contacts, &sum.Contacts)
+	unmarshalField("projects", s.Projects, &sum.Projects)
 	if s.Relay != "" {
 		var rp ledger.RelayProfile
-		if json.Unmarshal([]byte(s.Relay), &rp) == nil {
+		if err := json.Unmarshal([]byte(s.Relay), &rp); err == nil {
 			sum.Relay = &rp
+		} else {
+			slog.Default().Debug("dirsync: unmarshal relay failed", "id", s.ID, "err", err)
 		}
 	}
 	if card, err := json.Marshal(&sum); err == nil {
@@ -1050,25 +1047,33 @@ func (c *Core) applyDirRowColumns(ctx context.Context, row *bus.DirRow, seenAt i
 		if signed && now-seenAt < int64(dirGossipFresh.Seconds()) {
 			status = "online"
 		}
-		_, _ = c.db.ExecContext(ctx, `
+		if _, err := c.db.ExecContext(ctx, `
 			INSERT INTO employee_cache (id, status, last_seen) VALUES (?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				status = CASE WHEN excluded.status='online' THEN 'online' ELSE employee_cache.status END,
 				last_seen = CASE WHEN employee_cache.last_seen > excluded.last_seen THEN employee_cache.last_seen ELSE excluded.last_seen END`,
-			row.ID, status, seenAt)
+			row.ID, status, seenAt); err != nil {
+			c.logger.Debug("dirsync: upsert skeleton row failed", "id", row.ID, "err", err)
+		}
 	}
 	if signed && row.UDPPort > 0 {
 		c.learnPeerUDP(row.ID, row.UDPPort, nil, "")
 	}
 	if row.Ver != "" {
-		_ = ledger.SetNodeVerIfChanged(c.db, row.ID, row.Ver)
+		if err := ledger.SetNodeVerIfChanged(c.db, row.ID, row.Ver); err != nil {
+			c.logger.Debug("dirsync: update node ver failed", "id", row.ID, "err", err)
+		}
 	}
 	if len(row.Addrs) > 0 {
 		if b, err := json.Marshal(row.Addrs); err == nil {
-			_ = ledger.UpdateAddrsIfChanged(c.db, row.ID, string(b))
+			if err := ledger.UpdateAddrsIfChanged(c.db, row.ID, string(b)); err != nil {
+				c.logger.Debug("dirsync: update addrs failed", "id", row.ID, "err", err)
+			}
 		}
 	}
 	if len(row.Relay) > 0 {
-		_, _ = c.db.ExecContext(ctx, `UPDATE employee_cache SET relay=? WHERE id=?`, string(row.Relay), row.ID)
+		if _, err := c.db.ExecContext(ctx, `UPDATE employee_cache SET relay=? WHERE id=?`, string(row.Relay), row.ID); err != nil {
+			c.logger.Debug("dirsync: update relay failed", "id", row.ID, "err", err)
+		}
 	}
 }

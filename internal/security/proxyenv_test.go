@@ -190,7 +190,9 @@ func TestProxyProbeCachesVerdict(t *testing.T) {
 		t.Fatal("re-probed inside the cache window; the request path would pay a dial per call")
 	}
 	p.mu.Lock()
-	p.checked = time.Now().Add(-proxyAliveTTL - time.Second)
+	e := p.entries[addr]
+	e.checked = time.Now().Add(-proxyAliveTTL - time.Second)
+	p.entries[addr] = e
 	p.mu.Unlock()
 	if p.allows(addr) {
 		t.Fatal("dead proxy still allowed after the live window expired")
@@ -215,9 +217,27 @@ func TestProxyProbeRecovers(t *testing.T) {
 	}
 	defer ln.Close()
 	p.mu.Lock()
-	p.checked = time.Now().Add(-proxyDeadTTL - time.Second)
+	e := p.entries[addr]
+	e.checked = time.Now().Add(-proxyDeadTTL - time.Second)
+	p.entries[addr] = e
 	p.mu.Unlock()
 	if !p.allows(addr) {
 		t.Fatal("restored proxy not detected after the dead window expired")
+	}
+}
+
+func TestProxyProbeCachesMultipleAddresses(t *testing.T) {
+	addr1, stop1 := liveLoopbackAddr(t)
+	addr2, stop2 := liveLoopbackAddr(t)
+	var p proxyProbe
+
+	if !p.allows(addr1) || !p.allows(addr2) {
+		t.Fatal("both live proxies should be allowed")
+	}
+	stop1()
+	stop2()
+	// Both entries remain cached independently without thrashing each other.
+	if !p.allows(addr1) || !p.allows(addr2) {
+		t.Fatal("expected distinct loopback proxy verdicts to stay cached independently")
 	}
 }

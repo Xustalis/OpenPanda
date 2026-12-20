@@ -107,14 +107,18 @@ function IdentityCard({ self }: { self: SelfInfo }) {
   const [displayName, setDisplayName] = useState('Panda')
   const [bio, setBio] = useState('')
   const [saving, setSaving] = useState(false)
+  const [generating, setGenerating] = useState(false)
 
   useEffect(() => {
+    let alive = true
     api.nodeProfile()
       .then((res) => {
+        if (!alive) return
         if (res.profile?.display_name) setDisplayName(res.profile.display_name)
         setBio(res.profile?.bio ?? '')
       })
       .catch(() => {})
+    return () => { alive = false }
   }, [])
 
   const name = displayName.trim() || self.node_name || self.hostname || 'Panda'
@@ -135,11 +139,15 @@ function IdentityCard({ self }: { self: SelfInfo }) {
   }
 
   async function autoBio() {
+    if (generating) return
+    setGenerating(true)
     try {
       const res = await api.generateNodeBio()
       if (res.bio) setBio(res.bio)
     } catch (err) {
       toastError(err)
+    } finally {
+      setGenerating(false)
     }
   }
 
@@ -178,7 +186,7 @@ function IdentityCard({ self }: { self: SelfInfo }) {
           />
         </div>
         <div class="profile-identity-actions">
-          <button type="button" class="btn small" onClick={() => void autoBio()}>
+          <button type="button" class="btn small" disabled={generating || saving} onClick={() => void autoBio()}>
             {t('partner.generateBio')}
           </button>
           <button type="button" class="btn small primary" disabled={saving} onClick={() => void saveCard()}>
@@ -384,7 +392,7 @@ function UsageCard({ stats, error }: { stats: StatsInfo | null; error: string | 
             {week.map((cell) => {
               if (cell.future) return <div class="heat-cell future" key={cell.date} />
               const day = heat?.byDay.get(cell.date)
-              const count = day ? day.messages + day.tasks : 0
+              const count = day ? (day.messages + day.tasks || (day.sessions > 0 || day.tokens > 0 ? 1 : 0)) : 0
               const level = heatLevel(count, heat?.max ?? 0)
               const shade = heatShade(level)
               return (
@@ -473,7 +481,8 @@ function heatWindow(stats: StatsInfo, weeks: { date: string }[][]) {
     if (start && d.date < start) continue
     if (end && d.date > end) continue
     byDay.set(d.date, d)
-    max = Math.max(max, d.messages + d.tasks)
+    const count = d.messages + d.tasks || (d.sessions > 0 || d.tokens > 0 ? 1 : 0)
+    max = Math.max(max, count)
   }
   return { byDay, max }
 }

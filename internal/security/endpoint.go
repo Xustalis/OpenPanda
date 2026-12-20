@@ -6,8 +6,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,8 +29,11 @@ func ProxyTargetMetadata(rawurl string) bool {
 		return false
 	}
 	host := u.Hostname()
-	if ip := net.ParseIP(host); ip != nil {
-		return MetadataHost(host)
+	if MetadataHost(host) {
+		return true
+	}
+	if _, ok := parseFlexibleAddr(host); ok {
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -54,13 +59,98 @@ func proxyConfigured() bool {
 	return false
 }
 
-// cleanHost trims whitespace, strips any port, and folds to lowercase.
+// cleanHost trims whitespace, strips any port, brackets, and trailing dots,
+// and folds to lowercase.
 func cleanHost(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
-	return host
+	return strings.TrimRight(host, ".")
+}
+
+// parseFlexibleAddr parses standard IPv4/IPv6 literals, IPv6 literals with
+// zone identifiers (including URL-escaped %25), and POSIX inet_aton
+// non-canonical IPv4 forms (decimal, hex, octal, and 1-3 part shorthand).
+func parseFlexibleAddr(host string) (netip.Addr, bool) {
+	host = cleanHost(host)
+	if host == "" {
+		return netip.Addr{}, false
+	}
+	host = strings.Replace(host, "%25", "%", 1)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap(), true
+	}
+	if addr, ok := parseLegacyIPv4(host); ok {
+		return addr, true
+	}
+	return netip.Addr{}, false
+}
+
+// parseLegacyIPv4 parses non-canonical IPv4 notation accepted by inet_aton:
+// 1 to 4 dot-separated parts in decimal, octal (leading 0), or hex (0x/0X).
+func parseLegacyIPv4(host string) (netip.Addr, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" || !isLegacyIPv4Part(part) {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
+}
+
+func isLegacyIPv4Part(part string) bool {
+	s := part
+	isHex := false
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s = s[2:]
+		isHex = true
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		if isHex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // MetadataHost reports whether host names an address a cloud instance uses
@@ -77,24 +167,39 @@ func cleanHost(host string) string {
 //
 // Link-local covers fe80::/10 as well, where the same trick works over
 // IPv6.
+var (
+	awsIMDSv4 = netip.MustParseAddr("169.254.169.254")
+	awsIMDSv6 = netip.MustParseAddr("fd00:ec2::254")
+	aliIMDSv4 = netip.MustParseAddr("100.100.100.200")
+)
+
+var metadataDNSNames = map[string]bool{
+	"metadata.google.internal":   true,
+	"metadata.goog":              true,
+	"metadata.aws.internal":      true,
+	"instance-data.ec2.internal": true,
+	"instance-data":              true,
+}
+
 func MetadataHost(host string) bool {
 	host = cleanHost(host)
 	if host == "" {
 		return false
 	}
-	// The Alibaba metadata address sits in CGNAT space (100.64/10), which is
-	// otherwise legitimate — so it needs its own name, not a range rule.
-	if host == "100.100.100.200" {
+	if metadataDNSNames[host] {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, ok := parseFlexibleAddr(host)
+	if !ok {
 		return false
 	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	// The Alibaba metadata address sits in CGNAT space (100.64/10), which is
+	// otherwise legitimate — so match via unmapped addr (also covers ::ffff:
+	// mapped forms, zone IDs, and non-canonical IPv4). Also block AWS IPv6 IMDS.
+	if addr == aliIMDSv4 || addr == awsIMDSv4 || addr == awsIMDSv6 {
 		return true
 	}
-	return ip.Equal(net.IPv4(169, 254, 169, 254))
+	return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
 }
 
 // PrivateHost reports whether host resolves to an address inside the
@@ -112,11 +217,11 @@ func PrivateHost(host string) bool {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, ok := parseFlexibleAddr(host)
+	if !ok {
 		return false
 	}
-	return ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified()
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsUnspecified()
 }
 
 // CheckEndpointHost validates the host of an endpoint a request asked the
@@ -157,11 +262,12 @@ func GuardedDialContext(d *net.Dialer) func(ctx context.Context, network, addres
 		if err != nil {
 			return nil, err
 		}
-		// A literal address is checked as given.
-		if net.ParseIP(host) != nil {
-			if MetadataHost(host) {
-				return nil, fmt.Errorf("endpoint: refusing to dial the metadata address %s", host)
-			}
+		// A literal address (including non-canonical IPv4 and IPv6 zone IDs)
+		// or known metadata DNS name is checked before any dial or lookup.
+		if MetadataHost(host) {
+			return nil, fmt.Errorf("endpoint: refusing to dial the metadata address %s", host)
+		}
+		if _, ok := parseFlexibleAddr(host); ok {
 			return d.DialContext(ctx, network, address)
 		}
 		// A name is resolved here and every candidate address is checked, so a

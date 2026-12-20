@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 	"github.com/google/uuid"
 )
 
@@ -46,17 +47,18 @@ type MemoryEvent struct {
 
 // LongTermFact is one time-aware structured fact in memory_facts.
 type LongTermFact struct {
-	FactID            string  `json:"fact_id"`
-	Scope             string  `json:"scope"`
-	AttrKey           string  `json:"attr_key"`
-	Content           string  `json:"content"`
-	Confidence        float64 `json:"confidence"`
-	ValidFrom         int64   `json:"valid_from"`
-	ValidTo           int64   `json:"valid_to,omitempty"`
-	SupersededBy      string  `json:"superseded_by,omitempty"`
-	ProvenanceTier    string  `json:"provenance_tier"`
-	ShareableToAgents bool    `json:"shareable_to_agents"`
-	UpdatedAt         int64   `json:"updated_at"`
+	FactID            string     `json:"fact_id"`
+	Scope             string     `json:"scope"`
+	AttrKey           string     `json:"attr_key"`
+	Content           string     `json:"content"`
+	Confidence        float64    `json:"confidence"`
+	ValidFrom         int64      `json:"valid_from"`
+	ValidTo           int64      `json:"valid_to,omitempty"`
+	SupersededBy      string     `json:"superseded_by,omitempty"`
+	ProvenanceTier    string     `json:"provenance_tier"`
+	ShareableToAgents bool       `json:"shareable_to_agents"`
+	Visibility        Visibility `json:"visibility,omitempty"`
+	UpdatedAt         int64      `json:"updated_at"`
 }
 
 // Episode is one fractal journal or instant quick-capture entry in memory_episodes.
@@ -297,13 +299,37 @@ type EventInput struct {
 // so tombstoned payload hashes cannot be dictionary-reversed. S0 secrets are rejected.
 // The origin is inferred from the kind: quick captures and conversation turns carry
 // the owner's own words; everything else is agent-derived.
+func embedEventProvenance(payloadJSON string, origin OriginClass, session SessionKind, subject string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &m); err != nil || m == nil {
+		return payloadJSON
+	}
+	if _, ok := m["origin_class"]; !ok {
+		m["origin_class"] = string(origin)
+	}
+	if _, ok := m["session_kind"]; !ok {
+		m["session_kind"] = string(session)
+	}
+	if strings.TrimSpace(subject) != "" {
+		if _, ok := m["subject"]; !ok {
+			m["subject"] = subject
+		}
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return payloadJSON
+	}
+	return string(raw)
+}
+
 func (s *LongTermStore) AppendEvent(ctx context.Context, kind, scope, provenanceTier, payloadJSON string) (MemoryEvent, error) {
 	origin := OriginAgent
 	switch kind {
 	case "quick_capture", "conversation.turn":
 		origin = OriginOwner
 	}
-	return s.appendEvent(ctx, "", kind, scope, "", provenanceTier, origin, SessionInteractive, payloadJSON)
+	wrapped := embedEventProvenance(payloadJSON, origin, SessionInteractive, "")
+	return s.appendEvent(ctx, "", kind, scope, "", provenanceTier, origin, SessionInteractive, wrapped)
 }
 
 // AppendEventWithOrigin appends an event whose provenance the caller states.
@@ -544,14 +570,20 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 	eventID = strings.TrimSpace(eventID)
 	now := s.now().Unix()
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return DeletionReceipt{}, err
+	}
+	defer tx.Rollback()
+
 	var evCreated int64
 	var evPayload string
 	var evSeq int64
-	if err := s.db.QueryRowContext(ctx, `SELECT created_at, payload_json, seq FROM memory_events WHERE event_id = ?`, eventID).Scan(&evCreated, &evPayload, &evSeq); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT created_at, payload_json, seq FROM memory_events WHERE event_id = ?`, eventID).Scan(&evCreated, &evPayload, &evSeq); err != nil {
 		return DeletionReceipt{}, err
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`UPDATE memory_events SET payload_json = '', deleted_at = ? WHERE event_id = ?`, now, eventID)
 	if err != nil {
 		return DeletionReceipt{}, err
@@ -568,13 +600,15 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 		CreatedAt:         now,
 	}
 
-	if r, err := s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, eventID); err == nil {
-		_ = r
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, eventID); err != nil {
+		return DeletionReceipt{}, err
 	}
-	if r, err := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, eventID); err == nil {
-		if n, _ := r.RowsAffected(); n > 0 {
-			receipt.DeletedVectors += int(n)
-		}
+	r, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, eventID)
+	if err != nil {
+		return DeletionReceipt{}, err
+	}
+	if n, _ := r.RowsAffected(); n > 0 {
+		receipt.DeletedVectors += int(n)
 	}
 
 	// Cascade to the curated entries derived from this event, and take their
@@ -584,77 +618,121 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 	// the curated line survives the event it was derived from. The list is a
 	// JSON array, so the quoted anchor is one whole element and "ev-1" cannot
 	// match inside "ev-12".
+	escEventID := escapeLike(eventID)
 	seqAnchor := `%"ev-` + strconv.FormatInt(evSeq, 10) + `"%`
 	var deletedEntries []Entry
-	if rows, qerr := s.db.QueryContext(ctx,
-		`SELECT `+entryColumns+` FROM memory_entries WHERE source_ids LIKE ? OR source_ids LIKE ?`,
-		"%"+eventID+"%", seqAnchor); qerr == nil {
-		for rows.Next() {
-			if e, serr := scanEntry(rows); serr == nil {
-				deletedEntries = append(deletedEntries, e)
-			}
-		}
-		_ = rows.Close()
+	rows, qerr := tx.QueryContext(ctx,
+		`SELECT `+entryColumns+` FROM memory_entries WHERE source_ids LIKE ? ESCAPE '\' OR source_ids LIKE ? ESCAPE '\'`,
+		"%"+escEventID+"%", seqAnchor)
+	if qerr != nil {
+		return DeletionReceipt{}, qerr
 	}
+	for rows.Next() {
+		e, serr := scanEntry(rows)
+		if serr != nil {
+			_ = rows.Close()
+			return DeletionReceipt{}, serr
+		}
+		deletedEntries = append(deletedEntries, e)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return DeletionReceipt{}, err
+	}
+	_ = rows.Close()
+
 	for _, e := range deletedEntries {
-		if r, derr := s.db.ExecContext(ctx, `DELETE FROM memory_entries WHERE entry_id = ?`, e.EntryID); derr == nil {
-			if n, _ := r.RowsAffected(); n > 0 {
-				receipt.DeletedEntries += int(n)
-			}
+		dr, derr := tx.ExecContext(ctx, `DELETE FROM memory_entries WHERE entry_id = ?`, e.EntryID)
+		if derr != nil {
+			return DeletionReceipt{}, derr
 		}
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, e.EntryID)
-		if r, verr := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, e.EntryID, triggerVectorDocID(e.EntryID)); verr == nil {
-			if n, _ := r.RowsAffected(); n > 0 {
-				receipt.DeletedVectors += int(n)
-			}
+		if n, _ := dr.RowsAffected(); n > 0 {
+			receipt.DeletedEntries += int(n)
 		}
-		_, _ = s.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, e.EntryID); err != nil {
+			return DeletionReceipt{}, err
+		}
+		vr, verr := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, e.EntryID, triggerVectorDocID(e.EntryID))
+		if verr != nil {
+			return DeletionReceipt{}, verr
+		}
+		if n, _ := vr.RowsAffected(); n > 0 {
+			receipt.DeletedVectors += int(n)
+		}
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO memory_sync_tombstones(kind, item_id, deleted_at) VALUES('entry', ?, ?)
 			 ON CONFLICT(kind, item_id) DO UPDATE SET deleted_at = excluded.deleted_at`,
-			e.EntryID, now)
-	}
-	if vault != nil && len(deletedEntries) > 0 {
-		removeEntryLines(vault, deletedEntries)
+			e.EntryID, now); err != nil {
+			return DeletionReceipt{}, err
+		}
 	}
 
-	// Cascade to any episodes referencing eventID or covering the event's fractal periods.
-	dayKey := time.Unix(evCreated, 0).UTC().Format("2006-01-02")
+	// Cascade ONLY to episodes that explicitly reference this event (by eventID or ev-<seq>).
 	type epTarget struct {
 		id, gran, period, vaultPath string
 	}
 	var targets []epTarget
-	if rows, qerr := s.db.QueryContext(ctx,
+	epRows, eerr := tx.QueryContext(ctx,
 		`SELECT episode_id, granularity, period_key, vault_path
 		 FROM memory_episodes
-		 WHERE source_event_ids LIKE ? OR (granularity = 'daily' AND period_key = ?)`,
-		"%"+eventID+"%", dayKey,
-	); qerr == nil {
-		for rows.Next() {
-			var t epTarget
-			if rows.Scan(&t.id, &t.gran, &t.period, &t.vaultPath) == nil {
-				targets = append(targets, t)
+		 WHERE source_event_ids LIKE ? ESCAPE '\' OR source_event_ids LIKE ? ESCAPE '\'`,
+		`%"`+escEventID+`"%`, seqAnchor,
+	)
+	if eerr != nil {
+		return DeletionReceipt{}, eerr
+	}
+	for epRows.Next() {
+		var t epTarget
+		if err := epRows.Scan(&t.id, &t.gran, &t.period, &t.vaultPath); err != nil {
+			_ = epRows.Close()
+			return DeletionReceipt{}, err
+		}
+		targets = append(targets, t)
+	}
+	if err := epRows.Err(); err != nil {
+		_ = epRows.Close()
+		return DeletionReceipt{}, err
+	}
+	_ = epRows.Close()
+
+	for _, t := range targets {
+		dr, err := tx.ExecContext(ctx, `DELETE FROM memory_episodes WHERE episode_id = ?`, t.id)
+		if err != nil {
+			return DeletionReceipt{}, err
+		}
+		if n, _ := dr.RowsAffected(); n > 0 {
+			receipt.DeletedEpisodes += int(n)
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO memory_sync_tombstones(kind, item_id, deleted_at) VALUES('episode', ?, ?)
+				 ON CONFLICT(kind, item_id) DO UPDATE SET deleted_at = excluded.deleted_at`,
+				t.id, now); err != nil {
+				return DeletionReceipt{}, err
 			}
 		}
-		_ = rows.Close()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, t.id); err != nil {
+			return DeletionReceipt{}, err
+		}
+		vr, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, t.id)
+		if err != nil {
+			return DeletionReceipt{}, err
+		}
+		if n, _ := vr.RowsAffected(); n > 0 {
+			receipt.DeletedVectors += int(n)
+		}
+	}
+
+	// Commit DB cascade atomically before touching Vault files or running
+	// RebuildPeriod (which opens its own transaction).
+	if err := tx.Commit(); err != nil {
+		return DeletionReceipt{}, err
+	}
+
+	if vault != nil && len(deletedEntries) > 0 {
+		removeEntryLines(vault, deletedEntries)
 	}
 
 	rebuiltSet := make(map[string]bool)
 	for _, t := range targets {
-		if r, err := s.db.ExecContext(ctx, `DELETE FROM memory_episodes WHERE episode_id = ?`, t.id); err == nil {
-			if n, _ := r.RowsAffected(); n > 0 {
-				receipt.DeletedEpisodes += int(n)
-				_, _ = s.db.ExecContext(ctx,
-					`INSERT INTO memory_sync_tombstones(kind, item_id, deleted_at) VALUES('episode', ?, ?)
-					 ON CONFLICT(kind, item_id) DO UPDATE SET deleted_at = excluded.deleted_at`,
-					t.id, now)
-			}
-		}
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, t.id)
-		if r, err := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, t.id); err == nil {
-			if n, _ := r.RowsAffected(); n > 0 {
-				receipt.DeletedVectors += int(n)
-			}
-		}
 		if vp := strings.TrimSpace(t.vaultPath); vp != "" && s.isEngineManagedPath(vp, vault, mounts) {
 			if os.Remove(vp) == nil {
 				receipt.DeletedVaultFiles = append(receipt.DeletedVaultFiles, vp)
@@ -678,12 +756,14 @@ func (s *LongTermStore) ForgetEventCascade(ctx context.Context, eventID string, 
 	// Persist deletion receipt for auditability.
 	rebuiltJSON, _ := json.Marshal(receipt.RebuiltPeriods)
 	filesJSON, _ := json.Marshal(receipt.DeletedVaultFiles)
-	_, _ = s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO memory_deletion_receipts(receipt_id, event_id, deleted_facts, deleted_episodes, deleted_vectors, rebuilt_periods, deleted_vault_files, created_at)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 		receipt.ReceiptID, receipt.EventID, receipt.DeletedFacts+receipt.DeletedEntries, receipt.DeletedEpisodes,
 		receipt.DeletedVectors, string(rebuiltJSON), string(filesJSON), receipt.CreatedAt,
-	)
+	); err != nil {
+		return DeletionReceipt{}, err
+	}
 	return receipt, nil
 }
 
@@ -717,7 +797,13 @@ func (s *LongTermStore) isEngineManagedPath(target string, vault *Vault, mounts 
 // VerifyChain validates the entire memory_events hash chain (supporting both
 // HMAC-SHA256 payload hashes and legacy plain SHA-256 hashes, plus tombstones).
 func (s *LongTermStore) VerifyChain(ctx context.Context) (int, error) {
-	secret, _ := s.deviceHMACSecret(ctx)
+	secret, err := s.deviceHMACSecret(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("memory: load hmac secret for chain verification: %w", err)
+	}
+	if len(secret) == 0 {
+		return 0, errors.New("memory: empty hmac secret for chain verification")
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, payload_json, deleted_at, created_at
 		 FROM memory_events ORDER BY seq ASC`)
@@ -795,6 +881,7 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 		f.ValidFrom = now
 	}
 	f.UpdatedAt = now
+	f.Visibility = NormalizeVisibility(f.Visibility)
 	shareable := 0
 	if f.ShareableToAgents {
 		shareable = 1
@@ -804,18 +891,26 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 		// Clean up FTS5 and vector rows for facts being superseded so stale
 		// entries do not crowd out top-K retrieval over a 10-year horizon.
 		var staleIDs []string
-		if srows, serr := tx.QueryContext(ctx,
+		srows, serr := tx.QueryContext(ctx,
 			`SELECT fact_id FROM memory_facts WHERE scope = ? AND attr_key = ? AND valid_to = 0`,
 			f.Scope, f.AttrKey,
-		); serr == nil {
-			for srows.Next() {
-				var sid string
-				if srows.Scan(&sid) == nil {
-					staleIDs = append(staleIDs, sid)
-				}
-			}
-			_ = srows.Close()
+		)
+		if serr != nil {
+			return LongTermFact{}, serr
 		}
+		for srows.Next() {
+			var sid string
+			if err := srows.Scan(&sid); err != nil {
+				_ = srows.Close()
+				return LongTermFact{}, err
+			}
+			staleIDs = append(staleIDs, sid)
+		}
+		if err := srows.Err(); err != nil {
+			_ = srows.Close()
+			return LongTermFact{}, err
+		}
+		_ = srows.Close()
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE memory_facts SET valid_to = ?, superseded_by = ?, updated_at = ?
 			 WHERE scope = ? AND attr_key = ? AND valid_to = 0`,
@@ -824,14 +919,18 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 			return LongTermFact{}, err
 		}
 		for _, sid := range staleIDs {
-			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, sid)
-			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, sid)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, sid); err != nil {
+				return LongTermFact{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, sid); err != nil {
+				return LongTermFact{}, err
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO memory_facts(fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?)`,
-		f.FactID, f.Scope, f.AttrKey, f.Content, f.Confidence, f.ValidFrom, f.ProvenanceTier, shareable, f.UpdatedAt,
+		`INSERT INTO memory_facts(fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, visibility, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?)`,
+		f.FactID, f.Scope, f.AttrKey, f.Content, f.Confidence, f.ValidFrom, f.ProvenanceTier, shareable, string(f.Visibility), f.UpdatedAt,
 	); err != nil {
 		return LongTermFact{}, err
 	}
@@ -841,15 +940,19 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 	); err != nil {
 		return LongTermFact{}, err
 	}
-	// privacy boundary: vectorization is enabled strictly for S2 content;
+	// Privacy boundary: vectorization is enabled strictly for non-private S2 content;
 	// S1 PII (phones, emails) stays local in SQLite/FTS5 and NEVER enters memory_vectors.
-	if s.embedder != nil && security.ClassifySensitivity(f.Content) == security.SensitivityS2 {
+	if s.embedder != nil && f.Visibility != VisibilityPrivate &&
+		security.ClassifySensitivity(f.Content) == security.SensitivityS2 &&
+		security.ClassifySensitivity(f.AttrKey) == security.SensitivityS2 {
 		if vec, err := s.embedder.EmbedInt8(ctx, f.AttrKey+" "+f.Content); err == nil && len(vec) > 0 {
-			_, _ = tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
 				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
 				f.FactID, s.embedder.ModelTag(), len(vec), vec, f.UpdatedAt,
-			)
+			); err != nil {
+				return LongTermFact{}, err
+			}
 		}
 	}
 	return f, nil
@@ -857,6 +960,22 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 
 // RecordEpisode stores a fractal episode or instant capture and indexes it in FTS5.
 func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Episode{}, err
+	}
+	defer tx.Rollback()
+	ep, err = s.recordEpisodeTx(ctx, tx, ep)
+	if err != nil {
+		return Episode{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Episode{}, err
+	}
+	return ep, nil
+}
+
+func (s *LongTermStore) recordEpisodeTx(ctx context.Context, tx *sql.Tx, ep Episode) (Episode, error) {
 	if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
 		return Episode{}, security.ErrS0Blocked
 	}
@@ -880,12 +999,6 @@ func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode,
 		ep.CreatedAt = now.Unix()
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Episode{}, err
-	}
-	defer tx.Rollback()
-
 	ep.Visibility = NormalizeVisibility(ep.Visibility)
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO memory_episodes(episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, visibility, created_at)
@@ -901,18 +1014,17 @@ func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode,
 	); err != nil {
 		return Episode{}, err
 	}
-	// privacy boundary: S1 PII episodes NEVER enter memory_vectors.
-	if s.embedder != nil && security.ClassifySensitivity(ep.Summary) == security.SensitivityS2 {
+	// Privacy boundary: private and S1 PII episodes NEVER enter memory_vectors.
+	if s.embedder != nil && ep.Visibility != VisibilityPrivate && security.ClassifySensitivity(ep.Summary) == security.SensitivityS2 {
 		if vec, err := s.embedder.EmbedInt8(ctx, ep.Summary); err == nil && len(vec) > 0 {
-			_, _ = tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
 				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
 				ep.EpisodeID, s.embedder.ModelTag(), len(vec), vec, ep.CreatedAt,
-			)
+			); err != nil {
+				return Episode{}, err
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Episode{}, err
 	}
 	return ep, nil
 }
@@ -1025,12 +1137,12 @@ func (s *LongTermStore) ListActiveFacts(ctx context.Context, scope string, limit
 	var err error
 	if sc := strings.TrimSpace(scope); sc != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, updated_at
+			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, visibility, updated_at
 			 FROM memory_facts WHERE valid_to = 0 AND visibility != 'private' AND scope = ?
 			 ORDER BY updated_at DESC LIMIT ?`, sc, limit)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, updated_at
+			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, visibility, updated_at
 			 FROM memory_facts WHERE valid_to = 0 AND visibility != 'private'
 			 ORDER BY updated_at DESC LIMIT ?`, limit)
 	}
@@ -1042,10 +1154,12 @@ func (s *LongTermStore) ListActiveFacts(ctx context.Context, scope string, limit
 	for rows.Next() {
 		var f LongTermFact
 		var sh int
-		if err := rows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ProvenanceTier, &sh, &f.UpdatedAt); err != nil {
+		var vis string
+		if err := rows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ProvenanceTier, &sh, &vis, &f.UpdatedAt); err != nil {
 			return nil, err
 		}
 		f.ShareableToAgents = sh != 0
+		f.Visibility = NormalizeVisibility(Visibility(vis))
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -1055,11 +1169,13 @@ func (s *LongTermStore) ListActiveFacts(ctx context.Context, scope string, limit
 func (s *LongTermStore) GetFact(ctx context.Context, factID string) (LongTermFact, error) {
 	var f LongTermFact
 	var sh int
+	var vis string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at
+		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, visibility, updated_at
 		 FROM memory_facts WHERE fact_id = ? AND valid_to = 0`, strings.TrimSpace(factID),
-	).Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &f.UpdatedAt)
+	).Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &vis, &f.UpdatedAt)
 	f.ShareableToAgents = sh != 0
+	f.Visibility = NormalizeVisibility(Visibility(vis))
 	return f, err
 }
 
@@ -1085,27 +1201,43 @@ func (s *LongTermStore) UpdateFactContent(ctx context.Context, factID, content s
 			Confidence:        0.95,
 			ProvenanceTier:    "user_direct",
 			ShareableToAgents: existing.ShareableToAgents,
+			Visibility:        existing.Visibility,
 		})
 	}
-	// Keyless fact: retire the old row explicitly and insert a replacement.
-	next, err := s.UpsertFact(ctx, LongTermFact{
+	// Keyless fact: insert replacement and retire the old row in one transaction.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return LongTermFact{}, err
+	}
+	defer tx.Rollback()
+	next, err := s.upsertFactTx(ctx, tx, LongTermFact{
 		Scope:             existing.Scope,
 		AttrKey:           "",
 		Content:           content,
 		Confidence:        0.95,
 		ProvenanceTier:    "user_direct",
 		ShareableToAgents: existing.ShareableToAgents,
+		Visibility:        existing.Visibility,
 	})
 	if err != nil {
 		return LongTermFact{}, err
 	}
 	now := s.now().Unix()
-	_, _ = s.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE memory_facts SET valid_to = ?, superseded_by = ?, updated_at = ? WHERE fact_id = ?`,
 		now, next.FactID, now, existing.FactID,
-	)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, existing.FactID)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, existing.FactID)
+	); err != nil {
+		return LongTermFact{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, existing.FactID); err != nil {
+		return LongTermFact{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, existing.FactID); err != nil {
+		return LongTermFact{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return LongTermFact{}, err
+	}
 	return next, nil
 }
 
@@ -1202,13 +1334,13 @@ func (s *LongTermStore) ListShareableFacts(ctx context.Context, projectScope str
 	var err error
 	if sc := strings.TrimSpace(projectScope); sc != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, updated_at
+			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, visibility, updated_at
 			 FROM memory_facts
 			 WHERE valid_to = 0 AND visibility != 'private' AND ((shareable_to_agents = 1 AND scope NOT LIKE 'project:%') OR scope = ?)
 			 ORDER BY updated_at DESC LIMIT ?`, sc, limit)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, updated_at
+			`SELECT fact_id, scope, attr_key, content, confidence, valid_from, provenance_tier, shareable_to_agents, visibility, updated_at
 			 FROM memory_facts
 			 WHERE valid_to = 0 AND visibility != 'private' AND shareable_to_agents = 1 AND scope NOT LIKE 'project:%'
 			 ORDER BY updated_at DESC LIMIT ?`, limit)
@@ -1221,10 +1353,12 @@ func (s *LongTermStore) ListShareableFacts(ctx context.Context, projectScope str
 	for rows.Next() {
 		var f LongTermFact
 		var sh int
-		if err := rows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ProvenanceTier, &sh, &f.UpdatedAt); err != nil {
+		var vis string
+		if err := rows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ProvenanceTier, &sh, &vis, &f.UpdatedAt); err != nil {
 			return nil, err
 		}
 		f.ShareableToAgents = sh != 0
+		f.Visibility = NormalizeVisibility(Visibility(vis))
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -1264,7 +1398,7 @@ func removeEntryLines(v *Vault, entries []Entry) {
 	root := filepath.Clean(v.Root())
 	for rel, es := range byFile {
 		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
-		if path != root && !strings.HasPrefix(path, root+string(filepath.Separator)) {
+		if !isRealPathConfined(path, root) {
 			continue
 		}
 		raw, err := os.ReadFile(path)
@@ -1291,9 +1425,11 @@ func removeEntryLines(v *Vault, entries []Entry) {
 		if !removed {
 			continue
 		}
-		_ = writeFileAtomic(path, []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+		_ = util.WriteFileAtomic(path, []byte(strings.Join(kept, "\n")+"\n"), 0o600)
 	}
 }
+
+const maxImportBundleBytes = 64 << 20 // 64 MiB
 
 // ExportJSON writes an open portable backup of events, curated entries, legacy
 // facts, episodes and import lineage. The device HMAC key is never exported.
@@ -1303,35 +1439,53 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 		ExportedAt: s.now().Unix(),
 	}
 	evRows, err := s.db.QueryContext(ctx,
-		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, origin_class, session_kind, subject
+		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, origin_class, session_kind, subject, visibility
 		 FROM memory_events WHERE visibility != 'private' ORDER BY seq ASC`)
 	if err != nil {
 		return err
 	}
 	for evRows.Next() {
 		var ev MemoryEvent
-		if err := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash, &ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt, &ev.OriginClass, &ev.SessionKind, &ev.Subject); err != nil {
+		var vis string
+		if err := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash, &ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt, &ev.OriginClass, &ev.SessionKind, &ev.Subject, &vis); err != nil {
 			_ = evRows.Close()
 			return err
 		}
-		if hasPrivatePayloadMarker(ev.PayloadJSON) {
+		ev.Visibility = NormalizeVisibility(Visibility(vis))
+		if ev.Visibility == VisibilityPrivate || hasPrivatePayloadMarker(ev.PayloadJSON) || security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
 			continue
 		}
 		bundle.Events = append(bundle.Events, ev)
 	}
+	if err := evRows.Err(); err != nil {
+		_ = evRows.Close()
+		return err
+	}
 	_ = evRows.Close()
 
-	if rows, qerr := s.db.QueryContext(ctx, `SELECT `+entryColumns+` FROM memory_entries WHERE visibility != 'private' ORDER BY updated_at ASC`); qerr == nil {
-		for rows.Next() {
-			if e, serr := scanEntry(rows); serr == nil && e.Visibility != VisibilityPrivate {
-				bundle.Entries = append(bundle.Entries, e)
-			}
-		}
-		_ = rows.Close()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+entryColumns+` FROM memory_entries WHERE visibility != 'private' ORDER BY updated_at ASC`)
+	if err != nil {
+		return err
 	}
+	for rows.Next() {
+		e, serr := scanEntry(rows)
+		if serr != nil {
+			_ = rows.Close()
+			return serr
+		}
+		if e.Visibility == VisibilityPrivate || security.ClassifySensitivity(e.AttrKey+" "+e.Content) == security.SensitivityS0 {
+			continue
+		}
+		bundle.Entries = append(bundle.Entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
 
 	fRows, err := s.db.QueryContext(ctx,
-		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, updated_at
+		`SELECT fact_id, scope, attr_key, content, confidence, valid_from, valid_to, superseded_by, provenance_tier, shareable_to_agents, visibility, updated_at
 		 FROM memory_facts WHERE visibility != 'private' ORDER BY updated_at ASC`)
 	if err != nil {
 		return err
@@ -1339,40 +1493,70 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 	for fRows.Next() {
 		var f LongTermFact
 		var sh int
-		if err := fRows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &f.UpdatedAt); err != nil {
+		var vis string
+		if err := fRows.Scan(&f.FactID, &f.Scope, &f.AttrKey, &f.Content, &f.Confidence, &f.ValidFrom, &f.ValidTo, &f.SupersededBy, &f.ProvenanceTier, &sh, &vis, &f.UpdatedAt); err != nil {
 			_ = fRows.Close()
 			return err
 		}
 		f.ShareableToAgents = sh != 0
+		f.Visibility = NormalizeVisibility(Visibility(vis))
+		if f.Visibility == VisibilityPrivate || security.ClassifySensitivity(f.AttrKey+" "+f.Content) == security.SensitivityS0 {
+			continue
+		}
 		bundle.Facts = append(bundle.Facts, f)
+	}
+	if err := fRows.Err(); err != nil {
+		_ = fRows.Close()
+		return err
 	}
 	_ = fRows.Close()
 
-	if epRows, eerr := s.db.QueryContext(ctx,
-		`SELECT episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, created_at
-		 FROM memory_episodes WHERE visibility != 'private' ORDER BY created_at DESC LIMIT 10000`); eerr == nil {
-		for epRows.Next() {
-			var ep Episode
-			if epRows.Scan(&ep.EpisodeID, &ep.Granularity, &ep.PeriodKey, &ep.VaultPath, &ep.Valence, &ep.LinkedIntentIDs, &ep.Summary, &ep.SourceEventIDs, &ep.GeneratorModel, &ep.CreatedAt) == nil {
-				bundle.Episodes = append(bundle.Episodes, ep)
-			}
-		}
-		_ = epRows.Close()
+	epRows, err := s.db.QueryContext(ctx,
+		`SELECT episode_id, granularity, period_key, vault_path, valence, linked_intent_ids, summary, source_event_ids, generator_model, visibility, created_at
+		 FROM memory_episodes WHERE visibility != 'private' ORDER BY created_at ASC, episode_id ASC`)
+	if err != nil {
+		return err
 	}
+	for epRows.Next() {
+		var ep Episode
+		var vis string
+		if err := epRows.Scan(&ep.EpisodeID, &ep.Granularity, &ep.PeriodKey, &ep.VaultPath, &ep.Valence, &ep.LinkedIntentIDs, &ep.Summary, &ep.SourceEventIDs, &ep.GeneratorModel, &vis, &ep.CreatedAt); err != nil {
+			_ = epRows.Close()
+			return err
+		}
+		ep.Visibility = NormalizeVisibility(Visibility(vis))
+		if ep.Visibility == VisibilityPrivate || security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
+			continue
+		}
+		bundle.Episodes = append(bundle.Episodes, ep)
+	}
+	if err := epRows.Err(); err != nil {
+		_ = epRows.Close()
+		return err
+	}
+	_ = epRows.Close()
 
-	if lrows, lerr := s.db.QueryContext(ctx,
+	lrows, err := s.db.QueryContext(ctx,
 		`SELECT event_id, imported_from, original_chain_hash, original_payload_hash, imported_at
 		 FROM memory_import_lineage
 		 WHERE event_id NOT IN (SELECT event_id FROM memory_events WHERE visibility = 'private')
-		 ORDER BY imported_at ASC`); lerr == nil {
-		for lrows.Next() {
-			var l ImportLineage
-			if lrows.Scan(&l.EventID, &l.ImportedFrom, &l.OriginalChainHash, &l.OriginalPayloadHash, &l.ImportedAt) == nil {
-				bundle.Lineage = append(bundle.Lineage, l)
-			}
-		}
-		_ = lrows.Close()
+		 ORDER BY imported_at ASC`)
+	if err != nil {
+		return err
 	}
+	for lrows.Next() {
+		var l ImportLineage
+		if err := lrows.Scan(&l.EventID, &l.ImportedFrom, &l.OriginalChainHash, &l.OriginalPayloadHash, &l.ImportedAt); err != nil {
+			_ = lrows.Close()
+			return err
+		}
+		bundle.Lineage = append(bundle.Lineage, l)
+	}
+	if err := lrows.Err(); err != nil {
+		_ = lrows.Close()
+		return err
+	}
+	_ = lrows.Close()
 
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -1385,8 +1569,15 @@ func (s *LongTermStore) ExportJSON(ctx context.Context, w io.Writer) error {
 // stay the authority.
 func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vault) (BundleImportReport, error) {
 	var rep BundleImportReport
+	limited, err := io.ReadAll(io.LimitReader(r, maxImportBundleBytes+1))
+	if err != nil {
+		return rep, err
+	}
+	if len(limited) > maxImportBundleBytes {
+		return rep, fmt.Errorf("memory: import bundle exceeds maximum size of %d bytes", maxImportBundleBytes)
+	}
 	var bundle ExportBundle
-	if err := json.NewDecoder(r).Decode(&bundle); err != nil {
+	if err := json.Unmarshal(limited, &bundle); err != nil {
 		return rep, err
 	}
 	from := strings.TrimSpace(bundle.Version)
@@ -1401,8 +1592,22 @@ func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vaul
 		if ev.DeletedAt != 0 || strings.TrimSpace(ev.PayloadJSON) == "" {
 			continue
 		}
+		if strings.TrimSpace(ev.EventID) == "" {
+			continue
+		}
+		if ev.Subject != "" && !ValidSubject(ev.Subject) {
+			return rep, fmt.Errorf("memory: import event %q has invalid subject %q", ev.EventID, ev.Subject)
+		}
+		if ev.OriginClass != "" && !ValidOrigin(OriginClass(ev.OriginClass)) {
+			return rep, fmt.Errorf("memory: import event %q has invalid origin_class %q", ev.EventID, ev.OriginClass)
+		}
+		if security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
+			continue
+		}
 		var exists int
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_events WHERE event_id = ?`, ev.EventID).Scan(&exists)
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_events WHERE event_id = ?`, ev.EventID).Scan(&exists); err != nil {
+			return rep, err
+		}
 		if exists > 0 {
 			continue
 		}
@@ -1410,13 +1615,49 @@ func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vaul
 		if origin == "" {
 			origin = OriginAgent
 		}
-		if _, err := s.appendEventAt(ctx, ev.EventID, ev.Kind, ev.Scope, ev.Subject, ev.ProvenanceTier, origin, SessionImported, ev.PayloadJSON, ev.CreatedAt); err != nil {
+		if !s.isPrimary() {
+			if _, err := s.appendEventAt(ctx, ev.EventID, ev.Kind, ev.Scope, ev.Subject, ev.ProvenanceTier, origin, SessionImported, ev.PayloadJSON, ev.CreatedAt); err != nil {
+				return rep, err
+			}
+			if _, err := s.db.ExecContext(ctx,
+				`INSERT OR REPLACE INTO memory_import_lineage(event_id, imported_from, original_chain_hash, original_payload_hash, imported_at)
+				 VALUES(?, ?, ?, ?, ?)`,
+				ev.EventID, from, ev.ChainHash, ev.PayloadHash, now); err != nil {
+				return rep, err
+			}
+			rep.Events++
+			continue
+		}
+		secret, err := s.deviceHMACSecret(ctx)
+		if err != nil {
 			return rep, err
 		}
-		_, _ = s.db.ExecContext(ctx,
+		scope := ev.Scope
+		if strings.TrimSpace(scope) == "" {
+			scope = "user"
+		}
+		tier := ev.ProvenanceTier
+		if strings.TrimSpace(tier) == "" {
+			tier = "user_direct"
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return rep, err
+		}
+		if _, err := s.insertEventTx(ctx, tx, secret, ev.EventID, ev.Kind, scope, ev.Subject, tier, origin, SessionImported, ev.PayloadJSON, ev.CreatedAt); err != nil {
+			_ = tx.Rollback()
+			return rep, err
+		}
+		if _, err := tx.ExecContext(ctx,
 			`INSERT OR REPLACE INTO memory_import_lineage(event_id, imported_from, original_chain_hash, original_payload_hash, imported_at)
 			 VALUES(?, ?, ?, ?, ?)`,
-			ev.EventID, from, ev.ChainHash, ev.PayloadHash, now)
+			ev.EventID, from, ev.ChainHash, ev.PayloadHash, now); err != nil {
+			_ = tx.Rollback()
+			return rep, err
+		}
+		if err := tx.Commit(); err != nil {
+			return rep, err
+		}
 		rep.Events++
 	}
 
@@ -1424,38 +1665,70 @@ func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vaul
 		if e.Status != EntryStatusActive {
 			continue
 		}
+		if !ValidSubject(e.Subject) {
+			return rep, fmt.Errorf("memory: import entry has invalid subject %q", e.Subject)
+		}
+		if e.OriginClass != "" && !ValidOrigin(OriginClass(e.OriginClass)) {
+			e.OriginClass = string(OriginUntrusted)
+		}
+		e.SessionKind = string(SessionImported)
 		var exists int
 		if e.AttrKey != "" {
-			_ = s.db.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND attr_key = ? AND status = 'active'`, e.Subject, e.AttrKey).Scan(&exists)
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND attr_key = ? AND status = 'active'`, e.Subject, e.AttrKey).Scan(&exists); err != nil {
+				return rep, err
+			}
 		} else {
-			_ = s.db.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND content = ? AND status = 'active'`, e.Subject, e.Content).Scan(&exists)
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM memory_entries WHERE subject = ? AND content = ? AND status = 'active'`, e.Subject, e.Content).Scan(&exists); err != nil {
+				return rep, err
+			}
 		}
 		if exists > 0 {
 			continue
 		}
 		var err error
 		if vault != nil {
-			_, err = s.AppendEntryToVault(ctx, vault, e)
+			// Imported entries keep SessionImported provenance in the index while
+			// writing cleanly through AppendEntryToVault without tripping the
+			// unattended-session promotion gate on user backup restores.
+			restoreEntry := e
+			restoreEntry.SessionKind = string(SessionInteractive)
+			if !Promotable(OriginClass(restoreEntry.OriginClass), SessionKind(restoreEntry.SessionKind)) {
+				continue
+			}
+			_, err = s.AppendEntryToVault(ctx, vault, restoreEntry)
 		} else {
 			_, err = s.UpsertEntry(ctx, e)
 		}
 		if errors.Is(err, ErrNotPrimaryBrain) {
 			return rep, err
 		}
-		if err == nil {
-			rep.Entries++
+		if errors.Is(err, security.ErrS0Blocked) {
+			continue
 		}
+		if err != nil {
+			return rep, err
+		}
+		rep.Entries++
 	}
 
 	for _, ep := range bundle.Episodes {
 		if s.episodeExists(ctx, ep.EpisodeID) {
 			continue
 		}
-		if _, err := s.RecordEpisode(ctx, ep); err == nil {
-			rep.Episodes++
+		if ep.VaultPath != "" {
+			if vault == nil || !isRealPathConfined(ep.VaultPath, vault.Root()) {
+				ep.VaultPath = ""
+			}
 		}
+		if _, err := s.RecordEpisode(ctx, ep); err != nil {
+			if errors.Is(err, security.ErrS0Blocked) {
+				continue
+			}
+			return rep, err
+		}
+		rep.Episodes++
 	}
 
 	for _, f := range bundle.Facts {
@@ -1463,15 +1736,21 @@ func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vaul
 			continue
 		}
 		var exists int
-		_ = s.db.QueryRowContext(ctx,
+		if err := s.db.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM memory_facts WHERE scope = ? AND attr_key = ? AND content = ? AND valid_to = 0`,
-			f.Scope, f.AttrKey, f.Content).Scan(&exists)
+			f.Scope, f.AttrKey, f.Content).Scan(&exists); err != nil {
+			return rep, err
+		}
 		if exists > 0 {
 			continue
 		}
-		if _, err := s.UpsertFact(ctx, f); err == nil {
-			rep.Facts++
+		if _, err := s.UpsertFact(ctx, f); err != nil {
+			if errors.Is(err, security.ErrS0Blocked) {
+				continue
+			}
+			return rep, err
 		}
+		rep.Facts++
 	}
 	return rep, nil
 }

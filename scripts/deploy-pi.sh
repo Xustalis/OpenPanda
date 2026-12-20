@@ -42,24 +42,27 @@ fi
 echo "==> 交叉编译 $BIN"
 (cd "$HERE" && make "$BUILD")
 
-echo "==> 上传二进制与 unit 文件"
-scp -q "$HERE/bin/$BIN" "$TARGET:/tmp/panda.new"
-scp -q "$HERE/scripts/openpanda.service" "$TARGET:/tmp/openpanda.service"
-
-echo "==> 替换二进制并安装 systemd 服务"
+echo "==> 上传二进制并安装 systemd 服务"
 # 注意: 用 pgrep -x 精确匹配进程名；pkill -f 'panda daemon' 会匹配到
 # 这条 ssh 命令自身的命令行，把远端 shell 一起杀掉导致连接中断。
+REMOTE_TMP="$(ssh "$TARGET" 'mktemp -d "${TMPDIR:-/tmp}/openpanda-deploy.XXXXXX"')"
+cleanup_remote() {
+  ssh "$TARGET" "rm -rf '$REMOTE_TMP'" >/dev/null 2>&1 || true
+}
+trap cleanup_remote EXIT
+scp -q "$HERE/bin/$BIN" "$TARGET:$REMOTE_TMP/panda.new"
+scp -q "$HERE/scripts/openpanda.service" "$TARGET:$REMOTE_TMP/openpanda.service"
+
 ssh "$TARGET" "
   set -e
   sudo -n systemctl stop openpanda 2>/dev/null || true
   PIDS=\$(pgrep -x panda || true)
   [ -n \"\$PIDS\" ] && kill \$PIDS || true
   sleep 1
-  install -m 755 /tmp/panda.new $REMOTE_DIR/panda
-  install -m 755 /tmp/panda.new \$HOME/.local/bin/panda
-  rm -f /tmp/panda.new
-  sudo -n install -m 644 /tmp/openpanda.service /etc/systemd/system/openpanda.service
-  rm -f /tmp/openpanda.service
+  install -d -m 755 '$REMOTE_DIR' \"\$HOME/.local/bin\"
+  install -m 755 '$REMOTE_TMP/panda.new' '$REMOTE_DIR/panda'
+  install -m 755 '$REMOTE_TMP/panda.new' \"\$HOME/.local/bin/panda\"
+  sudo -n install -m 644 '$REMOTE_TMP/openpanda.service' /etc/systemd/system/openpanda.service
   sudo -n systemctl daemon-reload
   sudo -n systemctl enable --now openpanda
   sudo -n systemctl restart openpanda

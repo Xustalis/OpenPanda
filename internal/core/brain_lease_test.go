@@ -126,3 +126,53 @@ func TestBrainLeaseWatchdogStepOnceAndPeerSyncDemotion(t *testing.T) {
 		t.Fatalf("node-b should demote after peer epoch 3 sync: isPrim=%v err=%v", isPrimB2, err)
 	}
 }
+
+func TestBrainHTTPAuthFloodPreservesRecentNonces(t *testing.T) {
+	v := &BrainHTTPAuthVerifier{}
+	now := time.Now().UTC()
+	for i := 0; i < brainAuthMaxNonce-1; i++ {
+		if !v.claimNonce("old-"+time.Duration(i).String(), now.Add(-time.Minute)) {
+			t.Fatalf("unexpected dup at %d", i)
+		}
+	}
+	recent := "recent-nonce"
+	if !v.claimNonce(recent, now) {
+		t.Fatal("recent nonce rejected on first use")
+	}
+	// Trigger cap eviction with one more valid nonce.
+	if !v.claimNonce("trigger-evict", now.Add(time.Second)) {
+		t.Fatal("trigger nonce rejected")
+	}
+	if v.claimNonce(recent, now.Add(2*time.Second)) {
+		t.Fatal("recent nonce accepted after replay-map flood eviction")
+	}
+}
+
+func TestBrainLeaseAutoFailoverRejectsEmptyHashAndSyncCAS(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 7, 22, 0, 0, 0, time.UTC)
+	mgr := NewBrainLeaseManager(db)
+	mgr.now = func() time.Time { return now }
+
+	if _, err := mgr.AcquireOrHeartbeat(ctx, "node-a", 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetFailoverMode(ctx, FailoverModeAuto); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE brain_lease SET last_chain_hash = 'abc123' WHERE lease_id = 'primary'`); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Minute)
+	if _, err := mgr.TryFailoverWithHash(ctx, "node-b", 10, "", 5*time.Minute, false); !errors.Is(err, ErrReplicaTooStale) {
+		t.Fatalf("expected ErrReplicaTooStale on empty candidate hash, got %v", err)
+	}
+	// Stale peer sync must never roll back epoch.
+	if _, updated, err := mgr.SyncFromPeer(ctx, BrainLease{OwnerNode: "node-x", Epoch: 2, LastHeartbeatAt: now.Unix()}); err != nil || !updated {
+		t.Fatalf("promote via SyncFromPeer failed: updated=%v err=%v", updated, err)
+	}
+	if cur, updated, err := mgr.SyncFromPeer(ctx, BrainLease{OwnerNode: "node-a", Epoch: 1, LastHeartbeatAt: now.Add(time.Hour).Unix()}); err != nil || updated || cur.Epoch != 2 {
+		t.Fatalf("stale SyncFromPeer overwrote epoch 2: cur=%+v updated=%v err=%v", cur, updated, err)
+	}
+}

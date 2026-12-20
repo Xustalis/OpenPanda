@@ -103,7 +103,7 @@ func runTrayCapture(args []string) {
 		}
 		fatal("tray capture event", err)
 	}
-	matched, _ := intent.NewStore(db).MatchOpportunity(ctx, text)
+	matched, _, _ := intent.NewStore(db).MatchOpportunityHybrid(ctx, lt, text, time.Now())
 	linkedIDs := make([]string, 0, len(matched))
 	for _, m := range matched {
 		linkedIDs = append(linkedIDs, m.ID)
@@ -201,6 +201,9 @@ func runTrayStart(args []string) {
 	withWeb := fs.Bool("with-web", false, "ensure local `panda web --daemon` is running before polling")
 	openUI := fs.Bool("open-browser", false, "open the web console in the default browser once reachable")
 	fs.Parse(reorderFlags(fs, args))
+	if *interval <= 0 {
+		fatal("tray start", errors.New("--interval must be positive"))
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -355,23 +358,24 @@ func notifyOS(title, body string) {
 }
 
 func launchWindowsTrayIcon(ctx context.Context, exe, panelURL string) {
-	ps := fmt.Sprintf(`
+	ps := `
 Add-Type -AssemblyName System.Windows.Forms
 $icon = New-Object System.Windows.Forms.NotifyIcon
 $icon.Icon = [System.Drawing.SystemIcons]::Application
 $icon.Text = "OpenPanda Assistant"
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $open = $menu.Items.Add("Open OpenPanda")
-$open.Add_Click({ Start-Process %q })
+$open.Add_Click({ Start-Process -FilePath $env:PANDA_TRAY_URL })
 $cap = $menu.Items.Add("Quick Capture")
-$cap.Add_Click({ Start-Process %q -ArgumentList "tray","capture" })
+$cap.Add_Click({ Start-Process -FilePath $env:PANDA_TRAY_EXE -ArgumentList "tray","capture" })
 $quit = $menu.Items.Add("Exit Tray")
 $quit.Add_Click({ $icon.Visible = $false; [System.Windows.Forms.Application]::Exit() })
 $icon.ContextMenuStrip = $menu
 $icon.Visible = $true
 [System.Windows.Forms.Application]::Run()
-`, panelURL, exe)
+`
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-STA", "-Command", ps)
+	cmd.Env = append(os.Environ(), "PANDA_TRAY_URL="+panelURL, "PANDA_TRAY_EXE="+exe)
 	_ = cmd.Run()
 }
 

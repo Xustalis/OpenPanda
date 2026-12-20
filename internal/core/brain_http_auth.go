@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,8 +123,26 @@ func (v *BrainHTTPAuthVerifier) claimNonce(nonce string, now time.Time) bool {
 			}
 		}
 		if len(v.seen) >= brainAuthMaxNonce {
-			// Still full under flood: drop oldest entries cleanly.
-			v.seen = make(map[string]time.Time)
+			// Still full under flood: evict oldest half by timestamp instead
+			// of wiping the entire replay window.
+			type entry struct {
+				k  string
+				at time.Time
+			}
+			oldest := make([]entry, 0, len(v.seen))
+			for k, at := range v.seen {
+				oldest = append(oldest, entry{k: k, at: at})
+			}
+			sort.Slice(oldest, func(i, j int) bool {
+				return oldest[i].at.Before(oldest[j].at)
+			})
+			evict := len(oldest) / 2
+			if evict < 1 {
+				evict = 1
+			}
+			for i := 0; i < evict; i++ {
+				delete(v.seen, oldest[i].k)
+			}
 		}
 	}
 	if _, dup := v.seen[nonce]; dup {

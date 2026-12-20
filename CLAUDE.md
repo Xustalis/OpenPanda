@@ -311,7 +311,9 @@ packages by subsystem.
   the event origin columns and the FTS `kind` column; V93–V98 add
   living-partner profiles, peer notes, peer groups, calendar origin/revision,
   partner push queue, and delivery receipts; V99 adds hot-path indexes on
-  `tasks`, `task_events`, `memory_vectors`, and `memory_entries`), `ctxstore`,
+  `tasks`, `task_events`, `memory_vectors`, and `memory_entries`; V100 adds
+  hot-path indexes on `peer_consents`, `partner_push`, `partner_jobs`,
+  `delivery_ledger`, `peer_notes`, and `curiosity_threads`), `ctxstore`,
   `sessions`, `projects`, `config` (plus `execution.go` for per-agent
   model and concurrency defaults), `configsync` (polls the shared config
   and database so a model change in one process reaches the others —
@@ -364,10 +366,11 @@ delivery path, the `go` directive or a doctor check. These values are
 duplicated deliberately; changing one copy alone breaks a runtime path that
 a unit test may not cover.
 
-- `OpenPandaNode` — the Windows logon task name, shared by
-  `scripts/install.ps1`, `internal/install/services_windows.go`
-  (`nodeTaskName`), `deploy/windows/openpanda.iss` (the installer's AppId and
-  the `Run` value name of its auto-start entry) and `docs/install.md`.
+- `OpenPandaNode` — the Windows logon task name, defined as `NodeTaskName`
+  in `internal/install/webservice.go` (re-exported as `nodeTaskName` in
+  `internal/install/services_windows.go`) and shared by
+  `scripts/install.ps1`, `deploy/windows/openpanda.iss` (the installer's AppId
+  and the `Run` value name of its auto-start entry) and `docs/install.md`.
 - The PATH marker block `# >>> openpanda path >>>` /
   `# <<< openpanda path <<<` is written and stripped by the Unix installer
   and `internal/install/path_unix.go`.
@@ -399,8 +402,9 @@ a unit test may not cover.
   kind means checking its rendering in `cmd/panda/ui.go` (`progressNote`,
   plus five locale strings), `cmd/panda/tui_turn.go` (`onProgress`),
   `webui/panel/sessions.go` (`statusEventOf`, SSE) and
-  `webui/app/src/views/sessions.tsx` (`statusNote`, plus web locale strings
-  for kinds the console phrases locally instead of passing through).
+  `webui/app/src/views/sessions/transcript-state.ts` (`statusNote`, plus web
+  locale strings for kinds the console phrases locally instead of passing
+  through).
 - Delivering a user message is a three-sided contract:
   `task_messages.consumed_at` (migration 58); `EvUserMsg` /
   `EvUserMsgConsumed` from `internal/core/trace.go` in **both**

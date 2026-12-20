@@ -30,6 +30,7 @@ import { Icon, type IconName } from './icons'
 import { toast, toastError } from './toast'
 import { confirmDialog } from './confirm'
 import { CALENDAR_CHANGED_EVENT, notifyCalendarChanged } from './calendar-change'
+import { loadPartnerSession } from '../utils/partner-session'
 
 /** 通知 — the bell in the rail's head and the window behind it.
  *
@@ -273,13 +274,24 @@ export function NotificationBell() {
     let lastAsst: string | undefined
     return busSubscribeChange((ev) => {
       const reconnect = ev.kinds.includes('reconnect')
-      if (!reconnect && ev.sessionFP === lastSess && ev.assistantFP === lastAsst) return
+      if (reconnect) {
+        lastSess = ev.sessionFP
+        lastAsst = ev.assistantFP
+        setPartnerTick((v) => v + 1)
+        return
+      }
+      if (lastSess === undefined && lastAsst === undefined) {
+        lastSess = ev.sessionFP
+        lastAsst = ev.assistantFP
+        return
+      }
+      if (ev.sessionFP === lastSess && ev.assistantFP === lastAsst) return
       lastSess = ev.sessionFP
       lastAsst = ev.assistantFP
       setPartnerTick((v) => v + 1)
     })
   }, [])
-  const { data: partner } = useAsync<Session>(() => api.partnerSession(), [], partnerTick + reload)
+  const { data: partner } = useAsync<Session>(() => loadPartnerSession(partnerTick + reload > 0), [], partnerTick + reload)
 
   // 系统 is a slower read (a doctor run dials the model endpoint), so it is
   // polled on a visible-tab beat instead of riding the change feed. The
@@ -971,31 +983,45 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
   const [undoingId, setUndoingId] = useState<string | null>(null)
   const [conflicts, setConflicts] = useState<CalendarEventItem[]>([])
   const [loadError, setLoadError] = useState('')
+  const aliveRef = useRef(true)
 
   const refresh = useCallback(async () => {
     try {
       const res = await api.assistantCalendar()
+      if (!aliveRef.current) return
       setLoadError('')
       setEvents(res.events ?? [])
       setUndoTokens(res.undo_tokens ?? [])
       props.onBundleCount?.(buildReminderBundles(res.events ?? []).length)
     } catch (err) {
+      if (!aliveRef.current) return
       setLoadError(err instanceof Error ? err.message : String(err))
     }
   }, [props.onBundleCount])
 
   useEffect(() => {
+    aliveRef.current = true
     void refresh()
     const onCal = () => void refresh()
     window.addEventListener(CALENDAR_CHANGED_EVENT, onCal)
     let lastAsst: string | undefined
     const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect') || ev.assistantFP !== lastAsst) {
+      if (ev.kinds.includes('reconnect')) {
+        lastAsst = ev.assistantFP
+        void refresh()
+        return
+      }
+      if (lastAsst === undefined) {
+        lastAsst = ev.assistantFP
+        return
+      }
+      if (ev.assistantFP !== lastAsst) {
         lastAsst = ev.assistantFP
         void refresh()
       }
     })
     return () => {
+      aliveRef.current = false
       window.removeEventListener(CALENDAR_CHANGED_EVENT, onCal)
       stop()
     }
@@ -1014,11 +1040,13 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
       const res = screenshot
         ? await api.assistantParseCalendarImage({ image_base64: await readScheduleImage(screenshot), visibility })
         : await api.assistantParseCalendar({ text, visibility })
+      if (!aliveRef.current) return
       notifyCalendarChanged()
       setScreenshot(null)
       if (fileInput.current) fileInput.current.value = ''
       setParseInput('')
       await refresh()
+      if (!aliveRef.current) return
       const hit = res.conflicts ?? []
       if (hit.length > 0) {
         setConflicts(hit)
@@ -1027,9 +1055,9 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
         toast(t('partner.added'), 'success')
       }
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     } finally {
-      setParsing(false)
+      if (aliveRef.current) setParsing(false)
     }
   }
 
@@ -1039,6 +1067,7 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
     setConflicts([])
     try {
       const res = await api.assistantMutateBundle(bundleId, action, deltaSeconds)
+      if (!aliveRef.current) return
       notifyCalendarChanged()
       if (res.receipt.undo_id) {
         // Keep the entry even if the following refresh fails. The token is
@@ -1049,6 +1078,7 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
         ])
       }
       await refresh()
+      if (!aliveRef.current) return
       const hit = res.receipt.conflicts ?? []
       if (hit.length > 0) {
         setConflicts(hit)
@@ -1057,9 +1087,9 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
         toast(t('partner.bundleUndoHint'), 'success')
       }
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     } finally {
-      setMutatingId(null)
+      if (aliveRef.current) setMutatingId(null)
     }
   }
 
@@ -1068,14 +1098,15 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
     setUndoingId(token.undo_id)
     try {
       await api.assistantUndoBundle(token.undo_id)
+      if (!aliveRef.current) return
       notifyCalendarChanged()
       setConflicts([])
       await refresh()
-      toast(t('inbox.saved'), 'success')
+      if (aliveRef.current) toast(t('inbox.saved'), 'success')
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
     } finally {
-      setUndoingId(null)
+      if (aliveRef.current) setUndoingId(null)
     }
   }
 

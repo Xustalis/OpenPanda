@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -152,6 +154,13 @@ func QuantizeFloat64ToInt8(vec []float64) []byte {
 	return out
 }
 
+const maxEmbedResponseBytes = 4 << 20 // 4 MiB
+
+type embedCallStatus struct {
+	tag      string
+	degraded bool
+}
+
 // LocalHTTPEmbedder calls a local Ollama or OpenAI-compatible loopback embedding
 // endpoint (e.g. http://127.0.0.1:11434/api/embeddings) and falls back cleanly
 // to LocalSemanticEmbedder if the local daemon is unavailable.
@@ -161,13 +170,9 @@ type LocalHTTPEmbedder struct {
 	Model    string
 	Client   *http.Client
 	Fallback Embedder
-	// lastTag names the embedder that actually produced the most recent
-	// vector. A fallback vector must never be labelled as the endpoint model,
-	// or a later search compares it against real embeddings.
-	lastTag atomic.Value
-	// degraded records that the most recent embedding fell back to the local
-	// hash embedder because the endpoint did not answer.
-	degraded atomic.Value
+	// status stores the tag and degraded flag as one immutable snapshot so
+	// concurrent callers never observe a torn pair.
+	status atomic.Pointer[embedCallStatus]
 }
 
 // Degraded reports whether the most recent embedding fell back to the local
@@ -175,8 +180,14 @@ type LocalHTTPEmbedder struct {
 // is true: a fallback vector is not a refresh of an endpoint vector, it is a
 // different vector space that would replace a good one.
 func (e *LocalHTTPEmbedder) Degraded() bool {
-	v, _ := e.degraded.Load().(bool)
-	return v
+	if st := e.status.Load(); st != nil {
+		return st.degraded
+	}
+	return false
+}
+
+func refuseEmbedRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func NewLocalHTTPEmbedder(endpoint, model string) (*LocalHTTPEmbedder, error) {
@@ -184,9 +195,16 @@ func NewLocalHTTPEmbedder(endpoint, model string) (*LocalHTTPEmbedder, error) {
 	if err != nil || u.Hostname() == "" {
 		return nil, fmt.Errorf("memory: invalid local embedding endpoint %q", endpoint)
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("memory: embedding endpoint %q must use http or https", endpoint)
+	}
 	host := strings.ToLower(u.Hostname())
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return nil, fmt.Errorf("memory: embedding endpoint %q must be loopback-only to protect S1 personal memory", endpoint)
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("memory: embedding endpoint %q must be loopback-only to protect S1 personal memory", endpoint)
+		}
 	}
 	if strings.TrimSpace(model) == "" {
 		model = "nomic-embed-text"
@@ -194,14 +212,17 @@ func NewLocalHTTPEmbedder(endpoint, model string) (*LocalHTTPEmbedder, error) {
 	return &LocalHTTPEmbedder{
 		Endpoint: strings.TrimSpace(endpoint),
 		Model:    strings.TrimSpace(model),
-		Client:   &http.Client{Timeout: 8 * time.Second},
+		Client: &http.Client{
+			Timeout:       8 * time.Second,
+			CheckRedirect: refuseEmbedRedirect,
+		},
 		Fallback: NewLocalSemanticEmbedder(),
 	}, nil
 }
 
 func (e *LocalHTTPEmbedder) ModelTag() string {
-	if v, ok := e.lastTag.Load().(string); ok && v != "" {
-		return v
+	if st := e.status.Load(); st != nil && st.tag != "" {
+		return st.tag
 	}
 	return "local-http:" + e.Model
 }
@@ -211,6 +232,21 @@ func (e *LocalHTTPEmbedder) fallbackTag() string {
 		return e.Fallback.ModelTag()
 	}
 	return NewLocalSemanticEmbedder().ModelTag()
+}
+
+func (e *LocalHTTPEmbedder) httpClient() *http.Client {
+	if e.Client == nil {
+		return &http.Client{
+			Timeout:       8 * time.Second,
+			CheckRedirect: refuseEmbedRedirect,
+		}
+	}
+	if e.Client.CheckRedirect == nil {
+		cp := *e.Client
+		cp.CheckRedirect = refuseEmbedRedirect
+		return &cp
+	}
+	return e.Client
 }
 
 func (e *LocalHTTPEmbedder) EmbedInt8(ctx context.Context, text string) ([]byte, error) {
@@ -224,7 +260,7 @@ func (e *LocalHTTPEmbedder) EmbedInt8(ctx context.Context, text string) ([]byte,
 		return e.fallback(ctx, text)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := e.Client.Do(req)
+	resp, err := e.httpClient().Do(req)
 	if err != nil {
 		return e.fallback(ctx, text)
 	}
@@ -238,7 +274,7 @@ func (e *LocalHTTPEmbedder) EmbedInt8(ctx context.Context, text string) ([]byte,
 			Embedding []float64 `json:"embedding"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxEmbedResponseBytes)).Decode(&parsed); err != nil {
 		return e.fallback(ctx, text)
 	}
 	vec := parsed.Embedding
@@ -248,14 +284,12 @@ func (e *LocalHTTPEmbedder) EmbedInt8(ctx context.Context, text string) ([]byte,
 	if len(vec) == 0 {
 		return e.fallback(ctx, text)
 	}
-	e.lastTag.Store("local-http:" + e.Model)
-	e.degraded.Store(false)
+	e.status.Store(&embedCallStatus{tag: "local-http:" + e.Model, degraded: false})
 	return QuantizeFloat64ToInt8(vec), nil
 }
 
 func (e *LocalHTTPEmbedder) fallback(ctx context.Context, text string) ([]byte, error) {
-	e.lastTag.Store(e.fallbackTag())
-	e.degraded.Store(true)
+	e.status.Store(&embedCallStatus{tag: e.fallbackTag(), degraded: true})
 	if e.Fallback != nil {
 		return e.Fallback.EmbedInt8(ctx, text)
 	}

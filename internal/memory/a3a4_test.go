@@ -148,57 +148,6 @@ func TestHermesFilesIndex(t *testing.T) {
 	}
 }
 
-// TestRenderManifest verifies the selective-loading prompt block: fenced as
-// data, one line per file, read-on-demand instruction; empty index renders
-// nothing.
-func TestRenderManifest(t *testing.T) {
-	if got := RenderManifest(nil); got != "" {
-		t.Errorf("empty manifest should render \"\", got %q", got)
-	}
-	got := RenderManifest([]FileSummary{
-		{Name: "USER.md", Path: "/m/USER.md", Entries: 1, Chars: 14, Summary: "user likes tea"},
-	})
-	for _, sub := range []string{"<memory_data>", "记忆文件清单", "/m/USER.md", "摘要：user likes tea", "自行读取"} {
-		if !strings.Contains(got, sub) {
-			t.Errorf("manifest missing %q:\n%s", sub, got)
-		}
-	}
-}
-
-// TestInjectorConversationUsesTopics verifies the built-in Q&A path keeps
-// retrieval injection across the multi-file pool: a topic entry matching the
-// query is injected while USER.md stays whole.
-func TestInjectorConversationUsesTopics(t *testing.T) {
-	h := NewHermes(t.TempDir())
-	if err := h.SaveUser(MemFile{Entries: []string{"user likes tea"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.SaveMemory(MemFile{Entries: []string{"unrelated weather note about rain"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.SaveTopic("infra", MemFile{Entries: []string{"kubernetes cluster runs on orange pi"}}); err != nil {
-		t.Fatal(err)
-	}
-
-	inj := NewInjector(h, nil)
-	got, err := inj.Conversation("how is the orange pi kubernetes cluster wired")
-	if err != nil {
-		t.Fatalf("conversation: %v", err)
-	}
-	if !strings.Contains(got, "user likes tea") {
-		t.Errorf("USER.md must stay fully injected:\n%s", got)
-	}
-	if !strings.Contains(got, "orange pi") {
-		t.Errorf("matching topic entry must be retrieved:\n%s", got)
-	}
-
-	// Manifest mirrors the same files.
-	files, err := inj.Manifest()
-	if err != nil || len(files) != 3 {
-		t.Fatalf("manifest = %+v, err %v", files, err)
-	}
-}
-
 // TestSchedulerPruneWiring verifies A4: with a Daily attached, each tick
 // enforces the retention windows at most once per day — independently of the
 // idle/dream gates — and stamps .dreams/last-prune.

@@ -120,7 +120,7 @@ def main():
     cmd = ["hermes", "--cli", "--yolo", "-z", prompt]
     # Opt-in hook auto-approval, kept ahead of the prompt so the flag can
     # never be parsed as part of it.
-    if os.environ.get("OPENPANDA_ACCEPT_HOOKS"):
+    if os.environ.get("OPENPANDA_ACCEPT_HOOKS", "").strip().lower() in ("1", "true", "yes", "on"):
         cmd = ["hermes", "--cli", "--yolo", "--accept-hooks", "-z", prompt]
     if model := harness.selected_model():
         cmd += ["--model", model]

@@ -195,7 +195,11 @@ func (c *Core) pairHello(ctx context.Context, conn *bus.Conn, hop *bus.Conn, env
 	// this conn — the same "dial me where you saw me" rule beacons use.
 	srcIP := ""
 	if conn != nil {
-		srcIP, _, _ = strings.Cut(conn.RemoteAddr(), ":")
+		if host, _, err := net.SplitHostPort(conn.RemoteAddr()); err == nil {
+			srcIP = host
+		} else {
+			srcIP = strings.Trim(conn.RemoteAddr(), "[]")
+		}
 	}
 
 	c.pairing.mu.Lock()
@@ -205,22 +209,27 @@ func (c *Core) pairHello(ctx context.Context, conn *bus.Conn, hop *bus.Conn, env
 	if c.pairing.rate == nil {
 		c.pairing.rate = make(map[string][]time.Time)
 	}
-	if len(c.pairing.sessions) >= pairMaxSessions {
-		c.pairing.mu.Unlock()
-		c.sendPairReject(conn, p.Session, "busy")
-		return
-	}
 	if !c.pairRateAllow(srcIP) {
 		c.pairing.mu.Unlock()
 		c.sendPairReject(conn, p.Session, "rate_limited")
 		return
 	}
-	if _, dup := c.pairing.sessions[p.Session]; dup {
-		// A retransmitted pair_hello must not mint a second session: replay
-		// pair_ready from the existing one and let it continue.
-		sess := c.pairing.sessions[p.Session]
+	if dupSess, dup := c.pairing.sessions[p.Session]; dup {
+		// Only replay pair_ready to the same connection or proven matching pubkey
+		// so a session-ID guesser cannot probe or hijack an active pairing.
+		sameConn := dupSess.conn != nil && dupSess.conn == conn
+		samePub := p.Pub != "" && strings.EqualFold(hex.EncodeToString(dupSess.initPub), p.Pub)
 		c.pairing.mu.Unlock()
-		c.sendPairReady(ctx, sess)
+		if sameConn || (dupSess.conn == nil && samePub) {
+			c.sendPairReady(ctx, dupSess)
+		} else {
+			c.sendPairReject(conn, p.Session, "session_conflict")
+		}
+		return
+	}
+	if len(c.pairing.sessions) >= pairMaxSessions {
+		c.pairing.mu.Unlock()
+		c.sendPairReject(conn, p.Session, "busy")
 		return
 	}
 
@@ -285,6 +294,11 @@ func (c *Core) pairHello(ctx context.Context, conn *bus.Conn, hop *bus.Conn, env
 
 	if err := c.pairSessionInsert(ctx, sess, sas); err != nil {
 		c.logger.Warn("pair: persist session", "session", sess.id, "err", err)
+		c.pairing.mu.Lock()
+		delete(c.pairing.sessions, sess.id)
+		c.pairing.mu.Unlock()
+		c.sendPairReject(conn, p.Session, "session_conflict")
+		return
 	}
 	c.logger.Info("pair: session offered", "session", sess.id, "peer", sess.initName, "addr", sess.initAddr)
 	// The conn arrived under the short unauthenticated-hello deadline; the
@@ -307,9 +321,12 @@ func (c *Core) handlePairCancel(ctx context.Context, conn *bus.Conn, env bus.Env
 	}
 	c.pairing.mu.Lock()
 	sess := c.pairing.sessions[p.Session]
-	delete(c.pairing.sessions, p.Session)
+	owned := sess != nil && (sess.conn == conn || (sess.conn == nil && conn == nil))
+	if owned {
+		delete(c.pairing.sessions, p.Session)
+	}
 	c.pairing.mu.Unlock()
-	if sess != nil && (sess.conn == conn || (sess.conn == nil && conn == nil)) {
+	if owned {
 		_ = c.pairSessionSetState(ctx, sess.id, PairStateExpired)
 	}
 }
@@ -491,11 +508,31 @@ func (c *Core) pairRateAllow(ip string) bool {
 	return true
 }
 
+// prunePairRates drops IP buckets whose timestamps have all left pairRateWindow.
+// Caller holds pairing.mu.
+func (c *Core) prunePairRates() {
+	cutoff := time.Now().Add(-pairRateWindow)
+	for ip, hits := range c.pairing.rate {
+		kept := hits[:0]
+		for _, t := range hits {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(c.pairing.rate, ip)
+		} else {
+			c.pairing.rate[ip] = kept
+		}
+	}
+}
+
 // sweepPairSessions expires in-memory sessions whose window elapsed — the
 // waitPairConfirm goroutine normally owns expiry, this is the backstop for
 // sessions orphaned by a wedged conn. Called from the monitor tick.
 func (c *Core) sweepPairSessions(ctx context.Context) {
 	c.pairing.mu.Lock()
+	c.prunePairRates()
 	var dead []*pairSession
 	for _, s := range c.pairing.sessions {
 		if time.Now().After(s.expires) {
@@ -531,13 +568,27 @@ func (c *Core) pairSessionInsert(ctx context.Context, s *pairSession, sas string
 	if c.db == nil {
 		return nil
 	}
-	_, err := c.db.ExecContext(ctx,
+	res, err := c.db.ExecContext(ctx,
 		`INSERT INTO pair_sessions (id, peer_addr, peer_name, peer_pub, sas, state, created_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET state=excluded.state, sas=excluded.sas`,
+		 ON CONFLICT(id) DO UPDATE SET
+		   peer_addr=excluded.peer_addr,
+		   peer_name=excluded.peer_name,
+		   peer_pub=excluded.peer_pub,
+		   state=excluded.state,
+		   sas=excluded.sas,
+		   expires_at=excluded.expires_at
+		 WHERE pair_sessions.peer_pub = excluded.peer_pub
+		    OR pair_sessions.state IN ('expired', 'rejected', 'done')`,
 		s.id, s.initAddr, s.initName, hex.EncodeToString(s.initPub),
 		sas, PairStateReady, time.Now().Unix(), s.expires.Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return errors.New("pair session id conflict")
+	}
+	return nil
 }
 
 func (c *Core) pairSessionState(ctx context.Context, id string) (string, error) {
@@ -680,7 +731,17 @@ func DialPairTo(ctx context.Context, dialAddr, target, selfID, name, listenAddr 
 		return nil, err
 	}
 
-	client := bus.NewClient("ws://"+dialAddr+"/ws", nil)
+	// Preserve explicit ws:// or wss:// scheme; bare LAN host:port defaults to
+	// ws:// because the ephemeral X25519 + SAS ceremony authenticates both peers
+	// and seals the secret under AES-256-GCM independently of transport TLS.
+	wsURL := "ws://" + dialAddr + "/ws"
+	if strings.HasPrefix(dialAddr, "wss://") || strings.HasPrefix(dialAddr, "ws://") {
+		wsURL = strings.TrimRight(dialAddr, "/")
+		if !strings.HasSuffix(wsURL, "/ws") {
+			wsURL += "/ws"
+		}
+	}
+	client := bus.NewClient(wsURL, nil)
 	conn, err := client.Dial(ctx)
 	if err != nil {
 		return nil, err

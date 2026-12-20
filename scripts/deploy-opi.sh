@@ -24,7 +24,7 @@ echo "==> 停止服务（释放正在运行的二进制）"
 ssh "$TARGET" "sudo -n systemctl stop openpanda 2>/dev/null || true"
 
 echo "==> 上传到 $TARGET:$REMOTE_DIR"
-ssh "$TARGET" "sudo -n mkdir -p $REMOTE_DIR/data $REMOTE_DIR/memory $REMOTE_DIR/projects $REMOTE_DIR/skills && sudo -n chown -R ${REMOTE_USER}:${REMOTE_USER} $REMOTE_DIR"
+ssh "$TARGET" "sudo -n mkdir -p '$REMOTE_DIR/data' '$REMOTE_DIR/memory' '$REMOTE_DIR/projects' '$REMOTE_DIR/skills' && sudo -n chown -R '${REMOTE_USER}:${REMOTE_USER}' '$REMOTE_DIR'"
 scp "bin/$BIN" "$TARGET:$REMOTE_DIR/panda"
 scp config/capabilities.example-edge.yaml "$TARGET:$REMOTE_DIR/capabilities.yaml"
 scp testdata/deploy-opi.yaml "$TARGET:$REMOTE_DIR/config.yaml"
@@ -36,15 +36,13 @@ if [ -f data/network-secret ]; then
   # 密钥经 ssh stdin 直达远端,不落本地磁盘:固定 /tmp 路径在多用户机器上
   # 可被预先创建(含符号链接),写入窗口内他人可读,而这个值是 mesh 成员密钥。
   printf 'OPENPANDA_SHARED_SECRET=%s\n' "$(cat data/network-secret)" \
-    | ssh "$TARGET" "umask 077; cat > '$REMOTE_DIR/openpanda.env'"
-  ssh "$TARGET" "chmod 600 '$REMOTE_DIR/openpanda.env'"
+    | ssh "$TARGET" "umask 077; tmp=\$(mktemp '$REMOTE_DIR/.openpanda.env.XXXXXX'); trap 'rm -f \"\$tmp\"' EXIT; cat > \"\$tmp\" && chmod 600 \"\$tmp\" && mv -f \"\$tmp\" '$REMOTE_DIR/openpanda.env'"
 else
   echo "!! 缺少 data/network-secret；WS 监听将因无 shared_secret 而禁用" >&2
 fi
 
 echo "==> 安装 systemd 服务"
-scp scripts/openpanda.service "$TARGET:/tmp/openpanda.service"
-ssh "$TARGET" "sudo -n install -m 644 /tmp/openpanda.service /etc/systemd/system/openpanda.service && rm -f /tmp/openpanda.service"
+ssh "$TARGET" "sudo -n tee /etc/systemd/system/openpanda.service >/dev/null && sudo -n chmod 644 /etc/systemd/system/openpanda.service" < scripts/openpanda.service
 
 echo "==> 启用并重启服务"
 ssh "$TARGET" "sudo -n systemctl daemon-reload && sudo -n systemctl enable --now openpanda >/dev/null 2>&1; sudo -n systemctl restart openpanda"

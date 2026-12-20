@@ -181,13 +181,22 @@ func (c *Core) mergePartnerReceipts(ctx context.Context, peer string, incoming [
 		}
 		if !strings.HasPrefix(r.Key, receiptKeyPrefix) {
 			if r.Read {
-				read = append(read, r.Key)
-				_, _ = c.db.ExecContext(ctx,
-					`INSERT INTO delivery_ledger(bundle_id,owner_peer_id,delivered_at,delivered_by,receipt_at)
-					 VALUES(?, ?, ?, ?, ?)
-					 ON CONFLICT(bundle_id) DO UPDATE SET receipt_at=excluded.receipt_at
-					 WHERE delivery_ledger.receipt_at=0 AND excluded.receipt_at>0`,
-					r.Key, peer, now.Unix(), peer, now.Unix())
+				// Never insert unbounded peer-supplied keys into delivery_ledger:
+				// only advance read-acks for rows this device already holds.
+				res, uerr := c.db.ExecContext(ctx,
+					`UPDATE delivery_ledger SET receipt_at=? WHERE bundle_id=? AND receipt_at=0`,
+					now.Unix(), r.Key)
+				if uerr != nil {
+					return uerr
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					read = append(read, r.Key)
+					continue
+				}
+				var known bool
+				if qerr := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM partner_push WHERE turn_key=?)`, r.Key).Scan(&known); qerr == nil && known {
+					read = append(read, r.Key)
+				}
 			}
 			continue
 		}

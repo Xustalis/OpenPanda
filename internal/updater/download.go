@@ -54,12 +54,25 @@ func SetDownloadBaseForTest(base string) func() {
 // handshake is still making progress. The failure then reads "net/http: TLS
 // handshake timeout" — indistinguishable from a genuine network block, but
 // happening on a link that would otherwise have worked.
-var httpClient = &http.Client{Transport: func() *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.ResponseHeaderTimeout = 30 * time.Second
-	t.TLSHandshakeTimeout = 30 * time.Second
-	return t
-}()}
+var httpClient = &http.Client{
+	Transport: func() *http.Transport {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.ResponseHeaderTimeout = 30 * time.Second
+		t.TLSHandshakeTimeout = 30 * time.Second
+		return t
+	}(),
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		for _, prev := range via {
+			if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing redirect downgrade from %s to %s", prev.URL.Scheme, req.URL.Scheme)
+			}
+		}
+		return nil
+	},
+}
 
 // Retry policy. GitHub's asset host is the flakiest hop in this pipeline, and
 // a single TCP reset or one slow handshake used to fail the whole update: the
@@ -341,11 +354,11 @@ func downloadFile(ctx context.Context, rawURL, destDir string, progress func(int
 			return "", fmt.Errorf("refusing to download from unsafe path %q", rawURL)
 		}
 		dst := filepath.Join(destDir, filepath.Base(rawURL))
-		tmp := dst + ".part"
-		f, err := os.Create(tmp)
+		f, err := os.CreateTemp(destDir, "."+filepath.Base(rawURL)+".*.part")
 		if err != nil {
 			return "", err
 		}
+		tmp := f.Name()
 		var body io.Reader = resp.Body
 		if progress != nil {
 			progress(0, resp.ContentLength)
@@ -492,24 +505,6 @@ func directoryTraversal(name string) bool {
 	return false
 }
 
-// safeLinkTarget rejects a symlink whose target resolves outside root. The link
-// is resolved the way the filesystem will resolve it — relative to the directory
-// holding the link — so "a/b -> ../../etc" is judged from a/, not from root.
-func safeLinkTarget(root, rel, linkname string) error {
-	if linkname == "" {
-		return fmt.Errorf("release archive symlink %s has an empty target; refusing", rel)
-	}
-	if filepath.IsAbs(linkname) || strings.HasPrefix(filepath.ToSlash(linkname), "/") {
-		return fmt.Errorf("release archive symlink %s -> %s is absolute; refusing", rel, linkname)
-	}
-	resolved := filepath.Clean(filepath.Join(root, filepath.Dir(rel), filepath.FromSlash(linkname)))
-	cleanRoot := filepath.Clean(root)
-	if resolved != cleanRoot && !strings.HasPrefix(resolved, cleanRoot+string(filepath.Separator)) {
-		return fmt.Errorf("release archive symlink %s -> %s resolves outside the extraction root; refusing", rel, linkname)
-	}
-	return nil
-}
-
 // Release archives bound their decompressed footprint: the checksum verifies
 // the archive is the published one, not that the published one is sane, and a
 // malformed or hostile release must not fill the disk. The real payload is a
@@ -543,8 +538,11 @@ func untargz(archive, root string) error {
 		// Only types that materialize a filesystem object need a sane
 		// in-tree name; everything else (pax/GNU metadata and unknown
 		// vendor headers) writes nothing, so its name is not a path.
+		// tar.TypeRegA ('\x00') is the legacy V7 regular-file typeflag, kept as a
+		// literal byte to support older archives without triggering SA1019.
+		const tarTypeRegLegacy = byte('\x00')
 		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink,
+		case tar.TypeReg, tarTypeRegLegacy, tar.TypeDir, tar.TypeSymlink, tar.TypeLink,
 			tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 		default:
 			continue
@@ -566,7 +564,7 @@ func untargz(archive, root string) error {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tarTypeRegLegacy:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
@@ -580,24 +578,11 @@ func untargz(archive, root string) error {
 				return err
 			}
 		case tar.TypeSymlink:
-			// A symlink's danger is not its own path — sanitizeEntry already
-			// bounded that — but where it points. Left unchecked, an archive can
-			// ship "bin -> /usr/local" and then a later, perfectly well-named
-			// entry "bin/panda" writes through the link to a path outside root.
-			// This is the extraction half of the self-update trust chain, so a
-			// bad link fails the whole update instead of being skipped.
-			if err := safeLinkTarget(root, rel, hdr.Linkname); err != nil {
-				return err
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
-				return err
-			}
+			// Release archives contain only regular files and directories
+			// (matching unzip). Rejecting symlinks outright closes symlink-chain
+			// escapes where lexically valid intermediate links redirect later
+			// writes outside the extraction root.
+			return fmt.Errorf("release archive contains a symlink (%s -> %s); refusing", rel, hdr.Linkname)
 		case tar.TypeLink:
 			// A hard link names an inode, not a path: it can alias a file
 			// outside root that no path check can see.
@@ -675,9 +660,14 @@ func unzip(archive, root string) error {
 // most budget bytes and returns the count so callers can enforce a whole-
 // archive ceiling; exceeding the budget is an error.
 func writeFile(r io.Reader, path string, mode os.FileMode, budget int64) (int64, error) {
-	tmp := path + ".extract"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.extract")
 	if err != nil {
+		return 0, err
+	}
+	tmp := f.Name()
+	if err := os.Chmod(tmp, mode); err != nil {
+		f.Close()
+		os.Remove(tmp)
 		return 0, err
 	}
 	n, err := io.Copy(f, io.LimitReader(r, budget+1))

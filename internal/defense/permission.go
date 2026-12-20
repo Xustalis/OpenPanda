@@ -1387,10 +1387,13 @@ func isSystemPath(p string) bool {
 	if p == "/" || p == `\` {
 		return true
 	}
+	// Check against platform-case-folded roots so APFS/NTFS spellings like
+	// /ETC/passwd or c:\windows\system32 cannot bypass Tier-2 checks.
+	pl := strings.ToLower(p)
 	sep := string(filepath.Separator)
 	for _, root := range systemPathRoots {
-		root = filepath.Clean(root)
-		if p == root || strings.HasPrefix(p, root+sep) {
+		root = strings.ToLower(filepath.Clean(root))
+		if pl == root || strings.HasPrefix(pl, root+sep) {
 			return true
 		}
 	}
@@ -1797,7 +1800,7 @@ func normalizeCommand(command string) string {
 	if len(command) > 4 && strings.EqualFold(command[len(command)-4:], ".exe") {
 		command = command[:len(command)-4]
 	}
-	return command
+	return strings.ToLower(command)
 }
 
 // codeArg returns the code an interpreter was asked to run, trying each flag

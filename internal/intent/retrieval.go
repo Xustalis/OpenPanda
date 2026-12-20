@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // retrievalKind is the kind these documents carry in the shared memory index.
@@ -49,21 +50,39 @@ func (s *Store) IndexForRetrieval(ctx context.Context, lt *memory.LongTermStore,
 	if lt == nil {
 		return errors.New("intent: no memory index")
 	}
-	return lt.IndexExternal(ctx, intentDocID(it.ID), retrievalKind, it.Kind, retrievalText(it))
+	if it.Status == StatusArchived {
+		return lt.RemoveExternal(ctx, intentDocID(it.ID))
+	}
+	text := retrievalText(it)
+	if security.ClassifySensitivity(text) == security.SensitivityS0 {
+		_ = lt.RemoveExternal(ctx, intentDocID(it.ID))
+		return security.ErrS0Blocked
+	}
+	return lt.IndexExternal(ctx, intentDocID(it.ID), retrievalKind, it.Kind, text)
 }
 
-// IndexAll (re)indexes every non-archived intent. It is cheap and idempotent,
-// so callers refresh the index before a match instead of tracking writes.
+// IndexAll (re)indexes every non-archived, non-S0 intent and drops archived
+// intents from the shared index. It is cheap and idempotent, so callers
+// refresh the index before a match instead of tracking writes.
 func IndexAll(ctx context.Context, db *sql.DB, lt *memory.LongTermStore) error {
 	if lt == nil {
 		return errors.New("intent: no memory index")
 	}
-	items, err := NewStore(db).List(ctx, "", 500)
+	st := NewStore(db)
+	if archived, err := st.List(ctx, StatusArchived, 500); err == nil {
+		for _, it := range archived {
+			_ = lt.RemoveExternal(ctx, intentDocID(it.ID))
+		}
+	}
+	items, err := st.List(ctx, "", 500)
 	if err != nil {
 		return err
 	}
 	for _, it := range items {
-		if err := NewStore(db).IndexForRetrieval(ctx, lt, it); err != nil {
+		if err := st.IndexForRetrieval(ctx, lt, it); err != nil {
+			if errors.Is(err, security.ErrS0Blocked) {
+				continue
+			}
 			return err
 		}
 	}
@@ -72,10 +91,14 @@ func IndexAll(ctx context.Context, db *sql.DB, lt *memory.LongTermStore) error {
 
 func (s *Store) resolveForSearch(ctx context.Context, docID string) (string, string, int64, bool) {
 	it, ok, err := s.Get(ctx, strings.TrimPrefix(docID, intentDocID("")))
-	if err != nil || !ok {
+	if err != nil || !ok || it.Status == StatusArchived {
 		return "", "", 0, false
 	}
-	return it.Kind, retrievalText(it), it.UpdatedAt, true
+	text := retrievalText(it)
+	if security.ClassifySensitivity(text) == security.SensitivityS0 {
+		return "", "", 0, false
+	}
+	return it.Kind, text, it.UpdatedAt, true
 }
 
 // MatchOpportunityHybrid wakes intents whose retrievable text matches the

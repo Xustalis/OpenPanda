@@ -92,6 +92,8 @@ def make_workspace():
             "  artifact_path: %s\n"
             "  context_path: %s\n"
             "  memory_path: %s\n"
+            "  projects_path: %s\n"
+            "  skills_path: %s\n"
             "ui:\n"
             "  onboarded: true\n"
             "  terms_accepted: true\n"
@@ -100,7 +102,7 @@ def make_workspace():
             "  terms_version: %s\n"
             "  locale: en\n"
             % tuple([os.path.join(tmp, n) for n in
-                     ("panda.db", "artifacts", "context", "memory")] + [version])
+                     ("panda.db", "artifacts", "context", "memory", "projects", "skills")] + [version])
         )
     return tmp, cfg
 
@@ -133,7 +135,7 @@ def run(cfg, tmp):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
     env = dict(os.environ, TERM="xterm-256color", OPENPANDA_LANG="en",
-               XDG_STATE_HOME=tmp)
+               HOME=tmp, XDG_STATE_HOME=tmp, XDG_DATA_HOME=tmp)
     env.pop("PANDA_MOUSE", None)
     proc = subprocess.Popen(
         [BIN, "--config", cfg],

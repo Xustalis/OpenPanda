@@ -27,8 +27,8 @@
 | Top-5 召回率 / 时间感知正确率 | **`100%` / `100%`** | `≥ 90%` / `≥ 85%` | **PASS** |
 | 交叉编译 ARM64 零 CGO 静态二进制 | `bin/panda-bench10y-linux-arm64`（**`8.3 MB`**） | 可构建 | **PASS** |
 
-> **香橙派真机补充说明**：本轮探测香橙派 SSH 别名 `orangepi`（`10.86.36.57:22`）端口可达但非交互模式返回 `Connection closed`（`opi3b-v6` 超时）。已产出纯 Go 零 CGO 的 `bin/panda-bench10y-linux-arm64`，解锁交互 SSH 后可直接执行：
-> `scp bin/panda-bench10y-linux-arm64 orangepi:/tmp/ && ssh orangepi 'GOMEMLIMIT=1500MiB /tmp/panda-bench10y-linux-arm64'`。
+> **香橙派真机补充说明**：本轮探测香橙派 SSH 别名 `<ssh-alias>`（`<lan-host>:22`）端口可达但非交互模式返回 `Connection closed`（`<ipv6-ssh-alias>` 超时）。已产出纯 Go 零 CGO 的 `bin/panda-bench10y-linux-arm64`，解锁交互 SSH 后可直接执行：
+> `scp bin/panda-bench10y-linux-arm64 <ssh-alias>:/tmp/ && ssh <ssh-alias> 'GOMEMLIMIT=1500MiB /tmp/panda-bench10y-linux-arm64'`。
 
 ---
 
