@@ -12,17 +12,22 @@ export type OrganizedCategory = AssistantMemoryCategory
 export type OrganizedSource =
   | { kind: 'hermes'; file: 'user' | 'memory'; index: number; raw: string; factIds: string[] }
   | { kind: 'topic'; topic: string; index: number; raw: string; factIds: string[] }
-  | { kind: 'fact'; factId: string }
+  | { kind: 'fact'; factId: string; subject?: string }
   | { kind: 'episode'; episodeId: string }
+  | { kind: 'external'; docId: string }
 
 export interface OrganizedItem {
   id: string
   category: OrganizedCategory
   text: string
   badge?: string
+  visibility?: string
   fromLog?: boolean
   editable: boolean
+  deletable?: boolean
   source: OrganizedSource
+  /** Unix seconds when the backing fact/episode was last written. */
+  updatedAt?: number
 }
 
 export interface OrganizedGroup {
@@ -37,7 +42,7 @@ export function parseSectionEntries(content: string): string[] {
   const trimmed = content.trim()
   if (!trimmed) return []
   return trimmed
-    .split('\n§\n')
+    .split(/\s*§\s*/)
     .map((s) => s.trim())
     .filter(Boolean)
 }
@@ -158,8 +163,11 @@ export function organizeMemories(
       category,
       text,
       badge,
+      visibility: f.visibility,
       editable: true,
-      source: { kind: 'fact', factId: f.fact_id },
+      deletable: true,
+      source: { kind: 'fact', factId: f.fact_id, subject: f.subject || f.scope },
+      updatedAt: f.updated_at || undefined,
     }
     seen.set(key, item)
     byCategory[category].push(item)
@@ -177,6 +185,7 @@ export function organizeMemories(
       badge: ep.period_key || undefined,
       editable: false,
       source: { kind: 'episode', episodeId: ep.episode_id },
+      updatedAt: ep.created_at || undefined,
     }
     seen.set(key, item)
     byCategory.events.push(item)
@@ -227,13 +236,19 @@ export function mergeSearchResults(
       const { text } = cleanMemoryText(hit.content)
       if (!text) continue
       const isEp = hit.doc_id.startsWith('ep-')
+      const isKnownFact = hit.doc_id.startsWith('fact-') || hit.doc_id.startsWith('ent-')
       push({
         id: `hit:${hit.doc_id}`,
         category: isEp ? 'events' : hit.scope.startsWith('project:') ? 'projects' : 'about',
         text,
         badge: hit.scope.startsWith('project:') ? hit.scope.slice('project:'.length) : undefined,
-        editable: !isEp,
-        source: isEp ? { kind: 'episode', episodeId: hit.doc_id } : { kind: 'fact', factId: hit.doc_id },
+        editable: isKnownFact,
+        deletable: isEp || isKnownFact,
+        source: isEp
+          ? { kind: 'episode', episodeId: hit.doc_id }
+          : isKnownFact
+            ? { kind: 'fact', factId: hit.doc_id }
+            : { kind: 'external', docId: hit.doc_id },
       })
     }
   }
@@ -244,4 +259,36 @@ export function mergeSearchResults(
     }
   }
   return out
+}
+
+/** The three plain-language subjects the default memory page answers. */
+export type MemorySubjectSection = 'you' | 'self' | 'projects'
+
+export const SUBJECT_ORDER: MemorySubjectSection[] = ['you', 'self', 'projects']
+
+/** Map one organized item onto the subject section it answers. USER.md and
+ *  user-facing facts/episodes belong to "you"; MEMORY.md and self-curated
+ *  notes belong to "self"; project-scoped facts and topic files belong to
+ *  "projects". */
+export function subjectForItem(item: OrganizedItem): MemorySubjectSection {
+  const src = item.source
+  if (src.kind === 'fact') {
+    const sub = (src.subject ?? '').toLowerCase().trim()
+    if (sub === 'self') return 'self'
+    if (sub.startsWith('project:') || sub === 'world') return 'projects'
+    if (sub === 'user') return 'you'
+    return item.category === 'projects' ? 'projects' : 'you'
+  }
+  if (src.kind === 'hermes') return src.file === 'user' ? 'you' : 'self'
+  if (src.kind === 'topic') return 'projects'
+  return 'you'
+}
+
+/** Re-bucket the four category groups into the three subject sections. */
+export function organizeBySubject(groups: OrganizedGroup[]): Array<{ subject: MemorySubjectSection; items: OrganizedItem[] }> {
+  const buckets: Record<MemorySubjectSection, OrganizedItem[]> = { you: [], self: [], projects: [] }
+  for (const group of groups) {
+    for (const item of group.items) buckets[subjectForItem(item)].push(item)
+  }
+  return SUBJECT_ORDER.map((subject) => ({ subject, items: buckets[subject] }))
 }

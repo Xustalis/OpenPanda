@@ -239,7 +239,7 @@ export function ModelSelect(props: { disabled?: boolean; portal?: boolean }) {
         onClick={() => (open ? close(false) : setOpen(true))}
       >
         <span class="model-select-content">
-          <span class="model-select-name">{active?.alias ?? '—'}</span>
+          <span class="model-select-name">{active?.alias || t('sessions.modelBtn')}</span>
           <Icon name="chevron-down" size={16} class="model-select-arrow" />
         </span>
       </button>

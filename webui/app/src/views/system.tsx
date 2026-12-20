@@ -13,6 +13,9 @@ import {
 } from '../api/client'
 import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
 import { t } from '../i18n'
+import { EvalDiagnostics } from '../components/eval-diagnostics'
+import { Icon } from '../components/icons'
+import { EgressLedgerTab } from './memory'
 
 /** The system view: version, delegation metrics (`panda metrics`), and the
  *  tamper-evident audit log with chain verification (`panda audit verify`) —
@@ -68,6 +71,20 @@ export function SystemView() {
       <DoctorCard />
       <CostCard />
       <ContextCard />
+
+      <div class="detail-block">
+        <h2 class="block-title">{t('system.egressTitle')}</h2>
+        <EgressLedgerTab refreshKey={change} />
+      </div>
+
+      <div class="detail-block">
+        <h2 class="block-title">{t('system.diagnosticsTitle')}</h2>
+        <details class="card memory-card system-diagnostics">
+          <summary>{t('system.diagnosticsSummary')}</summary>
+          <p class="dim">{t('system.diagnosticsHint')}</p>
+          <EvalDiagnostics />
+        </details>
+      </div>
 
       <div class="detail-block">
         <h2 class="block-title">{t('system.metrics')}</h2>
@@ -419,7 +436,7 @@ function DoctorCard() {
             return (
               <li key={`${c.key}-${i}`} class={`doctor-check ${c.ok ? 'ok' : 'bad'}`}>
                 <span class={`doctor-mark ${c.ok ? 'ok' : 'bad'}`} aria-hidden="true">
-                  {c.ok ? '✓' : '✗'}
+                  <Icon name={c.ok ? 'check' : 'x'} size={13} />
                 </span>
                 <span class="doctor-label">{t(c.key, c.key)}</span>
                 {c.pairs && c.pairs.length > 0 && (

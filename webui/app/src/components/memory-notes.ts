@@ -55,13 +55,17 @@ export function memoryChanges(activities: OperationActivity[] | undefined): Memo
 
 const SEP = '\n§\n'
 
-/** Remove exactly one entry holding `entry`'s text from a § file. Returns the
+function normalizeText(s: string): string {
+  return plainEntry(s).toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+/** Remove exactly one entry matching `entry`'s text from a § file. Returns the
  *  new content, or null when it is gone, ambiguous or already edited. */
 export function withoutEntry(content: string, entry: string): string | null {
-  const needle = plainEntry(entry)
+  const needle = normalizeText(entry)
   if (!needle) return null
-  const entries = content.split(SEP)
-  const hits = entries.map((e, i) => (plainEntry(e).includes(needle) ? i : -1)).filter(i => i >= 0)
+  const entries = content.split(/\s*§\s*/).map((s) => s.trim()).filter(Boolean)
+  const hits = entries.map((e, i) => (normalizeText(e) === needle ? i : -1)).filter(i => i >= 0)
   if (hits.length !== 1) return null
   return entries.filter((_, i) => i !== hits[0]).join(SEP)
 }

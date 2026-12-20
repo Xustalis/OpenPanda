@@ -3,6 +3,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  latestInitiativeKey,
+  partnerSchedule,
   resolvePartnerViewportMode,
   sortSessionsForSidebar,
   stepScrollDamping,
@@ -14,7 +16,7 @@ import {
 const sampleTurns: QuietPresenceTurn[] = [
   { id: 't1', role: 'user', text: 'private prompt from yesterday' },
   { id: 't2', role: 'assistant', text: 'earlier reply' },
-  { id: 't3', role: 'assistant', text: '听阿墨说周六的比赛改到下午了，要联动改期吗？', source_name: '阿墨' },
+  { id: 't3', idempotency_key: 'proactive:cal:test', role: 'assistant', text: '听阿墨说周六的比赛改到下午了，要联动改期吗？', source_name: '阿墨' },
 ]
 
 test('TestQuietPresenceShowsNoHistory: renders zero history turns when unread_count == 0', () => {
@@ -59,4 +61,24 @@ test('TestPrimaryPartnerPinnedToTop: pins primary_partner above pinned and recen
 
 test('TestNewChatKeepsExistingSplash: null session renders existing new_chat_splash', () => {
   assert.equal(resolvePartnerViewportMode(null, false), 'new_chat_splash')
+})
+
+test('stale unread counters cannot expose a user prompt or an ordinary answer', () => {
+  for (const turn of sampleTurns.slice(0, 2)) assert.deepEqual(visibleTurnsForMode([turn], 'proactive_arrival'), [])
+})
+
+test('Read boundary ignores user input and ordinary assistant replies', () => {
+  assert.equal(latestInitiativeKey(sampleTurns.slice(0, 2)), undefined)
+  assert.equal(latestInitiativeKey([...sampleTurns, { role: 'user', idempotency_key: 'proactive:cal:ignored' },
+    { role: 'assistant', idempotency_key: 'ask:other:reply' }]), 'proactive:cal:test')
+})
+
+test('stale reminders, greetings and peer messages cannot mutate another schedule', () => {
+  const event = {delivery_key: 'proactive:cal:test', status: 'active', bundle_id: 'today', start_at: '2030-01-01T00:00:00Z', node_kind: 'event', kind: 'human_block'}
+  const msg = {...sampleTurns[2]!, ref: 'old'}
+  assert.equal(partnerSchedule([event], msg, 0), null)
+  assert.equal(partnerSchedule([event], {...msg, ref:'today'}, 0), event)
+  assert.equal(partnerSchedule([event], {...msg, idempotency_key: 'partner:icebreaker'}, 0), null)
+  assert.equal(partnerSchedule([event], {...msg, ref:'today', idempotency_key:'proactive:cal:test:r2'}, 0), null)
+  assert.equal(partnerSchedule([event], null, 0), event)
 })

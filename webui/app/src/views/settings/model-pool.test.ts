@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SEMANTIC_SLOTS,
+  parsePoolMembers,
   budgetCutHint,
   defaultTempo,
   groupPoolMembers,
@@ -40,4 +41,9 @@ test('TestPoolEditorShowsBudgetCutHint: background pool with cap displays sleep-
     daily_limit_tokens: 100000,
   })
   assert.match(hint, /超预算立即休眠，不回退贵模型/)
+})
+
+test('preserves provider tags and capabilities when changing a weight', () => {
+  const members = [{model: 'local:7b', capabilities: ['vision']}]
+  assert.deepEqual(parsePoolMembers('local:7b:90, other:latest', members), [{...members[0], weight: 90}, {model: 'other:latest'}])
 })

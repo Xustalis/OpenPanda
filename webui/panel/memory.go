@@ -18,6 +18,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // memoryHermes builds the Hermes store backing the memory console with the
@@ -140,7 +141,7 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	dreams := readDreams(filepath.Join(root, "DREAMS.md"))
+	dreams := readDreams(dreamsDiaryPath(root))
 	daily, err := listDaily(hermes.WarmDir())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -214,7 +215,15 @@ func (h *handler) putMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
+		return
+	}
 
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
+		return
+	}
 	if name == "dreams" {
 		if err := h.saveDreams(content, version); err != nil {
 			writeMemoryError(w, err)
@@ -265,7 +274,7 @@ func (h *handler) saveDreams(content, version string) error {
 	}
 	var root string
 	h.readCfg(func(c *config.Config) { root = c.Storage.MemoryPath })
-	return memory.NewDreamDiary(filepath.Join(root, "DREAMS.md")).Replace([]byte(content), version)
+	return memory.NewDreamDiary(dreamsDiaryPath(root)).Replace([]byte(content), version)
 }
 
 // checkMemoryVersion treats a missing version as create-only. Older callers
@@ -310,6 +319,10 @@ func (h *handler) putMemoryTopic(w http.ResponseWriter, r *http.Request) {
 	content, version, err := decodeMemoryBody(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
 		return
 	}
 	var limit int
@@ -431,6 +444,10 @@ func (h *handler) putProjectMemory(w http.ResponseWriter, r *http.Request) {
 	content, version, err := decodeMemoryBody(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
 		return
 	}
 	mf := memory.ParseMem([]byte(content))

@@ -22,7 +22,9 @@ export interface QuietPresenceTurn {
   id: string
   role: 'user' | 'assistant'
   text: string
+  idempotency_key?: string
   source_name?: string
+  ref?: string
 }
 
 export interface ScrollDampingState {
@@ -66,7 +68,7 @@ export function visibleTurnsForMode(
   }
   if (mode === 'proactive_arrival') {
     const last = turns[turns.length - 1]
-    return last ? [last] : []
+    return last && isProactiveTurn(last) ? [last] : []
   }
   return turns
 }
@@ -103,4 +105,23 @@ export function sortSessionsForSidebar<T extends QuietPresenceSession>(list: T[]
     if (apin !== bpin) return bpin - apin
     return (b.updated_at ?? '').localeCompare(a.updated_at ?? '')
   })
+}
+
+export function isProactiveTurn(turn?: { role: string; idempotency_key?: string }): boolean {
+  return turn?.role === 'assistant' && (turn.idempotency_key === 'partner:icebreaker' || !!turn.idempotency_key?.startsWith('proactive:'))
+}
+
+export function latestInitiativeKey(turns?: readonly { role: string; idempotency_key?: string }[]): string | undefined {
+  if (!turns) return
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (isProactiveTurn(turns[i])) return turns[i]?.idempotency_key
+  }
+}
+
+// A stale message must never acquire the action buttons of a different event.
+export function partnerSchedule<T extends {status: string; bundle_id: string; start_at: string; node_kind: string; kind: string; delivery_key?: string}>(events: T[], message?: QuietPresenceTurn | null, now = Date.now()): T | null {
+  if (message && (!message.ref || !message.idempotency_key?.startsWith('proactive:cal:'))) return null
+  return events.find(e => e.status === 'active' && e.kind === 'human_block' &&
+    (e.node_kind === 'event' || e.node_kind === 'reminder') && Date.parse(e.start_at) > now &&
+    (!message || (e.bundle_id === message.ref && e.delivery_key === message.idempotency_key))) ?? null
 }

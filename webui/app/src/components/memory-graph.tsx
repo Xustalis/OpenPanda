@@ -97,29 +97,22 @@ export function MemoryGraphView({
     })
   }
 
-  // Manual wheel binding: React-style synthetic handlers cannot preventDefault
-  // inside a passive listener, so the zoom lives on a real non-passive one.
-  useEffect(() => {
-    const el = svgRef.current
-    if (!el) return
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault()
-      const r = el.getBoundingClientRect()
-      const s = size.w / r.width
-      zoomAt((e.clientX - r.left) * s, (e.clientY - r.top) * s, e.deltaY < 0 ? 1.15 : 1 / 1.15)
-    }
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
-  }, [size.w])
-
   // Timeline: play walks the distinct first-seen dates; nodes without one
   // (files that predate the diary) stay visible throughout.
   const steps = useMemo(() => seenDates(graph), [graph])
-  const stepIdx = until ? Math.max(0, steps.indexOf(until)) : steps.length - 1
-  const effectiveUntil = until || steps[steps.length - 1] || ''
+  const rawIdx = until ? steps.indexOf(until) : -1
+  const validUntil = until && rawIdx >= 0 ? until : ''
+  const stepIdx = validUntil ? rawIdx : Math.max(0, steps.length - 1)
+  const effectiveUntil = validUntil || steps[steps.length - 1] || ''
+  useEffect(() => {
+    if (until && steps.length > 0 && !steps.includes(until)) {
+      setUntil('')
+    }
+  }, [steps, until])
   useEffect(() => {
     if (!playing) return
-    let i = stepIdx
+    let i = stepIdx >= steps.length - 1 ? -1 : stepIdx
+    if (i === -1 && steps[0]) setUntil(steps[0])
     const id = window.setInterval(() => {
       i += 1
       const step = steps[i]
@@ -154,6 +147,20 @@ export function MemoryGraphView({
     const ids = new Set(nodes.map((n) => n.id))
     return { nodes, edges: edges.filter((e) => ids.has(e.from) && ids.has(e.to)) }
   }, [graph, layer, hiddenKinds, hiddenEdges, effectiveUntil, query, neighborsOnly, selected])
+  // Keep wheel zoom attached whenever the SVG canvas remounts after an empty filter result.
+  const canvasEmpty = filtered.nodes.length === 0
+  useEffect(() => {
+    const el = svgRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const r = el.getBoundingClientRect()
+      const s = size.w / r.width
+      zoomAt((e.clientX - r.left) * s, (e.clientY - r.top) * s, e.deltaY < 0 ? 1.15 : 1 / 1.15)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [size.w, canvasEmpty])
   // Positions persist across filter/timeline changes: the layout is seeded
   // with the previous one (same canvas size), so playing the timeline makes
   // nodes appear in place rather than reshuffling the whole picture, and the
@@ -317,7 +324,7 @@ export function MemoryGraphView({
           type="button"
           class={`btn small${neighborsOnly ? ' on' : ''}`}
           aria-pressed={neighborsOnly}
-          disabled={!selected}
+          disabled={!selected && !neighborsOnly}
           title={t('memory.graph.neighbors')}
           onClick={() => setNeighborsOnly((v) => !v)}
         >

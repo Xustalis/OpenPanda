@@ -81,11 +81,12 @@
   max-width: 100%;
 }
 
-/* Three families of surface, one strip: the map, the live files, and the
-   archives. A little air between families says what the counts cannot —
-   these are different kinds of memory, not seven equal drawers. */
+/* Three families of surface for ADVANCED_TABS: overview | graph vault topics |
+   daily projects dreams. Air between families says these are distinct kinds of
+   memory, not seven equal drawers. */
 .memory-tabs .seg:nth-child(2),
-.memory-tabs .seg:nth-child(5) {
+.memory-tabs .seg:nth-child(5),
+.memory-tabs .seg:nth-child(8) {
   margin-left: 9px;
 }
 

@@ -1,26 +1,140 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useState } from 'preact/hooks'
-import { api, type AssistantModelPool } from '../../api/client'
+import { api, type AssistantAutonomy, type AssistantModelPool, type AssistantModelPoolsResponse, type ModelsResponse, type RegisteredModelView } from '../../api/client'
 import { t } from '../../i18n'
 import { toast, toastError } from '../../components/toast'
-import { SEMANTIC_SLOTS, budgetCutHint, type SemanticSlot } from './model-pool'
+import { notifyModelSaved, onModelSaved } from '../../model-events'
+import { SEMANTIC_SLOTS, type SemanticSlot } from './model-pool'
 
-/** Lower section of Settings → Preferences → Models:
- *  6-slot semantic model pools with routing strategy, weights, and daily caps. */
+/** The three plain-language roles the default view exposes. Everything else
+ *  (the remaining semantic slots, weights, strategies and caps) lives under
+ *  the advanced disclosure. */
+const ROLES: SemanticSlot[] = ['primary', 'fast', 'background']
+
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`
+  return String(n)
+}
+
+/** Models & roles: one place for model routing.
+ *
+ *  The default model (the active entry model) drives the conversation and is
+ *  the fallback for any role left on Automatic. The primary / fast /
+ *  background roles map onto `assistant.autonomy.model_pools`, and the
+ *  effective preview shows what the router will actually pick. All registered
+ *  models come from the server — no free-text model names. */
 export function ModelPoolsCard() {
+  const [meta, setMeta] = useState<AssistantModelPoolsResponse | null>(null)
+  const [autonomy, setAutonomy] = useState<AssistantAutonomy | null>(null)
+  const [models, setModels] = useState<ModelsResponse | null>(null)
   const [pools, setPools] = useState<Record<string, AssistantModelPool>>({})
+  const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
   const [loaded, setLoaded] = useState(false)
 
+  async function reload() {
+    try {
+      const [poolRes, autoRes, modelRes] = await Promise.all([
+        api.assistantModelPools(),
+        api.assistantAutonomy(),
+        api.models(),
+      ])
+      setMeta(poolRes)
+      setPools(poolRes.model_pools ?? {})
+      setAutonomy(autoRes)
+      setModels(modelRes)
+      setLoadError('')
+      setLoaded(true)
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err))
+      toastError(err)
+    }
+  }
+
   useEffect(() => {
-    api.assistantModelPools()
-      .then((res) => {
-        setPools(res.model_pools ?? {})
-        setLoaded(true)
-      })
-      .catch(() => setLoaded(true))
+    void reload()
+    return onModelSaved(() => { void reload() })
   }, [])
+
+  if (loadError && !meta) {
+    return (
+      <section class="panel-card model-roles">
+        <div class="panel-card-head">
+          <span class="panel-card-title">{t('modelRoles.title')}</span>
+        </div>
+        <div class="panel-card-body">
+          <p class="dim">{loadError}</p>
+          <button type="button" class="btn small" onClick={() => void reload()}>{t('common.retry')}</button>
+        </div>
+      </section>
+    )
+  }
+  if (!loaded || !meta) return null
+
+  const registered: RegisteredModelView[] = meta.registered_models ?? []
+  const options: Array<{ id: string; label: string; local?: boolean }> = registered.map((m) => ({
+    id: m.id,
+    label: m.name && m.model && m.name !== m.model ? `${m.name} · ${m.model}` : (m.model || m.id),
+    local: m.local,
+  }))
+  const activeAlias = models?.active?.alias ?? ''
+  if (activeAlias && !options.some((o) => o.id === activeAlias)) {
+    options.unshift({ id: activeAlias, label: activeAlias })
+  }
+  const effective = meta.effective_models ?? {}
+  const dailyCap = autonomy?.policy?.daily_budget ?? 0
+
+  async function setDefaultModel(alias: string) {
+    if (!alias || saving) return
+    setSaving(true)
+    try {
+      await api.useModel(alias)
+      notifyModelSaved()
+      toast(t('models.switched', { alias }), 'success')
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function savePools(next: Record<string, AssistantModelPool>, successCopy: string) {
+    setSaving(true)
+    try {
+      const res = await api.assistantSaveModelPools({ model_pools: next })
+      setMeta(res)
+      setPools(res.model_pools ?? next)
+      toast(successCopy, 'success')
+    } catch (err) {
+      toastError(err)
+      void reload()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function setRole(role: SemanticSlot, value: string) {
+    if (saving || !meta) return
+    // Save against the last persisted model_pools snapshot so changing a simple
+    // dropdown never silently commits unrelated Advanced edits, and preserve
+    // secondary fallback members/weights when replacing only the primary pick.
+    const next: Record<string, AssistantModelPool> = { ...(meta.model_pools ?? {}) }
+    if (!value) {
+      delete next[role]
+    } else {
+      const prev = next[role]
+      const tail = (prev?.members ?? []).slice(1).filter((m) => m.model !== value)
+      const head = prev?.members?.[0]
+      next[role] = {
+        members: [{ ...(head ?? {}), model: value }, ...tail],
+        strategy: prev?.strategy ?? 'priority',
+        daily_limit_tokens: prev?.daily_limit_tokens ?? 0,
+      }
+    }
+    void savePools(next, t('autonomy.saved'))
+  }
 
   function updatePool(slot: SemanticSlot, patch: Partial<AssistantModelPool>) {
     setPools((prev) => {
@@ -29,97 +143,177 @@ export function ModelPoolsCard() {
     })
   }
 
-  async function savePools() {
-    setSaving(true)
-    try {
-      const res = await api.assistantSaveModelPools({ model_pools: pools })
-      setPools(res.model_pools ?? {})
-      toast(t('autonomy.saved'), 'success')
-    } catch (err) {
-      toastError(err)
-    } finally {
-      setSaving(false)
-    }
+  function addMember(slot: SemanticSlot, id: string) {
+    if (!id) return
+    const cur = pools[slot] ?? { members: [], strategy: 'priority', daily_limit_tokens: 0 }
+    if ((cur.members ?? []).some((m) => m.model === id)) return
+    updatePool(slot, { members: [...(cur.members ?? []), { model: id, weight: 100 }] })
   }
 
-  if (!loaded) return null
+  function removeMember(slot: SemanticSlot, model: string) {
+    const cur = pools[slot]
+    if (!cur) return
+    updatePool(slot, { members: (cur.members ?? []).filter((m) => m.model !== model) })
+  }
+
+  function setWeight(slot: SemanticSlot, model: string, weight: number) {
+    const cur = pools[slot]
+    if (!cur) return
+    updatePool(slot, {
+      members: (cur.members ?? []).map((m) => (m.model === model ? { ...m, weight: Math.min(100, Math.max(1, weight)) } : m)),
+    })
+  }
 
   return (
-    <section class="card" style="margin-top: 16px; padding: 16px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;">
-        <h3 style="margin:0;font-size:14px;font-weight:600;">{t('partner.modelPoolsTitle')}</h3>
-        <button type="button" class="btn small primary" disabled={saving} onClick={() => void savePools()}>
-          {saving ? t('memory.saving') : t('common.save')}
-        </button>
-      </div>
-      <div style="display:grid;gap:10px;">
-        {SEMANTIC_SLOTS.map((slot) => {
-          const p = pools[slot] ?? { members: [], strategy: 'priority', daily_limit_tokens: 0 }
-          const modelsText = (p.members ?? []).map((m) => (m.weight ? `${m.model}:${m.weight}` : m.model)).join(', ')
+    <>
+      <section class="card memory-card model-roles">
+        <div class="memory-card-head">
+          <span class="memory-card-name">{t('modelRoles.title')}</span>
+          {dailyCap > 0 && <span class="memory-card-count mono">{t('modelRoles.dailyCap', { tokens: fmtTokens(dailyCap) })}</span>}
+        </div>
+        <p class="dim model-roles-sub">{t('modelRoles.subtitle')}</p>
+
+        <div class="model-role-row">
+          <div class="model-role-head">
+            <span class="model-role-name">{t('modelRoles.defaultModel')}</span>
+            <span class="dim model-role-desc">{t('modelRoles.defaultModelHint')}</span>
+          </div>
+          <select
+            class="input model-role-select"
+            value={activeAlias}
+            disabled={saving || options.length === 0}
+            aria-label={t('modelRoles.defaultModel')}
+            onChange={(e) => void setDefaultModel((e.target as HTMLSelectElement).value)}
+          >
+            {options.length === 0 && <option value="">{t('modelRoles.noModels')}</option>}
+            {activeAlias && !options.some((o) => o.id === activeAlias) && <option value={activeAlias}>{activeAlias}</option>}
+            {options.map((o) => (
+              <option key={o.id} value={o.id}>{o.label}</option>
+            ))}
+          </select>
+        </div>
+
+        {ROLES.map((role) => {
+          const chosen = meta.model_pools?.[role]?.members?.[0]?.model ?? ''
+          const effectiveModel = effective[role] || activeAlias
           return (
-            <div
-              key={slot}
-              style="display:grid;grid-template-columns:110px 1fr 130px 120px;gap:8px;align-items:center;padding:8px 0;border-top:1px solid var(--line);"
-            >
-              <div>
-                <div class="mono" style="font-size:12px;font-weight:600;">{slot}</div>
-                <div class="dim" style="font-size:11px;margin-top:2px;">
-                  {budgetCutHint(slot, {
-                    members: p.members ?? [],
-                    strategy: p.strategy ?? 'priority',
-                    daily_limit_tokens: p.daily_limit_tokens ?? 0,
-                  })}
-                </div>
+            <div key={role} class="model-role-row">
+              <div class="model-role-head">
+                <span class="model-role-name">{t(`modelRoles.role.${role}`)}</span>
+                <span class="dim model-role-desc">{t(`modelRoles.role.${role}.desc`)}</span>
               </div>
-              <input
-                type="text"
-                class="input"
-                value={modelsText}
-                placeholder="modelA:80, modelB:20"
-                onInput={(e) => {
-                  const raw = (e.target as HTMLInputElement).value
-                  const members = raw
-                    .split(',')
-                    .map((seg) => seg.trim())
-                    .filter(Boolean)
-                    .map((seg) => {
-                      const [m, w] = seg.split(':')
-                      const weight = w ? Number(w.trim()) : undefined
-                      return { model: (m ?? '').trim(), ...(weight ? { weight } : {}) }
-                    })
-                    .filter((m) => m.model)
-                  updatePool(slot, { members })
-                }}
-              />
-              <select
-                class="input"
-                value={p.strategy ?? 'priority'}
-                onChange={(e) =>
-                  updatePool(slot, {
-                    strategy: (e.target as HTMLSelectElement).value as AssistantModelPool['strategy'],
-                  })
-                }
-              >
-                <option value="priority">priority</option>
-                <option value="weighted">weighted</option>
-                <option value="quota_aware">quota_aware</option>
-                <option value="capability_match">capability_match</option>
-              </select>
-              <input
-                type="number"
-                class="input"
-                min={0}
-                disabled={slot === 'primary'}
-                value={p.daily_limit_tokens ?? 0}
-                placeholder="0"
-                onInput={(e) =>
-                  updatePool(slot, { daily_limit_tokens: Number((e.target as HTMLInputElement).value) || 0 })
-                }
-              />
+              <div class="model-role-control">
+                <select
+                  class="input model-role-select"
+                  value={chosen}
+                  disabled={saving}
+                  aria-label={t(`modelRoles.role.${role}`)}
+                  onChange={(e) => setRole(role, (e.target as HTMLSelectElement).value)}
+                >
+                  <option value="">{t('modelRoles.auto')}</option>
+                  {chosen && !options.some((o) => o.id === chosen) && <option value={chosen}>{chosen}</option>}
+                  {options.map((o) => (
+                    <option key={o.id} value={o.id}>{o.label}</option>
+                  ))}
+                </select>
+                <span class="dim model-role-effective">
+                  {t('modelRoles.effectiveNow', { model: effectiveModel || '—' })}
+                </span>
+              </div>
             </div>
           )
         })}
-      </div>
-    </section>
+
+        <details class="model-roles-advanced">
+          <summary>{t('modelRoles.advanced')}</summary>
+          <div class="model-role-grid">
+            {SEMANTIC_SLOTS.map((slot) => {
+              const p = pools[slot] ?? { members: [], strategy: 'priority', daily_limit_tokens: 0 }
+              const members = p.members ?? []
+              return (
+                <div key={slot} class="model-role-row">
+                  <div class="model-role-head">
+                    <span class="model-role-name">{t(`modelRoles.slot.${slot}`)}</span>
+                    <span class="dim model-role-desc">{t(`modelRoles.slotDesc.${slot}`)}</span>
+                  </div>
+                  <div class="model-role-members">
+                    {members.map((m) => (
+                      <span key={m.model} class="model-role-chip">
+                        <span class="mono">{m.model}</span>
+                        <input
+                          type="number"
+                          class="input model-role-weight"
+                          min={1}
+                          max={100}
+                          value={m.weight ?? 100}
+                          aria-label={t('modelRoles.weight')}
+                          onChange={(e) => {
+                            const raw = Number((e.target as HTMLInputElement).value)
+                            setWeight(slot, m.model, Number.isFinite(raw) ? raw : 100)
+                          }}
+                        />
+                        <button type="button" class="btn small ghost" aria-label={t('modelRoles.removeMember')} onClick={() => removeMember(slot, m.model)}>
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                    <select
+                      class="input model-role-add"
+                      value=""
+                      aria-label={t('modelRoles.addMember')}
+                      onChange={(e) => {
+                        const el = e.target as HTMLSelectElement
+                        addMember(slot, el.value)
+                        el.value = ''
+                      }}
+                    >
+                      <option value="">{t('modelRoles.addMember')}</option>
+                      {options.filter((o) => !members.some((m) => m.model === o.id)).map((o) => (
+                        <option key={o.id} value={o.id}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div class="model-role-controls">
+                    <select
+                      class="input"
+                      value={p.strategy ?? 'priority'}
+                      aria-label={t('modelRoles.strategy')}
+                      onChange={(e) => updatePool(slot, { strategy: (e.target as HTMLSelectElement).value as AssistantModelPool['strategy'] })}
+                    >
+                      <option value="priority">{t('modelRoles.strategy.priority')}</option>
+                      <option value="weighted">{t('modelRoles.strategy.weighted')}</option>
+                      <option value="quota_aware">{t('modelRoles.strategy.quota_aware')}</option>
+                      <option value="capability_match">{t('modelRoles.strategy.capability_match')}</option>
+                    </select>
+                    <input
+                      type="number"
+                      class="input model-role-limit"
+                      min={0}
+                      value={p.daily_limit_tokens ?? 0}
+                      aria-label={t('modelRoles.dailyLimit')}
+                      placeholder={t('modelRoles.unlimited')}
+                      onInput={(e) => {
+                        const raw = Number((e.target as HTMLInputElement).value)
+                        updatePool(slot, { daily_limit_tokens: Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0 })
+                      }}
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          <div class="model-role-actions">
+            <button
+              type="button"
+              class="btn small primary"
+              disabled={saving}
+              onClick={() => void savePools(pools, t('autonomy.saved'))}
+            >
+              {saving ? t('memory.saving') : t('common.save')}
+            </button>
+          </div>
+        </details>
+      </section>
+    </>
   )
 }

@@ -79,3 +79,13 @@ export function groupPoolMembers(
     },
   }
 }
+
+// Keep provider tags and existing capability metadata when editing weights.
+export function parsePoolMembers(raw: string, previous: PoolMember[]): PoolMember[] {
+  return raw.split(',').map(s => s.trim()).filter(Boolean).map(value => {
+    const match = /^(.*):([0-9]+)$/.exec(value)
+    const model = (match?.[1] ?? value).trim()
+    const capabilities = previous.find(m => m.model === model)?.capabilities
+    return { model, ...(match ? { weight: Number(match[2]) } : {}), ...(capabilities ? { capabilities } : {}) }
+  }).filter(m => m.model)
+}

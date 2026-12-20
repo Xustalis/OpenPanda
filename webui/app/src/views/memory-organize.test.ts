@@ -2,7 +2,7 @@
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mergeSearchResults, organizeMemories } from './memory-organize.ts'
+import { mergeSearchResults, organizeBySubject, organizeMemories } from './memory-organize.ts'
 
 describe('unified memory organization', () => {
   it('merges Hermes files, topics, SQLite facts, and episodes into 4 deduplicated groups', () => {
@@ -51,5 +51,28 @@ describe('unified memory organization', () => {
     assert.equal(hits.length, 2)
     assert.equal(hits[0]!.source.kind, 'fact')
     assert.equal(hits[1]!.source.kind, 'episode')
+  })
+})
+
+describe('memory subjects', () => {
+  it('buckets items into you / self / projects', () => {
+    const groups = organizeMemories(
+      {
+        user: '[fact:identity:user.name] 我叫小明',
+        memory: '工作台使用 Preact',
+        topics: [{ name: 'openpanda', content: '前端使用 Preact' }],
+      },
+      [
+        { fact_id: 'f-proj', scope: 'project:openpanda', attr_key: 'stack', category: 'projects', content: '后端是 Go', confidence: 0.9, provenance_tier: 'user_direct', shareable_to_agents: true, updated_at: 40 },
+        { fact_id: 'f-style', scope: 'user', attr_key: 'style', category: 'preferences', content: '回答先给结论', confidence: 0.9, provenance_tier: 'user_direct', shareable_to_agents: true, updated_at: 50 },
+      ],
+      [{ episode_id: 'ep-1', granularity: 'capture', period_key: '2026-12-08', summary: '准备评审', created_at: 60 }],
+    )
+    const sections = organizeBySubject(groups)
+    assert.deepEqual(sections.map((s) => s.subject), ['you', 'self', 'projects'])
+    assert.deepEqual(sections[0]!.items.map((i) => i.text), ['我叫小明', '回答先给结论', '准备评审'])
+    assert.deepEqual(sections[1]!.items.map((i) => i.text), ['工作台使用 Preact'])
+    assert.deepEqual(sections[2]!.items.map((i) => i.text).sort(), ['前端使用 Preact', '后端是 Go'].sort())
+    assert.equal(sections[0]!.items.find((i) => i.text === '回答先给结论')?.updatedAt, 50)
   })
 })

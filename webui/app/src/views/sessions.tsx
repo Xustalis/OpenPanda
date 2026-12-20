@@ -70,7 +70,7 @@ import {
 } from '../components/permission-picker'
 import { NodePicker } from '../components/node-picker'
 import { RosterPicker } from '../components/team-picker'
-import { HeroLockup } from '../brand/panda'
+import { HeroLockup, PandaMark } from '../brand/panda'
 import { ComposerPet } from '../components/composer-pet'
 import { OrchestrateCard } from '../components/orchestrate'
 import { DirButton } from '../components/dir-picker'
@@ -103,6 +103,7 @@ import { shortcutFor, useBindings } from '../shortcuts'
 import { projectForDir, waitDevReady } from './sessions/session-project'
 import { ChatEmpty, ChatSkeleton, ChatTurn, QuietPresenceView, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
 import { openNotifications } from '../components/notifications'
+import { isProactiveTurn, latestInitiativeKey } from './sessions/quiet-presence'
 import { hydrateTurns, localMsgId, statusNote, type ChatMsg } from './sessions/transcript-state'
 
 export {
@@ -627,12 +628,15 @@ export function SessionsView({
     spec: ClarifySpec
   } | null>(null)
   const [loadError, setLoadError] = useState('')
+  const [partnerStart, setPartnerStart] = useState<number | null>(null)
   const [partnerHistoryRevealed, setPartnerHistoryRevealed] = useState(false)
   const [partnerName, setPartnerName] = useState('Panda')
+  const [partnerBio, setPartnerBio] = useState('')
   useEffect(() => {
     api.nodeProfile()
       .then((res) => {
         if (res.profile?.display_name) setPartnerName(res.profile.display_name)
+        if (res.profile?.bio) setPartnerBio(res.profile.bio)
       })
       .catch(() => {})
   }, [])
@@ -658,13 +662,14 @@ export function SessionsView({
   // must not: the arrival is a knock, and clearing it on display would make the
   // message vanish on the next load before the user had read it.
   const markPartnerRead = useCallback((id: string) => {
-    api
-      .markSessionRead(id)
-      .then(() => {
-        setSession((s) => (s && s.id === id && s.unread_count ? { ...s, unread_count: 0 } : s))
-        setSessions((ls) => ls.map((x) => (x.id === id && x.unread_count ? { ...x, unread_count: 0 } : x)))
-      })
-      .catch(() => {})
+    const key = latestInitiativeKey(msgsRef.current)
+    if (!key || sessionRef.current?.id !== id) return
+    api.markSessionRead(id, key).then(() => {
+      const clear = (s: Session) => s.id === id && s.unread_count && latestInitiativeKey(s.turns) === key
+        ? { ...s, unread_count: 0, last_read_turn_id: key } : s
+      setSession(s => s && clear(s))
+      setSessions(ls => ls.map(clear))
+    }).catch(toastError)
   }, [])
   // Poll the pending queue only while there is something to watch: a live turn
   // produces notes, and a waiting note disappears the moment a round folds it.
@@ -1126,6 +1131,7 @@ export function SessionsView({
     setLoadError('')
     setSession(null)
     setPartnerHistoryRevealed(false)
+    setPartnerStart(null)
     setMsgs([])
     setTurnMs({})
     setLiveFrom(0)
@@ -1397,9 +1403,17 @@ export function SessionsView({
 
   // A completed operation can belong to an earlier mount of this view.
   const gitChange = lastGitChange?.id === activeId ? lastGitChange : null
+  // Partner and peer-group threads are conversations, not git worktrees. Wait
+  // until the matching session row is loaded as well: requesting a diff while
+  // `session` still belongs to the previous thread (or is still null) asks the
+  // panel for a worktree it can never have and logs a noisy 400 on every open.
+  const diffSessionID = session?.id === activeId &&
+    session.kind !== 'primary_partner' && session.kind !== 'peer_group'
+    ? activeId
+    : null
   useEffect(() => {
-    void refreshDiff(activeId)
-  }, [activeId, busy, gitChange])
+    void refreshDiff(diffSessionID)
+  }, [activeId, diffSessionID, busy, gitChange])
 
   function mergeChanges() {
     return changeWorktree('merge')
@@ -1789,11 +1803,6 @@ export function SessionsView({
 
   async function send(e?: Event, providedText?: string, intoSid?: string, revision = false, sidebarObjective?: string, planVersion?: number) {
     e?.preventDefault()
-    // Replying in the partner thread counts as reading Panda's proactive
-    // message, so the arrival stops being treated as unread.
-    if (sessionRef.current?.kind === 'primary_partner' && (sessionRef.current.unread_count ?? 0) > 0) {
-      markPartnerRead(sessionRef.current.id)
-    }
     // A continuation turn carries its own prompt: the words came from the
     // notes the last turn never read, not from the composer. The draft and the
     // tray on screen belong to whatever the user types next, so they are left
@@ -2089,6 +2098,10 @@ export function SessionsView({
       replyKey = localMsgId()
       function showTurn(operationId?: string) {
         if (!live() || announced) return
+        if (fromComposer && sessionRef.current?.kind === 'primary_partner') {
+          if (sessionRef.current.unread_count) markPartnerRead(sid)
+          setPartnerStart(start => start ?? msgs.length)
+        }
         setBusy(true)
         // A continuation has no composer draft behind it: the text came from
         // the parked notes, and whatever is in the editor now was typed after
@@ -3061,7 +3074,11 @@ export function SessionsView({
           <div class="chat-title-group">
             {/* The thread's directory mark. The header reads as one line —
                 mark, title, tools — rather than a title floating in a bar. */}
-            <Icon name="folder-closed" size={16} class="chat-head-icon" />
+            {session?.kind === 'primary_partner' ? (
+              <PandaMark size={18} />
+            ) : (
+              <Icon name="folder-closed" size={16} class="chat-head-icon" />
+            )}
             {isEditingTitle && session ? (
               <form
                 class="chat-title-form"
@@ -3171,19 +3188,31 @@ export function SessionsView({
           }}
         >
           {msgs.length === 0 && loading && <ChatSkeleton />}
-          {session?.kind === 'primary_partner' && !partnerHistoryRevealed && !busy && !loading ? (
+          {session && session.id !== activeId ? null : session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart === null ? (
             <QuietPresenceView
               partnerName={partnerName}
+              partnerBio={partnerBio}
+              hasHistory={msgs.length > 0}
               proactiveMessage={
-                (session.unread_count ?? 0) > 0 && msgs.length > 0
-                  ? { id: msgs[msgs.length - 1]?.k ?? 'last', role: 'assistant', text: msgs[msgs.length - 1]?.text ?? '' }
+                !loading && (session.unread_count ?? 0) > 0 && isProactiveTurn(msgs.at(-1))
+                  ? {
+                      id: msgs[msgs.length - 1]?.k ?? 'last',
+                      role: 'assistant',
+                      text: msgs[msgs.length - 1]?.text ?? '',
+                      idempotency_key: msgs.at(-1)?.idempotency_key,
+                      source_name: msgs[msgs.length - 1]?.source_name,
+                      ref: msgs[msgs.length - 1]?.ref,
+                    }
                   : null
               }
               onRevealHistory={() => {
                 setPartnerHistoryRevealed(true)
                 markPartnerRead(session.id)
               }}
-              onOpenBundles={() => openNotifications()}
+              onOpenBundles={() => openNotifications('reminder')}
+              onQuickReply={(text) => {
+                useStarter(text)
+              }}
             />
           ) : (
             <>
@@ -3193,7 +3222,10 @@ export function SessionsView({
                   hasDraft={input.trim() !== '' || pending.length > 0}
                 />
               )}
-              {msgs.map((m, i) => (
+              {session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart !== null && partnerStart > 0 && (
+                <button type="button" class="qp-history-btn" onClick={() => setPartnerHistoryRevealed(true)}>{t('partner.revealHistory')}</button>
+              )}
+              {msgs.map((m, i) => session?.kind === 'primary_partner' && !partnerHistoryRevealed && i < (partnerStart ?? msgs.length) ? null : (
                 <div class="session-chat-turn" key={m.k}>
                 {!projection.hidden.has(m.k) && (
                   <ChatTurn

@@ -249,14 +249,15 @@ func (h *handler) getMemoryGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	// A diary is a provenance node only when a receipt still points to an
 	// admitted fact. No daily/skill/report content participates in the graph.
-	if diary, err := os.Open(filepath.Join(root, "DREAMS.md")); err == nil {
+	diaryPath := dreamsDiaryPath(root)
+	if diary, err := os.Open(diaryPath); err == nil {
 		count, first, last, scanErr := dreamPromotionEvidence(diary, string((memory.MemFile{Entries: retained}).Bytes()))
 		_ = diary.Close()
 		if scanErr == nil && count > 0 {
 			nodes = append(nodes, graphNodeJSON{ID: "core:dreams", Kind: "core", Layer: "file", Label: "DREAMS.md", Weight: count, FirstSeen: first, LastSeen: last})
 			for _, id := range personalIDs {
 				entries := retainedBySurface[id]
-				if receipt, err := os.Open(filepath.Join(root, "DREAMS.md")); err == nil {
+				if receipt, err := os.Open(diaryPath); err == nil {
 					n, _, _, e := dreamPromotionEvidence(receipt, string((memory.MemFile{Entries: entries}).Bytes()))
 					_ = receipt.Close()
 					if e == nil && n > 0 {
@@ -330,6 +331,22 @@ func dreamPromotionEvidence(diary io.Reader, memoryContent string) (count int, f
 // a stray mention from a recurring one without long scans.
 const edgeWeightCap = 50
 
+// dreamsDiaryPath returns the single authoritative DREAMS.md path shared by
+// the graph, memory viewer, and memory editor. A zero-byte vault file falls
+// back to a non-empty legacy file next to USER.md so read/write versions never
+// split-brain into a 409 Conflict.
+func dreamsDiaryPath(root string) string {
+	vault := filepath.Join(filepath.Dir(root), "vault", "DREAMS.md")
+	legacy := filepath.Join(root, "DREAMS.md")
+	if info, err := os.Stat(vault); err == nil && info.Size() > 0 {
+		return vault
+	}
+	if info, err := os.Stat(legacy); err == nil && info.Size() > 0 {
+		return legacy
+	}
+	return vault
+}
+
 // memoryGraphETag fingerprints the graph's source files before any parsing
 // happens. Every writer in this package replaces files atomically, so a
 // content change always moves mtime or size. The query options join the
@@ -368,6 +385,14 @@ func memoryGraphETag(entityLimit int, includeCo bool, roots ...string) string {
 					continue
 				}
 				fmt.Fprintf(h, "surface:%s|%s;", path, info.Mode().Type())
+			}
+			diaryPath := dreamsDiaryPath(root)
+			if diaryPath != filepath.Join(root, "DREAMS.md") {
+				if fi, err := os.Stat(diaryPath); err == nil {
+					fmt.Fprintf(h, "diary:%s|%s|%o|%d|%d;", diaryPath, fi.Mode().Type(), fi.Mode().Perm(), fi.ModTime().UnixNano(), fi.Size())
+				} else {
+					fmt.Fprintf(h, "diary:%s|%v;", diaryPath, err)
+				}
 			}
 		}
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

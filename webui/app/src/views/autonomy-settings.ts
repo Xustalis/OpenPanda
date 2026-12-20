@@ -8,7 +8,10 @@
  *  The server decides what a row will actually run at (it knows the Grants);
  *  this module keeps the form honest about that before the reader saves. */
 
+import type { AssistantModelPool } from '../api/client'
+
 export interface AutonomySlot {
+  pool?: AssistantModelPool
   purpose: string
   model: string
   level: string
@@ -30,7 +33,6 @@ export interface AutonomyState {
 export type AutonomyRequestSlot = Omit<AutonomySlot, 'effective_level' | 'missing_grants'>
 
 export interface AutonomyRequest {
-  enabled: boolean
   slots: AutonomyRequestSlot[]
 }
 
@@ -41,7 +43,7 @@ export const PURPOSES = [
   'collision',
   'code_fix',
   'research',
-  'weekly_review',
+  'weekly_review', 'journal', 'dream', 'ephemeral_recheck', 'curiosity',
 ] as const
 
 export const LEVELS = ['draft', 'enqueue', 'execute'] as const
@@ -94,6 +96,14 @@ export function updateSlot(slots: AutonomySlot[], index: number, patch: Partial<
   return slots.map((slot, i) => (i === index ? { ...slot, ...patch } : slot))
 }
 
+/** Toggles one action class on a slot while keeping order deterministic. */
+export function toggleAction(actions: string[], action: string): string[] {
+  const clean = action.trim()
+  if (!clean) return actions
+  if (actions.includes(clean)) return actions.filter((a) => a !== clean)
+  return [...actions, clean]
+}
+
 function allGranted(slot: AutonomySlot, grants: string[]): boolean {
   return slot.allowed_actions.length > 0 && slot.allowed_actions.every((a) => grants.includes(a))
 }
@@ -143,9 +153,9 @@ export function validateSlots(slots: AutonomySlot[]): string[] {
  *  the server-computed ones. */
 export function toRequest(state: AutonomyState): AutonomyRequest {
   return {
-    enabled: state.enabled,
     slots: state.slots.map((slot) => ({
       purpose: slot.purpose,
+      ...(slot.pool ? { pool: slot.pool } : {}),
       model: slot.model,
       level: slot.level,
       allowed_actions: slot.allowed_actions,

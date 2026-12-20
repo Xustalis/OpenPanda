@@ -1,0 +1,139 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* Two-column local journal viewer (data/journal/{yearly,monthly,daily}). */
+
+.journal-card {
+  padding: var(--sp-4);
+  margin-bottom: var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-xs);
+}
+
+.journal-grid {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: var(--sp-4);
+  min-height: 220px;
+}
+
+.journal-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: var(--sp-3);
+  border-right: 1px solid var(--border-soft);
+}
+
+.journal-gran {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.journal-retention {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+.journal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  max-height: 260px;
+}
+
+.journal-entry-btn {
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.journal-empty-dash {
+  font-size: var(--text-sm);
+  color: var(--text-tertiary);
+}
+
+.journal-reader {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.journal-date {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+.journal-body {
+  font-size: var(--text-md);
+  line-height: var(--leading-read);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.journal-quiet {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.journal-promoted {
+  display: grid;
+  gap: 8px;
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border-soft);
+}
+
+.journal-promoted-head {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.journal-promoted-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.journal-promoted-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-pill);
+  background: var(--bg-chrome);
+  color: var(--text);
+  font-size: var(--text-xs);
+}
+
+.journal-revoke-btn {
+  padding: 1px 6px;
+  font-size: var(--text-xs);
+}
+
+.journal-security {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+@media (max-width: 720px) {
+  .journal-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .journal-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-soft);
+    padding-right: 0;
+    padding-bottom: var(--sp-3);
+  }
+  .journal-list {
+    max-height: 160px;
+  }
+}

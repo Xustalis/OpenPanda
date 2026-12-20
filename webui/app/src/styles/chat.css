@@ -6572,10 +6572,7 @@
 .new-chat-pane {
   overflow-y: auto;
   --composer-measure: 760px;
-  background:
-    radial-gradient(ellipse min(44vw, 520px) 190px at 32% 55%, var(--glow-blue), transparent),
-    radial-gradient(ellipse min(42vw, 490px) 185px at 70% 57%, var(--glow-violet), transparent),
-    var(--bg);
+  background: var(--bg);
   caret-color: var(--text);
 }
 .new-chat-pane .chat-log { display: none; }

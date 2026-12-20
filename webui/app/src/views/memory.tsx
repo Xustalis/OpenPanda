@@ -7,6 +7,7 @@ import {
   api,
   ApiError,
   type AssistantBrainStatus,
+  type AssistantJournalResponse,
   type AssistantMemoryEpisode,
   type AssistantMemoryCategory,
   type AssistantMemoryFact,
@@ -32,31 +33,41 @@ import { toast, toastError } from '../components/toast'
 import { confirmDialog } from '../components/confirm'
 import {
   mergeSearchResults,
+  organizeBySubject,
   organizeMemories,
   type OrganizedGroup,
   type OrganizedItem,
 } from './memory-organize'
 
-type Tab = 'overview' | 'graph' | 'vault' | 'egress' | 'user' | 'memory' | 'dreams' | 'topics' | 'daily' | 'projects'
+type Tab = 'overview' | 'graph' | 'vault' | 'user' | 'memory' | 'dreams' | 'topics' | 'daily' | 'projects'
 
 function memorySaveError(error: unknown) {
-  if (error instanceof ApiError && error.status === 409) toast(t('memory.conflict'), 'error')
-  else toastError(error)
+  if (error instanceof ApiError && error.status === 409) {
+    if (/primary|replica/i.test(error.message)) toast(t('memory.replicaReadOnly'), 'error')
+    else toast(t('memory.conflict'), 'error')
+  } else toastError(error)
 }
 
-const ALL_TABS: Tab[] = ['overview', 'graph', 'vault', 'topics', 'daily', 'projects', 'dreams', 'egress', 'user', 'memory']
-const ADVANCED_TABS: Tab[] = ['overview', 'graph', 'vault', 'topics', 'daily', 'projects', 'dreams', 'egress']
+const ALL_TABS: Tab[] = ['overview', 'graph', 'vault', 'topics', 'daily', 'projects', 'dreams', 'user', 'memory']
+const ADVANCED_TABS: Tab[] = ['overview', 'graph', 'vault', 'topics', 'daily', 'projects', 'dreams']
 const TAB_ICON: Record<Tab, IconName> = {
   overview: 'sparkles',
   graph: 'orbit',
   vault: 'file-text',
-  egress: 'shield',
   user: 'user',
   memory: 'lightbulb',
   dreams: 'moon',
   topics: 'folder',
   daily: 'clock',
   projects: 'layout',
+}
+
+function stripNarrativeBoilerplate(raw: string): string {
+  return raw
+    .replace(/^---[\s\S]*?---\s*/m, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/^\s*#\s+NARRATIVE\s*$/im, '')
+    .trim()
 }
 
 function normalizeInitialTab(raw?: string): Tab {
@@ -81,17 +92,20 @@ export function MemoryView(props: { initialTab?: string }) {
     [],
     tick,
   )
+  const currentLocale = locale()
   const { data: narrData } = useAsync(
     () =>
       api
-        .assistantMemoryNarrative(locale())
+        .assistantMemoryNarrative(currentLocale)
         .catch(() => ({
           narrative: { content: '', sha256: '', user_edited: false, generated_by: '', updated_at: 0, stale: false } as AssistantMemoryNarrative,
           has_material: false,
         })),
-    [],
+    [currentLocale],
     tick,
   )
+  const { data: mindData } = useAsync(() => api.assistantMind().catch(() => null), [], tick)
+  const { data: journalData } = useAsync(() => api.assistantJournal().catch(() => null), [], tick)
   const [tab, setTab] = useState<Tab>(() => normalizeInitialTab(props.initialTab))
   const [graphTarget, setGraphTarget] = useState<{ tab: Tab; name: string } | null>(null)
   const [advanced, setAdvanced] = useState(() => normalizeInitialTab(props.initialTab) !== 'overview')
@@ -166,12 +180,16 @@ export function MemoryView(props: { initialTab?: string }) {
     stale: false,
   }
   const hasMaterial = !!narrData?.has_material
-  const paragraphCount = narrative.content.trim()
-    ? narrative.content.trim().split(/\n\s*\n/).filter((p) => p.trim()).length
+  const cleanTopNarrative = stripNarrativeBoilerplate(narrative.content)
+  const paragraphCount = cleanTopNarrative
+    ? cleanTopNarrative.split(/\n\s*\n/).filter((p) => p.trim()).length
     : 0
+  const totalSaved = organized.reduce((sum, g) => sum + g.items.length, 0)
   const summary = paragraphCount > 0
     ? t('memory.narrativeSummary', { n: paragraphCount })
-    : t('memory.unifiedEmptySummary')
+    : totalSaved > 0
+      ? t('memory.countN', { n: totalSaved })
+      : t('memory.countEmpty')
 
   // Include user/memory tabs in the strip if navigated from the graph.
   const visibleTabs: Tab[] = tab === 'user' || tab === 'memory'
@@ -249,11 +267,15 @@ export function MemoryView(props: { initialTab?: string }) {
             narrative={narrative}
             hasMaterial={hasMaterial}
             reload={reload}
+            freshUser={freshEntries('user', data.user)}
+            freshMemory={freshEntries('memory', data.memory)}
+            mind={mindData ?? null}
+            journal={journalData ?? null}
+            onOpenAdvanced={(next) => { setAdvanced(true); setGraphTarget(null); setTab(next) }}
           />
         )}
         {tab === 'graph' && <GraphTab refreshKey={tick} onOpen={(next, name) => { setAdvanced(true); setGraphTarget({ tab: next, name }); setTab(next) }} />}
         {tab === 'vault' && <OpenVaultTab refreshKey={tick} />}
-        {tab === 'egress' && <EgressLedgerTab refreshKey={tick} />}
         {tab === 'user' && (
           <MemoryFileView
             file="user"
@@ -278,7 +300,7 @@ export function MemoryView(props: { initialTab?: string }) {
         {tab === 'topics' && <TopicsView topics={data.topics} selectedName={graphTarget?.tab === 'topics' ? graphTarget.name : undefined} limit={data.mem_limit} reload={reload} />}
         {tab === 'daily' && (
           <>
-            <MemoryJournalView />
+            <MemoryJournalView refreshKey={tick} />
             <DailyView daily={data.daily} selectedName={graphTarget?.tab === 'daily' ? graphTarget.name : undefined} reload={reload} />
           </>
         )}
@@ -288,22 +310,125 @@ export function MemoryView(props: { initialTab?: string }) {
   )
 }
 
-/** The living narrative memory page: one calm prose card (one or several
- *  natural paragraphs the assistant weaves and the user can edit directly like
- *  a note), unified search across prose and 10-year history, and a collapsed
- *  raw-records drawer at the foot for cleanup when needed. */
+/** The living narrative memory page: one calm prose card (natural paragraphs
+ *  the assistant weaves and the user can edit directly), a single-row quick
+ *  capture bar, one unified memory collection with filter pills, and a quiet
+ *  footer strip linking to underlying files. */
+const QUICK_TOPICS: Array<{
+  id: 'you' | 'preferences' | 'projects' | 'events' | 'self'
+  subject: 'user' | 'self' | 'world'
+  category: AssistantMemoryCategory
+  labelKey: string
+}> = [
+  { id: 'you', subject: 'user', category: 'about', labelKey: 'memory.topic.you' },
+  { id: 'preferences', subject: 'user', category: 'preferences', labelKey: 'memory.topic.preferences' },
+  { id: 'projects', subject: 'world', category: 'projects', labelKey: 'memory.topic.projects' },
+  { id: 'events', subject: 'user', category: 'events', labelKey: 'memory.topic.events' },
+  { id: 'self', subject: 'self', category: 'about', labelKey: 'memory.topic.self' },
+]
+
+const VIS_CYCLE: Array<'personal_circle' | 'private' | 'shared'> = ['personal_circle', 'private', 'shared']
+
+function visIcon(vis?: string): IconName {
+  if (vis === 'private') return 'shield'
+  if (vis === 'shared') return 'globe'
+  return 'devices'
+}
+
+function nextVis(cur?: string): 'personal_circle' | 'private' | 'shared' {
+  const idx = VIS_CYCLE.indexOf((cur || 'personal_circle') as 'personal_circle' | 'private' | 'shared')
+  return VIS_CYCLE[(idx + 1) % VIS_CYCLE.length]!
+}
+
+function sourceLabel(item: OrganizedItem): string {
+  switch (item.source.kind) {
+    case 'hermes':
+      return item.source.file === 'user' ? 'USER.md' : 'MEMORY.md'
+    case 'topic':
+      return `topics/${item.source.topic}.md`
+    case 'fact':
+      return t('memory.source.fact')
+    case 'episode':
+      return t('memory.source.episode')
+    case 'external':
+      return t('memory.source.fact')
+  }
+}
+
+function SelfSnapshot({ mind, journal }: { mind: AssistantMindResponse | null; journal: AssistantJournalResponse | null }) {
+  const snap = mind?.mind
+  const latest = journal?.daily && journal.daily.length > 0 ? journal.daily[0] : undefined
+  const hasContent = Boolean(
+    latest ||
+    (snap?.worldview && snap.worldview.length > 0) ||
+    (snap?.taste && snap.taste.length > 0) ||
+    (snap && snap.turn_count > 0),
+  )
+  if (!hasContent) return null
+  return (
+    <div class="memory-self">
+      {snap && (
+        <div class="memory-self-block">
+          {snap.turn_count > 0 && (
+            <div class="memory-org-meta">
+              <span class="memory-fact-category">
+                {t('memory.subject.selfStage', {
+                  stage: t(`autonomy.stage.${snap.stage}`, snap.stage),
+                  turns: snap.turn_count,
+                })}
+              </span>
+            </div>
+          )}
+          {snap.worldview && snap.worldview.length > 0 && (
+            <div class="memory-self-group">
+              <span class="memory-card-name">{t('memory.subject.selfWorldview')}</span>
+              <ul class="memory-self-list">
+                {snap.worldview.slice(0, 4).map((item, i) => <li key={i}>{item}</li>)}
+              </ul>
+            </div>
+          )}
+          {snap.taste && snap.taste.length > 0 && (
+            <div class="memory-self-group">
+              <span class="memory-card-name">{t('memory.subject.selfTaste')}</span>
+              <ul class="memory-self-list">
+                {snap.taste.slice(0, 4).map((item, i) => <li key={i}>{item}</li>)}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      {latest && (
+        <div class="memory-self-block">
+          <span class="memory-card-name">{t('memory.subject.selfJournal')} · {latest.period_key}</span>
+          <p class="memory-self-journal">{latest.content.slice(0, 500)}</p>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function OverviewTab({
   data,
   groups,
   narrative,
   hasMaterial,
   reload,
+  freshUser,
+  freshMemory,
+  mind,
+  journal,
+  onOpenAdvanced,
 }: {
   data: MemoryFiles
   groups: OrganizedGroup[]
   narrative: AssistantMemoryNarrative
   hasMaterial: boolean
   reload(): void
+  freshUser: Set<string>
+  freshMemory: Set<string>
+  mind: AssistantMindResponse | null
+  journal: AssistantJournalResponse | null
+  onOpenAdvanced(tab: Tab): void
 }) {
   const [query, setQuery] = useState('')
   const [remoteHits, setRemoteHits] = useState<Array<{ doc_id: string; scope: string; content: string; score: number }>>([])
@@ -313,10 +438,14 @@ function OverviewTab({
   const [saving, setSaving] = useState(false)
   const [synthesizing, setSynthesizing] = useState(false)
   const [newFact, setNewFact] = useState('')
-  const [newCategory, setNewCategory] = useState<AssistantMemoryCategory>('about')
+  const [quickTopic, setQuickTopic] = useState<'you' | 'preferences' | 'projects' | 'events' | 'self'>('you')
+  const [newVisibility, setNewVisibility] = useState<'personal_circle' | 'private' | 'shared'>('personal_circle')
+  const [filter, setFilter] = useState<'all' | 'you' | 'self' | 'projects'>('all')
   const [editId, setEditId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
+  const [editVis, setEditVis] = useState<string>('personal_circle')
   const [factBusy, setFactBusy] = useState(false)
+  const addInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     const q = query.trim()
@@ -340,13 +469,13 @@ function OverviewTab({
     }
   }, [query])
 
-  const allRawItems = useMemo(() => groups.flatMap((g) => g.items), [groups])
+  const subjectSections = useMemo(() => organizeBySubject(groups), [groups])
 
   const matchingParagraphs = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q || !narrative.content.trim()) return []
-    return narrative.content
-      .trim()
+    const body = stripNarrativeBoilerplate(narrative.content)
+    if (!q || !body) return []
+    return body
       .split(/\n\s*\n/)
       .map((p) => p.trim())
       .filter((p) => p && p.toLowerCase().includes(q))
@@ -358,7 +487,7 @@ function OverviewTab({
   )
 
   function openEditor() {
-    setDraft(narrative.content)
+    setDraft(stripNarrativeBoilerplate(narrative.content))
     setEditing(true)
   }
 
@@ -406,19 +535,43 @@ function OverviewTab({
       } else if (src.kind === 'hermes') {
         const file = src.file
         const entries = parseEntries(file === 'user' ? data.user : data.memory)
-        const next = entries.filter((_, idx) => idx !== src.index)
+        const target = src.raw.trim()
+        let removed = false
+        const next = entries.filter((entry, idx) => {
+          if (!removed && entry.trim() === target) {
+            removed = true
+            return false
+          }
+          if (!removed && !target && idx === src.index) {
+            removed = true
+            return false
+          }
+          return true
+        })
         await api.saveMemory(file, next.join('\n§\n'), data.versions[file])
         for (const fid of src.factIds) {
-          await api.assistantDeleteFact(fid).catch(() => {})
+          await api.assistantDeleteFact(fid)
         }
       } else if (src.kind === 'topic') {
         const tp = data.topics.find((x) => x.name === src.topic)
         if (tp) {
-          const entries = parseEntries(tp.content).filter((_, idx) => idx !== src.index)
+          const target = src.raw.trim()
+          let removed = false
+          const entries = parseEntries(tp.content).filter((entry, idx) => {
+            if (!removed && entry.trim() === target) {
+              removed = true
+              return false
+            }
+            if (!removed && !target && idx === src.index) {
+              removed = true
+              return false
+            }
+            return true
+          })
           await api.saveMemoryTopic(tp.name, entries.join('\n§\n'), tp.version)
         }
         for (const fid of src.factIds) {
-          await api.assistantDeleteFact(fid).catch(() => {})
+          await api.assistantDeleteFact(fid)
         }
       }
       toast(t('memory.saved'), 'success')
@@ -428,39 +581,76 @@ function OverviewTab({
     }
   }
 
-  async function addFact() {
+  async function addFact(e?: Event) {
+    e?.preventDefault()
     const content = newFact.trim()
-    if (!content) return
+    if (!content || factBusy) return
+    const topicMeta = QUICK_TOPICS.find((x) => x.id === quickTopic) ?? QUICK_TOPICS[0]!
     setFactBusy(true)
     try {
-      await api.assistantCreateFact(content, newCategory)
+      await api.assistantCreateFact(content, topicMeta.category, { subject: topicMeta.subject, visibility: newVisibility })
       setNewFact('')
       toast(t('memory.saved'), 'success')
       reload()
-    } catch (e) {
-      memorySaveError(e)
+    } catch (err) {
+      memorySaveError(err)
+    } finally {
+      setFactBusy(false)
+    }
+  }
+
+  async function toggleFactVisibility(item: OrganizedItem) {
+    if (item.source.kind !== 'fact' || factBusy) return
+    const targetVis = nextVis(item.visibility)
+    setFactBusy(true)
+    try {
+      await api.assistantUpdateFact(item.source.factId, item.text, targetVis)
+      toast(t('memory.saved'), 'success')
+      reload()
+    } catch (err) {
+      memorySaveError(err)
     } finally {
       setFactBusy(false)
     }
   }
 
   async function saveFactEdit(item: OrganizedItem) {
-    if (item.source.kind !== 'fact') return
+    if (item.source.kind !== 'fact' || factBusy) return
+    const next = editDraft.trim()
+    if (!next) return
     setFactBusy(true)
     try {
-      await api.assistantUpdateFact(item.source.factId, editDraft.trim())
+      await api.assistantUpdateFact(item.source.factId, next, editVis)
       setEditId(null)
       toast(t('memory.saved'), 'success')
       reload()
-    } catch (e) {
-      memorySaveError(e)
+    } catch (err) {
+      memorySaveError(err)
     } finally {
       setFactBusy(false)
     }
   }
 
+  const cleanNarrative = stripNarrativeBoilerplate(narrative.content)
   const hasQuery = query.trim() !== ''
-  const hasProse = narrative.content.trim().length > 0
+  const hasProse = cleanNarrative.length > 0
+  const countsBySubject = useMemo(() => {
+    const map: Record<'you' | 'self' | 'projects', OrganizedItem[]> = { you: [], self: [], projects: [] }
+    for (const s of subjectSections) map[s.subject] = s.items
+    return map
+  }, [subjectSections])
+  const allItems = useMemo(
+    () => [...countsBySubject.you, ...countsBySubject.self, ...countsBySubject.projects],
+    [countsBySubject],
+  )
+  const shownItems = filter === 'all' ? allItems : countsBySubject[filter]
+  const pickStarter = (text: string, topic: 'you' | 'preferences' | 'projects') => {
+    setNewFact(text)
+    setQuickTopic(topic)
+    requestAnimationFrame(() => addInputRef.current?.focus())
+  }
+  const _keep = { freshUser, freshMemory }
+  void _keep
 
   return (
     <div class="memory-overview">
@@ -511,22 +701,80 @@ function OverviewTab({
                   {searchResults.map((item) => (
                     <li key={item.id} class="memory-entry">
                       <div class="memory-entry-main">
-                        <span class="memory-entry-text">{item.text}</span>
+                        {editId === item.id && item.source.kind === 'fact' ? (
+                          <div class="memory-inline-edit">
+                            <input
+                              class="input"
+                              type="text"
+                              value={editDraft}
+                              aria-label={t('memory.factEdit')}
+                              onInput={(e) => setEditDraft((e.target as HTMLInputElement).value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setEditId(null)
+                                else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) void saveFactEdit(item)
+                              }}
+                            />
+                            <select
+                              class="memory-fact-select"
+                              aria-label={t('memory.visibilityLabel')}
+                              value={editVis}
+                              onChange={(e) => setEditVis((e.target as HTMLSelectElement).value)}
+                            >
+                              <option value="private">{t('memory.vis.private')}</option>
+                              <option value="personal_circle">{t('memory.vis.personal_circle')}</option>
+                              <option value="shared">{t('memory.vis.shared')}</option>
+                            </select>
+                            <button type="button" class="btn small primary" disabled={factBusy || !editDraft.trim()} onClick={() => void saveFactEdit(item)}>
+                              {t('common.save')}
+                            </button>
+                            <button type="button" class="btn small ghost" onClick={() => setEditId(null)}>
+                              {t('common.cancel')}
+                            </button>
+                          </div>
+                        ) : (
+                          <span class="memory-entry-text">{item.text}</span>
+                        )}
                         <div class="memory-org-meta">
                           <span class="memory-fact-category">{t(`memory.group.${item.category}`)}</span>
+                          {item.visibility === 'private' && (
+                            <span class="memory-fact-category memory-vis-private">
+                              <Icon name="shield" size={11} />
+                              {t('memory.vis.private')}
+                            </span>
+                          )}
+                          {item.visibility === 'shared' && (
+                            <span class="memory-fact-category">{t('memory.vis.shared')}</span>
+                          )}
                           {item.badge && <span class="memory-fact-category">{item.badge}</span>}
                         </div>
                       </div>
                       <span class="memory-entry-actions">
-                        <button
-                          type="button"
-                          class="icon-btn memory-entry-del"
-                          title={t('memory.entryDelete')}
-                          aria-label={t('memory.entryDelete')}
-                          onClick={() => void removeRawItem(item)}
-                        >
-                          <Icon name="trash" size={13} />
-                        </button>
+                        {item.source.kind === 'fact' && editId !== item.id && (
+                          <button
+                            type="button"
+                            class="icon-btn"
+                            title={t('memory.factEdit')}
+                            aria-label={t('memory.factEdit')}
+                            onClick={() => {
+                              setEditId(item.id)
+                              setEditDraft(item.text)
+                              setEditVis(item.visibility || 'personal_circle')
+                            }}
+                          >
+                            <Icon name="pencil" size={13} />
+                          </button>
+                        )}
+                        {item.deletable !== false && item.source.kind !== 'external' && (
+                          <button
+                            type="button"
+                            class="icon-btn memory-entry-del"
+                            title={t('memory.entryDelete')}
+                            aria-label={t('memory.entryDelete')}
+                            onClick={() => void removeRawItem(item)}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        )}
                       </span>
                     </li>
                   ))}
@@ -586,15 +834,17 @@ function OverviewTab({
                 placeholder={t('memory.narrativePlaceholder')}
                 value={draft}
                 onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
-                rows={Math.min(18, Math.max(8, draft.split('\n').length + 3))}
+                rows={Math.min(18, Math.max(6, draft.split('\n').length + 2))}
               />
             ) : hasProse ? (
-              <div class="memory-prose">
-                <Markdown text={narrative.content} />
-              </div>
+              <>
+                <div class="memory-prose">
+                  <Markdown text={cleanNarrative} />
+                </div>
+                <p class="dim memory-card-note">{t('memory.narrativeSyncNote')}</p>
+              </>
             ) : (
-              <div class="memory-placeholder memory-narrative-empty">
-                <Icon name="sparkles" size={20} />
+              <div class="memory-narrative-compact">
                 <p class="dim">{t('memory.overviewEmpty')}</p>
                 <div class="memory-narrative-empty-actions">
                   {hasMaterial && (
@@ -615,95 +865,209 @@ function OverviewTab({
             )}
           </article>
 
-          <div class="card memory-card">
-            <div class="memory-card-head">
-              <span class="memory-card-name">{t('memory.factAdd')}</span>
-            </div>
-            <div class="memory-search-bar">
-              <input
-                type="text"
-                value={newFact}
-                placeholder={t('memory.factAddPlaceholder')}
-                aria-label={t('memory.factAdd')}
-                onInput={(e) => setNewFact((e.target as HTMLInputElement).value)}
-              />
+          <form class="memory-quick-add" onSubmit={(e) => void addFact(e)}>
+            <input
+              ref={addInputRef}
+              class="memory-quick-input"
+              type="text"
+              value={newFact}
+              placeholder={t('memory.factAddPlaceholder')}
+              aria-label={t('memory.factAdd')}
+              onInput={(e) => setNewFact((e.target as HTMLInputElement).value)}
+            />
+            <div class="memory-quick-tools">
               <select
-                value={newCategory}
+                class="memory-fact-select"
+                value={quickTopic}
                 aria-label={t('memory.factCategory')}
-                onChange={(e) => setNewCategory((e.target as HTMLSelectElement).value as AssistantMemoryCategory)}
+                onChange={(e) => setQuickTopic((e.target as HTMLSelectElement).value as 'you' | 'preferences' | 'projects' | 'events' | 'self')}
               >
-                {(['about', 'preferences', 'projects', 'events'] as const).map((c) => (
-                  <option key={c} value={c}>{t(`memory.group.${c}`)}</option>
+                {QUICK_TOPICS.map((tp) => (
+                  <option key={tp.id} value={tp.id}>{t(tp.labelKey)}</option>
                 ))}
               </select>
-              <button type="button" class="btn small primary" disabled={factBusy || newFact.trim() === ''} onClick={() => void addFact()}>
+              <button
+                type="button"
+                class={`btn small memory-vis-btn${newVisibility === 'private' ? ' is-private' : ''}`}
+                title={t('memory.visToggleTip', { vis: t(`memory.vis.${newVisibility}`) })}
+                aria-label={t('memory.visToggleTip', { vis: t(`memory.vis.${newVisibility}`) })}
+                onClick={() => setNewVisibility((v) => nextVis(v))}
+              >
+                <Icon name={visIcon(newVisibility)} size={13} />
+                <span>{t(`memory.vis.${newVisibility}`)}</span>
+              </button>
+              <button type="submit" class="btn small primary" disabled={factBusy || newFact.trim() === ''}>
                 {t('memory.factAddButton')}
               </button>
             </div>
-          </div>
+          </form>
 
-          {allRawItems.length > 0 && (
-            <details class="memory-raw-drawer">
-              <summary class="dim">
-                <Icon name="chevron-right" size={14} class="memory-raw-chev" />
-                {t('memory.rawRecords', { n: allRawItems.length })}
-              </summary>
-              <div class="card memory-card">
-                <ul class="memory-entries">
-                  {allRawItems.map((item) => (
-                    <li key={item.id} class="memory-entry">
-                      <div class="memory-entry-main">
-                        <span class="memory-entry-text">{item.text}</span>
-                        <div class="memory-org-meta">
-                          <span class="memory-fact-category">{t(`memory.group.${item.category}`)}</span>
-                          {item.badge && <span class="memory-fact-category">{item.badge}</span>}
-                        </div>
-                      </div>
-                      <span class="memory-entry-actions">
-                        {item.source.kind === 'fact' && (
-                          editId === item.id ? (
-                            <>
-                              <input
-                                type="text"
-                                value={editDraft}
-                                aria-label={t('memory.factEdit')}
-                                onInput={(e) => setEditDraft((e.target as HTMLInputElement).value)}
-                              />
-                              <button type="button" class="btn small primary" disabled={factBusy} onClick={() => void saveFactEdit(item)}>
-                                {t('common.save')}
-                              </button>
-                              <button type="button" class="btn small ghost" onClick={() => setEditId(null)}>
-                                {t('common.cancel')}
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              class="icon-btn"
-                              title={t('memory.factEdit')}
-                              aria-label={t('memory.factEdit')}
-                              onClick={() => { setEditId(item.id); setEditDraft(item.text) }}
-                            >
-                              <Icon name="pencil" size={13} />
-                            </button>
-                          )
-                        )}
-                        <button
-                          type="button"
-                          class="icon-btn memory-entry-del"
-                          title={t('memory.entryDelete')}
-                          aria-label={t('memory.entryDelete')}
-                          onClick={() => void removeRawItem(item)}
-                        >
-                          <Icon name="trash" size={13} />
-                        </button>
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+          <section class="card memory-card memory-collection">
+            <div class="memory-card-head memory-collection-head">
+              <div class="memory-filter-pills" role="tablist" aria-label={t('memory.collectionTitle')}>
+                {([
+                  { id: 'all', label: t('memory.filter.all'), count: allItems.length },
+                  { id: 'you', label: t('memory.topic.you'), count: countsBySubject.you.length },
+                  { id: 'self', label: t('memory.topic.self'), count: countsBySubject.self.length },
+                  { id: 'projects', label: t('memory.topic.projects'), count: countsBySubject.projects.length },
+                ] as const).map((pill) => (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === pill.id}
+                    class={`memory-filter-pill${filter === pill.id ? ' active' : ''}`}
+                    onClick={() => setFilter(pill.id)}
+                  >
+                    <span>{pill.label}</span>
+                    <span class="memory-filter-count mono">{pill.count}</span>
+                  </button>
+                ))}
               </div>
-            </details>
-          )}
+            </div>
+
+            {(filter === 'all' || filter === 'self') && <SelfSnapshot mind={mind} journal={journal} />}
+
+            {shownItems.length === 0 ? (
+              <div class="memory-collection-empty">
+                <p class="dim">{t('memory.archiveEmptyHint')}</p>
+                {allItems.length === 0 && (
+                  <div class="memory-starters">
+                    <button type="button" class="memory-starter-chip" onClick={() => pickStarter(t('memory.starter.pref'), 'preferences')}>
+                      {t('memory.starter.pref')}
+                    </button>
+                    <button type="button" class="memory-starter-chip" onClick={() => pickStarter(t('memory.starter.stack'), 'projects')}>
+                      {t('memory.starter.stack')}
+                    </button>
+                    <button type="button" class="memory-starter-chip" onClick={() => pickStarter(t('memory.starter.name'), 'you')}>
+                      {t('memory.starter.name')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <ul class="memory-entries">
+                {shownItems.map((item) => (
+                  <li key={item.id} class="memory-entry">
+                    <div class="memory-entry-main">
+                      {editId === item.id && item.source.kind === 'fact' ? (
+                        <div class="memory-inline-edit">
+                          <input
+                            class="input"
+                            type="text"
+                            value={editDraft}
+                            aria-label={t('memory.factEdit')}
+                            onInput={(e) => setEditDraft((e.target as HTMLInputElement).value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') setEditId(null)
+                              else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) void saveFactEdit(item)
+                            }}
+                          />
+                          <select
+                            class="memory-fact-select"
+                            aria-label={t('memory.visibilityLabel')}
+                            value={editVis}
+                            onChange={(e) => setEditVis((e.target as HTMLSelectElement).value)}
+                          >
+                            <option value="private">{t('memory.vis.private')}</option>
+                            <option value="personal_circle">{t('memory.vis.personal_circle')}</option>
+                            <option value="shared">{t('memory.vis.shared')}</option>
+                          </select>
+                          <button type="button" class="btn small primary" disabled={factBusy || !editDraft.trim()} onClick={() => void saveFactEdit(item)}>
+                            {t('common.save')}
+                          </button>
+                          <button type="button" class="btn small ghost" onClick={() => setEditId(null)}>
+                            {t('common.cancel')}
+                          </button>
+                        </div>
+                      ) : (
+                        <span class="memory-entry-text">{item.text}</span>
+                      )}
+                      <div class="memory-org-meta">
+                        <span class="memory-fact-category">{t(`memory.group.${item.category}`)}</span>
+                        {item.visibility === 'private' && (
+                          <span class="memory-fact-category memory-vis-private">
+                            <Icon name="shield" size={11} />
+                            {t('memory.vis.private')}
+                          </span>
+                        )}
+                        {item.visibility === 'shared' && (
+                          <span class="memory-fact-category">{t('memory.vis.shared')}</span>
+                        )}
+                        {item.badge && <span class="memory-fact-category">{item.badge}</span>}
+                        {item.source.kind !== 'fact' && (
+                          <span class="memory-fact-category">{sourceLabel(item)}</span>
+                        )}
+                        {item.updatedAt ? (
+                          <span class="memory-fact-category">
+                            {new Date(item.updatedAt * 1000).toLocaleDateString()}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <span class="memory-entry-actions">
+                      {item.source.kind === 'fact' && editId !== item.id && (
+                        <>
+                          <button
+                            type="button"
+                            class={`icon-btn${item.visibility === 'private' ? ' is-private-icon' : ''}`}
+                            disabled={factBusy}
+                            title={t('memory.visToggleTip', { vis: t(`memory.vis.${item.visibility || 'personal_circle'}`) })}
+                            aria-label={t('memory.visToggleTip', { vis: t(`memory.vis.${item.visibility || 'personal_circle'}`) })}
+                            onClick={() => void toggleFactVisibility(item)}
+                          >
+                            <Icon name={visIcon(item.visibility)} size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            class="icon-btn"
+                            title={t('memory.factEdit')}
+                            aria-label={t('memory.factEdit')}
+                            onClick={() => {
+                              setEditId(item.id)
+                              setEditDraft(item.text)
+                              setEditVis(item.visibility || 'personal_circle')
+                            }}
+                          >
+                            <Icon name="pencil" size={13} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        class="icon-btn memory-entry-del"
+                        title={t('memory.entryDelete')}
+                        aria-label={t('memory.entryDelete')}
+                        onClick={() => void removeRawItem(item)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <footer class="memory-archive-bar">
+            <span class="dim memory-archive-label">{t('memory.archiveBarLabel')}</span>
+            <button type="button" class="memory-archive-link" onClick={() => onOpenAdvanced('user')}>
+              <Icon name="file-text" size={12} />
+              <span>USER.md</span>
+            </button>
+            <button type="button" class="memory-archive-link" onClick={() => onOpenAdvanced('memory')}>
+              <Icon name="file-text" size={12} />
+              <span>MEMORY.md</span>
+            </button>
+            <button type="button" class="memory-archive-link" onClick={() => onOpenAdvanced('projects')}>
+              <Icon name="layout" size={12} />
+              <span>{t('memory.projects')}</span>
+            </button>
+            <button type="button" class="memory-archive-link" onClick={() => onOpenAdvanced('vault')}>
+              <Icon name="folder" size={12} />
+              <span>{t('memory.vault')}</span>
+            </button>
+          </footer>
         </>
       )}
     </div>
@@ -744,7 +1108,7 @@ function MemoryHead({
         </p>
       )}
       <div class="memory-head-tools">
-        {nodeOffset != null && <NodeClock offset={nodeOffset} />}
+        {advanced && nodeOffset != null && <NodeClock offset={nodeOffset} />}
         {onRefresh && (
           <button class="icon-btn" title={t('memory.refresh')} aria-label={t('memory.refresh')} onClick={onRefresh}>
             <Icon name="refresh" />
@@ -990,6 +1354,13 @@ function MemoryFileCard({
       return
     }
     const text = fixDraft.trim()
+    if (text === '') {
+      const ok = await confirmDialog({
+        title: t('memory.entryDeleteTitle'),
+        message: t('memory.entryDeleteMsg'),
+      })
+      if (!ok) return
+    }
     const next = entries.slice()
     if (text === '') next.splice(i, 1)
     else next[i] = text
@@ -1530,7 +1901,7 @@ function DailyView({ daily, selectedName, reload }: { daily: TopicFile[]; select
                 aria-label={`${t('memory.dailyDelete')} ${d.name}`}
                 onClick={() => remove(d.name)}
               >
-                ×
+                <Icon name="x" size={13} />
               </button>
             </li>
           ))}
@@ -1659,6 +2030,8 @@ function ProjectsView({ selectedName, defaultLimit, refreshKey, reload }: { sele
         {loadErr && <p class="gate-error">{loadErr}</p>}
         {!current ? (
           <MemoryPlaceholder icon="layout" text={t('memory.projectPick')} />
+        ) : loadErr && (!mem || mem.project !== current.name) ? (
+          <MemoryPlaceholder icon="layout" text={loadErr} />
         ) : !mem || mem.project !== current.name ? (
           <MemoryPlaceholder icon="layout" text={t('common.loading')} />
         ) : editing && current.name === selected ? (
@@ -1783,6 +2156,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
   const [mind, setMind] = useState<AssistantMindResponse | null>(null)
   const [brain, setBrain] = useState<AssistantBrainStatus | null>(null)
   const [conflicts, setConflicts] = useState<AssistantPrefConflict[]>([])
+  const [vaultError, setVaultError] = useState('')
 
   const load = async () => {
     try {
@@ -1792,17 +2166,26 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
         api.assistantPrefConflicts().catch(() => ({ ok: true, conflicts: [] as AssistantPrefConflict[] })),
         api.assistantBrainStatus().catch(() => null),
       ])
+      setVaultError('')
       setRoot(res.root)
-      setDocs(res.profiles ?? [])
+      const profiles = res.profiles ?? []
+      setDocs(profiles)
       if (mindRes) setMind(mindRes)
       if (brainRes) setBrain(brainRes)
       setConflicts(confRes.conflicts ?? [])
-      const first = res.profiles?.[0]
-      if (!selected && first) {
-        setSelected(first)
-        setDraft(first.content)
-      }
+      setSelected((current) => {
+        if (!current) {
+          const first = profiles[0]
+          if (first) setDraft(first.content)
+          return first ?? null
+        }
+        const fresh = profiles.find((p) => p.name === current.name)
+        if (!fresh) return profiles[0] ?? null
+        setDraft((curDraft) => (curDraft === current.content ? fresh.content : curDraft))
+        return fresh
+      })
     } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err))
       toastError(err)
     }
   }
@@ -1819,6 +2202,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
       toast(t('assistant.vaultSynced', { n: r.synced }))
       await load()
     } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err))
       toastError(err)
     } finally {
       setBusyAction(null)
@@ -1833,6 +2217,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
       toast(t('assistant.fractalCompacted', { d: r.report?.daily_created ?? 0, w: r.report?.weekly_created ?? 0 }))
       await load()
     } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err))
       toastError(err)
     } finally {
       setBusyAction(null)
@@ -1849,6 +2234,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
       toast(t('assistant.brainSynced', { ev, f: vf, m: r.mesh_peers_triggered ?? 0 }))
       await load()
     } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err))
       toastError(err)
     } finally {
       setBusyAction(null)
@@ -1860,6 +2246,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
       await api.assistantResolvePrefConflict(id, acceptProposed)
       await load()
     } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err))
       toastError(err)
     }
   }
@@ -1891,7 +2278,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
         title={t('memory.vault')}
         count={docs.length}
         foot={
-          <div style="display:flex;flex-direction:column;gap:6px">
+          <div class="memory-vault-foot">
             {mind && (
               <span class="hint mono memory-rail-hint">
                 {mind.mind?.stage} · {t('assistant.mindChainOk', { n: mind.events_verified })}
@@ -1904,7 +2291,7 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
                   : t('assistant.brainRoleReplica', { owner: brain.lease.owner_node, e: brain.lease.epoch })}
               </span>
             )}
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <div class="memory-vault-actions">
               <button type="button" class="btn small" disabled={busyAction !== null} onClick={onSyncBrain}>
                 {t('assistant.syncBrain')}
               </button>
@@ -1934,18 +2321,27 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
         </ul>
       </MemoryRail>
       <div class="memory-pane">
+        {vaultError && (
+          <div role="alert" class="rb-conflict memory-vault-error">
+            <span class="rb-conflict-body">
+              <Icon name="alert" size={14} />
+              <span>{vaultError}</span>
+            </span>
+            <button type="button" class="btn small" onClick={() => void load()}>{t('common.retry')}</button>
+          </div>
+        )}
         {conflicts.length > 0 && (
-          <div class="card memory-card" style="margin-bottom:12px">
+          <div class="card memory-card memory-conflicts-card">
             <div class="memory-card-head">
               <span class="memory-card-name">{t('assistant.prefConflictsTitle')} ({conflicts.length})</span>
             </div>
-            <div style="display:flex;flex-direction:column;gap:8px;padding:8px 0">
+            <div class="memory-conflicts-list">
               {conflicts.map((c) => (
-                <div key={c.conflict_id} style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+                <div key={c.conflict_id} class="memory-conflict-row">
                   <div class="hint">
                     <strong class="mono">{c.scope}/{c.attr_key}</strong>: {c.existing_content} → {c.proposed_content}
                   </div>
-                  <div style="display:flex;gap:6px">
+                  <div class="memory-conflict-actions">
                     <button type="button" class="btn small primary" onClick={() => onResolveConflict(c.conflict_id, true)}>
                       {t('assistant.adoptNew')}
                     </button>
@@ -1985,15 +2381,27 @@ function OpenVaultTab({ refreshKey }: { refreshKey: number }) {
   )
 }
 
-function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
+export function EgressLedgerTab({ refreshKey }: { refreshKey: number }) {
   const [pulse, setPulse] = useState<AssistantPulse | null>(null)
   const [mind, setMind] = useState<AssistantMindResponse | null>(null)
+  const [failed, setFailed] = useState<unknown>(null)
 
   useEffect(() => {
-    void api.assistantPulse().then(setPulse).catch(() => {})
-    void api.assistantMind().then(setMind).catch(() => {})
+    let alive = true
+    setFailed(null)
+    void Promise.all([api.assistantPulse(), api.assistantMind()])
+      .then(([p, m]) => {
+        if (!alive) return
+        setPulse(p)
+        setMind(m)
+      })
+      .catch((err) => {
+        if (alive) setFailed(err)
+      })
+    return () => { alive = false }
   }, [refreshKey])
 
+  if (failed) return <ErrorState head={false} title={t('memory.egress')} sub="" error={failed instanceof Error ? failed.message : String(failed)} onRetry={() => { setFailed(null); void api.assistantPulse().then(setPulse).catch(setFailed); void api.assistantMind().then(setMind).catch(setFailed) }} />
   if (!pulse || !mind) return <LoadingState title={t('memory.egress')} sub={t('memory.guide.egress')} />
 
   const egress = mind.egress_summary ?? []

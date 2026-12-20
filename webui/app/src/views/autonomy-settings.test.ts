@@ -9,6 +9,7 @@ import {
   levelOptions,
   removeSlot,
   toRequest,
+  toggleAction,
   updateSlot,
   validateSlots,
   type AutonomySlot,
@@ -40,6 +41,14 @@ describe('autonomy schedule form', () => {
     assert.equal(next[1]?.daily_limit_tokens, 20000)
     assert.equal(next[0]?.bucket, slots[0]?.bucket)
     assert.notEqual(next, slots)
+  })
+
+  it('toggles action classes without mutating the input list', () => {
+    const initial = ['browser.read']
+    const added = toggleAction(initial, 'test.run')
+    assert.deepEqual(added, ['browser.read', 'test.run'])
+    assert.deepEqual(initial, ['browser.read'])
+    assert.deepEqual(toggleAction(added, 'browser.read'), ['test.run'])
   })
 
   it('offers execute only when the slot has actions and every one of them is granted', () => {
@@ -86,7 +95,6 @@ describe('autonomy schedule form', () => {
       })],
     }
     assert.deepEqual(toRequest(state), {
-      enabled: true,
       slots: [{
         purpose: 'code_fix', model: '', level: 'execute', allowed_actions: ['test.run'],
         bucket: 'work', daily_limit_tokens: 0, active_hours: '',

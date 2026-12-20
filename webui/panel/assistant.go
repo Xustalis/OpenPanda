@@ -133,6 +133,10 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 	if cards == nil {
 		cards = []proactive.ProactiveCard{}
 	}
+	resolvedCards, _ := loop.ListResolvedCards(ctx, 10)
+	if resolvedCards == nil {
+		resolvedCards = []proactive.ProactiveCard{}
+	}
 
 	intents, _ := intent.NewStore(h.db).List(ctx, "", 20)
 	if intents == nil {
@@ -184,6 +188,7 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"paused":            paused,
 		"cards":             cards,
+		"resolved_cards":    resolvedCards,
 		"intents":           intents,
 		"commitments":       commitments,
 		"schedule":          schedule,
@@ -201,15 +206,16 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 // autonomySlotView is one row of the schedule as the console sees it: what is
 // configured, what it will actually run at, and which Grants it is missing.
 type autonomySlotView struct {
-	Purpose          string   `json:"purpose"`
-	Model            string   `json:"model"`
-	Level            string   `json:"level"`
-	AllowedActions   []string `json:"allowed_actions"`
-	Bucket           string   `json:"bucket"`
-	DailyLimitTokens int64    `json:"daily_limit_tokens"`
-	ActiveHours      string   `json:"active_hours"`
-	EffectiveLevel   string   `json:"effective_level"`
-	MissingGrants    []string `json:"missing_grants"`
+	Pool             *config.ModelPool `json:"pool,omitempty"`
+	Purpose          string            `json:"purpose"`
+	Model            string            `json:"model"`
+	Level            string            `json:"level"`
+	AllowedActions   []string          `json:"allowed_actions"`
+	Bucket           string            `json:"bucket"`
+	DailyLimitTokens int64             `json:"daily_limit_tokens"`
+	ActiveHours      string            `json:"active_hours"`
+	EffectiveLevel   string            `json:"effective_level"`
+	MissingGrants    []string          `json:"missing_grants"`
 }
 
 // autonomyPayload renders the schedule with the vocabulary the form needs:
@@ -219,12 +225,17 @@ type autonomySlotView struct {
 // level the assistant will not run at.
 func (h *handler) autonomyPayload(ctx context.Context) map[string]any {
 	var auto config.AutonomyConfig
+	var registeredModels []config.ModelConfig
+	var locale string
 	models := []string{}
 	h.readCfg(func(c *config.Config) {
 		if c == nil {
 			return
 		}
 		auto = c.Assistant.Autonomy
+		auto.NormalizeForModels(c.Models)
+		registeredModels = append([]config.ModelConfig(nil), c.Models...)
+		locale = c.UI.Locale
 		for _, m := range c.Models {
 			name := strings.TrimSpace(m.Name)
 			if name == "" {
@@ -268,25 +279,111 @@ func (h *handler) autonomyPayload(ctx context.Context) map[string]any {
 			actions = []string{}
 		}
 		slots = append(slots, autonomySlotView{
-			Purpose: s.Purpose, Model: s.Model, Level: s.Level, AllowedActions: actions,
+			Purpose: s.Purpose, Model: s.Model, Pool: s.Pool, Level: s.Level, AllowedActions: actions,
 			Bucket: s.Bucket, DailyLimitTokens: s.DailyLimitTokens, ActiveHours: s.ActiveHours,
 			EffectiveLevel: s.EffectiveLevel(len(missing) == 0, false), MissingGrants: missing,
 		})
 	}
-	return map[string]any{
-		"ok":             true,
-		"tempo":          string(auto.EffectiveTempo()),
-		"enabled":        auto.IsEnabled(),
-		"model_pools":    auto.ModelPools,
-		"model_slots":    config.ModelSlots,
-		"slots":          slots,
-		"purposes":       config.AutonomyPurposes,
-		"levels":         []string{config.AutonomyLevelDraft, config.AutonomyLevelEnqueue, config.AutonomyLevelExecute},
-		"buckets":        []string{"organize", "work"},
-		"action_classes": classes,
-		"models":         models,
-		"grants":         granted,
+	policy := config.InferAutonomyPolicy(auto, registeredModels)
+	summary := config.SummarizeAutonomyPolicy(policy, auto.Slots, granted, registeredModels, locale)
+	active := h.engineModel()
+	pools := auto.ModelPools
+	if pools == nil {
+		pools = map[string]config.ModelPool{}
 	}
+	paused := false
+	var grantsDetail []defense.Grant
+	if h.db != nil {
+		if p, perr := proactive.NewLoopStore(h.db).IsGlobalPaused(ctx); perr == nil {
+			paused = p
+		}
+		if gs, gerr := defense.NewGrantStore(h.db).ListActive(ctx); gerr == nil {
+			grantsDetail = gs
+		}
+	}
+	if grantsDetail == nil {
+		grantsDetail = []defense.Grant{}
+	}
+	return map[string]any{
+		"ok":                true,
+		"tempo":             string(auto.EffectiveTempo()),
+		"enabled":           auto.IsEnabled(),
+		"paused":            paused,
+		"simple_mode":       len(registeredModels) <= 1,
+		"model_pools":       pools,
+		"model_slots":       config.ModelSlots,
+		"slots":             slots,
+		"purposes":          config.AutonomyPurposes,
+		"levels":            []string{config.AutonomyLevelDraft, config.AutonomyLevelEnqueue, config.AutonomyLevelExecute},
+		"buckets":           []string{"organize", "work"},
+		"action_classes":    classes,
+		"models":            models,
+		"grants":            granted,
+		"grants_detail":     grantsDetail,
+		"policy":            policy,
+		"summary":           summary,
+		"recommended_model": config.RecommendBackgroundModel(registeredModels, config.ModelStrategyAuto),
+		"local_model":       config.RecommendBackgroundModel(registeredModels, config.ModelStrategyLocalOnly),
+		"registered_models": registeredModelsView(registeredModels, active),
+		"effective_models":  auto.EffectiveSlotModels(activeModelID(active)),
+	}
+}
+
+// assistantInterpretAutonomy serves POST /api/assistant/autonomy/interpret —
+// previews how a plain-language instruction updates the smart autonomy policy
+// without saving until the user confirms.
+func (h *handler) assistantInterpretAutonomy(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	text := strings.TrimSpace(body.Text)
+	if text == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("instruction text must not be empty"))
+		return
+	}
+	var auto config.AutonomyConfig
+	var registeredModels []config.ModelConfig
+	var locale string
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		auto = c.Assistant.Autonomy
+		auto.NormalizeForModels(c.Models)
+		registeredModels = append([]config.ModelConfig(nil), c.Models...)
+		locale = c.UI.Locale
+	})
+	granted := h.activeGrantNames(r.Context())
+	base := config.InferAutonomyPolicy(auto, registeredModels)
+	next, changes := config.InterpretAutonomyNL(base, text, registeredModels)
+	previewSlots := config.SynthesizeAutonomySlots(next, registeredModels, granted)
+	summary := config.SummarizeAutonomyPolicy(next, previewSlots, granted, registeredModels, locale)
+	writeJSON(w, map[string]any{
+		"ok":         true,
+		"policy":     next,
+		"changes":    changes,
+		"summary":    summary,
+		"slot_count": len(previewSlots),
+	})
+}
+
+func (h *handler) activeGrantNames(ctx context.Context) []string {
+	if h.db == nil {
+		return nil
+	}
+	store := defense.NewGrantStore(h.db)
+	var out []string
+	for name := range defense.BuiltinActionClasses {
+		if ok, err := store.HasActiveGrant(ctx, name); err == nil && ok {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // assistantGetAutonomy serves GET /api/assistant/autonomy — the model schedule.
@@ -298,26 +395,7 @@ func (h *handler) assistantGetAutonomy(w http.ResponseWriter, r *http.Request) {
 // schedule, writes it to config.yaml (comments elsewhere survive) and applies
 // it to the running config.
 func (h *handler) assistantSaveAutonomy(w http.ResponseWriter, r *http.Request) {
-	var req config.AutonomyConfig
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
-		return
-	}
-	if err := req.Validate(); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if h.configPath != "" {
-		if err := config.UpdateAutonomySection(h.configPath, req); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-	}
-	if err := h.mutateCfgErr(func(c *config.Config) error {
-		c.Assistant.Autonomy = req
-		return nil
-	}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+	if !h.saveAutonomyPatch(w, r) {
 		return
 	}
 	writeJSON(w, h.autonomyPayload(r.Context()))
@@ -327,66 +405,134 @@ func (h *handler) assistantSaveAutonomy(w http.ResponseWriter, r *http.Request) 
 // active tempo tier and 6-slot model pool bindings.
 func (h *handler) assistantGetModelPools(w http.ResponseWriter, r *http.Request) {
 	var auto config.AutonomyConfig
+	var modelCount int
+	var registeredModels []config.ModelConfig
 	h.readCfg(func(c *config.Config) {
 		if c != nil {
 			auto = c.Assistant.Autonomy
-			auto.Normalize()
+			auto.NormalizeForModels(c.Models)
+			modelCount = len(c.Models)
+			registeredModels = append([]config.ModelConfig(nil), c.Models...)
 		}
 	})
 	pools := auto.ModelPools
 	if pools == nil {
 		pools = map[string]config.ModelPool{}
 	}
+	active := h.engineModel()
 	writeJSON(w, map[string]any{
-		"ok":          true,
-		"tempo":       string(auto.EffectiveTempo()),
-		"model_slots": config.ModelSlots,
-		"model_pools": pools,
+		"ok":                true,
+		"tempo":             string(auto.EffectiveTempo()),
+		"simple_mode":       modelCount <= 1,
+		"model_slots":       config.ModelSlots,
+		"model_pools":       pools,
+		"registered_models": registeredModelsView(registeredModels, active),
+		"effective_models":  auto.EffectiveSlotModels(activeModelID(active)),
 	})
 }
 
 // assistantSaveModelPools serves PUT /api/assistant/model-pools — updates
 // tempo and model_pools inside assistant.autonomy while preserving YAML comments.
 func (h *handler) assistantSaveModelPools(w http.ResponseWriter, r *http.Request) {
+	if h.saveAutonomyPatch(w, r) {
+		h.assistantGetModelPools(w, r)
+	}
+}
+
+// Keep changes from the two settings panels independent. A schedule-only save
+// must never reset a tier, discard a pool, or re-enable a paused assistant.
+func (h *handler) saveAutonomyPatch(w http.ResponseWriter, r *http.Request) bool {
 	var req struct {
+		Enabled    *bool                       `json:"enabled"`
+		Slots      *[]config.AutonomySlot      `json:"slots"`
+		Policy     *config.AutonomyPolicy      `json:"policy"`
 		Tempo      config.Tempo                `json:"tempo"`
 		ModelPools map[string]config.ModelPool `json:"model_pools"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
-		return
+		return false
 	}
+	h.autonomyMu.Lock()
+	defer h.autonomyMu.Unlock()
 	var updated config.AutonomyConfig
+	var registeredModels []config.ModelConfig
 	h.readCfg(func(c *config.Config) {
 		if c != nil {
 			updated = c.Assistant.Autonomy
+			registeredModels = append([]config.ModelConfig(nil), c.Models...)
 		}
 	})
+	if req.Policy != nil {
+		if config.LocalOnlyMissingModel(*req.Policy, registeredModels) {
+			writeErr(w, http.StatusBadRequest, errors.New("local_only model strategy requires a local model (such as Ollama or LM Studio) registered in Models"))
+			return false
+		}
+		prevPolicy := config.InferAutonomyPolicy(updated, registeredModels)
+		granted := h.activeGrantNames(r.Context())
+		updated.Tempo, updated.LegacyEnabled = req.Policy.Tempo, false
+		updated.Slots = config.SynthesizeAutonomySlots(*req.Policy, registeredModels, granted)
+		// When the user explicitly switches ModelStrategy in Autonomy Settings,
+		// clear conflicting LLM model_pools (preserving embedding) so the new
+		// strategy actually takes effect instead of being silently shadowed.
+		if req.ModelPools == nil &&
+			strings.TrimSpace(req.Policy.ModelStrategy) != "" &&
+			strings.TrimSpace(req.Policy.ModelStrategy) != strings.TrimSpace(prevPolicy.ModelStrategy) &&
+			len(updated.ModelPools) > 0 {
+			kept := map[string]config.ModelPool{}
+			if emb, ok := updated.ModelPools["embedding"]; ok {
+				kept["embedding"] = emb
+			}
+			updated.ModelPools = kept
+		}
+	}
+	if req.Slots != nil {
+		updated.Slots = *req.Slots
+	}
 	if req.Tempo != "" {
-		updated.Tempo = req.Tempo
+		updated.Tempo, updated.LegacyEnabled = req.Tempo, false
+	} else if req.Enabled != nil && *req.Enabled != updated.IsEnabled() {
+		updated.Tempo, updated.LegacyEnabled = config.TempoOff, false
+		if *req.Enabled {
+			updated.Tempo = config.TempoBalanced
+		}
 	}
 	if req.ModelPools != nil {
 		updated.ModelPools = req.ModelPools
 	}
-	updated.Normalize()
-	if err := updated.Validate(); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if h.configPath != "" {
-		if err := config.UpdateAutonomySection(h.configPath, updated); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
+	explicitTempo := req.Tempo != "" || req.Policy != nil || req.Enabled != nil
+	if explicitTempo && len(registeredModels) <= 1 && updated.EffectiveTempo() != config.TempoOff {
+		if len(registeredModels) == 0 || updated.EffectiveTempo() != config.TempoLight {
+			writeErr(w, http.StatusBadRequest, errors.New("only one model is registered: choose the light cadence, or register a second model to use balanced or abundant"))
+			return false
 		}
 	}
+	updated.NormalizeForModels(registeredModels)
+	if err := updated.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return false
+	}
+	if err := updated.ValidateModels(registeredModels); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return false
+	}
+	// Persist config.yaml inside mutateCfgErr so concurrent model edits and
+	// autonomy/model-pool saves serialize under one lock without lost updates.
+	var writeStatus = http.StatusInternalServerError
 	if err := h.mutateCfgErr(func(c *config.Config) error {
+		if h.configPath != "" {
+			if err := config.UpdateAutonomySection(h.configPath, updated); err != nil {
+				writeStatus = http.StatusBadRequest
+				return err
+			}
+		}
 		c.Assistant.Autonomy = updated
 		return nil
 	}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
+		writeErr(w, writeStatus, err)
+		return false
 	}
-	h.assistantGetModelPools(w, r)
+	return true
 }
 
 // assistantCapture serves POST /api/assistant/capture — 0.5s instant capture
@@ -515,7 +661,11 @@ func (h *handler) assistantMemorySearch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	hits, err := memory.NewLongTermStore(h.db).SearchHybrid(r.Context(), q, nil, 10)
+	hits, err := memory.NewLongTermStore(h.db).Search(r.Context(), memory.SearchOptions{
+		Query:          q,
+		TopK:           10,
+		IncludePrivate: true,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -528,12 +678,56 @@ func (h *handler) assistantMemorySearch(w http.ResponseWriter, r *http.Request) 
 
 type factResponse struct {
 	memory.LongTermFact
-	Category string `json:"category"`
+	Category   string `json:"category"`
+	Subject    string `json:"subject,omitempty"`
+	Visibility string `json:"visibility,omitempty"`
+	Lifecycle  string `json:"lifecycle,omitempty"`
+}
+
+func entryCategoryForUI(e memory.Entry) string {
+	switch strings.ToLower(strings.TrimSpace(e.Category)) {
+	case "preference", "taste", "style", "convention":
+		return "preferences"
+	case "project", "environment", "workflow", "tool":
+		return "projects"
+	case "milestone", "event", "schedule":
+		return "events"
+	}
+	sub := strings.ToLower(strings.TrimSpace(e.Subject))
+	switch {
+	case strings.HasPrefix(sub, "project:"):
+		return "projects"
+	case sub == "self":
+		return "preferences"
+	}
+	return memory.FactCategory(e.Subject, e.AttrKey)
+}
+
+func entryToFactResponse(e memory.Entry) factResponse {
+	return factResponse{
+		LongTermFact: memory.LongTermFact{
+			FactID:            e.EntryID,
+			Scope:             e.Subject,
+			AttrKey:           e.AttrKey,
+			Content:           e.Content,
+			Confidence:        e.Confidence,
+			ProvenanceTier:    e.OriginClass,
+			ShareableToAgents: e.Shareable,
+			ValidFrom:         e.ValidFrom,
+			ValidTo:           e.ValidTo,
+			UpdatedAt:         e.UpdatedAt,
+		},
+		Category:   entryCategoryForUI(e),
+		Subject:    e.Subject,
+		Visibility: string(e.Visibility),
+		Lifecycle:  e.Lifecycle,
+	}
 }
 
 // assistantListFacts serves GET /api/assistant/memory/facts — returns all active
-// organized long-term facts (with computed category) plus recent episodes so the
-// unified Memory view renders one clean, editable source of truth.
+// V92 curated memory_entries (including local owner private entries) merged
+// with any legacy memory_facts, plus recent episodes so the unified Memory view
+// renders one clean, editable source of truth.
 func (h *handler) assistantListFacts(w http.ResponseWriter, r *http.Request) {
 	if h.db == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
@@ -541,16 +735,35 @@ func (h *handler) assistantListFacts(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	lt := memory.NewLongTermStore(h.db)
+	entries, err := lt.ListEntries(ctx, memory.EntryFilter{
+		Visibility: []memory.Visibility{memory.VisibilityPersonalCircle, memory.VisibilityShared, memory.VisibilityPrivate},
+		Limit:      200,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	out := make([]factResponse, 0, len(entries))
+	seenContent := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		out = append(out, entryToFactResponse(e))
+		seenContent[strings.ToLower(strings.TrimSpace(e.Content))] = true
+	}
 	facts, err := lt.ListActiveFacts(ctx, "", 200)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	out := make([]factResponse, 0, len(facts))
 	for _, f := range facts {
+		norm := strings.ToLower(strings.TrimSpace(f.Content))
+		if seenContent[norm] {
+			continue
+		}
+		seenContent[norm] = true
 		out = append(out, factResponse{
 			LongTermFact: f,
 			Category:     memory.FactCategory(f.Scope, f.AttrKey),
+			Subject:      f.Scope,
 		})
 	}
 	episodes, err := lt.RecentEpisodes(ctx, 40)
@@ -570,58 +783,110 @@ func (h *handler) assistantCreateFact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 		return
 	}
+	if !memory.IsDefaultPrimary() {
+		writeErr(w, http.StatusConflict, memory.ErrNotPrimaryBrain)
+		return
+	}
 	var body struct {
-		Content  string `json:"content"`
-		Category string `json:"category"`
+		Content    string `json:"content"`
+		Category   string `json:"category"`
+		Subject    string `json:"subject"`
+		Visibility string `json:"visibility"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	content := strings.TrimSpace(body.Content)
-	if content == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("content is required"))
+	if err := memory.ValidateEntryLineText(content); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	prefix := "user.note."
+	entryCat := "fact"
+	subject := "user"
+	vaultFile := "USER.md"
 	shareable := false
-	switch strings.ToLower(strings.TrimSpace(body.Category)) {
+	catLower := strings.ToLower(strings.TrimSpace(body.Category))
+	switch catLower {
 	case "preferences":
 		prefix = "preference.note."
+		entryCat = "preference"
+		vaultFile = "USER.md"
 		shareable = true
 	case "projects":
 		prefix = "project.note."
+		entryCat = "project"
+		subject = "world"
+		vaultFile = "MEMORY.md"
 		shareable = true
 	case "events":
 		prefix = "event.note."
+		entryCat = "milestone"
+		vaultFile = "USER.md"
+	}
+	if rawSub := strings.ToLower(strings.TrimSpace(body.Subject)); rawSub != "" {
+		if !memory.ValidSubject(rawSub) {
+			writeErr(w, http.StatusBadRequest, errors.New("invalid subject"))
+			return
+		}
+		subject = rawSub
+		if rawSub == "self" || rawSub == "world" || strings.HasPrefix(rawSub, "project:") {
+			vaultFile = "MEMORY.md"
+		} else {
+			vaultFile = "USER.md"
+		}
 	}
 	sum := sha256.Sum256([]byte(strings.ToLower(content)))
 	attrKey := prefix + hex.EncodeToString(sum[:4])
-	if fact, err := memory.ClassifyFact(content, "", ""); err == nil {
-		attrKey = fact.ID()
+	if subject == "user" && catLower != "projects" && catLower != "events" {
+		if fact, err := memory.ClassifyFact(content, "", ""); err == nil && fact.Category != "" {
+			// Avoid cross-category collision that could supersede an unrelated curated key.
+			if (catLower == "" || catLower == "about" && (fact.Category == "identity" || fact.Category == "personal")) ||
+				(catLower == "preferences" && (fact.Category == "preference" || fact.Category == "convention")) {
+				attrKey = fact.ID()
+			}
+		}
 	}
-	saved, err := memory.NewLongTermStore(h.db).UpsertFact(r.Context(), memory.LongTermFact{
-		Scope:             "user",
-		AttrKey:           attrKey,
-		Content:           content,
-		Confidence:        0.95,
-		ProvenanceTier:    "user_direct",
-		ShareableToAgents: shareable,
-	})
+	vis := memory.NormalizeVisibility(memory.Visibility(body.Visibility))
+	if vis == memory.VisibilityPrivate {
+		shareable = false
+	}
+	entry := memory.Entry{
+		File:        vaultFile,
+		Subject:     subject,
+		Category:    entryCat,
+		AttrKey:     attrKey,
+		Content:     content,
+		Confidence:  0.95,
+		OriginClass: string(memory.OriginOwner),
+		SessionKind: string(memory.SessionInteractive),
+		Asserted:    true,
+		Shareable:   shareable,
+		Visibility:  vis,
+		Lifecycle:   memory.LifecycleDurable,
+	}
+	lt := memory.NewLongTermStore(h.db)
+	saved, err := lt.AppendEntryToVaultCAS(r.Context(), memory.NewVault(h.vaultRoot()), entry, "")
 	if err != nil {
 		if errors.Is(err, security.ErrS0Blocked) {
 			writeErr(w, http.StatusUnprocessableEntity, err)
 			return
 		}
+		if errors.Is(err, memory.ErrNotPrimaryBrain) {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	resp := entryToFactResponse(saved)
+	if strings.TrimSpace(body.Category) != "" {
+		resp.Category = strings.ToLower(strings.TrimSpace(body.Category))
+	}
 	writeJSON(w, map[string]any{
-		"ok": true,
-		"fact": factResponse{
-			LongTermFact: saved,
-			Category:     memory.FactCategory(saved.Scope, saved.AttrKey),
-		},
+		"ok":   true,
+		"fact": resp,
 	})
 }
 
@@ -631,15 +896,74 @@ func (h *handler) assistantUpdateFact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 		return
 	}
+	if !memory.IsDefaultPrimary() {
+		writeErr(w, http.StatusConflict, memory.ErrNotPrimaryBrain)
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Content string `json:"content"`
+		Content    string `json:"content"`
+		Visibility string `json:"visibility"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	updated, err := memory.NewLongTermStore(h.db).UpdateFactContent(r.Context(), id, body.Content)
+	content := strings.TrimSpace(body.Content)
+	if err := memory.ValidateEntryLineText(content); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
+		return
+	}
+	lt := memory.NewLongTermStore(h.db)
+	if existing, gerr := lt.GetEntry(r.Context(), id); gerr == nil && existing.EntryID != "" {
+		if existing.Status != memory.EntryStatusActive {
+			writeErr(w, http.StatusNotFound, sql.ErrNoRows)
+			return
+		}
+		now := time.Now().Unix()
+		updatedEntry := existing
+		updatedEntry.Content = content
+		updatedEntry.UpdatedAt = now
+		if rawVis := strings.TrimSpace(body.Visibility); rawVis != "" {
+			vis := memory.NormalizeVisibility(memory.Visibility(rawVis))
+			updatedEntry.Visibility = vis
+			if vis == memory.VisibilityPrivate {
+				updatedEntry.Shareable = false
+			}
+		}
+		updatedEntry.ContentSHA256 = memory.EntryLineHash(updatedEntry)
+		if verr := memory.ReplaceEntryLineInVault(memory.NewVault(h.vaultRoot()), existing, updatedEntry); verr != nil {
+			writeErr(w, http.StatusInternalServerError, verr)
+			return
+		}
+		shareableInt := 0
+		if updatedEntry.Shareable {
+			shareableInt = 1
+		}
+		if _, uerr := h.db.ExecContext(r.Context(),
+			`UPDATE memory_entries SET content = ?, content_sha256 = ?, visibility = ?, shareable = ?, updated_at = ? WHERE entry_id = ? AND status = 'active'`,
+			updatedEntry.Content, updatedEntry.ContentSHA256, string(updatedEntry.Visibility), shareableInt, now, id); uerr != nil {
+			_ = memory.ReplaceEntryLineInVault(memory.NewVault(h.vaultRoot()), updatedEntry, existing)
+			writeErr(w, http.StatusInternalServerError, uerr)
+			return
+		}
+		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_fts WHERE doc_id = ?`, id)
+		_, _ = h.db.ExecContext(r.Context(),
+			`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'entry', ?, ?)`,
+			id, existing.Subject, memory.PreTokenizeFTS(existing.AttrKey+" "+content))
+		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
+		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, "trig:"+id)
+		writeJSON(w, map[string]any{
+			"ok":   true,
+			"fact": entryToFactResponse(updatedEntry),
+		})
+		return
+	}
+	updated, err := lt.UpdateFactContent(r.Context(), id, content)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, err)
@@ -667,8 +991,34 @@ func (h *handler) assistantDeleteFact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 		return
 	}
+	if !memory.IsDefaultPrimary() {
+		writeErr(w, http.StatusConflict, memory.ErrNotPrimaryBrain)
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if err := memory.NewLongTermStore(h.db).ForgetFact(r.Context(), id); err != nil {
+	lt := memory.NewLongTermStore(h.db)
+	if existing, gerr := lt.GetEntry(r.Context(), id); gerr == nil && existing.EntryID != "" {
+		now := time.Now().Unix()
+		if _, err := h.db.ExecContext(r.Context(),
+			`UPDATE memory_entries SET status = ?, valid_to = ?, updated_at = ? WHERE entry_id = ?`,
+			memory.EntryStatusSuperseded, now, now, id); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_fts WHERE doc_id = ?`, id)
+		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
+		_, _ = h.db.ExecContext(r.Context(), `DELETE FROM memory_vectors WHERE doc_id = ?`, "trig:"+id)
+		if _, terr := h.db.ExecContext(r.Context(),
+			`INSERT OR REPLACE INTO memory_sync_tombstones(kind, item_id, deleted_at) VALUES('entry', ?, ?)`,
+			id, now); terr != nil {
+			writeErr(w, http.StatusInternalServerError, terr)
+			return
+		}
+		memory.RemoveEntryFromVault(memory.NewVault(h.vaultRoot()), existing)
+		writeJSON(w, map[string]any{"ok": true, "deleted": id})
+		return
+	}
+	if err := lt.ForgetFact(r.Context(), id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, err)
 			return
@@ -702,8 +1052,14 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 	ctx := r.Context()
 
 	if hermes := h.memoryHermes(); hermes != nil {
+		skipPrivate := func(line string) bool {
+			return strings.Contains(strings.ToLower(line), "visibility:private")
+		}
 		if u, err := hermes.LoadUser(); err == nil {
 			for _, e := range u.Entries {
+				if skipPrivate(e) {
+					continue
+				}
 				if fact, ferr := memory.ClassifyFact(e, "", ""); ferr == nil && (fact.Category == "preference" || fact.Category == "convention") {
 					in.Preferences = append(in.Preferences, fact.Text)
 				} else {
@@ -713,6 +1069,9 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 		}
 		if m, err := hermes.LoadMemory(); err == nil {
 			for _, e := range m.Entries {
+				if skipPrivate(e) {
+					continue
+				}
 				if fact, ferr := memory.ClassifyFact(e, "", ""); ferr == nil && (fact.Category == "project" || fact.Category == "environment") {
 					in.Projects = append(in.Projects, fact.Text)
 				} else {
@@ -723,7 +1082,11 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 		if names, err := hermes.ListTopics(); err == nil {
 			for _, name := range names {
 				if tp, err := hermes.LoadTopic(name); err == nil {
-					in.Projects = append(in.Projects, tp.Entries...)
+					for _, e := range tp.Entries {
+						if !skipPrivate(e) {
+							in.Projects = append(in.Projects, e)
+						}
+					}
 				}
 			}
 		}
@@ -731,6 +1094,22 @@ func (h *handler) collectNarrativeInputs(r *http.Request) memory.NarrativeInputs
 
 	if h.db != nil {
 		lt := memory.NewLongTermStore(h.db)
+		// Include non-private V92 curated entries first (never leak private
+		// entries into NARRATIVE.md since Vault files replicate across mesh).
+		if entries, err := lt.ListEntries(ctx, memory.EntryFilter{Limit: 200}); err == nil {
+			for _, e := range entries {
+				switch entryCategoryForUI(e) {
+				case "about":
+					in.About = append(in.About, e.Content)
+				case "preferences":
+					in.Preferences = append(in.Preferences, e.Content)
+				case "projects":
+					in.Projects = append(in.Projects, e.Content)
+				default:
+					in.Recent = append(in.Recent, e.Content)
+				}
+			}
+		}
 		if facts, err := lt.ListActiveFacts(ctx, "", 200); err == nil {
 			for _, f := range facts {
 				switch memory.FactCategory(f.Scope, f.AttrKey) {
@@ -774,11 +1153,13 @@ func (h *handler) assistantGetNarrative(w http.ResponseWriter, r *http.Request) 
 	sourceHash := in.ComputeSourceHash()
 	locale := strings.TrimSpace(r.URL.Query().Get("locale"))
 
-	if strings.TrimSpace(doc.Content) == "" && in.HasMeaningfulContent() {
+	if strings.TrimSpace(doc.Content) == "" && !doc.UserEdited && in.HasMeaningfulContent() {
 		doc.Content = memory.ComposeFallbackNarrative(in, locale)
 		doc.GeneratedBy = "auto"
 		doc.SourceHash = sourceHash
 		doc.Stale = doc.Content != ""
+	} else if !doc.UserEdited && doc.Content != "" && !in.HasMeaningfulContent() {
+		doc.Stale = true
 	} else {
 		doc.Stale = !doc.UserEdited && in.HasMeaningfulContent() && doc.SourceHash != sourceHash
 	}
@@ -791,6 +1172,10 @@ func (h *handler) assistantGetNarrative(w http.ResponseWriter, r *http.Request) 
 // assistantSaveNarrative serves PUT /api/assistant/memory/narrative — saves
 // direct paragraph edits by the user with SHA-256 CAS protection.
 func (h *handler) assistantSaveNarrative(w http.ResponseWriter, r *http.Request) {
+	if !memory.IsDefaultPrimary() {
+		writeErr(w, http.StatusConflict, memory.ErrNotPrimaryBrain)
+		return
+	}
 	var body struct {
 		Content        string `json:"content"`
 		ExpectedSHA256 string `json:"expected_sha256"`
@@ -824,6 +1209,10 @@ func (h *handler) assistantSaveNarrative(w http.ResponseWriter, r *http.Request)
 // weaves accumulated memories into fresh, natural multi-paragraph prose using the
 // configured model when available (under BucketOrganize) or clean fallback prose.
 func (h *handler) assistantSynthesizeNarrative(w http.ResponseWriter, r *http.Request) {
+	if !memory.IsDefaultPrimary() {
+		writeErr(w, http.StatusConflict, memory.ErrNotPrimaryBrain)
+		return
+	}
 	var body struct {
 		Locale string `json:"locale"`
 	}
@@ -847,6 +1236,16 @@ func (h *handler) assistantSynthesizeNarrative(w http.ResponseWriter, r *http.Re
 		h.readCfg(func(c *config.Config) {
 			if c != nil && strings.TrimSpace(c.Model.Model) != "" {
 				if cl, err := entry.NewClient(c.Model); err == nil {
+					if h.db != nil {
+						cl.SetEgressHooks(&entry.EgressHooks{
+							Ledger:   security.NewEgressLedger(h.db),
+							Budgets:  proactive.NewBudgetManager(h.db),
+							Bucket:   proactive.BucketOrganize,
+							Source:   "narrative_synthesize",
+							Purpose:  "organize",
+							RedactS1: true,
+						})
+					}
 					completer = cl
 				}
 			}
@@ -862,10 +1261,21 @@ func (h *handler) assistantSynthesizeNarrative(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if by == "llm" && h.db != nil {
-		_ = proactive.NewBudgetManager(h.db).Consume(r.Context(), proactive.BucketOrganize, int64(len(prose)/3+250))
+	// entry.EgressHooks already debits BucketOrganize when the LLM runs, so do
+	// not double-debit here. Preserve CAS and user_edited when fallback keeps
+	// the user's prose intact.
+	nextUserEdited := existing.UserEdited && (by == "user" || strings.TrimSpace(prose) == strings.TrimSpace(existing.Content))
+	saved, err := v.WriteNarrativeCAS(existing.SHA256, prose, sourceHash, by, nextUserEdited)
+	if errors.Is(err, security.ErrS0Blocked) {
+		writeErr(w, http.StatusUnprocessableEntity, err)
+		return
 	}
-	saved, err := v.WriteNarrativeCAS("", prose, sourceHash, by, false)
+	if errors.Is(err, memory.ErrVaultConflict) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "conflict": true, "conflict_copy": filepath.Base(saved.Path)})
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -928,7 +1338,28 @@ func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 		id := strings.TrimSpace(r.PathValue("id"))
 		loop := proactive.NewLoopStore(h.db)
 		card, cardErr := loop.GetCard(ctx, id)
+		if cardErr != nil {
+			if errors.Is(cardErr, sql.ErrNoRows) {
+				writeErr(w, http.StatusNotFound, errors.New("proactive card not found"))
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, cardErr)
+			return
+		}
 		if err := loop.ResolveCard(ctx, id, status); err != nil {
+			if errors.Is(err, proactive.ErrCardNotFound) {
+				writeErr(w, http.StatusNotFound, err)
+				return
+			}
+			if errors.Is(err, proactive.ErrCardAlreadyResolved) {
+				writeJSON(w, map[string]any{
+					"ok":               true,
+					"card_id":          id,
+					"status":           card.Status,
+					"already_resolved": true,
+				})
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -949,6 +1380,13 @@ func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 			)
 		}
 
+		// Sync mirrored collider proposal when resolving "col-<id>" card.
+		if strings.HasPrefix(id, "col-") {
+			propID := strings.TrimPrefix(id, "col-")
+			col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.vaultRoot()), nil, memory.ColliderOptions{})
+			_ = col.UpdateProposalStatus(ctx, propID, status)
+		}
+
 		appliedPath := ""
 		var appliedFiles []string
 		if status == "accepted" && cardErr == nil && strings.TrimSpace(card.ArtifactPath) != "" {
@@ -957,7 +1395,12 @@ func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 				slug := filepath.Base(filepath.Clean(card.ArtifactPath))
 				if slug != "" && slug != "." && slug != ".." {
 					destDir := filepath.Join(workRoot, "deliverables", slug)
-					if files, cerr := copyRegularFilesFlat(card.ArtifactPath, destDir); cerr == nil && len(files) > 0 {
+					files, cerr := copyRegularFilesFlat(card.ArtifactPath, destDir)
+					if cerr != nil {
+						writeErr(w, http.StatusInternalServerError, fmt.Errorf("apply draft deliverables: %w", cerr))
+						return
+					}
+					if len(files) > 0 {
 						appliedPath = destDir
 						appliedFiles = files
 					}
@@ -1075,14 +1518,41 @@ func (h *handler) assistantEditCardDraft(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
+	if card.Status != "pending" {
+		writeErr(w, http.StatusConflict, errors.New("only pending proactive cards can be edited"))
+		return
+	}
 	specRoot, _ := h.speculativeAndWorkRoots()
 	if strings.TrimSpace(card.ArtifactPath) == "" || !isConfinedUnder(card.ArtifactPath, specRoot) {
 		writeErr(w, http.StatusForbidden, errors.New("card artifact path is outside speculative sandbox"))
 		return
 	}
 	target := filepath.Join(card.ArtifactPath, name)
-	origBytes, _ := os.ReadFile(target)
-	if err := os.WriteFile(target, []byte(body.Content), 0o600); err != nil {
+	info, lerr := os.Lstat(target)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			writeErr(w, http.StatusNotFound, errors.New("draft file not found"))
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, lerr)
+		return
+	}
+	if !info.Mode().IsRegular() {
+		writeErr(w, http.StatusForbidden, errors.New("only regular draft files can be edited"))
+		return
+	}
+	origBytes, readErr := os.ReadFile(target)
+	if readErr != nil {
+		writeErr(w, http.StatusInternalServerError, readErr)
+		return
+	}
+	tmpPath := target + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(body.Content), 0o600); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1161,16 +1631,38 @@ func (h *handler) assistantDecisionOutcome(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body struct {
-		Chosen   decision.Candidate `json:"chosen"`
-		Rejected decision.Candidate `json:"rejected"`
-		Tainted  bool               `json:"tainted"`
+		Dilemma       string             `json:"dilemma"`
+		RecommendedID string             `json:"recommended_id"`
+		Chosen        decision.Candidate `json:"chosen"`
+		Rejected      decision.Candidate `json:"rejected"`
+		Tainted       bool               `json:"tainted"`
+		DwellMS       *int64             `json:"dwell_ms"`
+		EditRatio     float64            `json:"edit_ratio"`
+		Reversed      bool               `json:"reversed"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	dwell := int64(5000)
+	if body.DwellMS != nil {
+		dwell = *body.DwellMS
+	}
+	dilemma := strings.TrimSpace(body.Dilemma)
+	if dilemma == "" {
+		dilemma = strings.TrimSpace(body.Chosen.Title + " vs " + body.Rejected.Title)
+	}
+	recID := strings.TrimSpace(body.RecommendedID)
+	if recID == "" {
+		recID = body.Chosen.ID
+	}
 	eng := decision.NewEngine(h.db)
-	if err := eng.LearnFromOutcome(r.Context(), body.Chosen, body.Rejected, body.Tainted); err != nil {
+	learned, err := eng.LearnFromDeliberateOutcome(r.Context(), dilemma, recID, body.Chosen, body.Rejected, decision.AcceptanceSignal{
+		DwellMS:   dwell,
+		EditRatio: body.EditRatio,
+		Reversed:  body.Reversed,
+	}, body.Tainted)
+	if err != nil {
 		if errors.Is(err, decision.ErrTaintedWeightMutation) {
 			writeErr(w, http.StatusForbidden, err)
 			return
@@ -1178,7 +1670,7 @@ func (h *handler) assistantDecisionOutcome(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "weights": eng.LoadWeights(r.Context())})
+	writeJSON(w, map[string]any{"ok": true, "learned": learned, "weights": eng.LoadWeights(r.Context())})
 }
 
 // assistantBrainStatus serves GET /api/assistant/brain for multi-device peer sync.
@@ -1380,6 +1872,10 @@ func (h *handler) assistantVault(w http.ResponseWriter, r *http.Request) {
 
 // assistantSaveVaultProfile serves POST /api/assistant/vault/{name} with CAS conflict preservation.
 func (h *handler) assistantSaveVaultProfile(w http.ResponseWriter, r *http.Request) {
+	if !memory.IsDefaultPrimary() {
+		writeErr(w, http.StatusConflict, memory.ErrNotPrimaryBrain)
+		return
+	}
 	name := strings.TrimSpace(r.PathValue("name"))
 	var body struct {
 		ExpectedSHA256 string `json:"expected_sha256"`
@@ -1473,11 +1969,17 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 	var imapAccounts []proactive.IMAPTarget
 	var specRoot string
 	var calDir string
+	var embEndpoint, embModel string
 	var completer memory.PromptCompleter
+	var autoCfg config.AutonomyConfig
+	var tempoOff bool
 	h.readCfg(func(c *config.Config) {
 		if c == nil {
 			return
 		}
+		autoCfg = c.Assistant.Autonomy
+		autoCfg.NormalizeForModels(c.Models)
+		tempoOff = autoCfg.EffectiveTempo() == config.TempoOff
 		if wp := strings.TrimSpace(c.Storage.WorkPath); wp != "" {
 			watchDirs = append(watchDirs, wp)
 		}
@@ -1517,12 +2019,42 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
-		if mc := c.Model; strings.TrimSpace(mc.Model) != "" {
-			if cl, err := entry.NewClient(mc); err == nil {
-				completer = cl
+		embEndpoint, embModel = autoCfg.ResolveEmbeddingPool(c.Models)
+		if !tempoOff {
+			models := make(map[string]func() memory.PromptCompleter, len(c.Models))
+			for _, m := range c.Models {
+				mc := m
+				alias := strings.TrimSpace(mc.Alias())
+				if alias == "" || strings.TrimSpace(mc.Model) == "" {
+					continue
+				}
+				models[alias] = func() memory.PromptCompleter {
+					cl, err := entry.NewClient(mc)
+					if err != nil {
+						return nil
+					}
+					return cl
+				}
 			}
+			var fb func() memory.PromptCompleter
+			if mc := c.Model; strings.TrimSpace(mc.Model) != "" {
+				fb = func() memory.PromptCompleter {
+					cl, err := entry.NewClient(mc)
+					if err != nil {
+						return nil
+					}
+					return cl
+				}
+			}
+			router := proactive.NewModelRouter(h.db, autoCfg, models, fb, time.Now).
+				WithTempoGate(proactive.NewTempoGate(autoCfg))
+			completer = router.PurposeClient("sensory")
 		}
 	})
+	if tempoOff {
+		writeErr(w, http.StatusConflict, errors.New("autonomy tempo is off; enable light, balanced, or abundant before running a sensory scan"))
+		return
+	}
 	if calDir == "" {
 		calDir = h.calendarsDir()
 	}
@@ -1535,19 +2067,21 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		browserDriver = ego
 	}
 	runner := proactive.NewSensoryRunner(h.db, proactive.SensoryRunnerConfig{
-		WatchDirs:       watchDirs,
-		WatchURLs:       watchURLs,
-		RSSFeeds:        rssFeeds,
-		VaultMounts:     vaultMounts,
-		Vault:           memory.NewVault(vaultRoot),
-		IMAPAccounts:    imapAccounts,
-		SpeculativeRoot: specRoot,
-		CalendarDir:     calDir,
+		WatchDirs:         watchDirs,
+		WatchURLs:         watchURLs,
+		RSSFeeds:          rssFeeds,
+		VaultMounts:       vaultMounts,
+		Vault:             memory.NewVault(vaultRoot),
+		IMAPAccounts:      imapAccounts,
+		SpeculativeRoot:   specRoot,
+		CalendarDir:       calDir,
+		EmbeddingEndpoint: embEndpoint,
+		EmbeddingModel:    embModel,
 		ResolveCompleter: func() memory.PromptCompleter {
 			return completer
 		},
 		Browser: browserDriver,
-	})
+	}).WithTempoGate(proactive.NewTempoGate(autoCfg))
 	created, err := runner.RunOnce(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -1590,9 +2124,13 @@ func (h *handler) assistantMind(w http.ResponseWriter, r *http.Request) {
 	if egress == nil {
 		egress = []security.EgressProviderSummary{}
 	}
+	twinSnap, _ := cognition.NewTwinStore(h.db).Snapshot(ctx)
+	decWeights, decSamples, decLearned := decision.NewEngine(h.db).LoadEffectiveWeights(ctx)
 	writeJSON(w, map[string]any{
 		"ok":              true,
 		"mind":            snap,
+		"twin":            twinSnap,
+		"decision":        map[string]any{"weights": decWeights, "samples": decSamples, "learned_active": decLearned},
 		"fractal_counts":  fractalCounts,
 		"chain_ok":        verr == nil,
 		"events_verified": verified,
@@ -1614,11 +2152,25 @@ func (h *handler) assistantFractalCompact(w http.ResponseWriter, r *http.Request
 	var modelTag string
 	if proactive.NewBudgetManager(h.db).CanSpend(ctx, proactive.BucketOrganize, 1000) == nil {
 		h.readCfg(func(c *config.Config) {
-			if c != nil && strings.TrimSpace(c.Model.Model) != "" {
-				if cl, err := entry.NewClient(c.Model); err == nil {
-					completer = cl
-					modelTag = c.Model.Model
-				}
+			if c == nil || strings.TrimSpace(c.Model.Model) == "" {
+				return
+			}
+			auto := c.Assistant.Autonomy
+			auto.NormalizeForModels(c.Models)
+			if auto.EffectiveTempo() == config.TempoOff {
+				return
+			}
+			if cl, err := entry.NewClient(c.Model); err == nil {
+				cl.SetEgressHooks(&entry.EgressHooks{
+					Ledger:   security.NewEgressLedger(h.db),
+					Budgets:  proactive.NewBudgetManager(h.db),
+					Bucket:   proactive.BucketOrganize,
+					Source:   "fractal_compact",
+					Purpose:  "organize",
+					RedactS1: true,
+				})
+				completer = cl
+				modelTag = c.Model.Model
 			}
 		})
 	}

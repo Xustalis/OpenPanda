@@ -38,3 +38,55 @@
   width: min(560px, 100%);
   gap: 14px;
 }
+
+/* ---- First-run autonomy invitation ---- */
+
+.autonomy-invite {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-xs);
+}
+
+.autonomy-invite-text {
+  display: grid;
+  gap: 2px;
+  max-width: 68ch;
+}
+
+.autonomy-invite-text p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.autonomy-invite-actions {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.main:has(> .autonomy-invite) {
+  display: flex;
+  flex-direction: column;
+}
+
+.main:has(> .autonomy-invite) > .chat,
+.main:has(> .autonomy-invite) > .ws-page,
+.main:has(> .autonomy-invite) > .control-section,
+.main:has(> .autonomy-invite) > .profile,
+.main:has(> .autonomy-invite) > .memory-page,
+.main:has(> .autonomy-invite) > .pc-page,
+.main:has(> .autonomy-invite) > .work-page,
+.main:has(> .autonomy-invite) > .dt {
+  flex: 1;
+  min-height: 0;
+}

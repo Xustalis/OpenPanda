@@ -1,47 +1,91 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useState } from 'preact/hooks'
-import { api, type CalendarEventItem } from '../../api/client'
+import { api, type CalendarEventItem, type CalendarUndoToken } from '../../api/client'
 import { PandaMark } from '../../brand/panda'
-import { t } from '../../i18n'
+import { CALENDAR_CHANGED_EVENT, notifyCalendarChanged } from '../../components/calendar-change'
+import { Icon, type IconName } from '../../components/icons'
 import { toast, toastError } from '../../components/toast'
+import { busSubscribeChange } from '../../hooks'
+import { t } from '../../i18n'
 import {
   stepScrollDamping,
+  partnerSchedule,
   type QuietPresenceTurn,
   type ScrollDampingState,
 } from './quiet-presence'
 
+const QUICK_STARTERS: Array<{ icon: IconName; label: string }> = [
+  { icon: 'clock', label: 'partner.starterPlan' },
+  { icon: 'message', label: 'partner.starterChat' },
+  { icon: 'list-checks', label: 'partner.starterNext' },
+]
+
 /** Quiet Presence & Proactive Arrival surface for the pinned primary_partner chat:
  *  - unread == 0: minimal PandaMark + quiet status line + next schedule capsule +
  *    damped scroll-up reveal (zero history DOM nodes until revealed).
- *  - unread == 1: paper-reading proactive message with source attribution +
+ *  - unread >= 1: paper-reading proactive message with source attribution +
  *    inline bundle action strip + 24h undo hint. */
 export function QuietPresenceView({
   partnerName,
+  partnerBio,
   proactiveMessage,
+  hasHistory,
   onRevealHistory,
   onOpenBundles,
+  onQuickReply,
 }: {
   partnerName?: string
+  partnerBio?: string
   proactiveMessage?: QuietPresenceTurn | null
+  hasHistory?: boolean
   onRevealHistory(): void
   onOpenBundles?: () => void
+  onQuickReply?: (text: string) => void
 }) {
   const [damping, setDamping] = useState<ScrollDampingState>({ consecutiveUpCount: 0, revealed: false })
   const [nextEvent, setNextEvent] = useState<CalendarEventItem | null>(null)
-  const [undoId, setUndoId] = useState<string | null>(null)
+  const [changing, setChanging] = useState(false)
+  const [undoTokens, setUndoTokens] = useState<CalendarUndoToken[]>([])
 
   useEffect(() => {
-    api.assistantCalendar()
-      .then((res) => {
-        const active = (res.events ?? []).filter((e) => e.status === 'active')
-        setNextEvent(active[0] ?? null)
-      })
-      .catch(() => {})
-  }, [])
+    let alive = true
+    setNextEvent(null)
+    setUndoTokens([])
+    api.assistantCalendar().then((res) => {
+      if (!alive) return
+      setNextEvent(partnerSchedule(res.events ?? [], proactiveMessage))
+      setUndoTokens(res.undo_tokens ?? [])
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [proactiveMessage?.ref, proactiveMessage?.idempotency_key])
+
+  useEffect(() => {
+    let alive = true
+    const reload = () => {
+      api.assistantCalendar().then((res) => {
+        if (!alive) return
+        setNextEvent(partnerSchedule(res.events ?? [], proactiveMessage))
+        setUndoTokens(res.undo_tokens ?? [])
+      }).catch(() => {})
+    }
+    window.addEventListener(CALENDAR_CHANGED_EVENT, reload)
+    let lastAsst: string | undefined
+    const stop = busSubscribeChange((ev) => {
+      if (ev.kinds.includes('reconnect') || ev.assistantFP !== lastAsst) {
+        lastAsst = ev.assistantFP
+        reload()
+      }
+    })
+    return () => {
+      alive = false
+      window.removeEventListener(CALENDAR_CHANGED_EVENT, reload)
+      stop()
+    }
+  }, [proactiveMessage?.ref, proactiveMessage?.idempotency_key])
 
   function handleWheel(e: WheelEvent) {
-    if (e.deltaY >= 0) return
+    if (!hasHistory || e.deltaY >= 0) return
     const next = stepScrollDamping(damping, Math.abs(e.deltaY))
     setDamping(next)
     if (next.revealed) {
@@ -49,95 +93,172 @@ export function QuietPresenceView({
     }
   }
 
-  async function cancelBundle(bundleId: string) {
+  async function mutateBundle(bundleId: string, action: 'reschedule' | 'cancel', deltaSeconds?: number, eventId?: string) {
+    if (changing || !nextEvent) return
+    setChanging(true)
     try {
-      const res = await api.assistantMutateBundle(bundleId, 'cancel')
-      setUndoId(res.receipt.undo_id ?? null)
-      setNextEvent(null)
+      const res = await api.assistantMutateBundle(bundleId, action, deltaSeconds, eventId, nextEvent.delivery_key)
+      if (res.receipt.conflicts?.length) {
+        toast(t('partner.blockedConflict'), 'info')
+        return
+      }
+      if (res.receipt.undo_id) {
+        setUndoTokens((current) => [
+          { undo_id: res.receipt.undo_id!, bundle_id: bundleId },
+          ...current.filter((token) => token.bundle_id !== bundleId),
+        ])
+      }
+      if (action === 'cancel') {
+        setNextEvent(null)
+      } else {
+        const cal = await api.assistantCalendar()
+        setNextEvent(partnerSchedule(cal.events ?? [], proactiveMessage))
+        setUndoTokens(cal.undo_tokens ?? [])
+      }
+      notifyCalendarChanged()
       toast(t('partner.bundleUndoHint'), 'success')
     } catch (err) {
       toastError(err)
+    } finally {
+      setChanging(false)
     }
   }
 
-  async function undoBundle() {
-    if (!undoId) return
+  async function undoBundle(token: CalendarUndoToken) {
+    if (changing) return
+    setChanging(true)
     try {
-      await api.assistantUndoBundle(undoId)
-      setUndoId(null)
+      await api.assistantUndoBundle(token.undo_id)
+      notifyCalendarChanged()
       const cal = await api.assistantCalendar()
-      setNextEvent((cal.events ?? []).find((e) => e.status === 'active') ?? null)
+      setNextEvent(partnerSchedule(cal.events ?? [], proactiveMessage))
+      setUndoTokens(cal.undo_tokens ?? [])
       toast(t('inbox.saved'), 'success')
     } catch (err) {
       toastError(err)
+    } finally {
+      setChanging(false)
     }
   }
 
   return (
-    <div
-      class="chat-empty"
-      onWheel={handleWheel}
-      style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:32px 24px;"
-    >
-      <button
-        type="button"
-        class="btn small"
-        style="opacity:0.7;font-size:12px;"
-        onClick={onRevealHistory}
-      >
-        {t('partner.revealHistory')}
-      </button>
+    <div class="chat-empty qp-stage" onWheel={handleWheel}>
+      {hasHistory && (
+        <button type="button" class="qp-history-btn" onClick={onRevealHistory}>
+          <Icon name="arrow-up" size={12} />
+          <span>{t('partner.revealHistory')}</span>
+        </button>
+      )}
 
       {proactiveMessage ? (
-        <article
-          class="card"
-          style="max-width:600px;width:100%;padding:20px 24px;border:1px solid var(--line);background:var(--bg);text-align:left;"
-        >
-          {proactiveMessage.source_name && (
-            <div class="dim" style="font-size:12px;margin-bottom:8px;">
-              {partnerName || 'Panda'} · 听「{proactiveMessage.source_name}」说
+        <>
+          <article class="qp-letter">
+            <header class="qp-letter-head">
+              <div class="qp-letter-author">
+                <PandaMark size={22} />
+                <span class="qp-letter-name">{partnerName || 'Panda'}</span>
+                <span class="qp-presence-dot" aria-hidden="true" />
+                {proactiveMessage.source_name && (
+                  <span class="qp-source-pill">
+                    <Icon name="users" size={11} />
+                    <span>{t('partner.from', {name: proactiveMessage.source_name})}</span>
+                  </span>
+                )}
+              </div>
+              {partnerBio && (
+                <span class="qp-letter-bio" title={partnerBio}>
+                  {partnerBio}
+                </span>
+              )}
+            </header>
+
+            <div class="qp-letter-body">{proactiveMessage.text}</div>
+
+            {nextEvent?.bundle_id && (
+              <div class="qp-bundle-strip">
+                <span class="qp-bundle-meta">
+                  <Icon name="clock" size={14} />
+                  <span class="qp-bundle-title">{nextEvent.title}</span>
+                </span>
+                <div class="qp-bundle-actions">
+                  <button
+                    type="button"
+                    disabled={changing}
+                    class="btn small primary"
+                    onClick={() => void mutateBundle(nextEvent.bundle_id, 'reschedule', 3600)}
+                  >
+                    {t('partner.hour')}
+                  </button>
+                  {nextEvent.node_kind === 'event' && (
+                    <button class="btn small" type="button" disabled={changing}
+                      onClick={() => void mutateBundle(nextEvent.bundle_id, 'reschedule', 3600, nextEvent.event_id)}>
+                      {t('partner.mainOnly')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    class="btn small"
+                    disabled={changing}
+                    onClick={() => void mutateBundle(nextEvent.bundle_id, 'cancel')}
+                  >
+                    {t('partner.bundleCancel')}
+                  </button>
+                </div>
+                <small class="dim">{t('partner.keepDrafts')} · {t('partner.bundleUndoHint')}</small>
+              </div>
+            )}
+          </article>
+
+          {onQuickReply && (
+            <div class="qp-starters">
+              {QUICK_STARTERS.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  class="qp-starter-chip"
+                  onClick={() => onQuickReply(t(item.label))}
+                >
+                  <Icon name={item.icon} size={13} />
+                  <span>{t(item.label)}</span>
+                </button>
+              ))}
             </div>
           )}
-          <div style="font-size:15px;line-height:1.7;white-space:pre-wrap;">{proactiveMessage.text}</div>
-          {nextEvent?.bundle_id && (
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);">
-              <span class="dim" style="font-size:12px;">
-                {nextEvent.title} · {t('partner.bundleUndoHint')}
-              </span>
-              <button
-                type="button"
-                class="btn small primary"
-                onClick={() => void cancelBundle(nextEvent.bundle_id)}
-              >
-                {t('partner.bundleCancel')}
-              </button>
-            </div>
-          )}
-        </article>
+        </>
       ) : (
-        <div style="display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;">
-          <PandaMark size={40} />
-          <div style="font-size:15px;font-weight:500;">{partnerName || 'Panda'}</div>
-          <p class="dim" style="margin:0;font-size:13px;">{t('partner.quietLine')}</p>
+        <div class="qp-quiet">
+          <PandaMark size={42} />
+          <div class="qp-quiet-name">{partnerName || 'Panda'}</div>
+          {partnerBio && <p class="qp-quiet-bio">{partnerBio}</p>}
+          <span class="qp-quiet-status">
+            <span class="qp-presence-dot" aria-hidden="true" />
+            <span>{t('partner.quietLine')}</span>
+          </span>
           {nextEvent && (
-            <button
-              type="button"
-              class="btn small"
-              style="margin-top:6px;border-radius:999px;"
-              onClick={onOpenBundles}
-            >
-              {nextEvent.title}
+            <button type="button" class="qp-next-pill" onClick={onOpenBundles}>
+              <Icon name="clock" size={13} />
+              <span>{nextEvent.title}</span>
+              <Icon name="arrow-right" size={12} />
             </button>
           )}
         </div>
       )}
 
-      {undoId && (
-        <div style="display:flex;align-items:center;gap:8px;font-size:12px;">
-          <span class="dim">{t('partner.bundleUndoHint')}</span>
-          <button type="button" class="btn small" onClick={() => void undoBundle()}>
-            {t('partner.bundleUndo')}
-          </button>
+      <a class="qp-inbox-link" href="#/inbox">
+        <Icon name="bell" size={12} />
+        <span>{t('partner.inboxLink')}</span>
+      </a>
+
+      {undoTokens.length > 0 && (
+        <div class="qp-undo-list">
+          {undoTokens.map((token) => (
+            <div class="qp-undo-bar" key={token.undo_id}>
+              <span>{t('partner.bundleUndoHint')}</span>
+              <button type="button" class="btn small primary" disabled={changing} onClick={() => void undoBundle(token)}>
+                {t('partner.bundleUndo')}
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

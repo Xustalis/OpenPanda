@@ -158,8 +158,8 @@ function IdentityCard({ self }: { self: SelfInfo }) {
           {t(isSelfNodeUp(self) ? 'profile.state.running' : 'profile.state.stopped')}
         </span>
       </div>
-      <div style="display:grid;gap:8px;margin:12px 0 14px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--bg-subtle, #fafaf9);">
-        <div style="display:grid;grid-template-columns:160px 1fr auto auto;gap:8px;align-items:center;">
+      <div class="profile-identity-editor">
+        <div class="profile-identity-fields">
           <input
             type="text"
             class="input"
@@ -176,6 +176,8 @@ function IdentityCard({ self }: { self: SelfInfo }) {
             placeholder={t('partner.bioPlaceholder')}
             onInput={(e) => setBio((e.target as HTMLInputElement).value)}
           />
+        </div>
+        <div class="profile-identity-actions">
           <button type="button" class="btn small" onClick={() => void autoBio()}>
             {t('partner.generateBio')}
           </button>

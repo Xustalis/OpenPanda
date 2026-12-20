@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api } from '../api/client'
+import { Icon } from '../components/icons'
 import { toast } from '../components/toast'
-import { locale } from '../i18n'
+import { useLocaleRerender } from '../hooks'
+import { t } from '../i18n'
 
 interface BindingRow {
   binding_id: string
@@ -35,14 +37,14 @@ interface TelegramConnectedState {
   pairCode: string
 }
 
-/** Ultra-simple Mobile Control view:
+/** Mobile Control view:
  *  - WeChat: 1-click official iLink QR scan (0 fields, auto-paired)
  *  - Feishu: 1-click official QR bot registration (0 fields, manual fallback)
  *  - Telegram: paste BotToken -> scannable Deep-Link Start QR (zero typing)
  *  - QQ Bot: link to QQ OpenClaw quick-create -> 1-line AppID:AppSecret paste
- *  - Advanced/Enterprise (WeCom, DingTalk, manual Feishu) collapsed below. */
+ *  - Advanced/Enterprise (manual Feishu, DingTalk) collapsed below. */
 export function ChannelsSection() {
-  const zh = locale() === 'zh-CN'
+  useLocaleRerender()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [platforms, setPlatforms] = useState<string[]>([])
@@ -132,13 +134,9 @@ export function ChannelsSection() {
           if (st.status === 'confirmed') {
             stopPolling()
             setQrState(null)
-            toast(
-              platform === 'weixin'
-                ? (zh ? '微信已扫码连接并自动绑定！现在可以直接发消息。' : 'WeChat connected and paired! You can chat now.')
-                : (zh ? '飞书机器人已自动创建并连接！' : 'Feishu bot created and connected!'),
-            )
+            toast(t(platform === 'weixin' ? 'channels.toast.weixinConnected' : 'channels.toast.feishuConnected'), 'success')
             if (st.pair_code) {
-              toast(zh ? `在飞书给机器人发 /pair ${st.pair_code} 完成首次配对` : `Send /pair ${st.pair_code} to your Feishu bot`)
+              toast(t('channels.toast.feishuPair', { code: st.pair_code }), 'info')
             }
             await load()
           } else if (st.status === 'expired') {
@@ -170,7 +168,7 @@ export function ChannelsSection() {
         qrSvg: res.qr_svg,
         pairCode: res.pair_code,
       })
-      toast(zh ? `已连接 @${res.bot_username}，扫码点 Start 即可配对` : `Connected @${res.bot_username}; scan QR and tap Start`)
+      toast(t('channels.toast.tgConnected', { username: res.bot_username }), 'success')
       await load()
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
@@ -186,7 +184,7 @@ export function ChannelsSection() {
       const res = await api.connectQQQuick(qqToken.trim(), false)
       setQqToken('')
       setQqPairCode(res.pair_code)
-      toast(zh ? `QQ 机器人 ${res.app_id} 已连接！在 QQ 发 /pair ${res.pair_code}` : `QQ Bot ${res.app_id} connected! Send /pair ${res.pair_code}`)
+      toast(t('channels.toast.qqConnected', { appId: res.app_id, code: res.pair_code }), 'success')
       await load()
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
@@ -201,7 +199,7 @@ export function ChannelsSection() {
       await api.disconnectChannel(platform)
       if (platform === 'telegram') setTgConnected(null)
       if (platform === 'qq') setQqPairCode('')
-      toast(zh ? `已断开 ${platform}` : `Disconnected ${platform}`)
+      toast(t('channels.toast.disconnected', { platform }), 'success')
       await load()
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
@@ -233,7 +231,7 @@ export function ChannelsSection() {
       await api.saveChannelsConfig(next)
       setFsSecret('')
       setDtSecret('')
-      toast(zh ? '已保存并热生效' : 'Saved and activated')
+      toast(t('channels.toast.saved'), 'success')
       await load()
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
@@ -245,7 +243,7 @@ export function ChannelsSection() {
   async function revokeBinding(bindingId: string) {
     try {
       await api.revokeChannelBinding(bindingId)
-      toast(zh ? '已解绑' : 'Unbound')
+      toast(t('channels.toast.unbound'), 'success')
       await load()
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
@@ -253,196 +251,134 @@ export function ChannelsSection() {
   }
 
   if (loading) {
-    return <p class="muted">{zh ? '正在加载手机控制…' : 'Loading mobile control…'}</p>
+    return <p class="dim">{t('channels.loading')}</p>
   }
 
-  const cardStyle = {
-    border: '1px solid var(--border, #2a2f3a)',
-    borderRadius: '12px',
-    padding: '16px',
-    marginBottom: '12px',
-  }
-  const inputStyle = {
-    flex: 1,
-    padding: '8px 10px',
-    borderRadius: '8px',
-    border: '1px solid var(--border, #2a2f3a)',
-    background: 'var(--bg-elev, transparent)',
-    color: 'inherit',
-  }
   const badge = (active: boolean, err?: string) => (
-    <span style={{
-      fontSize: '12px',
-      padding: '2px 8px',
-      borderRadius: '999px',
-      background: err ? 'rgba(217,83,79,0.18)' : active ? 'rgba(46,204,113,0.18)' : 'rgba(127,127,127,0.14)',
-      color: err ? '#f28b82' : active ? '#2ecc71' : 'inherit',
-    }}>
-      {err ? (zh ? '连接异常' : 'Error') : active ? (zh ? '已连接' : 'Connected') : (zh ? '未连接' : 'Not connected')}
+    <span class={`channels-status${err ? ' err' : active ? ' on' : ''}`}>
+      {t(err ? 'channels.status.error' : active ? 'channels.status.connected' : 'channels.status.disconnected')}
     </span>
   )
 
   return (
-    <div style={{ maxWidth: '720px' }}>
-      <p class="muted" style={{ marginBottom: '16px' }}>
-        {zh
-          ? '免公网 IP、免手动重启。扫码或粘一行凭据即可立刻用微信、飞书、Telegram 或 QQ 遥控 OpenPanda。'
-          : 'No public IP or restart needed. Scan a QR code or paste one token to control OpenPanda from WeChat, Feishu, Telegram, or QQ.'}
-      </p>
+    <div class="channels-page">
+      <p class="channels-intro">{t('channels.intro')}</p>
 
       {error && (
-        <div style={{ ...cardStyle, borderColor: '#d9534f', color: '#f28b82' }}>
-          {error}
-        </div>
+        <div role="alert" class="channels-error">{error}</div>
       )}
 
-      {/* Active QR Code Drawer */}
       {qrState && (
-        <div style={{ ...cardStyle, borderColor: '#2ecc71', textAlign: 'center', padding: '20px' }}>
-          <div style={{ fontWeight: 700, fontSize: '15px', marginBottom: '8px' }}>
-            {qrState.platform === 'weixin'
-              ? (zh ? '请用手机微信「发现 → 扫一扫」' : 'Scan with WeChat on your phone')
-              : (zh ? '请用手机飞书扫一扫，一键创建并绑定机器人' : 'Scan with Feishu to auto-create & connect bot')}
+        <div class="channels-card channels-qr-card">
+          <div class="channels-qr-title">
+            {t(qrState.platform === 'weixin' ? 'channels.qr.weixinTitle' : 'channels.qr.feishuTitle')}
           </div>
           {qrState.qrSvg ? (
-            <div
-              style={{ width: '210px', height: '210px', margin: '12px auto', background: '#fff', padding: '8px', borderRadius: '10px' }}
-              dangerouslySetInnerHTML={{ __html: qrState.qrSvg }}
-            />
+            <div class="channels-qr-frame" dangerouslySetInnerHTML={{ __html: qrState.qrSvg }} />
           ) : (
             <a href={qrState.qrUrl} target="_blank" rel="noreferrer">{qrState.qrUrl}</a>
           )}
-          <div class="muted" style={{ fontSize: '13px', marginBottom: '10px' }}>
-            {qrState.status === 'scaned'
-              ? (zh ? '已扫码，请在手机上点击「确认授权」…' : 'Scanned! Tap Confirm on your phone…')
-              : qrState.status === 'expired'
-                ? (zh ? '二维码已过期，请重新生成' : 'QR code expired, please retry')
-                : (zh ? '等待扫码中（无需手动输入任何配对码）…' : 'Waiting for scan…')}
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'center', gap: '8px' }}>
+          <p class="channels-qr-status">
+            {t(qrState.status === 'scaned' ? 'channels.qr.scanned' : qrState.status === 'expired' ? 'channels.qr.expired' : 'channels.qr.waiting')}
+          </p>
+          <div class="channels-qr-actions">
             {qrState.status === 'expired' && (
-              <button type="button" class="btn primary" onClick={() => startQR(qrState.platform)}>
-                {zh ? '刷新二维码' : 'Refresh QR'}
+              <button type="button" class="btn small primary" onClick={() => startQR(qrState.platform)}>
+                {t('channels.qr.refresh')}
               </button>
             )}
-            <button type="button" class="btn" onClick={() => { stopPolling(); setQrState(null) }}>
-              {zh ? '取消' : 'Cancel'}
+            <button type="button" class="btn small" onClick={() => { stopPolling(); setQrState(null) }}>
+              {t('channels.qr.cancel')}
             </button>
           </div>
         </div>
       )}
 
-      {/* Card 1: WeChat (1-scan iLink Bot) */}
-      <div style={cardStyle}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <strong>{zh ? '微信（个人号扫码即连）' : 'WeChat (One-Scan iLink Bot)'}</strong>
+      <div class="channels-card">
+        <div class="channels-card-top">
+          <div class="channels-card-meta">
+            <div class="channels-card-title-row">
+              <span class="channels-card-title">{t('channels.weixin.title')}</span>
               {badge(isEnabled('weixin'), liveOf('weixin')?.last_error)}
             </div>
-            <div class="muted" style={{ fontSize: '12px', marginTop: '4px' }}>
-              {zh
-                ? '官方 iLink 长轮询协议，无需企业微信、无需填任何密钥。扫完码即可直接在微信里发消息。'
-                : 'Official iLink long-polling. No WeCom or API keys needed—just scan and chat.'}
-            </div>
+            <p class="channels-card-desc">{t('channels.weixin.desc')}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
-            <button type="button" class="btn primary" disabled={qrLoading === 'weixin'} onClick={() => startQR('weixin')}>
-              {qrLoading === 'weixin'
-                ? (zh ? '获取中…' : 'Loading…')
-                : isEnabled('weixin')
-                  ? (zh ? '重新扫码' : 'Re-scan')
-                  : (zh ? '扫码连接' : 'Scan QR')}
+          <div class="channels-card-actions">
+            <button type="button" class="btn small primary" disabled={qrLoading === 'weixin'} onClick={() => startQR('weixin')}>
+              {qrLoading === 'weixin' ? t('channels.action.loading') : isEnabled('weixin') ? t('channels.action.rescan') : t('channels.action.scan')}
             </button>
             {isEnabled('weixin') && (
-              <button type="button" class="btn" onClick={() => disconnect('weixin')}>
-                {zh ? '断开' : 'Disconnect'}
+              <button type="button" class="btn small" onClick={() => disconnect('weixin')}>
+                {t('channels.action.disconnect')}
               </button>
             )}
           </div>
         </div>
       </div>
 
-      {/* Card 2: Feishu / Lark (1-scan Auto-Provision) */}
-      <div style={cardStyle}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <strong>{zh ? '飞书 / Lark（一键扫码建 Bot）' : 'Feishu / Lark (One-Scan Bot)'}</strong>
+      <div class="channels-card">
+        <div class="channels-card-top">
+          <div class="channels-card-meta">
+            <div class="channels-card-title-row">
+              <span class="channels-card-title">{t('channels.feishu.title')}</span>
               {badge(isEnabled('feishu'), liveOf('feishu')?.last_error)}
             </div>
-            <div class="muted" style={{ fontSize: '12px', marginTop: '4px' }}>
-              {zh
-                ? '手机飞书扫一扫自动创建并配置 WebSocket 机器人，支持交互式审批卡片，免去开放平台繁琐配置。'
-                : 'Scan with Feishu to auto-provision a WebSocket bot with interactive approval cards.'}
-            </div>
+            <p class="channels-card-desc">{t('channels.feishu.desc')}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
-            <button type="button" class="btn primary" disabled={qrLoading === 'feishu'} onClick={() => startQR('feishu', 'feishu')}>
-              {qrLoading === 'feishu'
-                ? (zh ? '获取中…' : 'Loading…')
-                : isEnabled('feishu')
-                  ? (zh ? '重新扫码' : 'Re-scan')
-                  : (zh ? '扫码连接' : 'Scan QR')}
+          <div class="channels-card-actions">
+            <button type="button" class="btn small primary" disabled={qrLoading === 'feishu'} onClick={() => startQR('feishu', 'feishu')}>
+              {qrLoading === 'feishu' ? t('channels.action.loading') : isEnabled('feishu') ? t('channels.action.rescan') : t('channels.action.scan')}
             </button>
             {isEnabled('feishu') && (
-              <button type="button" class="btn" onClick={() => disconnect('feishu')}>
-                {zh ? '断开' : 'Disconnect'}
+              <button type="button" class="btn small" onClick={() => disconnect('feishu')}>
+                {t('channels.action.disconnect')}
               </button>
             )}
           </div>
         </div>
       </div>
 
-      {/* Card 3: Telegram (Paste 1 Token -> Scan Start QR) */}
-      <div style={cardStyle}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <strong>Telegram</strong>
-            {badge(isEnabled('telegram'), liveOf('telegram')?.last_error)}
+      <div class="channels-card">
+        <div class="channels-card-top">
+          <div class="channels-card-meta">
+            <div class="channels-card-title-row">
+              <span class="channels-card-title">Telegram</span>
+              {badge(isEnabled('telegram'), liveOf('telegram')?.last_error)}
+            </div>
+            <p class="channels-card-desc">{t('channels.tg.desc')}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <a href="https://t.me/BotFather" target="_blank" rel="noreferrer" style={{ fontSize: '12px' }}>
-              {zh ? '打开 @BotFather 获取 Token ↗' : 'Open @BotFather ↗'}
+          <div class="channels-card-actions">
+            <a class="channels-ext-link" href="https://t.me/BotFather" target="_blank" rel="noreferrer">
+              {t('channels.tg.botFather')} <Icon name="external" size={12} />
             </a>
             {isEnabled('telegram') && (
-              <button type="button" class="btn" onClick={() => disconnect('telegram')}>
-                {zh ? '断开' : 'Disconnect'}
+              <button type="button" class="btn small" onClick={() => disconnect('telegram')}>
+                {t('channels.action.disconnect')}
               </button>
             )}
           </div>
         </div>
-        <div class="muted" style={{ fontSize: '12px', marginTop: '4px', marginBottom: '10px' }}>
-          {zh
-            ? '只需粘贴 @BotFather 给你的 BotToken，自动生成一键 Start 二维码，手机扫码点 Start 秒绑（免手打配对码）。'
-            : 'Paste your @BotFather BotToken to generate a one-tap Start QR code.'}
-        </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
+        <div class="channels-row">
           <input
             type="password"
-            style={inputStyle}
+            class="input"
             value={tgToken}
             onInput={(e) => setTgToken((e.target as HTMLInputElement).value)}
-            placeholder={isEnabled('telegram') ? (zh ? '已保存 Token（留空点右侧重新生成配对二维码）' : 'Saved (click button to regenerate QR)') : '123456789:ABCdef...'}
+            placeholder={isEnabled('telegram') ? t('channels.tg.savedPlaceholder') : '123456789:ABCdef...'}
           />
-          <button type="button" class="btn primary" disabled={tgBusy || (!tgToken.trim() && !isEnabled('telegram'))} onClick={connectTelegram}>
-            {tgBusy ? (zh ? '连接中…' : 'Connecting…') : (zh ? '连接并生成二维码' : 'Connect & QR')}
+          <button type="button" class="btn small primary" disabled={tgBusy || (!tgToken.trim() && !isEnabled('telegram'))} onClick={connectTelegram}>
+            {tgBusy ? t('channels.action.loading') : t('channels.action.connectQR')}
           </button>
         </div>
         {tgConnected && (
-          <div style={{ marginTop: '12px', display: 'flex', gap: '16px', alignItems: 'center', padding: '12px', borderRadius: '8px', background: 'rgba(127,127,127,0.08)' }}>
+          <div class="channels-callout">
             {tgConnected.qrSvg && (
-              <div
-                style={{ width: '132px', height: '132px', flexShrink: 0, background: '#fff', padding: '6px', borderRadius: '8px' }}
-                dangerouslySetInnerHTML={{ __html: tgConnected.qrSvg }}
-              />
+              <div class="channels-callout-qr" dangerouslySetInnerHTML={{ __html: tgConnected.qrSvg }} />
             )}
-            <div>
-              <div style={{ fontWeight: 600 }}>@{tgConnected.username}</div>
-              <div class="muted" style={{ fontSize: '12px', margin: '4px 0 8px' }}>
-                {zh ? '手机扫描左侧二维码（或直接点击下方链接），在 Telegram 中点一下 Start 即可完成配对：' : 'Scan the QR code or open the link below, then tap Start in Telegram:'}
-              </div>
-              <a href={tgConnected.deepLink} target="_blank" rel="noreferrer" style={{ fontSize: '13px', wordBreak: 'break-all' }}>
+            <div class="channels-callout-body">
+              <span class="channels-callout-title">@{tgConnected.username}</span>
+              <p class="channels-card-desc">{t('channels.tg.hint')}</p>
+              <a class="channels-callout-link" href={tgConnected.deepLink} target="_blank" rel="noreferrer">
                 {tgConnected.deepLink}
               </a>
             </div>
@@ -450,91 +386,86 @@ export function ChannelsSection() {
         )}
       </div>
 
-      {/* Card 4: QQ Bot (1-line AppID:AppSecret paste) */}
-      <div style={cardStyle}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <strong>{zh ? 'QQ 官方机器人' : 'QQ Official Bot'}</strong>
-            {badge(isEnabled('qq'), liveOf('qq')?.last_error)}
+      <div class="channels-card">
+        <div class="channels-card-top">
+          <div class="channels-card-meta">
+            <div class="channels-card-title-row">
+              <span class="channels-card-title">{t('channels.qq.title')}</span>
+              {badge(isEnabled('qq'), liveOf('qq')?.last_error)}
+            </div>
+            <p class="channels-card-desc">{t('channels.qq.desc')}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <a href="https://q.qq.com/qqbot/openclaw/index.html" target="_blank" rel="noreferrer" style={{ fontSize: '12px' }}>
-              {zh ? '打开 QQ 开放平台扫码秒建 ↗' : 'Open QQ Bot Portal ↗'}
+          <div class="channels-card-actions">
+            <a class="channels-ext-link" href="https://q.qq.com/qqbot/openclaw/index.html" target="_blank" rel="noreferrer">
+              {t('channels.qq.portal')} <Icon name="external" size={12} />
             </a>
             {isEnabled('qq') && (
-              <button type="button" class="btn" onClick={() => disconnect('qq')}>
-                {zh ? '断开' : 'Disconnect'}
+              <button type="button" class="btn small" onClick={() => disconnect('qq')}>
+                {t('channels.action.disconnect')}
               </button>
             )}
           </div>
         </div>
-        <div class="muted" style={{ fontSize: '12px', marginTop: '4px', marginBottom: '10px' }}>
-          {zh
-            ? '点右上角链接用手机 QQ 扫码 10 秒建好机器人，把 AppID:AppSecret 粘进下方一栏即可（免公网 IP）。'
-            : 'Scan with mobile QQ on the portal to create a bot in seconds, then paste AppID:AppSecret below.'}
-        </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
+        <div class="channels-row">
           <input
             type="password"
-            style={inputStyle}
+            class="input"
             value={qqToken}
             onInput={(e) => setQqToken((e.target as HTMLInputElement).value)}
             placeholder="AppID:AppSecret"
           />
-          <button type="button" class="btn primary" disabled={qqBusy || !qqToken.trim()} onClick={connectQQ}>
-            {qqBusy ? (zh ? '连接中…' : 'Connecting…') : (zh ? '一键连接' : 'Connect')}
+          <button type="button" class="btn small primary" disabled={qqBusy || !qqToken.trim()} onClick={connectQQ}>
+            {qqBusy ? t('channels.action.loading') : t('channels.action.connect')}
           </button>
         </div>
         {qqPairCode && (
-          <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: 'rgba(127,127,127,0.08)', fontSize: '13px' }}>
-            {zh ? `在手机 QQ 给你的机器人发送：` : 'Send to your QQ bot:'}{' '}
-            <code style={{ fontWeight: 700 }}>/pair {qqPairCode}</code>
+          <div class="channels-pair-hint">
+            {t('channels.qq.pairHint')} <code>/pair {qqPairCode}</code>
           </div>
         )}
       </div>
 
-      {/* Paired Accounts List */}
       {bindings.length > 0 && (
-        <div style={cardStyle}>
-          <div style={{ fontWeight: 600, marginBottom: '8px' }}>
-            {zh ? `已绑定手机账号（${bindings.length}）` : `Paired phone accounts (${bindings.length})`}
-          </div>
-          {bindings.map((b) => (
-            <div key={b.binding_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderTop: '1px solid var(--border, #2a2f3a)' }}>
-              <div>
-                <span style={{ fontWeight: 600, textTransform: 'uppercase', marginRight: '8px' }}>{b.platform}</span>
-                <span>{b.display_name || b.external_user_id}</span>
+        <div class="channels-card">
+          <div class="channels-card-title">{t('channels.bindings.title', { count: bindings.length })}</div>
+          <div class="channels-bindings">
+            {bindings.map((b) => (
+              <div key={b.binding_id} class="channels-binding-row">
+                <div class="channels-binding-id">
+                  <span class="channels-binding-platform">{b.platform}</span>
+                  <span>{b.display_name || b.external_user_id}</span>
+                </div>
+                <button type="button" class="btn small" onClick={() => revokeBinding(b.binding_id)}>
+                  {t('channels.action.unbind')}
+                </button>
               </div>
-              <button type="button" class="btn" onClick={() => revokeBinding(b.binding_id)}>
-                {zh ? '解绑' : 'Unbind'}
-              </button>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       )}
 
-      {/* Collapsible Advanced: Manual Feishu / DingTalk */}
-      <div style={{ marginTop: '12px' }}>
-        <button type="button" class="btn" onClick={() => setShowAdvanced(!showAdvanced)}>
-          {showAdvanced
-            ? (zh ? '收起高级配置（飞书手动凭据 / 钉钉）' : 'Hide advanced (manual Feishu / DingTalk)')
-            : (zh ? '展开高级配置（已有飞书 AppID / 钉钉 Stream）' : 'Advanced (manual Feishu / DingTalk)')}
+      <div class="channels-advanced-wrap">
+        <button type="button" class="btn small" onClick={() => setShowAdvanced(!showAdvanced)}>
+          <Icon name={showAdvanced ? 'chevron-down' : 'chevron-right'} size={13} />
+          <span>{t(showAdvanced ? 'channels.adv.hide' : 'channels.adv.show')}</span>
         </button>
         {showAdvanced && (
-          <div style={{ ...cardStyle, marginTop: '10px' }}>
-            <div style={{ fontWeight: 600, marginBottom: '8px' }}>{zh ? '飞书手动凭据（兜底）' : 'Feishu manual credentials'}</div>
-            <div style={{ display: 'grid', gap: '8px', marginBottom: '12px' }}>
-              <input style={inputStyle} value={fsAppId} onInput={(e) => setFsAppId((e.target as HTMLInputElement).value)} placeholder="Feishu App ID (cli_xxx)" />
-              <input type="password" style={inputStyle} value={fsSecret} onInput={(e) => setFsSecret((e.target as HTMLInputElement).value)} placeholder="Feishu App Secret" />
+          <div class="channels-card">
+            <div class="channels-adv-group">
+              <p class="channels-adv-title">{t('channels.adv.feishuTitle')}</p>
+              <input class="input" value={fsAppId} onInput={(e) => setFsAppId((e.target as HTMLInputElement).value)} placeholder="Feishu App ID (cli_xxx)" />
+              <input type="password" class="input" value={fsSecret} onInput={(e) => setFsSecret((e.target as HTMLInputElement).value)} placeholder="Feishu App Secret" />
             </div>
-            <div style={{ fontWeight: 600, marginBottom: '8px' }}>{zh ? '钉钉 Stream 机器人' : 'DingTalk Stream Bot'}</div>
-            <div style={{ display: 'grid', gap: '8px', marginBottom: '12px' }}>
-              <input style={inputStyle} value={dtClientId} onInput={(e) => setDtClientId((e.target as HTMLInputElement).value)} placeholder="DingTalk Client ID (AppKey)" />
-              <input type="password" style={inputStyle} value={dtSecret} onInput={(e) => setDtSecret((e.target as HTMLInputElement).value)} placeholder="DingTalk Client Secret" />
+            <div class="channels-adv-group">
+              <p class="channels-adv-title">{t('channels.adv.dingtalkTitle')}</p>
+              <input class="input" value={dtClientId} onInput={(e) => setDtClientId((e.target as HTMLInputElement).value)} placeholder="DingTalk Client ID (AppKey)" />
+              <input type="password" class="input" value={dtSecret} onInput={(e) => setDtSecret((e.target as HTMLInputElement).value)} placeholder="DingTalk Client Secret" />
             </div>
-            <button type="button" class="btn primary" disabled={savingAdv} onClick={saveManualFeishuOrDingTalk}>
-              {savingAdv ? (zh ? '保存中…' : 'Saving…') : (zh ? '保存并热启动' : 'Save & Activate')}
-            </button>
+            <div>
+              <button type="button" class="btn small primary" disabled={savingAdv} onClick={saveManualFeishuOrDingTalk}>
+                {t(savingAdv ? 'channels.action.saving' : 'channels.action.saveActivate')}
+              </button>
+            </div>
           </div>
         )}
       </div>

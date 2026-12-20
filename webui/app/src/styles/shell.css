@@ -16,15 +16,10 @@
    smallest type in the product while being the most-scanned surface in it. */
 
 .sidebar {
-  --sidebar-current-bg:
-    radial-gradient(ellipse 85% 140% at 15% 50%, color-mix(in srgb, var(--glow-blue) 36%, transparent), transparent 76%),
-    radial-gradient(ellipse 85% 140% at 88% 50%, color-mix(in srgb, var(--glow-violet) 38%, transparent), transparent 76%),
-    linear-gradient(125deg,
-      color-mix(in srgb, var(--task-blue) 3%, var(--bg-raised)),
-      color-mix(in srgb, var(--task-violet) 3%, var(--bg-raised)));
-  --sidebar-current-border: color-mix(in srgb, var(--task-blue) 10%, var(--border-soft));
-  --sidebar-dot-a: light-dark(#96b5de, #9dbbe8);
-  --sidebar-dot-b: light-dark(#d4adc9, #d4b6de);
+  --sidebar-current-bg: var(--bg-raised);
+  --sidebar-current-border: var(--border);
+  --sidebar-dot-a: var(--good);
+  --sidebar-dot-b: var(--good);
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
@@ -51,7 +46,7 @@
   color: var(--text);
 }
 .wordmark-text b {
-  color: var(--accent);
+  color: var(--brand);
   font-weight: 650;
 }
 .panda-mark {
@@ -100,7 +95,7 @@
   white-space: nowrap;
 }
 .sidebar-workspace b {
-  color: var(--accent);
+  color: var(--brand);
   font-weight: 600;
 }
 /* No hover colour and no pointer: the wordmark is the column's label, not a
@@ -199,20 +194,21 @@
 }
 .nav-badge {
   position: absolute;
-  top: 4px;
-  right: 6px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  right: 8px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
   border-radius: var(--radius-pill);
   background: var(--semantic-warn-soft);
   color: var(--semantic-warn);
-  font-size: 9.5px;
-  font-weight: 650;
-  line-height: 15px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 18px;
   font-variant-numeric: tabular-nums;
   text-align: center;
-  border: 0;
+  border: 1px solid var(--semantic-warn-border);
   cursor: pointer;
 }
 
@@ -470,12 +466,31 @@ a.sidebar-node:hover {
    the scroll container, which is why profile.css gives it `overflow-y`. */
 .main:has(> .ws-page),
 .main:has(> .control-section),
-.main:has(> .profile) {
+.main:has(> .profile),
+.main:has(> .memory-page),
+.main:has(> .pc-page),
+.main:has(> .work-page),
+.main:has(> .dt) {
   padding: 10px;
   background: var(--bg-chrome);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+.main:has(> .memory-page) > .memory-page,
+.main:has(> .pc-page) > .pc-page,
+.main:has(> .work-page) > .work-page,
+.main:has(> .dt) > .dt {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg);
+  box-shadow: var(--shadow-xs);
 }
 .main:has(> .ws-page) > .onboard-banner,
 .main:has(> .control-section) > .onboard-banner,
@@ -486,8 +501,21 @@ a.sidebar-node:hover {
    rectangle and the page stops reading as one stack of surfaces. */
 .main:has(> .ws-page) > .onboarding-banner,
 .main:has(> .control-section) > .onboarding-banner,
-.main:has(> .profile) > .onboarding-banner {
+.main:has(> .profile) > .onboarding-banner,
+.main:has(> .memory-page) > .onboarding-banner,
+.main:has(> .pc-page) > .onboarding-banner,
+.main:has(> .work-page) > .onboarding-banner,
+.main:has(> .dt) > .onboarding-banner,
+.main:has(> .chat) > .autonomy-invite,
+.main:has(> .ws-page) > .autonomy-invite,
+.main:has(> .control-section) > .autonomy-invite,
+.main:has(> .profile) > .autonomy-invite,
+.main:has(> .memory-page) > .autonomy-invite,
+.main:has(> .pc-page) > .autonomy-invite,
+.main:has(> .work-page) > .autonomy-invite,
+.main:has(> .dt) > .autonomy-invite {
   border-radius: var(--radius-xl);
+  margin-bottom: 10px;
 }
 
 /* Narrow layout: a compact top bar opens the rail as a disclosure panel.
@@ -512,14 +540,6 @@ a.sidebar-node:hover {
     padding: var(--sp-2) var(--sp-3);
     overflow: visible;
   }
-  .primary-nav {
-    flex-direction: row;
-    overflow-x: auto;
-    gap: 4px;
-  }
-  /* The head keeps its own row inside the strip: name on the left, the two
-     ambient buttons after it. `flex: none` because a shrinking item would
-     ellipsize the name to make room for the nav rows. */
   .sidebar-head {
     flex: 1;
     min-width: 0;
@@ -554,13 +574,7 @@ a.sidebar-node:hover {
   .sidebar.mobile-open .sidebar-panel {
     display: flex;
   }
-  .nav-item {
-    width: auto;
-    white-space: nowrap;
-  }
-  /* The top bar is a row of destinations; the quick block dissolves so its four
-     rows ride along as pills rather than a stacked block. The bar scrolls
-     sideways (`overflow-x: auto` on the sidebar) once the pills outgrow it. */
+  /* The top bar is a row of destinations inside the disclosure panel. */
   .nav-quick {
     display: flex;
     flex-direction: column;
@@ -950,14 +964,9 @@ a.sidebar-node:hover {
   flex: none;
   width: 28px;
   height: 28px;
-  border-radius: 8px;
-  background:
-    radial-gradient(circle at 22% 24%, color-mix(in srgb, var(--glow-blue) 38%, transparent), transparent 72%),
-    radial-gradient(circle at 78% 78%, color-mix(in srgb, var(--glow-violet) 40%, transparent), transparent 72%),
-    var(--bg-chrome);
-  border: 1px solid color-mix(in srgb, var(--task-blue) 10%, var(--border-soft));
-  --brand: color-mix(in srgb, var(--task-blue) 62%, var(--text-secondary));
-  --brand-star: color-mix(in srgb, var(--task-violet) 58%, var(--text-secondary));
+  border-radius: var(--radius-md);
+  background: var(--bg-chrome);
+  border: 1px solid var(--border-soft);
 }
 /* The state dot sits on the badge's lower-right corner with a crisp ring so
    it reads as one presence indicator rather than floating beside the glyph. */
@@ -968,7 +977,7 @@ a.sidebar-node:hover {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: linear-gradient(135deg, var(--sidebar-dot-a), var(--sidebar-dot-b));
+  background: var(--good);
   box-shadow: 0 0 0 1.5px var(--bg-raised);
 }
 .sidebar-brand-mark .dot.off {
@@ -990,7 +999,7 @@ a.sidebar-node:hover {
    the keyboard is on the control it belongs to. */
 .nav-key {
   margin-inline-start: auto;
-  font-size: 10px;
+  font-size: var(--text-xs);
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease);
 }

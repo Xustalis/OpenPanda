@@ -37,6 +37,9 @@ type EngineHolder struct {
 	// model is saved — announces pending approvals. Losing it on a rebuild
 	// would leave a parked task waiting with nobody told.
 	onReview func(core.Task)
+	// partnerRead clears a partner thread's unread badge when a peer device
+	// reports the user already read a reminder.
+	partnerRead func(context.Context, []string)
 }
 
 // NewEngineHolder builds the holder and the initial engine. The engine is
@@ -81,6 +84,18 @@ func (h *EngineHolder) SetOnReview(fn func(core.Task)) {
 	}
 }
 
+// SetPartnerReadHook installs the peer-read hook on the current engine and on
+// every engine the holder builds later.
+func (h *EngineHolder) SetPartnerReadHook(fn func(context.Context, []string)) {
+	h.mu.Lock()
+	h.partnerRead = fn
+	eng := h.engine
+	h.mu.Unlock()
+	if eng != nil {
+		eng.SetPartnerReadHook(fn)
+	}
+}
+
 // Reload rebuilds the engine from the holder's live config — the model
 // settings API mutates that config, so the rebuild already sees the new
 // provider. Clearing model.base_url rebuilds to a model-less engine (task
@@ -118,9 +133,13 @@ func (h *EngineHolder) Reload() error {
 	old := h.engine
 	h.engine = eng
 	fn := h.onReview
+	readFn := h.partnerRead
 	h.mu.Unlock()
 	if fn != nil && eng != nil {
 		eng.SetOnReview(fn)
+	}
+	if readFn != nil && eng != nil {
+		eng.SetPartnerReadHook(readFn)
 	}
 	if old != nil {
 		old.Close()
@@ -160,9 +179,17 @@ func (h *EngineHolder) MutateConfigErr(fn func(*config.Config) error) error {
 	return fn(h.cfg)
 }
 
-// ReadConfig runs fn on the shared config under the same serialization as
-// MutateConfig — engine read lock when live, reloadMu otherwise.
+// ReadConfig runs fn on the shared config. When an engine is live, it acquires
+// only the holder RLock and delegates to eng.ReadConfig so concurrent GETs do
+// not serialize behind each other or behind Reload.
 func (h *EngineHolder) ReadConfig(fn func(*config.Config)) {
+	h.mu.RLock()
+	eng := h.engine
+	h.mu.RUnlock()
+	if eng != nil {
+		eng.ReadConfig(fn)
+		return
+	}
 	h.reloadMu.Lock()
 	defer h.reloadMu.Unlock()
 	if eng := h.Engine(); eng != nil {

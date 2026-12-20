@@ -2,9 +2,9 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { PandaLockup, PandaMark } from './brand/panda'
-import { api, clearToken, currentToken, displayVersion, isHeaderSafeToken, onUnauthorized, setToken, type UpdateStatus } from './api/client'
+import { api, clearToken, currentToken, displayVersion, isHeaderSafeToken, onUnauthorized, setToken, type Session, type UpdateStatus } from './api/client'
 import { onLocaleChange, t } from './i18n'
-import { useAsync, useChangeSignal, useTeamFeature } from './hooks'
+import { busSubscribeChange, useAsync, useChangeSignal, useTeamFeature } from './hooks'
 import { isSelfNodeUp } from './format/node-status'
 import { isTeamRoute, navigate, parseHash, type Route } from './nav'
 import { onTeamFeatureChange } from './features'
@@ -24,7 +24,6 @@ const WorkspaceView = lazy(() => import('./views/workspace').then((m) => ({ defa
 const TeamView = lazy(() => import('./views/team').then((m) => ({ default: m.TeamView })))
 const MemoryView = lazy(() => import('./views/memory').then((m) => ({ default: m.MemoryView })))
 const ProactiveInbox = lazy(() => import('./components/proactive-inbox.tsx').then((m) => ({ default: m.ProactiveInbox })))
-const AutonomySettingsView = lazy(() => import('./views/autonomy-settings.tsx').then((m) => ({ default: m.AutonomySettingsView })))
 const MobilePeerCircleView = lazy(() => import('./views/mobile/peer-circle.tsx').then((m) => ({ default: m.MobilePeerCircleView })))
 const ProfileView = lazy(() => import('./views/profile').then((m) => ({ default: m.ProfileView })))
 const SettingsView = lazy(() => import('./views/settings').then((m) => ({ default: m.SettingsView })))
@@ -43,6 +42,7 @@ const ROUTE_CHUNKS: Array<() => Promise<unknown>> = [
   () => import('./views/memory'),
   () => import('./components/proactive-inbox.tsx'),
   () => import('./views/autonomy-settings.tsx'),
+  () => import('./views/mobile/peer-circle.tsx'),
   () => import('./views/profile'),
   () => import('./views/settings'),
   () => import('./views/detail'),
@@ -55,6 +55,20 @@ import { chordOf, shortcutFor, shortcutKeys, useBindings } from './shortcuts'
 import { PaletteHost, openPalette } from './components/palette'
 import { NotificationBell, openNotifications } from './components/notifications'
 import { PairRequestHost } from './components/pair-request-host'
+import { AutonomyInvite } from './components/autonomy-invite'
+
+/** True on the narrow layout where the rail becomes a disclosure panel (and
+ *  the handheld-only destinations are reachable). */
+function useNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 720px)').matches)
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 720px)')
+    const on = () => setNarrow(mq.matches)
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [])
+  return narrow
+}
 
 /** Re-render the subtree on locale change (the whole shell is cheap). */
 function useLocaleRerender(): void {
@@ -118,6 +132,22 @@ export function App() {
   // already stripped — unable to retry, unable to get in.
   const [authed, setAuthed] = useState<boolean>(currentToken() !== '')
   const [onboarding, setOnboarding] = useOnboardingState(authed)
+  const hadModel = useRef<boolean | undefined>(undefined)
+  useEffect(() => {
+    const configured = onboarding?.model_configured
+    const firstSave = hadModel.current === false && configured === true
+    hadModel.current = configured
+    if (!firstSave || !authed) return
+    const here = location.hash
+    let alive = true
+    api.partnerSession().then((s) => {
+      if (!alive || here !== location.hash || !s?.id || s.kind !== 'primary_partner') return
+      if (s.turns?.length === 1 && s.turns[0]?.idempotency_key === 'partner:icebreaker') {
+        navigate({ view: 'sessions', id: s.id }, true)
+      }
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [authed, onboarding?.model_configured])
   const [gateError, setGateError] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const gitOperationRef = useRef<SessionGitOperation | null>(null)
@@ -166,6 +196,8 @@ export function App() {
   // and prevent the sheet's close button from reopening it.
   if (!teamEnabled && isTeamRoute(lastView.current)) lastView.current = { view: 'sessions', id: null }
   const base: Route = route.view === 'settings' ? lastView.current : route
+  const narrow = useNarrowViewport()
+  void narrow
 
   useEffect(() => onUnauthorized(() => setAuthed(false)), [])
   // A route change means the reader picked a destination; the mobile panel
@@ -200,7 +232,7 @@ export function App() {
     const path = location.hash.replace(/^#\/?/, '')
     if (!path.startsWith('reminders') && !path.startsWith('notifications')) return
     history.replaceState(null, '', '#/chat')
-    requestAnimationFrame(openNotifications)
+    requestAnimationFrame(() => openNotifications())
   }, [route, authed])
 
 
@@ -379,7 +411,20 @@ export function App() {
             <Icon name="orbit" />
             <span class="nav-label">{t('nav.memory')}</span>
           </a>
+          <a
+            href="#/circle"
+            class={`nav-item${active === 'circle' ? ' active' : ''}`}
+            aria-current={active === 'circle' ? 'page' : undefined}
+          >
+            <Icon name="message" />
+            <span class="nav-label">{t('partner.circleTitle')}</span>
+          </a>
         </div>
+
+        <SidebarPartner
+          activeId={route.view === 'sessions' ? route.id : null}
+          onOpen={(id) => navigate({ view: 'sessions', id })}
+        />
 
         <nav class="primary-nav" aria-label={t('nav.aria')}>
           {/* The rail's tail, not a row inside it. The history is what the rail
@@ -426,6 +471,7 @@ export function App() {
       </aside>
       <main class="main">
         <OnboardingBanner state={onboarding} onState={setOnboarding} onPhase={setTourPhase} />
+        <AutonomyInvite visible={!!onboarding?.model_configured && tourPhase === null} />
         <Suspense fallback={<div class="view-loading" aria-busy="true" />}>
         {base.view === 'sessions' && (
           <SessionsView
@@ -477,7 +523,6 @@ export function App() {
         {teamEnabled && base.view === 'work' && <TeamView taskKey={base.key} connection={base.connection} />}
         {base.view === 'memory' && <MemoryView />}
         {base.view === 'inbox' && <ProactiveInbox />}
-        {base.view === 'autonomy' && <AutonomySettingsView />}
         {base.view === 'circle' && <MobilePeerCircleView />}
         {base.view === 'workspace' && <WorkspaceView />}
         {base.view === 'profile' && <ProfileView />}
@@ -561,6 +606,115 @@ function UpdateNotice() {
  *  calendar. It used to point at Settings → System, which answered "what am
  *  I on" but buried the identity two tabs deep and had nothing to say about
  *  what this node had actually been doing. */
+/** Permanently pinned standalone Panda Assistant window entry in the sidebar,
+ *  kept outside project-grouped history so it never lands under "未归属项目" and
+ *  never scrolls out of reach. */
+function SidebarPartner({
+  activeId,
+  onOpen,
+}: {
+  activeId: string | null
+  onOpen(id: string): void
+}) {
+  useLocaleRerender()
+  const [partner, setPartner] = useState<Session | null>(null)
+  const [name, setName] = useState('Panda')
+  const [bio, setBio] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    api.partnerSession()
+      .then((s) => {
+        if (alive && s?.id) setPartner(s)
+      })
+      .catch(() => {})
+    api.nodeProfile()
+      .then((res) => {
+        if (!alive) return
+        if (res.profile?.display_name) setName(res.profile.display_name)
+        if (res.profile?.bio) setBio(res.profile.bio)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let lastSessionFP: string | undefined
+    let lastAsstFP: string | undefined
+    return busSubscribeChange((ev) => {
+      const reconnect = ev.kinds.includes('reconnect')
+      const sessionChanged = reconnect || ev.sessionFP !== lastSessionFP
+      const asstChanged = reconnect || ev.assistantFP !== lastAsstFP
+      lastSessionFP = ev.sessionFP
+      lastAsstFP = ev.assistantFP
+      if (sessionChanged) {
+        api.partnerSession()
+          .then((s) => {
+            if (s?.id) setPartner(s)
+          })
+          .catch(() => {})
+      }
+      if (asstChanged) {
+        api.nodeProfile()
+          .then((res) => {
+            if (res.profile?.display_name) setName(res.profile.display_name)
+            if (res.profile?.bio !== undefined) setBio(res.profile.bio)
+          })
+          .catch(() => {})
+      }
+    })
+  }, [])
+
+  async function openPartner() {
+    if (partner?.id) {
+      onOpen(partner.id)
+      return
+    }
+    try {
+      const s = await api.partnerSession()
+      if (s?.id) {
+        setPartner(s)
+        onOpen(s.id)
+      }
+    } catch {
+      /* ignore transient fetch failure */
+    }
+  }
+
+  const isActive = Boolean(partner?.id && activeId === partner.id)
+  const unread = partner?.unread_count ?? 0
+  const label = name || partner?.title || 'Panda'
+
+  return (
+    <div class="sidebar-partner">
+      <button
+        type="button"
+        class={`nav-partner${isActive ? ' active' : ''}`}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => void openPartner()}
+      >
+        <span class="nav-partner-avatar" aria-hidden="true">
+          <PandaMark size={16} />
+          <span class="nav-partner-dot" />
+        </span>
+        <span class="nav-partner-text">
+          <span class="nav-partner-name">{label}</span>
+          <span class="nav-partner-sub">{bio || t('partner.quietLine')}</span>
+        </span>
+        {unread > 0 ? (
+          <span class="nav-partner-unread" aria-label={t('partner.unread', { count: unread })}>
+            {unread > 9 ? '9+' : unread}
+          </span>
+        ) : (
+          <Icon name="pin" size={12} class="nav-partner-pin" />
+        )}
+      </button>
+    </div>
+  )
+}
+
 function SidebarNode({ current }: { current: boolean }) {
   useLocaleRerender()
   const { data: self } = useAsync(() => api.self(), [])

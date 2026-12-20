@@ -361,6 +361,29 @@ func TestPushKey(t *testing.T) {
 	}
 }
 
+func TestPushStatusReportsCapabilityWithoutProbingAKey(t *testing.T) {
+	for name, deps := range map[string]Deps{
+		"disabled": {Store: newTestStore(t), StaticDir: t.TempDir(), Token: testToken},
+		"enabled":  {Store: newTestStore(t), StaticDir: t.TempDir(), Push: newTestPushService(t), Token: testToken},
+	} {
+		h := New(deps)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, authedReq(http.MethodGet, "/api/push/status", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", name, rr.Code, rr.Body.String())
+		}
+		var out struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Enabled != (name == "enabled") {
+			t.Fatalf("%s enabled=%v", name, out.Enabled)
+		}
+	}
+}
+
 // validSubJSON builds a well-formed subscription body with 65-byte p256dh and
 // 16-byte auth keys.
 func validSubJSON() string {

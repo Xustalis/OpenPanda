@@ -629,7 +629,7 @@
 
 .parallel-lane-scope {
   flex: none;
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--text-xs);
   color: var(--text-dim);
   max-width: 160px;
   overflow: hidden;
@@ -722,7 +722,7 @@
   border: 1px solid var(--semantic-danger-border);
 }
 
-.btn.small {
+.kanban-card .btn.small {
   padding: var(--sp-1) var(--sp-3);
   font-size: var(--fs-caption);
   border-radius: var(--radius-sm);

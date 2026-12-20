@@ -61,13 +61,17 @@ export function useComposerGoals(sessionId: string | null, operation: SessionOpe
     let alive = true
     let timer = 0
     async function poll() {
-      try {
-        await refresh(sid)
-        if (alive) setFailedSession('')
-      } catch {
-        if (alive) setFailedSession(sid)
+      if (!document.hidden) {
+        try {
+          await refresh(sid)
+          if (alive) setFailedSession('')
+        } catch {
+          if (alive) setFailedSession(sid)
+        }
       }
-      if (alive) timer = window.setTimeout(poll, 1000)
+      // SSE conversation events trigger immediate refreshes above; keep only a
+      // low-frequency visible-tab fallback for dropped streams.
+      if (alive) timer = window.setTimeout(poll, 10000)
     }
     const unsubscribe = busSubscribeChange(ev => {
       if (ev.kinds.includes('conversation')) void refresh(sid).catch(() => {})

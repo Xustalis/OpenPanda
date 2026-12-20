@@ -1,47 +1,60 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useMemo, useState } from 'preact/hooks'
-import { api, type AssistantBlindEvalSummary, type AssistantCardPreviewFile } from '../api/client'
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { api, type AssistantCardPreviewFile, type ProactiveDiagnosticsResponse } from '../api/client'
+import { useLocaleRerender } from '../hooks'
 import { t } from '../i18n'
+import { navigate } from '../nav'
 import { toast, toastError } from './toast'
-import { createInboxActions, groupCards, type InboxCard } from './proactive-inbox'
+import { openNotifications } from './notifications'
+import { silenceReasonText } from './proactive-reasons'
+import { createInboxActions, groupCards, parseWhy, type InboxCard } from './proactive-inbox'
 
-/** The inbox of the assistant's own cards, and the controls around them.
+/** 静默收件箱 — the fallback channel for cards the assistant produced while
+ *  nobody was looking (a draft in the isolated area, or a queued task).
  *
- *  Cards are what the assistant produced while nobody was looking: a draft in
- *  the isolated area, or a task it queued. Each can be previewed, edited,
- *  accepted or dismissed, and says why it exists. The three controls above
- *  them bound the whole loop: a quick capture, the pause switch, and a
- *  one-line correction. Below them are the feedback surfaces: rating an idea,
- *  a blind evaluation, and writing back which candidate was chosen. */
+ *  High-priority outreach lives in the partner conversation, the bell and the
+ *  desktop notification; this page is the place low-priority cards wait and
+ *  the place that answers "why is it quiet?" with the same gates the sweep
+ *  applies. Each card can be previewed, edited, accepted or dismissed, and
+ *  expands to why it exists. */
 export function ProactiveInbox() {
+  useLocaleRerender()
   const actions = useMemo(() => createInboxActions(api), [])
   const [cards, setCards] = useState<InboxCard[]>([])
+  const [loading, setLoading] = useState(true)
   const [paused, setPaused] = useState(false)
+  const [pauseBusy, setPauseBusy] = useState(false)
   const [capture, setCapture] = useState('')
   const [correction, setCorrection] = useState('')
-  const [preview, setPreview] = useState<{ cardId: string; files: AssistantCardPreviewFile[]; name: string; content: string } | null>(null)
+  const [preview, setPreview] = useState<{ cardId: string; files: AssistantCardPreviewFile[]; name: string; content: string; binary?: boolean } | null>(null)
   const [why, setWhy] = useState<string | null>(null)
-  const [blind, setBlind] = useState<AssistantBlindEvalSummary | null>(null)
-  const [blindTask, setBlindTask] = useState('')
-  const [blindWinner, setBlindWinner] = useState<'engine' | 'direct' | 'tie'>('engine')
-  const [blindNotes, setBlindNotes] = useState('')
-  const [chosen, setChosen] = useState('')
-  const [rejected, setRejected] = useState('')
+  const [diag, setDiag] = useState<ProactiveDiagnosticsResponse | null>(null)
+  const captureRef = useRef<HTMLInputElement>(null)
+  const moreRef = useRef<HTMLDetailsElement>(null)
+  const aliveRef = useRef(true)
 
   async function load() {
     try {
-      const pulse = await api.assistantPulse()
-      setCards(pulse.cards)
+      const [pulse, diagnostics] = await Promise.all([
+        api.assistantPulse(),
+        api.assistantProactiveDiagnostics().catch(() => null),
+      ])
+      if (!aliveRef.current) return
+      setCards([...(pulse.cards ?? []), ...(pulse.resolved_cards ?? [])])
       setPaused(pulse.paused)
+      setDiag(diagnostics)
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setLoading(false)
     }
   }
 
   useEffect(() => {
+    aliveRef.current = true
     void load()
-    void actions.blindSummary().then((res) => setBlind((res as { summary: AssistantBlindEvalSummary }).summary)).catch(() => {})
+    return () => { aliveRef.current = false }
   }, [])
 
   const groups = groupCards(cards, Math.floor(Date.now() / 1000))
@@ -56,83 +69,85 @@ export function ProactiveInbox() {
     }
   }
 
-  function parseJSON(text: string): Record<string, unknown> | null {
-    try {
-      const value = JSON.parse(text)
-      return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
-    } catch {
-      return null
-    }
-  }
-
   async function openPreview(cardId: string) {
     try {
       const res = await api.assistantPreviewCard(cardId)
       const first = res.files.find((f) => !f.binary) ?? res.files[0]
-      setPreview({ cardId, files: res.files, name: first?.name ?? '', content: first?.content ?? '' })
+      setPreview({ cardId, files: res.files, name: first?.name ?? '', content: first?.content ?? '', binary: !!first?.binary })
     } catch (err) {
       toastError(err)
     }
   }
+
+  const blocking = (diag?.diagnostics.reasons ?? []).filter((r) => r.blocking)
 
   return (
     <section class="memory-page">
       <header class="memory-head">
         <h1 class="memory-head-title">{t('inbox.title')}</h1>
         <p class="memory-head-meta">{t('inbox.subtitle')}</p>
+        <button type="button" class="btn small ghost" onClick={() => navigate({ view: 'sessions', id: null })}>
+          {t('inbox.backToChat')}
+        </button>
       </header>
+
       <div class="memory-overview">
         <div class="card memory-card">
           <div class="memory-card-head">
-            <span class="memory-card-name">{t('inbox.controls')}</span>
+            <span class="memory-card-name">{t('inbox.statusTitle')}</span>
             <div class="memory-card-tools">
-              <label class="memory-card-name">
+              <label class="inbox-pause-toggle">
                 <input
                   type="checkbox"
                   checked={paused}
+                  disabled={pauseBusy}
                   onChange={(e) => {
                     const next = (e.target as HTMLInputElement).checked
-                    void run(() => actions.setPaused(next), () => setPaused(next))
+                    setPauseBusy(true)
+                    void run(() => actions.setPaused(next), () => setPaused(next)).finally(() => {
+                      if (aliveRef.current) setPauseBusy(false)
+                    })
                   }}
                 />{' '}
                 {paused ? t('inbox.paused') : t('inbox.pause')}
               </label>
-              <button type="button" class="btn small" onClick={() => void run(() => api.assistantSensoryScan())}>
-                {t('inbox.scan')}
-              </button>
             </div>
           </div>
-          <div class="memory-search-bar">
-            <input
-              type="text"
-              value={capture}
-              placeholder={t('inbox.capturePlaceholder')}
-              aria-label={t('inbox.capture')}
-              onInput={(e) => setCapture((e.target as HTMLInputElement).value)}
-            />
-            <button
-              type="button"
-              class="btn small primary"
-              onClick={() => void run(() => actions.capture(capture), () => { setCapture(''); toast(t('inbox.saved'), 'success') })}
-            >
-              {t('inbox.captureSend')}
-            </button>
-          </div>
-          <div class="memory-search-bar">
-            <input
-              type="text"
-              value={correction}
-              placeholder={t('inbox.correctionPlaceholder')}
-              aria-label={t('inbox.correction')}
-              onInput={(e) => setCorrection((e.target as HTMLInputElement).value)}
-            />
-            <button
-              type="button"
-              class="btn small"
-              onClick={() => void run(() => actions.correct(correction), () => { setCorrection(''); toast(t('inbox.saved'), 'success') })}
-            >
-              {t('inbox.correctionSend')}
-            </button>
+          <div class="inbox-status-body">
+          {diag ? (
+            <>
+              <p class={diag.diagnostics.can_speak ? 'inbox-status ready' : 'inbox-status'}>
+                {diag.diagnostics.can_speak ? t('inbox.statusReady') : t('inbox.statusSilent')}
+              </p>
+              {blocking.length > 0 && (
+                <ul class="inbox-reasons">
+                  {blocking.map((reason, i) => (
+                    <li key={`${reason.code}-${i}`}>{silenceReasonText(reason)}</li>
+                  ))}
+                </ul>
+              )}
+              <div class="inbox-quick">
+                <button type="button" class="btn small" onClick={() => openNotifications('reminder')}>
+                  {t('inbox.quickCalendar')}
+                </button>
+                <button
+                  type="button"
+                  class="btn small"
+                  onClick={() => {
+                    if (moreRef.current) moreRef.current.open = true
+                    captureRef.current?.focus()
+                  }}
+                >
+                  {t('inbox.quickCapture')}
+                </button>
+                <button type="button" class="btn small" onClick={() => navigate({ view: 'autonomy' })}>
+                  {t('inbox.quickAutonomy')}
+                </button>
+              </div>
+            </>
+          ) : (
+            <p class="dim">{t('inbox.statusUnknown')}</p>
+          )}
           </div>
         </div>
 
@@ -140,36 +155,32 @@ export function ProactiveInbox() {
           <div class="memory-card-head">
             <span class="memory-card-name">{t('inbox.pending', { n: groups.pending.length })}</span>
           </div>
-          {groups.pending.length === 0 ? (
+          {loading ? (
+            <p class="dim memory-empty">{t('common.loading')}</p>
+          ) : groups.pending.length === 0 ? (
             <p class="dim memory-empty">{t('inbox.empty')}</p>
           ) : (
             <ul class="memory-entries">
-              {groups.pending.map((card) => (
+              {groups.pending.map((card) => {
+                const whyFacts = why === card.card_id ? parseWhy(card.why_json) : []
+                return (
                 <li key={card.card_id} class="memory-entry">
                   <div class="memory-entry-main">
                     <span class="memory-entry-text">{card.title}</span>
+                    {card.summary && <p class="inbox-card-summary dim">{card.summary}</p>}
                     <div class="memory-org-meta">
                       <span class="memory-fact-category">{card.kind}</span>
-                      <span class="memory-fact-category">{card.summary}</span>
                     </div>
                   </div>
                   <span class="memory-entry-actions">
-                    <button type="button" class="btn small" onClick={() => void openPreview(card.card_id)}>
-                      {t('inbox.preview')}
-                    </button>
+                    {card.artifact_path && (
+                      <button type="button" class="btn small" onClick={() => void openPreview(card.card_id)}>
+                        {t('inbox.preview')}
+                      </button>
+                    )}
                     <button type="button" class="btn small" onClick={() => setWhy(why === card.card_id ? null : card.card_id)}>
                       {t('inbox.why')}
                     </button>
-                    {card.kind === 'collider' && (
-                      <>
-                        <button type="button" class="btn small" onClick={() => void run(() => actions.rateIdea(card.card_id, true))}>
-                          {t('inbox.rateValuable')}
-                        </button>
-                        <button type="button" class="btn small" onClick={() => void run(() => actions.rateIdea(card.card_id, false))}>
-                          {t('inbox.rateNotValuable')}
-                        </button>
-                      </>
-                    )}
                     <button type="button" class="btn small primary" onClick={() => void run(() => actions.accept(card.card_id), () => toast(t('inbox.saved'), 'success'))}>
                       {t('inbox.accept')}
                     </button>
@@ -177,9 +188,22 @@ export function ProactiveInbox() {
                       {t('inbox.dismiss')}
                     </button>
                   </span>
-                  {why === card.card_id && <pre class="mono dim">{card.why_json || '{}'}</pre>}
+                  {why === card.card_id && (
+                    <dl class="inbox-why">
+                      {whyFacts.length === 0 ? (
+                        <dd class="dim">{t('inbox.whyEmpty')}</dd>
+                      ) : (
+                        whyFacts.map((fact) => (
+                          <div key={fact.key} class="inbox-why-row">
+                            <dt>{t(`inbox.whyKey.${fact.key}`, fact.key)}</dt>
+                            <dd>{fact.value}</dd>
+                          </div>
+                        ))
+                      )}
+                    </dl>
+                  )}
                 </li>
-              ))}
+              )})}
             </ul>
           )}
         </div>
@@ -195,7 +219,7 @@ export function ProactiveInbox() {
                   onChange={(e) => {
                     const name = (e.target as HTMLSelectElement).value
                     const file = preview.files.find((f) => f.name === name)
-                    setPreview({ ...preview, name, content: file?.content ?? '' })
+                    setPreview({ ...preview, name, content: file?.content ?? '', binary: !!file?.binary })
                   }}
                 >
                   {preview.files.map((f) => <option key={f.name} value={f.name}>{f.name}</option>)}
@@ -203,6 +227,7 @@ export function ProactiveInbox() {
                 <button
                   type="button"
                   class="btn small primary"
+                  disabled={preview.binary || preview.files.length === 0 || !preview.name}
                   onClick={() => void run(
                     () => actions.editDraft(preview.cardId, preview.name, preview.content),
                     () => { toast(t('inbox.saved'), 'success'); setPreview(null) },
@@ -216,6 +241,7 @@ export function ProactiveInbox() {
             <textarea
               class="memory-editor"
               rows={14}
+              readOnly={preview.binary || preview.files.length === 0}
               value={preview.content}
               aria-label={t('inbox.edit')}
               onInput={(e) => setPreview({ ...preview, content: (e.target as HTMLTextAreaElement).value })}
@@ -241,86 +267,58 @@ export function ProactiveInbox() {
           </div>
         )}
 
-        <div class="card memory-card">
-          <div class="memory-card-head">
-            <span class="memory-card-name">{t('inbox.blindTitle')}</span>
-            {blind && (
-              <span class="memory-card-count mono">
-                {t('inbox.blindSummary', { total: blind.total_runs, rate: Math.round(blind.engine_win_rate * 100) })}
-              </span>
-            )}
-          </div>
-          <div class="memory-search-bar">
-            <input
-              type="text"
-              value={blindTask}
-              placeholder={t('inbox.blindTask')}
-              aria-label={t('inbox.blindTask')}
-              onInput={(e) => setBlindTask((e.target as HTMLInputElement).value)}
-            />
-            <select value={blindWinner} aria-label={t('inbox.blindWinner')} onChange={(e) => setBlindWinner((e.target as HTMLSelectElement).value as 'engine' | 'direct' | 'tie')}>
-              <option value="engine">{t('inbox.blindWinner.engine')}</option>
-              <option value="direct">{t('inbox.blindWinner.direct')}</option>
-              <option value="tie">{t('inbox.blindWinner.tie')}</option>
-            </select>
-            <input
-              type="text"
-              value={blindNotes}
-              placeholder={t('inbox.blindNotes')}
-              aria-label={t('inbox.blindNotes')}
-              onInput={(e) => setBlindNotes((e.target as HTMLInputElement).value)}
-            />
-            <button
-              type="button"
-              class="btn small"
-              onClick={() => void run(
-                () => actions.recordBlindEval(blindTask, blindWinner, blindNotes),
-                () => { setBlindTask(''); setBlindNotes(''); toast(t('inbox.saved'), 'success') },
-              )}
-            >
-              {t('inbox.blindRecord')}
-            </button>
-          </div>
-        </div>
-
-        <div class="card memory-card">
-          <div class="memory-card-head">
-            <span class="memory-card-name">{t('inbox.decisionTitle')}</span>
-          </div>
-          <textarea
-            rows={4}
-            value={chosen}
-            placeholder={t('inbox.decisionChosen')}
-            aria-label={t('inbox.decisionChosen')}
-            onInput={(e) => setChosen((e.target as HTMLTextAreaElement).value)}
-          />
-          <textarea
-            rows={4}
-            value={rejected}
-            placeholder={t('inbox.decisionRejected')}
-            aria-label={t('inbox.decisionRejected')}
-            onInput={(e) => setRejected((e.target as HTMLTextAreaElement).value)}
-          />
-          <button
-            type="button"
-            class="btn small"
-            onClick={() => {
-              const a = parseJSON(chosen)
-              const b = parseJSON(rejected)
-              if (!a || !b) {
-                toast(t('inbox.decisionInvalid'), 'error')
-                return
-              }
-              void run(() => actions.recordDecisionOutcome({ chosen: a, rejected: b }), () => {
-                setChosen('')
-                setRejected('')
-                toast(t('inbox.saved'), 'success')
-              })
+        <details ref={moreRef} class="panel-card inbox-more">
+          <summary>{t('inbox.more')}</summary>
+          <form
+            class="memory-search-bar"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!capture.trim()) return
+              void run(() => actions.capture(capture), () => { setCapture(''); toast(t('inbox.saved'), 'success') })
             }}
           >
-            {t('inbox.decisionRecord')}
-          </button>
-        </div>
+            <input
+              ref={captureRef}
+              type="text"
+              class="input"
+              value={capture}
+              placeholder={t('inbox.capturePlaceholder')}
+              aria-label={t('inbox.capture')}
+              onInput={(e) => setCapture((e.target as HTMLInputElement).value)}
+            />
+            <button
+              type="submit"
+              class="btn small primary"
+              disabled={!capture.trim()}
+            >
+              {t('inbox.captureSend')}
+            </button>
+          </form>
+          <form
+            class="memory-search-bar"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!correction.trim()) return
+              void run(() => actions.correct(correction), () => { setCorrection(''); toast(t('inbox.saved'), 'success') })
+            }}
+          >
+            <input
+              type="text"
+              class="input"
+              value={correction}
+              placeholder={t('inbox.correctionPlaceholder')}
+              aria-label={t('inbox.correction')}
+              onInput={(e) => setCorrection((e.target as HTMLInputElement).value)}
+            />
+            <button
+              type="submit"
+              class="btn small"
+              disabled={!correction.trim()}
+            >
+              {t('inbox.correctionSend')}
+            </button>
+          </form>
+        </details>
       </div>
     </section>
   )

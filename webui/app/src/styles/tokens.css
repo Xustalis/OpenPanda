@@ -54,46 +54,45 @@
   --brand-star: #0c7a55;
   --brand-ink: #ffffff;
 
-  /* — Accent: ink, not a hue. A primary button is a dark block, a focused
-     field is a deeper border, an active row is ink — the page reads as paper
-     with writing on it rather than paper with stickers on it. -ink is text on
-     a filled accent. */
-  --accent: #2f2b22;
-  --accent-strong: #191610;
+  /* — Accent: neutral zinc ink, not a hue. A primary button is a dark block, a
+     focused field is a deeper border, an active row is ink — matching the cool
+     neutral paper chrome with zero warm-brown cast. */
+  --accent: #18181b;
+  --accent-strong: #09090b;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(47, 43, 34, 0.07);
-  --accent-border: rgba(47, 43, 34, 0.24);
-  --accent-1: #2f2b22;
+  --accent-soft: rgba(24, 24, 27, 0.06);
+  --accent-border: rgba(24, 24, 27, 0.22);
+  --accent-1: #18181b;
   --accent-2: #2f6ca0;
   --accent-2-soft: rgba(47, 108, 160, 0.09);
   --accent-2-border: rgba(47, 108, 160, 0.32);
 
-  /* — Semantic. Muted pastels for fills; solid tones read on paper. */
-  --danger: #b8493b;
-  --warn: #9a7413;
-  --info: #2f6ca0;
-  --good: #2e8b57;
-  --danger-soft: rgba(184, 73, 59, 0.09);
-  --warn-soft: rgba(154, 116, 19, 0.09);
-  --info-soft: rgba(47, 108, 160, 0.09);
-  --good-soft: rgba(46, 139, 87, 0.1);
+  /* — Semantic. Muted pastels for fills; solid tones meet WCAG AA >=4.5:1 on white. */
+  --danger: #b43c30;
+  --warn: #805f0e;
+  --info: #255b8a;
+  --good: #1f7447;
+  --danger-soft: rgba(180, 60, 48, 0.09);
+  --warn-soft: rgba(128, 95, 14, 0.09);
+  --info-soft: rgba(37, 91, 138, 0.09);
+  --good-soft: rgba(31, 116, 71, 0.1);
 
-  --semantic-good: #2e8b57;
-  --semantic-good-soft: rgba(46, 139, 87, 0.1);
-  --semantic-good-border: rgba(46, 139, 87, 0.34);
-  --semantic-info: #6a53c9;
-  --semantic-info-soft: rgba(106, 83, 201, 0.1);
-  --semantic-info-border: rgba(106, 83, 201, 0.34);
-  --semantic-warn: #9a7413;
-  --semantic-warn-soft: rgba(154, 116, 19, 0.1);
-  --semantic-warn-border: rgba(154, 116, 19, 0.34);
-  --semantic-danger: #b8493b;
-  --semantic-danger-soft: rgba(184, 73, 59, 0.1);
-  --semantic-danger-border: rgba(184, 73, 59, 0.34);
+  --semantic-good: #1f7447;
+  --semantic-good-soft: rgba(31, 116, 71, 0.1);
+  --semantic-good-border: rgba(31, 116, 71, 0.34);
+  --semantic-info: #5b45b3;
+  --semantic-info-soft: rgba(91, 69, 179, 0.1);
+  --semantic-info-border: rgba(91, 69, 179, 0.34);
+  --semantic-warn: #805f0e;
+  --semantic-warn-soft: rgba(128, 95, 14, 0.1);
+  --semantic-warn-border: rgba(128, 95, 14, 0.34);
+  --semantic-danger: #b43c30;
+  --semantic-danger-soft: rgba(180, 60, 48, 0.1);
+  --semantic-danger-border: rgba(180, 60, 48, 0.34);
   /* Solid destructive surface: here the fill carries the warning, so the
      label sits in white ink instead of the muted tone outlines use. */
-  --danger-solid: #b8493b;
-  --danger-solid-hover: #a13c30;
+  --danger-solid: #b43c30;
+  --danger-solid-hover: #9b3227;
   --danger-ink: #ffffff;
 
   /* — Radius: tight and precise. Large radii read friendly; small ones read
@@ -411,17 +410,17 @@
   --bg-soft: var(--bg-chrome);
   --bg-surface: var(--bg-raised);
 
-  --accent-1-rgb: 47, 43, 34;
-  --accent-1-tint-xs: rgba(var(--accent-1-rgb), 0.06);
-  --accent-2-tint-xs: rgba(47, 108, 160, 0.05);
-  --accent-2-tint-md: rgba(47, 108, 160, 0.1);
-  --accent-2-strong-soft: rgba(47, 108, 160, 0.12);
-  --accent-2-glow: rgba(47, 108, 160, 0.08);
+  --accent-1-rgb: 24, 24, 27;
+  --accent-1-tint-xs: rgba(var(--accent-1-rgb), 0.05);
+  --accent-2-tint-xs: rgba(37, 91, 138, 0.05);
+  --accent-2-tint-md: rgba(37, 91, 138, 0.1);
+  --accent-2-strong-soft: rgba(37, 91, 138, 0.12);
+  --accent-2-glow: rgba(37, 91, 138, 0.08);
 
-  --hairline-xs: rgba(74, 63, 42, 0.07);
-  --hairline-sm: rgba(74, 63, 42, 0.09);
-  --hairline-md: rgba(74, 63, 42, 0.12);
-  --hairline-lg: rgba(74, 63, 42, 0.2);
+  --hairline-xs: rgba(24, 24, 27, 0.06);
+  --hairline-sm: rgba(24, 24, 27, 0.08);
+  --hairline-md: rgba(24, 24, 27, 0.12);
+  --hairline-lg: rgba(24, 24, 27, 0.2);
 
   --fs-caption: var(--text-xs);
   --fs-small: var(--text-sm);

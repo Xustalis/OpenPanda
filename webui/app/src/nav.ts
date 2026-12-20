@@ -55,16 +55,17 @@ export const navViews: Array<[view: string, key: string]> = [
   // you go and read, not a knob you turn, so it left 设置 when the sheet was
   // rebuilt. 技能 stayed behind — it is configuration.
   ['memory', 'nav.memory'],
-  // The assistant's own cards — a place to read and decide, so it sits with
-  // the work rows. The schedule that bounds them is configuration and stays
-  // next to 设置.
-  ['inbox', 'nav.inbox'],
+  ['circle', 'partner.circleTitle'],
+  // The quiet inbox (#/inbox) stays a deep-link fallback reached from the
+  // notification window and the conversation; Peer Circle (#/circle) is now a
+  // full desktop & mobile destination so consent-based share reviews, peer
+  // notes, and groups are always reachable.
+  //
   // The two boards that are tabs rather than rows.
   ['control:plans', 'nav.plans'],
   ['control:projects', 'nav.projects'],
   ['profile', 'nav.profile'],
   ['autonomy', 'nav.autonomy'],
-  ['circle', 'partner.circleTitle'],
   ['settings', 'nav.settings'],
 ]
 

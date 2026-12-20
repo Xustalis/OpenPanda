@@ -147,10 +147,14 @@ export function SidebarHistory({
     })
   }, [])
 
-  const ordered = useMemo(() => sortSessions(sessions), [sessions])
+  const workSessions = useMemo(
+    () => sessions.filter((s) => s.kind !== 'primary_partner'),
+    [sessions],
+  )
+  const ordered = useMemo(() => sortSessions(workSessions), [workSessions])
   const grouped = useMemo(() => groupSessions(ordered), [ordered])
 
-  const activeSession = sessions.find((s) => s.id === activeId)
+  const activeSession = workSessions.find((s) => s.id === activeId)
   const currentGroup = activeSession ? activeSession.project || '' : workspace || grouped[0]?.[0]
 
   // A session deleted elsewhere must not linger as a ghost checkbox.

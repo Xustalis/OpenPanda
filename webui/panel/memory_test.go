@@ -44,6 +44,10 @@ func newMemoryPanel(t *testing.T) (http.Handler, *config.Config) {
 	return h, cfg
 }
 
+func dreamsPathForTest(cfg *config.Config) string {
+	return filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md")
+}
+
 func doJSON(t *testing.T, h http.Handler, req *http.Request) (int, map[string]any) {
 	t.Helper()
 	rr := httptest.NewRecorder()
@@ -310,7 +314,7 @@ func TestPutDreamsTightensPerms(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
-	fi, err := os.Stat(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+	fi, err := os.Stat(dreamsPathForTest(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +399,7 @@ func TestDreamsEditIncludesBeyond64KiBAndRejectsConcurrentAppend(t *testing.T) {
 		t.Fatal("diary was truncated before the edit cap")
 	}
 	version := snapshot["versions"].(map[string]any)["dreams"].(string)
-	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+	diary := memory.NewDreamDiary(dreamsPathForTest(cfg))
 	if err := diary.Append(memory.ConsolidationReport{}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +407,7 @@ func TestDreamsEditIncludesBeyond64KiBAndRejectsConcurrentAppend(t *testing.T) {
 	if code != http.StatusConflict {
 		t.Errorf("stale diary edit: %d, want 409", code)
 	}
-	data, err := os.ReadFile(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+	data, err := os.ReadFile(dreamsPathForTest(cfg))
 	if err != nil || !strings.Contains(string(data), "Promoted to long-term") {
 		t.Errorf("append was lost: %v", err)
 	}

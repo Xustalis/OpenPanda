@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,9 +26,10 @@ func TestAssistantAutonomyEndpoints(t *testing.T) {
 	cfg := config.Default()
 	cfg.Storage.DBPath = filepath.Join(tmp, "panda.db")
 	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+	cfg.Models = []config.ModelConfig{{Name: "fast", Model: "fast-model"}, {Name: "primary", Model: "test-model"}}
 
 	configPath := filepath.Join(tmp, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("# keep this comment\nmodel:\n  model: test-model\n  api_key: \"{{SECRET_7v0e4g6i}}\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte("# keep this comment\nmodel:\n  model: test-model\n  api_key: \"{{SECRET_7v0e4g6i}}\"\nmodels:\n  - name: fast\n    model: fast-model\n  - name: primary\n    model: test-model\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	h := New(Deps{DB: db, Cfg: cfg, ConfigPath: configPath, Token: "test-token"})
@@ -133,6 +135,28 @@ func TestAssistantAutonomyEndpoints(t *testing.T) {
 	if rec := put(`{"enabled":true,"slots":[{"purpose":"code_fix","level":"execute","allowed_actions":["rm.rf"],"bucket":"work"}]}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("unregistered action: status=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// Smart NL policy interpret previews changes without mutating config, and
+	// applying the returned policy synthesizes valid slots end-to-end.
+	interpReq := auth(httptest.NewRequest(http.MethodPost, "/api/assistant/autonomy/interpret", bytes.NewBufferString(`{"text":"晚上11点后别打扰，每天10万token，允许发散思考和跑测试"}`)))
+	interpRec := httptest.NewRecorder()
+	h.ServeHTTP(interpRec, interpReq)
+	if interpRec.Code != http.StatusOK {
+		t.Fatalf("interpret status=%d body=%s", interpRec.Code, interpRec.Body.String())
+	}
+	var interp map[string]any
+	if err := json.Unmarshal(interpRec.Body.Bytes(), &interp); err != nil {
+		t.Fatal(err)
+	}
+	polBytes, _ := json.Marshal(map[string]any{"policy": interp["policy"]})
+	if rec := put(string(polBytes)); rec.Code != http.StatusOK {
+		t.Fatalf("apply policy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	afterPolicy := get("/api/assistant/autonomy")
+	synthSlots, _ := afterPolicy["slots"].([]any)
+	if len(synthSlots) < 5 {
+		t.Fatalf("expected synthesized slots from smart policy, got %d", len(synthSlots))
+	}
 }
 
 func TestAssistantMindCarriesWeeklyReviewAndEgress(t *testing.T) {
@@ -154,5 +178,70 @@ func TestAssistantMindCarriesWeeklyReviewAndEgress(t *testing.T) {
 		if _, ok := out[key]; !ok {
 			t.Errorf("mind has no %q: %v", key, out)
 		}
+	}
+}
+
+func TestAutonomySchedulePreservesSavedTempoAndPools(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.Default()
+	cfg.Models = []config.ModelConfig{{Name: "cheap", Model: "cheap-model"}, {Name: "primary", Model: "primary-model"}}
+	if err := os.WriteFile(path, []byte("models:\n  - name: cheap\n    model: cheap-model\n  - name: primary\n    model: primary-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := &handler{cfg: cfg, cfgMu: &sync.RWMutex{}, configPath: path}
+	for _, body := range []string{`{"tempo":"light","model_pools":{"fast":{"members":[{"model":"cheap"}]}}}`, `{"slots":[{"purpose":"dream","level":"draft","bucket":"organize"}]}`} {
+		rec := httptest.NewRecorder()
+		h.assistantSaveAutonomy(rec, httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
+		if rec.Code != 200 {
+			t.Fatal(rec.Body.String())
+		}
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []config.AutonomyConfig{cfg.Assistant.Autonomy, h.cfg.Assistant.Autonomy} {
+		if a.Tempo != config.TempoLight || len(a.ModelPools["fast"].Members) != 1 || len(a.Slots) != 1 {
+			t.Fatalf("lost setting: %+v", a)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(raw), "enabled: true") {
+		t.Fatalf("legacy switch persisted: %v", err)
+	}
+}
+
+func TestSingleModelAutonomyAllowsLightOnly(t *testing.T) {
+	db := testdb.Open(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.Default()
+	cfg.Models = []config.ModelConfig{{Name: "solo", Model: "solo-model"}}
+	if err := os.WriteFile(path, []byte("# keep\nmodels:\n  - name: solo\n    model: solo-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Deps{DB: db, Cfg: cfg, ConfigPath: path, Token: "test-token"})
+	put := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/assistant/autonomy", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-token")
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	light := `{"policy":{"tempo":"light","capabilities":{"sensing":true,"thinking":false,"sandbox":false,"research":false},"active_hours":"","daily_budget_tier":"low","daily_budget":50000,"model_strategy":"auto","external_actions":false}}`
+	if rec := put(light); rec.Code != http.StatusOK {
+		t.Fatalf("single-model light rejected: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	balanced := strings.Replace(light, `"tempo":"light"`, `"tempo":"balanced"`, 1)
+	rec := put(balanced)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "light") {
+		t.Fatalf("single-model balanced must be guided back to light: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	reloaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Assistant.Autonomy.Tempo != config.TempoLight {
+		t.Fatalf("saved tempo = %q, want light", reloaded.Assistant.Autonomy.Tempo)
 	}
 }

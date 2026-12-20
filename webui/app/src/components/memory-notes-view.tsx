@@ -2,6 +2,7 @@
 
 import { useState } from 'preact/hooks'
 import { api, type OperationActivity } from '../api/client'
+import { useLocaleRerender } from '../hooks'
 import { t } from '../i18n'
 import { Icon } from './icons'
 import { toastError } from './toast'
@@ -11,6 +12,7 @@ import { memoryChanges, plainEntry, withoutEntry, type MemoryChange } from './me
  *  turn wrote, updated, or removed durable memory. Every added memory carries
  *  a one-click Undo that removes it from both Hermes and the indexed store. */
 export function TurnMemoryNotes({ activities }: { activities?: OperationActivity[] }) {
+  useLocaleRerender()
   const changes = memoryChanges(activities)
   const [undone, setUndone] = useState<Record<string, boolean>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -25,18 +27,26 @@ export function TurnMemoryNotes({ activities }: { activities?: OperationActivity
       const cur = await api.memory()
       const raw = file === 'user' ? cur.user : cur.memory
       const next = withoutEntry(raw, entry)
+      let removedAny = false
       if (next !== null) {
         await api.saveMemory(file, next, cur.versions[file])
+        removedAny = true
       }
-      // Also remove the mirrored SQLite fact so search and overview stay in sync.
-      const needle = plainEntry(entry).toLowerCase()
+      // Remove only exact normalized matches from the indexed store so short
+      // terms like "Go" or "Mac" never wipe unrelated facts.
+      const needle = plainEntry(entry).toLowerCase().replace(/\s+/g, ' ').trim()
       if (needle) {
-        const listed = await api.assistantMemoryFacts().catch(() => null)
-        for (const f of listed?.facts ?? []) {
-          if (f.content.toLowerCase().includes(needle)) {
-            await api.assistantDeleteFact(f.fact_id).catch(() => {})
-          }
+        const listed = await api.assistantMemoryFacts()
+        const exact = (listed.facts ?? []).filter(
+          (f) => plainEntry(f.content).toLowerCase().replace(/\s+/g, ' ').trim() === needle,
+        )
+        for (const f of exact) {
+          await api.assistantDeleteFact(f.fact_id)
+          removedAny = true
         }
+      }
+      if (!removedAny) {
+        throw new Error(t('memory.conflict'))
       }
       setUndone((prev) => ({ ...prev, [change.id]: true }))
     } catch (err) {

@@ -2,7 +2,7 @@
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createInboxActions, groupCards, type InboxApi, type InboxCard } from './proactive-inbox.ts'
+import { createInboxActions, groupCards, parseWhy, type InboxApi, type InboxCard } from './proactive-inbox.ts'
 
 function card(patch: Partial<InboxCard> = {}): InboxCard {
   return { card_id: 'card-1', kind: 'speculative_draft', title: '草稿', summary: '', status: 'pending', ...patch }
@@ -17,10 +17,6 @@ function fakeApi() {
     assistantCorrect: async (text: string) => { calls.push(`correct:${text}`) },
     assistantPreviewCard: async (id: string) => { calls.push(`preview:${id}`); return { ok: true, card: card(), files: [] } },
     assistantEditCardDraft: async (id: string, filename: string, content: string) => { calls.push(`edit:${id}:${filename}:${content}`) },
-    assistantRateIdea: async (body: { card_id: string; valuable: boolean }) => { calls.push(`rate:${body.card_id}:${body.valuable}`) },
-    assistantBlindEvalSummary: async () => { calls.push('blind:summary'); return { ok: true, summary: { total: 0 } } },
-    assistantRecordBlindEval: async (body: { task_summary: string; winner: string }) => { calls.push(`blind:record:${body.winner}`) },
-    assistantDecisionOutcome: async (body: { chosen: Record<string, unknown>; rejected: Record<string, unknown> }) => { calls.push(`decision:${JSON.stringify(body.chosen)}`) },
   }
   return { api: api as unknown as InboxApi, calls }
 }
@@ -69,14 +65,22 @@ describe('proactive inbox', () => {
     assert.deepEqual(calls, ['capture:周五前回复报价', 'correct:先给结论'])
   })
 
-  it('rates an idea and records a blind evaluation and a decision outcome', async () => {
-    const { api, calls } = fakeApi()
-    const actions = createInboxActions(api)
-    await actions.rateIdea('card-9', true)
-    await actions.recordBlindEval('整理报名材料', 'engine', '')
-    await actions.recordDecisionOutcome({ chosen: { id: 'a' }, rejected: { id: 'b' } })
-    assert.deepEqual(calls, ['rate:card-9:true', 'blind:record:engine', 'decision:{"id":"a"}'])
-    await assert.rejects(() => actions.recordDecisionOutcome({ chosen: {}, rejected: {} }))
-    await assert.rejects(() => actions.recordBlindEval('', 'engine', ''))
+  it('flattens a card why_json into readable facts', () => {
+    const facts = parseWhy(JSON.stringify({
+      trigger: 'web_watch',
+      evidence: '报名截止更新',
+      matched_intent: 'intent-1',
+      count: 3,
+      ignored: { nested: true },
+      empty: '',
+    }))
+    assert.deepEqual(facts, [
+      { key: 'trigger', value: 'web_watch' },
+      { key: 'evidence', value: '报名截止更新' },
+      { key: 'matched_intent', value: 'intent-1' },
+      { key: 'count', value: '3' },
+    ])
+    assert.deepEqual(parseWhy('not json'), [])
+    assert.deepEqual(parseWhy(undefined), [])
   })
 })

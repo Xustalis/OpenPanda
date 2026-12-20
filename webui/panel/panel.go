@@ -25,6 +25,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/channel"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
@@ -32,6 +33,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
 	"github.com/Xustalis/OpenPanda/internal/scheduler"
@@ -92,10 +94,16 @@ type Deps struct {
 	// OnMeshSync, when set, kicks an immediate cross-subnet memory & Vault pull
 	// across connected P2P mesh peers when triggered from /api/assistant/brain/sync-now.
 	OnMeshSync func(context.Context) int
-	CardPath   string // where the card API reads/edits capabilities.yaml ("" = engine's card)
-	StaticDir  string
-	Token      string
-	Updater    *updater.Manager // nil disables the self-update endpoints
+	// OnPeerNoteSend, when set, broadcasts a single-hop PeerNote to trust:mesh
+	// peers via Core.BroadcastPeerNote.
+	OnPeerNoteSend func(context.Context, bus.PeerNote, string) (int, error)
+	// OnPeerGroupSend, when set, sends one direct group event to a trust:mesh
+	// member via Core.BroadcastPeerGroupEvent.
+	OnPeerGroupSend func(context.Context, bus.PeerGroupEvent, string) (int, error)
+	CardPath        string // where the card API reads/edits capabilities.yaml ("" = engine's card)
+	StaticDir       string
+	Token           string
+	Updater         *updater.Manager // nil disables the self-update endpoints
 	// Sidecar marks the standalone panda-webui process. A self-merge
 	// approval swaps os.Executable(), and the sidecar's executable is the
 	// console binary — not the panda install target. The daemon and
@@ -150,6 +158,8 @@ func New(d Deps) http.Handler {
 		preview:            d.Preview,
 		dev:                d.Dev,
 		onMeshSync:         d.OnMeshSync,
+		onPeerNoteSend:     d.OnPeerNoteSend,
+		onPeerGroupSend:    d.OnPeerGroupSend,
 		brainAuth:          core.NewBrainHTTPAuthVerifier(),
 		browseToken:        NewToken(),
 		activeAsks:         make(map[string]sessionOperation),
@@ -452,6 +462,10 @@ func New(d Deps) http.Handler {
 		mux.HandleFunc("POST /api/push/subscribe", h.pushSubscribe)
 		mux.HandleFunc("POST /api/push/unsubscribe", h.pushUnsubscribe)
 	}
+	// Capability discovery is always available. The console asks this before
+	// requesting a VAPID key, so a node with push disabled does not produce a
+	// browser-level 404 on every reminder-pane open.
+	mux.HandleFunc("GET /api/push/status", h.pushStatus)
 	mux.HandleFunc("GET /api/channels", h.getChannels)
 	mux.HandleFunc("PUT /api/channels/config", h.saveChannelsConfig)
 	mux.HandleFunc("POST /api/channels/pair", h.createChannelPairCode)
@@ -469,6 +483,10 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/assistant/pulse", h.assistantPulse)
 	mux.HandleFunc("POST /api/assistant/capture", h.assistantCapture)
 	mux.HandleFunc("POST /api/assistant/intents", h.assistantCreateIntent)
+	mux.HandleFunc("POST /api/assistant/intents/{id}", h.assistantUpdateIntent)
+	mux.HandleFunc("GET /api/assistant/grants", h.assistantListGrants)
+	mux.HandleFunc("POST /api/assistant/grants", h.assistantCreateGrant)
+	mux.HandleFunc("DELETE /api/assistant/grants/{id}", h.assistantRevokeGrant)
 	mux.HandleFunc("GET /api/assistant/memory/search", h.assistantMemorySearch)
 	mux.HandleFunc("GET /api/assistant/memory/facts", h.assistantListFacts)
 	mux.HandleFunc("POST /api/assistant/memory/facts", h.assistantCreateFact)
@@ -480,6 +498,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/memory/narrative/synthesize", h.assistantSynthesizeNarrative)
 	mux.HandleFunc("GET /api/assistant/autonomy", h.assistantGetAutonomy)
 	mux.HandleFunc("PUT /api/assistant/autonomy", h.assistantSaveAutonomy)
+	mux.HandleFunc("POST /api/assistant/autonomy/interpret", h.assistantInterpretAutonomy)
 	mux.HandleFunc("GET /api/assistant/model-pools", h.assistantGetModelPools)
 	mux.HandleFunc("PUT /api/assistant/model-pools", h.assistantSaveModelPools)
 	mux.HandleFunc("GET /api/node/profile", h.nodeGetProfile)
@@ -489,13 +508,26 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/sessions/{id}/read", h.sessionMarkRead)
 	mux.HandleFunc("GET /api/assistant/calendar", h.assistantGetCalendar)
 	mux.HandleFunc("POST /api/assistant/calendar/parse", h.assistantParseCalendar)
+	mux.HandleFunc("POST /api/assistant/calendar/parse-image", h.assistantParseCalendarImage)
 	mux.HandleFunc("POST /api/assistant/bundles/{id}/mutate", h.assistantMutateBundle)
 	mux.HandleFunc("POST /api/assistant/bundles/undo", h.assistantUndoBundle)
 	mux.HandleFunc("GET /api/assistant/journal", h.assistantGetJournal)
+	mux.HandleFunc("PUT /api/assistant/journal", h.assistantUpdateJournal)
+	mux.HandleFunc("DELETE /api/assistant/journal", h.assistantDeleteJournal)
+	mux.HandleFunc("POST /api/assistant/journal/promote", h.assistantPromoteJournalEntry)
 	mux.HandleFunc("POST /api/assistant/journal/revoke", h.assistantRevokeJournalPromotion)
 	mux.HandleFunc("GET /api/assistant/peers/circle", h.assistantGetPeerCircle)
+	mux.HandleFunc("POST /api/assistant/peers/note", h.assistantSendPeerNote)
+	mux.HandleFunc("POST /api/assistant/peers/group", h.assistantCreatePeerGroup)
+	mux.HandleFunc("POST /api/assistant/peers/group/message", h.assistantSendPeerGroupMessage)
+	mux.HandleFunc("GET /api/assistant/persuade/pending", h.assistantPendingPreviews)
+	mux.HandleFunc("POST /api/assistant/persuade/propose", h.assistantPersuadePropose)
+	mux.HandleFunc("POST /api/assistant/persuade/confirm", h.assistantPersuadeConfirm)
+	mux.HandleFunc("POST /api/assistant/persuade/reject", h.assistantPersuadeReject)
 	mux.HandleFunc("POST /api/assistant/proactive/pause", h.assistantSetPaused)
 	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
+	mux.HandleFunc("GET /api/assistant/proactive/diagnostics", h.assistantProactiveDiagnostics)
+	mux.HandleFunc("POST /api/assistant/proactive/reach-now", h.assistantProactiveReachNow)
 	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/edit", h.assistantEditCardDraft)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/accept", h.assistantResolveCard("accepted"))
@@ -671,16 +703,19 @@ func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAu
 				// upstream proxy's access log, so it is refused — the bundled
 				// console sends the header everywhere including the SSE
 				// stream (fetch-based, not EventSource).
-				got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-				// Hash both sides so the comparison is constant-time regardless
-				// of length — ConstantTimeCompare otherwise early-returns on a
-				// length mismatch, leaking the token length.
-				gotSum := sha256.Sum256([]byte(got))
-				wantSum := sha256.Sum256([]byte(token))
-				if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1 {
-					limiter.reset(ip)
-					next.ServeHTTP(w, r)
-					return
+				authHeader := r.Header.Get("Authorization")
+				got, hasBearer := strings.CutPrefix(authHeader, "Bearer ")
+				if hasBearer {
+					// Hash both sides so the comparison is constant-time regardless
+					// of length — ConstantTimeCompare otherwise early-returns on a
+					// length mismatch, leaking the token length.
+					gotSum := sha256.Sum256([]byte(got))
+					wantSum := sha256.Sum256([]byte(token))
+					if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1 {
+						limiter.reset(ip)
+						next.ServeHTTP(w, r)
+						return
+					}
 				}
 			}
 			// Scoped cross-subnet brain sync HMAC authentication using
@@ -808,7 +843,8 @@ func clientIP(r *http.Request) string {
 }
 
 type handler struct {
-	store *core.TaskStore
+	autonomyMu sync.Mutex // serialize schedule and model pool read-modify-write
+	store      *core.TaskStore
 	// artifacts is the node-local artifact pool backing the task-output
 	// endpoints; nil → they answer 503 (a store-less embedder, e.g. a test
 	// that never produced an artifact).
@@ -849,9 +885,14 @@ type handler struct {
 	// answering 503.
 	preview *Preview
 	// dev is the project dev-server manager; nil leaves /api/dev answering 503.
-	dev        *devserver.Manager
-	onMeshSync func(context.Context) int
-	brainAuth  *core.BrainHTTPAuthVerifier
+	dev             *devserver.Manager
+	onMeshSync      func(context.Context) int
+	onPeerNoteSend  func(context.Context, bus.PeerNote, string) (int, error)
+	onPeerGroupSend func(context.Context, bus.PeerGroupEvent, string) (int, error)
+	persuadeMu      sync.Mutex
+	persuaderInst   *proactive.Persuader
+	imageRecognizer proactive.ImageScheduleRecognizer
+	brainAuth       *core.BrainHTTPAuthVerifier
 	// browseToken is the capability in the browser pane's frame URL. An iframe
 	// cannot send the Bearer header, so the pane's document has to carry its
 	// credential in the path — and it must not be the console's own token: a
@@ -2369,6 +2410,10 @@ func (h *handler) rejectTask(w http.ResponseWriter, r *http.Request) {
 // pushKey serves the VAPID applicationServerKey the browser subscribes with.
 func (h *handler) pushKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"key": h.push.PublicKey()})
+}
+
+func (h *handler) pushStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, map[string]bool{"enabled": h.push != nil})
 }
 
 // pushSubscribe stores a browser PushSubscription.

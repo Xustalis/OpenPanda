@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   ApiError,
   api,
+  type CalendarUndoToken,
   type CalendarEventItem,
   type DiscoveredDevice,
   type DoctorCheck,
@@ -15,17 +16,20 @@ import {
   type PeerEntry,
   type PeersView,
   type Reminder,
+  type Session,
   type UpdateStatus,
 } from '../api/client'
 import { buildReminderBundles } from './notifications.bundle'
 import { formatDuration, relativeTime } from '../format/time'
 import { trustLabel } from '../format/trust'
-import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
+import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval, busSubscribeChange } from '../hooks'
+import { isProactiveTurn } from '../views/sessions/quiet-presence'
 import { locale, t } from '../i18n'
 import { navigate } from '../nav'
 import { Icon, type IconName } from './icons'
 import { toast, toastError } from './toast'
 import { confirmDialog } from './confirm'
+import { CALENDAR_CHANGED_EVENT, notifyCalendarChanged } from './calendar-change'
 
 /** 通知 — the bell in the rail's head and the window behind it.
  *
@@ -55,9 +59,9 @@ import { confirmDialog } from './confirm'
 
 /** Raise the window from anywhere — the ⌘K palette, or a `#/reminders`
  *  bookmark saved before the bell was rebuilt. No-op until the bell mounted. */
-let raise: (() => void) | null = null
-export function openNotifications(): void {
-  raise?.()
+let raise: ((tab: Filter) => void) | null = null
+export function openNotifications(tab: Filter = 'all'): void {
+  raise?.(tab)
 }
 
 /** One row of the inbox, discriminated by where it came from. Keeping the
@@ -65,6 +69,7 @@ export function openNotifications(): void {
  *  its source supports (a pairing request is answered here; a doctor failure
  *  can only be walked to). */
 type Item =
+  | { id: string; kind: 'partner'; type: 'partner'; sessionId: string; unread: number; preview: string }
   | { id: string; kind: 'device'; type: 'request'; request: PairRequest }
   | { id: string; kind: 'device'; type: 'discovered'; device: DiscoveredDevice }
   | { id: string; kind: 'device'; type: 'outgoing'; pair: OutgoingPair }
@@ -80,10 +85,11 @@ type Filter = 'all' | Kind | 'team'
 
 /** Sections are the order the sources matter in: a machine waiting at the other
  *  end, then what the reader scheduled, then what the node reports. */
-const KIND_ORDER: Kind[] = ['device', 'reminder', 'system']
+const KIND_ORDER: Kind[] = ['partner', 'device', 'reminder', 'system']
 
 const TABS: Array<{ id: Filter; label: string; icon: IconName }> = [
   { id: 'all', label: 'notifications.tabAll', icon: 'bell' },
+  { id: 'partner', label: 'notifications.tabPartner', icon: 'message' },
   { id: 'device', label: 'notifications.tabDevice', icon: 'devices' },
   { id: 'system', label: 'notifications.tabSystem', icon: 'alert' },
   { id: 'reminder', label: 'notifications.tabReminder', icon: 'clock' },
@@ -91,6 +97,7 @@ const TABS: Array<{ id: Filter; label: string; icon: IconName }> = [
 ]
 
 const SECTION_LABEL: Record<Kind, string> = {
+  partner: 'notifications.tabPartner',
   device: 'notifications.tabDevice',
   reminder: 'notifications.tabReminder',
   system: 'notifications.tabSystem',
@@ -161,8 +168,30 @@ function buildItems(
   doctor: DoctorCheck[] | null,
   update: UpdateStatus | null,
   reminders: Reminder[] | null,
+  partner: Session | null,
 ): Item[] {
   const items: Item[] = []
+  const unread = partner?.unread_count ?? 0
+  if (partner?.kind === 'primary_partner' && unread > 0) {
+    let preview = ''
+    const turns = partner.turns ?? []
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i]
+      if (!turn) continue
+      if (isProactiveTurn(turn) && (turn.text ?? '').trim()) {
+        preview = (turn.text ?? '').trim()
+        break
+      }
+    }
+    items.push({
+      id: `partner-unread:${partner.id}:${unread}:${turns.length}`,
+      kind: 'partner',
+      type: 'partner',
+      sessionId: partner.id,
+      unread,
+      preview,
+    })
+  }
   for (const r of pair?.requests ?? []) {
     items.push({ id: `pair-request:${r.id}`, kind: 'device', type: 'request', request: r })
   }
@@ -214,7 +243,9 @@ function sectionsOf(items: Item[]): Array<{ kind: Kind; items: Item[] }> {
 export function NotificationBell() {
   useLocaleRerender()
   const [open, setOpen] = useState(false)
+  const [initialTab, setInitialTab] = useState<Filter>('all')
   const [reload, setReload] = useState(0)
+  const [bundleCount, setBundleCount] = useState(0)
   // Countdowns ("expires in 4 min") are painted from a clock, so they go stale
   // while the window sits open. A 30s beat re-renders them without re-fetching.
   const [now, setNow] = useState(() => Date.now())
@@ -234,6 +265,21 @@ export function NotificationBell() {
   const { data: pair } = useAsync<PairView>(() => api.pair(), [], change + reload)
   const { data: peers } = useAsync<PeersView>(() => api.peers(), [], change + reload)
   const { data: reminders } = useAsync<Reminder[]>(() => api.reminders(), [], change + reload)
+  // Gate POST /api/sessions/partner strictly on sessionFP/assistantFP/reconnect
+  // rather than refetching on every unrelated task or node heartbeat tick.
+  const [partnerTick, setPartnerTick] = useState(0)
+  useEffect(() => {
+    let lastSess: string | undefined
+    let lastAsst: string | undefined
+    return busSubscribeChange((ev) => {
+      const reconnect = ev.kinds.includes('reconnect')
+      if (!reconnect && ev.sessionFP === lastSess && ev.assistantFP === lastAsst) return
+      lastSess = ev.sessionFP
+      lastAsst = ev.assistantFP
+      setPartnerTick((v) => v + 1)
+    })
+  }, [])
+  const { data: partner } = useAsync<Session>(() => api.partnerSession(), [], partnerTick + reload)
 
   // 系统 is a slower read (a doctor run dials the model endpoint), so it is
   // polled on a visible-tab beat instead of riding the change feed. The
@@ -293,7 +339,7 @@ export function NotificationBell() {
   }, [reminders])
 
   useEffect(() => {
-    raise = () => setOpen(true)
+    raise = (tab) => { setInitialTab(tab); setOpen(true) }
     return () => {
       raise = null
     }
@@ -318,8 +364,8 @@ export function NotificationBell() {
   }, [open])
 
   const items = useMemo(
-    () => buildItems(pair, peers, doctor, update, reminders),
-    [pair, peers, doctor, update, reminders],
+    () => buildItems(pair, peers, doctor, update, reminders, partner),
+    [pair, peers, doctor, update, reminders, partner],
   )
   const pendingReminders = useMemo(() => (reminders ?? []).filter(isPending), [reminders])
   const unread = items.filter((it) => !read.has(it.id)).length
@@ -341,7 +387,7 @@ export function NotificationBell() {
         aria-label={label}
         aria-haspopup="dialog"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => { setInitialTab('all'); setOpen((v) => !v) }}
       >
         <Icon name="bell" />
         {unread > 0 && (
@@ -371,10 +417,13 @@ export function NotificationBell() {
           }}
         >
           <NotificationsWindow
+            initialTab={initialTab}
             items={items}
             pair={pair}
             reminders={reminders}
             pendingReminders={pendingReminders}
+            bundleCount={bundleCount}
+            onBundleCount={setBundleCount}
             now={now}
             read={read}
             unread={unread}
@@ -396,10 +445,13 @@ export function NotificationBell() {
 /** The window: a source rail on the left, the rows on the right, one status
  *  line at the foot. */
 function NotificationsWindow(props: {
+  initialTab: Filter
   items: Item[]
   pair: PairView | null
   reminders: Reminder[] | null
   pendingReminders: Reminder[]
+  bundleCount: number
+  onBundleCount(count: number): void
   now: number
   read: Set<string>
   unread: number
@@ -411,23 +463,34 @@ function NotificationsWindow(props: {
   onRecheck(): void
   onClose(): void
 }) {
-  const [filter, setFilter] = useState<Filter>('all')
+  const [filter, setFilter] = useState<Filter>(props.initialTab)
   const [busy, setBusy] = useState('')
 
   const shown = filter === 'all' ? props.items : props.items.filter((it) => it.kind === filter)
   const counts: Record<Filter, number> = {
     all: props.items.length,
+    partner: props.items.filter((it) => it.kind === 'partner').length,
     device: props.items.filter((it) => it.kind === 'device').length,
     system: props.items.filter((it) => it.kind === 'system').length,
     // The reminder count is the plan, not the inbox: "2" is what the reader
     // scheduled, and a fired one has already moved into 全部.
-    reminder: props.pendingReminders.length,
+    reminder: props.pendingReminders.length + props.bundleCount,
     team: 0,
   }
 
   function goSystem() {
     props.onClose()
     navigate({ view: 'settings', tab: 'system' })
+  }
+
+  function goPartner(sessionId: string) {
+    props.onClose()
+    navigate({ view: 'sessions', id: sessionId })
+  }
+
+  function goInbox() {
+    props.onClose()
+    navigate({ view: 'inbox' })
   }
 
   async function answer(id: string, confirm: boolean) {
@@ -510,7 +573,7 @@ function NotificationsWindow(props: {
         </nav>
 
         {filter === 'reminder' ? (
-          <ReminderPane reminders={props.reminders} now={props.now} onChanged={props.onChanged} />
+          <ReminderPane reminders={props.reminders} now={props.now} bundleCount={props.bundleCount} onBundleCount={props.onBundleCount} onChanged={props.onChanged} />
         ) : (
           <div class="notif-list" key={filter}>
             {sections.length === 0 ? (
@@ -541,6 +604,8 @@ function NotificationsWindow(props: {
                       onAnswer={answer}
                       onPair={pairWith}
                       onSystem={goSystem}
+                      onOpenPartner={goPartner}
+                      onOpenInbox={goInbox}
                     />
                   ))}
                   {section.kind === 'system' && (
@@ -575,6 +640,7 @@ function NotificationsWindow(props: {
 }
 
 function emptyTitle(filter: Filter): string {
+  if (filter === 'partner') return t('notifications.emptyPartnerTitle')
   if (filter === 'device') return t('notifications.emptyDeviceTitle')
   if (filter === 'system') return t('notifications.emptySystemTitle')
   if (filter === 'team') return t('notifications.emptyTeamTitle')
@@ -582,6 +648,7 @@ function emptyTitle(filter: Filter): string {
 }
 
 function emptyCopy(filter: Filter): string {
+  if (filter === 'partner') return t('notifications.emptyPartner')
   if (filter === 'device') return t('notifications.emptyDevice')
   if (filter === 'system') return t('notifications.emptySystem')
   if (filter === 'team') return t('notifications.emptyTeam')
@@ -628,9 +695,48 @@ function NotifRow(props: {
   onAnswer(id: string, confirm: boolean): void
   onPair(device: DiscoveredDevice): void
   onSystem(): void
+  onOpenPartner(id: string): void
+  onOpenInbox(): void
 }) {
   const { item } = props
   const unread = !props.read
+
+  if (item.type === 'partner') {
+    return (
+      <Row
+        unread={unread}
+        tone="ok"
+        icon="message"
+        title={t('notifications.partnerTitle', { n: item.unread })}
+        detail={item.preview}
+        side={
+          <div class="notif-actions">
+            <button
+              type="button"
+              class="btn small primary"
+              onClick={() => {
+                props.onRead()
+                props.onOpenPartner(item.sessionId)
+              }}
+            >
+              {t('notifications.partnerOpen')}
+            </button>
+            <button
+              type="button"
+              class="btn small"
+              onClick={() => {
+                props.onRead()
+                props.onOpenInbox()
+              }}
+            >
+              {t('notifications.partnerInbox')}
+            </button>
+          </div>
+        }
+        onClick={props.onRead}
+      />
+    )
+  }
 
   if (item.type === 'request') {
     const r = item.request
@@ -836,91 +942,306 @@ type PushState = 'checking' | 'idle' | 'on' | 'off' | 'unsupported' | 'denied' |
  *  raising it. Pending rows are a schedule (they are not unread — they have not
  *  happened yet), so they get their own pane with the compose form; a reminder
  *  that fires moves into 全部 as an ordinary row. */
-function ReminderBundlesSection() {
+function formatBundleTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return stamp(d)
+}
+
+function readScheduleImage(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (file.size > 5 * 1024 * 1024) return reject(new Error(t('partner.imageLimit')))
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error(t('fileView.imageError')))
+    reader.onload = () => resolve(String(reader.result))
+    reader.readAsDataURL(file)
+  })
+}
+
+function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) {
   const [events, setEvents] = useState<CalendarEventItem[]>([])
-  const [undoId, setUndoId] = useState<string | null>(null)
+  const [undoTokens, setUndoTokens] = useState<CalendarUndoToken[]>([])
+  const [parseInput, setParseInput] = useState('')
+  const [localOnly, setLocalOnly] = useState(false)
+  const [screenshot, setScreenshot] = useState<File | null>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [parsing, setParsing] = useState(false)
+  const [mutatingId, setMutatingId] = useState<string | null>(null)
+  const [undoingId, setUndoingId] = useState<string | null>(null)
+  const [conflicts, setConflicts] = useState<CalendarEventItem[]>([])
+  const [loadError, setLoadError] = useState('')
 
-  const refresh = () => {
-    api.assistantCalendar()
-      .then((res) => setEvents(res.events ?? []))
-      .catch(() => {})
-  }
+  const refresh = useCallback(async () => {
+    try {
+      const res = await api.assistantCalendar()
+      setLoadError('')
+      setEvents(res.events ?? [])
+      setUndoTokens(res.undo_tokens ?? [])
+      props.onBundleCount?.(buildReminderBundles(res.events ?? []).length)
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err))
+    }
+  }, [props.onBundleCount])
 
-  useEffect(refresh, [])
+  useEffect(() => {
+    void refresh()
+    const onCal = () => void refresh()
+    window.addEventListener(CALENDAR_CHANGED_EVENT, onCal)
+    let lastAsst: string | undefined
+    const stop = busSubscribeChange((ev) => {
+      if (ev.kinds.includes('reconnect') || ev.assistantFP !== lastAsst) {
+        lastAsst = ev.assistantFP
+        void refresh()
+      }
+    })
+    return () => {
+      window.removeEventListener(CALENDAR_CHANGED_EVENT, onCal)
+      stop()
+    }
+  }, [refresh])
 
   const bundles = buildReminderBundles(events)
 
-  async function cancelBundle(bundleId: string) {
+  async function parseSchedule(e: Event) {
+    e.preventDefault()
+    const text = parseInput.trim()
+    if ((!text && !screenshot) || parsing) return
+    setParsing(true)
+    setConflicts([])
     try {
-      const res = await api.assistantMutateBundle(bundleId, 'cancel')
-      setUndoId(res.receipt.undo_id ?? null)
-      refresh()
-      toast(t('partner.bundleUndoHint'), 'success')
+      const visibility = localOnly ? 'private' : 'personal_circle'
+      const res = screenshot
+        ? await api.assistantParseCalendarImage({ image_base64: await readScheduleImage(screenshot), visibility })
+        : await api.assistantParseCalendar({ text, visibility })
+      notifyCalendarChanged()
+      setScreenshot(null)
+      if (fileInput.current) fileInput.current.value = ''
+      setParseInput('')
+      await refresh()
+      const hit = res.conflicts ?? []
+      if (hit.length > 0) {
+        setConflicts(hit)
+        toast(t('partner.addedConflict'), 'info')
+      } else {
+        toast(t('partner.added'), 'success')
+      }
     } catch (err) {
       toastError(err)
+    } finally {
+      setParsing(false)
     }
   }
 
-  async function undoLast() {
-    if (!undoId) return
+  async function mutateBundle(bundleId: string, action: 'reschedule' | 'cancel', deltaSeconds?: number) {
+    if (mutatingId) return
+    setMutatingId(bundleId)
+    setConflicts([])
     try {
-      await api.assistantUndoBundle(undoId)
-      setUndoId(null)
-      refresh()
+      const res = await api.assistantMutateBundle(bundleId, action, deltaSeconds)
+      notifyCalendarChanged()
+      if (res.receipt.undo_id) {
+        // Keep the entry even if the following refresh fails. The token is
+        // opaque and contains no schedule or preparation content.
+        setUndoTokens((current) => [
+          { undo_id: res.receipt.undo_id!, bundle_id: bundleId },
+          ...current.filter((token) => token.bundle_id !== bundleId),
+        ])
+      }
+      await refresh()
+      const hit = res.receipt.conflicts ?? []
+      if (hit.length > 0) {
+        setConflicts(hit)
+        toast(t('partner.blockedConflict'), 'info')
+      } else {
+        toast(t('partner.bundleUndoHint'), 'success')
+      }
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setMutatingId(null)
+    }
+  }
+
+  async function undoLast(token: CalendarUndoToken) {
+    if (undoingId) return
+    setUndoingId(token.undo_id)
+    try {
+      await api.assistantUndoBundle(token.undo_id)
+      notifyCalendarChanged()
+      setConflicts([])
+      await refresh()
       toast(t('inbox.saved'), 'success')
     } catch (err) {
       toastError(err)
+    } finally {
+      setUndoingId(null)
     }
   }
 
-  if (bundles.length === 0 && !undoId) return null
+  const bundleTitleById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const b of bundles) {
+      if (b.reminders[0]?.title) map.set(b.bundle_id, b.reminders[0].title)
+    }
+    return map
+  }, [bundles])
 
   return (
-    <div style="display:grid;gap:8px;margin-bottom:12px;">
-      {undoId && (
-        <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;">
-          <span class="dim">{t('partner.bundleUndoHint')}</span>
-          <button type="button" class="btn small primary" onClick={() => void undoLast()}>
-            {t('partner.bundleUndo')}
+    <div class="rb-wrap">
+      <form class="rb-parse" onSubmit={(e) => void parseSchedule(e)}>
+        <textarea
+          class="input"
+          rows={2}
+          placeholder={t('partner.scheduleExample')}
+          value={parseInput}
+          onInput={(e) => setParseInput((e.target as HTMLTextAreaElement).value)}
+          disabled={parsing || !!screenshot}
+        />
+        <button type="submit" class="btn small primary" disabled={parsing || (!parseInput.trim() && !screenshot)}>
+          <Icon name="sparkles" size={13} />
+          <span>{parsing ? t('partner.adding') : t('partner.addSchedule')}</span>
+        </button>
+      </form>
+      <div class="rb-upload">
+        <label><input type="checkbox" checked={localOnly} disabled={parsing || !!screenshot} onChange={(e) => setLocalOnly(e.currentTarget.checked)} /> {t('partner.privateSchedule')}</label>
+        <label class={`btn small rb-file-btn${parsing || !!parseInput.trim() || localOnly ? ' is-disabled' : ''}`}>
+          <Icon name="image" size={13} />
+          <span>{screenshot ? screenshot.name : t('detail.msgAttachImage')}</span>
+          <input
+            type="file"
+            ref={fileInput}
+            class="rb-file-input"
+            accept="image/jpeg,image/png,image/webp"
+            aria-label={t('detail.msgAttachImage')}
+            disabled={parsing || !!parseInput.trim() || localOnly}
+            onChange={(e) => setScreenshot(e.currentTarget.files?.[0] ?? null)}
+          />
+        </label>
+        {screenshot && <button type="button" class="btn small" disabled={parsing} onClick={() => {
+          setScreenshot(null)
+          if (fileInput.current) fileInput.current.value = ''
+        }}>{t('partner.dismiss')}</button>}
+      </div>
+
+      {conflicts.length > 0 && (
+        <div role="alert" class="rb-conflict">
+          <span class="rb-conflict-body">
+            <Icon name="alert" size={14} />
+            <span>
+              {t('partner.conflicts')} · {conflicts.map((c) => `${c.title}${c.start_at ? ` (${formatBundleTime(c.start_at)})` : ''}`).join(' · ')}
+            </span>
+          </span>
+          <button type="button" class="btn small" onClick={() => setConflicts([])}>
+            {t('partner.dismiss')}
           </button>
         </div>
       )}
-      {bundles.map((b) => (
-        <details
-          key={b.bundle_id}
-          open
-          style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--bg);"
-        >
-          <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600;">
-            <span>{b.reminders[0]?.title ?? b.bundle_id}</span>
-            <span class="dim mono" style="font-size:11px;">
-              {t('partner.ownerPeer')}: {b.owner_peer_id || 'local'}
-            </span>
-          </summary>
-          <div style="display:grid;gap:4px;margin-top:8px;font-size:12px;">
-            {b.reminders.map((r) => (
-              <div key={r.event_id}>• {r.title}</div>
-            ))}
-            {b.preps.map((p) => (
-              <div key={p.event_id} class="dim">⚙ {p.title}</div>
-            ))}
-            {b.artifacts.map((a) => (
-              <div key={a.event_id} class="dim">📄 {a.title}</div>
-            ))}
-          </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:11px;">
-            <span class="dim">{b.undo_hint}</span>
-            <button type="button" class="btn small" onClick={() => void cancelBundle(b.bundle_id)}>
-              {t('partner.bundleCancel')}
-            </button>
-          </div>
-        </details>
-      ))}
+
+      {loadError && (
+        <div role="alert" class="rb-conflict">
+          <span class="rb-conflict-body">
+            <Icon name="alert" size={14} />
+            <span>{loadError}</span>
+          </span>
+          <button type="button" class="btn small" onClick={() => void refresh()}>
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+
+      {undoTokens.length > 0 && (
+        <div class="rb-undo-list">
+          {undoTokens.map((token) => (
+            <div class="rb-undo" key={token.undo_id}>
+              <span>{t('partner.bundleUndoHint')} · <small class="dim">{bundleTitleById.get(token.bundle_id) ?? t('nav.control')}</small></span>
+              <button type="button" class="btn small primary" disabled={undoingId !== null} onClick={() => void undoLast(token)}>
+                {t('partner.bundleUndo')}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {bundles.length > 0 && (
+        <div class="rb-list">
+          {bundles.map((b) => {
+            const busy = mutatingId === b.bundle_id
+            return (
+              <details key={b.bundle_id} open class="rb-card">
+                <summary class="rb-card-head">
+                  <span>{b.reminders[0]?.title ?? b.bundle_id}</span>
+                  <span class="rb-owner">
+                    {t('partner.ownerPeer')}: {b.owner_peer_id || 'local'}
+                  </span>
+                </summary>
+                <div class="rb-items">
+                  {b.reminders.map((r) => (
+                    <div key={r.event_id} class="rb-item">
+                      <span class="rb-item-label">
+                        <Icon name="clock" size={13} />
+                        <span>{r.title}{r.prep_summary && <small class="rb-summary">{r.prep_summary}</small>}</span>
+                      </span>
+                      {r.start_at && <span class="rb-item-time">{formatBundleTime(r.start_at)}</span>}
+                    </div>
+                  ))}
+                  {b.preps.map((p) => (
+                    <div key={p.event_id} class="rb-item sub">
+                      <span class="rb-item-label">
+                        <Icon name="sparkles" size={12} />
+                        <span>{p.title}</span>
+                      </span>
+                      {p.start_at && <span class="rb-item-time">{formatBundleTime(p.start_at)}</span>}
+                    </div>
+                  ))}
+                  {b.artifacts.map((a) => (
+                    <div key={a.event_id} class="rb-item sub">
+                      <span class="rb-item-label">
+                        <Icon name="file-text" size={12} />
+                        <span>{a.title}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div class="rb-foot">
+                  <span>{t('partner.bundleUndoHint')}</span>
+                  <div class="rb-foot-actions">
+                    <button
+                      type="button"
+                      class="btn small"
+                      disabled={busy}
+                      onClick={() => void mutateBundle(b.bundle_id, 'reschedule', 3600)}
+                    >
+                      {t('partner.hour')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small"
+                      disabled={busy}
+                      onClick={() => void mutateBundle(b.bundle_id, 'reschedule', 86400)}
+                    >
+                      {t('partner.day')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small"
+                      disabled={busy}
+                      onClick={() => void mutateBundle(b.bundle_id, 'cancel')}
+                    >
+                      {t('partner.bundleCancel')}
+                    </button>
+                  </div>
+                </div>
+              </details>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
 
-function ReminderPane(props: { reminders: Reminder[] | null; now: number; onChanged(): void }) {
+function ReminderPane(props: { reminders: Reminder[] | null; now: number; bundleCount: number; onBundleCount(count: number): void; onChanged(): void }) {
   const [composing, setComposing] = useState(false)
   const [message, setMessage] = useState('')
   const [mode, setMode] = useState<WhenMode>('relative')
@@ -953,7 +1274,11 @@ function ReminderPane(props: { reminders: Reminder[] | null; now: number; onChan
     }
     let alive = true
     api
-      .pushKey()
+      .pushStatus()
+      .then((status) => {
+        if (!status.enabled) throw new ApiError(404, 'push disabled', 'push_disabled')
+        return api.pushKey()
+      })
       .then(() => navigator.serviceWorker.ready)
       .then((reg) => reg.pushManager.getSubscription())
       .then((sub) => {
@@ -1071,15 +1396,17 @@ function ReminderPane(props: { reminders: Reminder[] | null; now: number; onChan
       <div class="rem-toolbar">
         <span class="rem-toolbar-title">
           {t('reminders.pending')}
-          <span class="rem-toolbar-count">{pending.length}</span>
+          <span class="rem-toolbar-count">{pending.length + props.bundleCount}</span>
         </span>
-        <button type="button" class="btn small primary rem-new" onClick={openComposer} disabled={composing}>
-          <Icon name="plus" size={13} />
-          {t('reminders.new')}
-        </button>
+        {!composing && (
+          <button type="button" class="btn small primary rem-new" onClick={openComposer}>
+            <Icon name="plus" size={13} />
+            {t('reminders.new')}
+          </button>
+        )}
       </div>
 
-      <ReminderBundlesSection />
+      <ReminderBundlesSection onBundleCount={props.onBundleCount} />
       {composing && (
         <form class="rem-form" onSubmit={add}>
           <input
@@ -1171,13 +1498,13 @@ function ReminderPane(props: { reminders: Reminder[] | null; now: number; onChan
       )}
 
       <div class="rem-scroll">
-        {pending.length === 0 && !composing && (
+        {pending.length === 0 && (props.bundleCount ?? 0) === 0 && !composing && (
           <div class="notif-empty">
             <span class="notif-empty-glyph" aria-hidden="true">
               <Icon name="clock" size={20} />
             </span>
             <p class="notif-empty-title">{t('notifications.emptyReminderTitle')}</p>
-            <p class="notif-empty-hint dim">{t('reminders.empty')}</p>
+            <p class="notif-empty-hint dim">{t('partner.scheduleExample')}</p>
           </div>
         )}
         {pending.map((r) => (

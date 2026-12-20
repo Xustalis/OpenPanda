@@ -17,7 +17,7 @@
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
   line-height: 1.6;
   user-select: none;
 }

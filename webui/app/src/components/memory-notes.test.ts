@@ -39,6 +39,11 @@ describe('memory notes', () => {
     const file = ['[fact:identity:user.name] 用户叫小明', '[fact:preference:preference.food] 用户不吃香菜'].join('\n§\n')
     assert.equal(withoutEntry(file, '用户不吃香菜'), '[fact:identity:user.name] 用户叫小明')
     assert.equal(withoutEntry(file, '不存在'), null)
-    assert.equal(withoutEntry(file + '\n§\n重复 用户叫小明', '用户叫小明'), null)
+    // Substring-only neighbors are NOT touched; only true duplicate exact entries return null.
+    assert.equal(
+      withoutEntry(file + '\n§\n重复 用户叫小明', '用户叫小明'),
+      '[fact:preference:preference.food] 用户不吃香菜\n§\n重复 用户叫小明',
+    )
+    assert.equal(withoutEntry(file + '\n§\n用户叫小明', '用户叫小明'), null)
   })
 })

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 export interface BundleCalendarItem {
+  prep_summary?: string
   event_id: string
   title: string
   bundle_id: string

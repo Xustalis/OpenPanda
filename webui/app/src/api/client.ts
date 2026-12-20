@@ -1414,11 +1414,23 @@ export const api = {
   assistantMemoryFacts(): Promise<{ facts: AssistantMemoryFact[]; episodes: AssistantMemoryEpisode[] }> {
     return request('GET', '/api/assistant/memory/facts')
   },
-  assistantCreateFact(content: string, category: AssistantMemoryCategory): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
-    return request('POST', '/api/assistant/memory/facts', { content, category })
+  assistantCreateFact(
+    content: string,
+    category: AssistantMemoryCategory,
+    opts?: { subject?: string; visibility?: string },
+  ): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
+    return request('POST', '/api/assistant/memory/facts', {
+      content,
+      category,
+      ...(opts?.subject ? { subject: opts.subject } : {}),
+      ...(opts?.visibility ? { visibility: opts.visibility } : {}),
+    })
   },
-  assistantUpdateFact(id: string, content: string): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
-    return request('PUT', `/api/assistant/memory/facts/${encodeURIComponent(id)}`, { content })
+  assistantUpdateFact(id: string, content: string, visibility?: string): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
+    return request('PUT', `/api/assistant/memory/facts/${encodeURIComponent(id)}`, {
+      content,
+      ...(visibility ? { visibility } : {}),
+    })
   },
   assistantDeleteFact(id: string): Promise<{ ok: boolean; deleted: string }> {
     return request('DELETE', `/api/assistant/memory/facts/${encodeURIComponent(id)}`)
@@ -1460,14 +1472,32 @@ export const api = {
   assistantAutonomy(): Promise<AssistantAutonomy> {
     return request('GET', '/api/assistant/autonomy')
   },
+  assistantGrants(): Promise<{ ok: boolean; grants: AssistantGrant[]; action_classes: Record<string, unknown> }> {
+    return request('GET', '/api/assistant/grants')
+  },
+  assistantCreateGrant(action_class: string, scope_json: string, ttl_hours: number): Promise<{ ok: boolean; grant: AssistantGrant }> {
+    return request('POST', '/api/assistant/grants', { action_class, scope_json, ttl_hours })
+  },
+  assistantDeleteGrant(id: string): Promise<{ ok: boolean; revoked: string }> {
+    return request('DELETE', `/api/assistant/grants/${encodeURIComponent(id)}`)
+  },
   assistantSaveAutonomy(body: AssistantAutonomyRequest): Promise<AssistantAutonomy> {
     return request('PUT', '/api/assistant/autonomy', body)
+  },
+  assistantInterpretAutonomy(text: string): Promise<AutonomyInterpretResponse> {
+    return request('POST', '/api/assistant/autonomy/interpret', { text })
   },
   assistantModelPools(): Promise<AssistantModelPoolsResponse> {
     return request('GET', '/api/assistant/model-pools')
   },
   assistantSaveModelPools(body: { tempo?: string; model_pools?: Record<string, AssistantModelPool> }): Promise<AssistantModelPoolsResponse> {
     return request('PUT', '/api/assistant/model-pools', body)
+  },
+  assistantProactiveDiagnostics(): Promise<ProactiveDiagnosticsResponse> {
+    return request('GET', '/api/assistant/proactive/diagnostics')
+  },
+  assistantProactiveReachNow(): Promise<{ ok: boolean; session_id: string }> {
+    return request('POST', '/api/assistant/proactive/reach-now')
   },
   nodeProfile(): Promise<{ ok: boolean; profile: NodeProfileData }> {
     return request('GET', '/api/node/profile')
@@ -1478,11 +1508,17 @@ export const api = {
   generateNodeBio(): Promise<{ ok: boolean; bio: string }> {
     return request('POST', '/api/node/profile/generate-bio', {})
   },
-  assistantCalendar(): Promise<{ ok: boolean; events: CalendarEventItem[] }> {
+  assistantCalendar(): Promise<{ ok: boolean; events: CalendarEventItem[]; undo_tokens: CalendarUndoToken[] }> {
     return request('GET', '/api/assistant/calendar')
   },
-  assistantMutateBundle(bundleId: string, action: 'reschedule' | 'cancel', deltaSeconds?: number): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
-    return request('POST', `/api/assistant/bundles/${encodeURIComponent(bundleId)}/mutate`, { action, delta_seconds: deltaSeconds })
+  assistantParseCalendarImage(body: { image_base64: string; visibility: 'private' | 'personal_circle' }): Promise<{ ok: boolean; bundle_id: string; events: CalendarEventItem[]; conflicts: CalendarEventItem[] }> {
+    return request('POST', '/api/assistant/calendar/parse-image', body)
+  },
+  assistantParseCalendar(body: { text: string; visibility?: 'private' | 'personal_circle'; bundle_id?: string; owner_peer_id?: string }): Promise<{ ok: boolean; bundle_id: string; events: CalendarEventItem[]; conflicts: CalendarEventItem[] }> {
+    return request('POST', '/api/assistant/calendar/parse', body)
+  },
+  assistantMutateBundle(bundleId: string, action: 'reschedule' | 'cancel', deltaSeconds?: number, event_id?: string, delivery_key?: string): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
+    return request('POST', `/api/assistant/bundles/${encodeURIComponent(bundleId)}/mutate`, { action, delta_seconds: deltaSeconds, event_id: action === 'reschedule' ? event_id : undefined, delivery_key })
   },
   assistantUndoBundle(undoId: string): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
     return request('POST', '/api/assistant/bundles/undo', { undo_id: undoId })
@@ -1490,11 +1526,29 @@ export const api = {
   assistantJournal(): Promise<AssistantJournalResponse> {
     return request('GET', '/api/assistant/journal')
   },
+  assistantPromoteJournal(body: { entry_id?: string; content?: string }): Promise<{ ok: boolean; entry_id: string }> {
+    return request('POST', '/api/assistant/journal/promote', body)
+  },
   assistantRevokeJournalPromotion(entryId: string): Promise<{ ok: boolean }> {
     return request('POST', '/api/assistant/journal/revoke', { entry_id: entryId })
   },
+  pendingShares(): Promise<{ persuasion_id: string; digest: string; peer_id: string; proposed_summary: string }[]> {
+    return request('GET', '/api/assistant/persuade/pending')
+  },
+  reviewShare(persuasion_id: string, digest: string, approve: boolean): Promise<{ sent?: boolean }> {
+    return request('POST', approve ? '/api/assistant/persuade/confirm' : '/api/assistant/persuade/reject', { persuasion_id, digest })
+  },
   assistantPeerCircle(): Promise<AssistantPeerCircleResponse> {
     return request('GET', '/api/assistant/peers/circle')
+  },
+  assistantSendPeerNote(body: { summary: string; visibility?: string; importance?: number; to_peer_id?: string }): Promise<{ ok: boolean; queued?: boolean; note_id: string; sent_peers: number }> {
+    return request('POST', '/api/assistant/peers/note', body)
+  },
+  assistantCreatePeerGroup(body: { title?: string; peer_ids?: string[] }): Promise<{ ok: boolean; group_id: string; session: Session; sent_peers: string[]; pending_peers: string[] }> {
+    return request('POST', '/api/assistant/peers/group', body)
+  },
+  assistantSendPeerGroupMessage(body: { group_id: string; text: string }): Promise<{ ok: boolean; group_id: string; message_id: string; sent_peers: string[]; pending_peers: string[] }> {
+    return request('POST', '/api/assistant/peers/group/message', body)
   },
   assistantCorrect(text: string): Promise<{ ok: boolean; message: string }> {
     return request('POST', '/api/assistant/proactive/correct', { text })
@@ -2389,12 +2443,19 @@ export const api = {
 
   // ---- Web Push (approval notifications) ----
 
+  pushStatus(): Promise<{ enabled: boolean }> {
+    return request('GET', '/api/push/status')
+  },
   pushKey(): Promise<{ key: string }> {
     return request('GET', '/api/push/key')
   },
 
   pushSubscribe(sub: PushSubscriptionJSON): Promise<{ status: string }> {
     return request('POST', '/api/push/subscribe', sub)
+  },
+
+  pushUnsubscribe(endpoint: string): Promise<{ status: string }> {
+    return request('POST', '/api/push/unsubscribe', { endpoint })
   },
 
   // ---- System (version / metrics / audit / skills) ----
@@ -3325,6 +3386,8 @@ export interface SessionTurn {
    *  into. */
   kind?: 'answer' | 'task' | 'plan' | 'error' | 'plan_confirmation'
   ref?: string
+  /** Peer attribution (e.g. "阿墨") when a proactive turn relays a peer note. */
+  source_name?: string
   /** Machine reason on an error-kind turn (e.g. "model_config") — the panel
    *  stamps it so a replayed transcript keeps the matching fix-it CTA. */
   code?: string
@@ -3406,6 +3469,8 @@ export interface Session {
    *  reads as auto. Saved with the thread so it follows it across devices. */
   permission_mode?: string
   kind?: 'primary_partner' | 'work_thread' | 'peer_group'
+  /** Mesh-wide id shared by every Panda participating in a peer group. */
+  peer_group_id?: string
   initiated_by?: 'user' | 'panda'
   unread_count?: number
   last_read_turn_id?: string
@@ -3852,15 +3917,18 @@ export function isAbort(err: unknown): boolean {
 // ---- SSE live subscriptions -----------------------------------------------
 
 /** Change payload delivered on `event: change` — the "what changed" portion of
- *  the SSE line: `kinds taskFP/nodeFP/reminderFP/sessionFP/todoFP/pairFP`. Old
- *  servers that only send `init` or a single task fingerprint still deserialize
- *  safely (missing slots read as undefined). */
+ *  the SSE line: `kinds taskFP/nodeFP/reminderFP/sessionFP/todoFP/pairFP/asstFP`.
+ *  Old servers that only send `init` or fewer slots still deserialize safely
+ *  (missing slots read as undefined). */
 export interface ChangeEvent {
   kinds: string[]
   taskFP?: string
   nodeFP?: string
   reminderFP?: string
   sessionFP?: string
+  todoFP?: string
+  pairFP?: string
+  assistantFP?: string
   raw: string
 }
 
@@ -3960,6 +4028,9 @@ export function subscribeEvents(opts: SubscribeEventsOptions): Promise<void> {
           nodeFP: fps[1],
           reminderFP: fps[2],
           sessionFP: fps[3],
+          todoFP: fps[4],
+          pairFP: fps[5],
+          assistantFP: fps[6],
           raw: data,
         })
       } else if (event === 'trace') {
@@ -4104,6 +4175,7 @@ export interface SkillRead {
 /** One row of the autonomy schedule, with what the server says it will run
  *  at given the Grants in force. */
 export interface AssistantAutonomySlot {
+  pool?: AssistantModelPool
   purpose: string
   model: string
   level: string
@@ -4115,9 +4187,48 @@ export interface AssistantAutonomySlot {
   missing_grants: string[]
 }
 
+export interface AutonomyCapabilities {
+  sensing: boolean
+  thinking: boolean
+  sandbox: boolean
+  research: boolean
+}
+
+export interface AutonomyPolicy {
+  tempo: AssistantModelPoolsResponse['tempo']
+  capabilities: AutonomyCapabilities
+  active_hours: string
+  daily_budget_tier: 'low' | 'standard' | 'high' | 'custom' | string
+  daily_budget: number
+  model_strategy: string
+  external_actions: boolean
+}
+
+export interface AutonomyInterpretResponse {
+  ok: boolean
+  policy: AutonomyPolicy
+  changes: string[]
+  summary: string[]
+  slot_count: number
+}
+
+export interface AssistantGrant {
+  grant_id: string
+  action_class: string
+  scope_json: string
+  expires_at: number
+  revoked_at: number
+  source: string
+  epoch?: number
+  created_at: number
+}
+
 export interface AssistantAutonomy {
+  simple_mode?: boolean
+  tempo: AssistantModelPoolsResponse['tempo']
   ok: boolean
   enabled: boolean
+  paused?: boolean
   slots: AssistantAutonomySlot[]
   purposes: string[]
   levels: string[]
@@ -4125,11 +4236,21 @@ export interface AssistantAutonomy {
   action_classes: string[]
   models: string[]
   grants: string[]
+  grants_detail?: AssistantGrant[]
+  policy?: AutonomyPolicy
+  summary?: string[]
+  recommended_model?: string
+  local_model?: string
+  registered_models?: RegisteredModelView[]
+  effective_models?: Record<string, string>
+  model_pools?: Record<string, AssistantModelPool>
 }
 
 export interface AssistantAutonomyRequest {
-  enabled: boolean
-  slots: Array<{
+  enabled?: boolean
+  policy?: AutonomyPolicy
+  slots?: Array<{
+    pool?: AssistantModelPool
     purpose: string
     model: string
     level: string
@@ -4149,6 +4270,9 @@ export interface AssistantCard {
   handoff_space_id?: string
   why_json?: string
   status: string
+  expires_at?: number
+  created_at?: number
+  updated_at?: number
 }
 
 export interface AssistantScheduleBlock {
@@ -4294,6 +4418,8 @@ export type AssistantMemoryCategory = 'about' | 'preferences' | 'projects' | 'ev
 export interface AssistantMemoryFact {
   fact_id: string
   scope: string
+  subject?: string
+  visibility?: string
   attr_key: string
   category: AssistantMemoryCategory
   content: string
@@ -4333,6 +4459,7 @@ export interface AssistantPersonalitySliders {
 export interface AssistantPulse {
   paused: boolean
   cards: AssistantCard[]
+  resolved_cards?: AssistantCard[]
   intents: AssistantIntent[]
   commitments?: AssistantCommitment[]
   schedule: AssistantScheduleBlock[]
@@ -4365,14 +4492,74 @@ export interface AssistantModelPool {
   daily_limit_tokens?: number
 }
 
+export interface RegisteredModelView {
+  id: string
+  alias: string
+  name?: string
+  model: string
+  provider?: string
+  local: boolean
+  active: boolean
+}
+
 export interface AssistantModelPoolsResponse {
   ok: boolean
   tempo: 'off' | 'light' | 'balanced' | 'abundant'
+  simple_mode?: boolean
   model_slots: string[]
   model_pools: Record<string, AssistantModelPool>
+  registered_models?: RegisteredModelView[]
+  effective_models?: Record<string, string>
+}
+
+export interface ProactiveSilenceReason {
+  code: string
+  blocking: boolean
+  params?: Record<string, unknown>
+}
+
+export interface ProactiveDiagnostics {
+  paused: boolean
+  tempo: 'off' | 'light' | 'balanced' | 'abundant'
+  can_speak: boolean
+  reasons: ProactiveSilenceReason[]
+  material: {
+    calendar_upcoming: number
+    commitments_due: number
+    ephemeral_due: number
+    peer_notes: number
+    pending_cards: number
+    curiosity_ready: boolean
+    candidate_ready: boolean
+  }
+  relationship_stage: string
+  relationship_turns: number
+  rhythm: {
+    late_night_last_night: boolean
+    unanswered_streak: number
+    budget_remaining: number
+    quiet_hours: boolean
+  }
+  quiet_start_hour: number
+  quiet_end_hour: number
+  last_proactive_at?: number
+  has_curiosity_topic: boolean
+  curiosity_allowed: boolean
+}
+
+export interface ProactiveDiagnosticsResponse {
+  ok: boolean
+  diagnostics: ProactiveDiagnostics
+  delivery: {
+    os_notify: boolean
+    push_enabled: boolean
+    push_subscriptions: number
+    runner_active?: boolean
+  }
 }
 
 export interface CalendarEventItem {
+  delivery_key?: string
   event_id: string
   title: string
   start_at: string
@@ -4382,6 +4569,7 @@ export interface CalendarEventItem {
   node_kind: 'event' | 'reminder' | 'prep_task' | 'ephemeral_watch' | 'knowledge_artifact'
   owner_peer_id: string
   status: 'active' | 'cancelled' | 'completed'
+  prep_summary?: string
   prep_state: string
 }
 
@@ -4393,6 +4581,16 @@ export interface BundleMutationReceipt {
   affected_entries: number
   preserved_artifacts: number
   conflicts?: CalendarEventItem[]
+}
+
+/** Snapshot-free Soft-Undo capability returned with the calendar. The server
+ *  never includes the undo snapshot: titles and preparation summaries stay
+ *  private while the console still regains its Undo entry after a reopen. */
+export interface CalendarUndoToken {
+  undo_id: string
+  bundle_id: string
+  created_at?: string
+  expires_at?: string
 }
 
 export interface LocalJournalItem {
@@ -4412,16 +4610,35 @@ export interface AssistantJournalResponse {
   promoted: Array<{ entry_id: string; subject: string; content: string; visibility?: string; origin_class?: string }>
 }
 
+export interface PeerCircleCard {
+  node_id: string
+  display_name: string
+  bio: string
+  status_line: string
+  online: boolean
+  unread_count: number
+}
+
+export interface PeerCircleGroup {
+  group_id: string
+  title: string
+  member_ids: string[]
+  members: PeerCircleCard[]
+  last_at: number
+}
+
+export interface PeerCircleGroupMessage {
+  group_id: string
+  message_id: string
+  from_peer_id: string
+  from_name: string
+  text: string
+  sent_at: number
+}
+
 export interface AssistantPeerCircleResponse {
   ok: boolean
-  peers: Array<{
-    node_id: string
-    display_name: string
-    bio: string
-    status_line: string
-    online: boolean
-    unread_count: number
-  }>
+  peers: PeerCircleCard[]
   notes: Array<{
     note_id: string
     from_peer_id: string
@@ -4430,4 +4647,6 @@ export interface AssistantPeerCircleResponse {
     importance: number
     received_at: number
   }>
+  groups: PeerCircleGroup[]
+  group_messages: PeerCircleGroupMessage[]
 }
