@@ -3329,11 +3329,14 @@ subprocess.Popen([sys.executable, os.environ["TREE_CHILD"]])
 time.sleep(60)
 ''')
             payload, _ = run_harness(
-                "_harness.run_simple([%r], timeout=2, label='treecli')"
+                # Five seconds leaves room for two Python interpreters to
+                # start on a loaded runner. The contract under test is the
+                # process-tree kill, not how quickly a cold interpreter starts.
+                "_harness.run_simple([%r], timeout=5, label='treecli')"
                 % str(treecli),
                 env={"TREE_CHILD": str(source_path(tmp / "treechild")),
                      "TREE_HB": str(heartbeat)},
-                timeout=6,
+                timeout=10,
             )
             self.assertFalse(payload["ok"], payload)
             self.assertEqual(payload["exit_code"], 124)

@@ -172,10 +172,9 @@ def _cli_flags():
     text = ""
     ok = False
     try:
-        argv = harness.resolve_argv(["opencode", "run", "--help"])
-        proc = subprocess.run(argv, capture_output=True, timeout=15)
-        ok = proc.returncode == 0
-        text = harness.decode_cli((proc.stdout or b"") + (proc.stderr or b""))
+        rc, out, err = harness.run_probe(["opencode", "run", "--help"], timeout=15)
+        ok = rc == 0
+        text = harness.decode_cli(out + err)
     except Exception:
         text = ""
     auto = ""
@@ -236,10 +235,9 @@ def _available_models(force=False):
                 return _MODEL_LIST
     models = []
     try:
-        argv = harness.resolve_argv(["opencode", "models"])
-        proc = subprocess.run(argv, capture_output=True, timeout=15)
-        if proc.returncode == 0:
-            for line in harness.decode_cli(proc.stdout or b"").splitlines():
+        rc, out, _ = harness.run_probe(["opencode", "models"], timeout=15)
+        if rc == 0:
+            for line in harness.decode_cli(out).splitlines():
                 line = line.strip()
                 if _MODEL_LINE_RE.match(line):
                     models.append(line)
@@ -278,10 +276,9 @@ def _model_catalog(force=False):
                 return _MODEL_CATALOG
     catalog = {}
     try:
-        argv = harness.resolve_argv(["opencode", "api", "model.list"])
-        proc = subprocess.run(argv, capture_output=True, timeout=15)
-        if proc.returncode == 0:
-            doc = json.loads(harness.decode_cli(proc.stdout or b""))
+        rc, out, _ = harness.run_probe(["opencode", "api", "model.list"], timeout=15)
+        if rc == 0:
+            doc = json.loads(harness.decode_cli(out))
             for entry in doc.get("data") or []:
                 if not isinstance(entry, dict):
                     continue
@@ -1461,16 +1458,13 @@ def _run_events(cmd, cwd, timeout):
         return {"ok": False, "result": msg, "exit_code": returncode or 1}
 
     text = "\n\n".join(state["texts"][pid] for pid in state["order"] if state["texts"].get(pid))
-    if not text and state["tool_outputs"]:
-        text = "\n\n".join(state["tool_outputs"])
     if not text:
-        # Events streamed but no assistant text came out of them. Reporting this
-        # as success (which is what returning `err` here used to do) is worse than
-        # failing: the caller records a "✓ ok" task whose result is a wall of
-        # stderr logs, the supervisor judge never sees an answer and re-runs the
-        # agent until its budget is spent, and the task parks in review forever.
-        # A failure instead hands the work to the next adapter in the chain.
+        # Events streamed but no assistant text came out of them. Reporting raw
+        # tool outputs or stderr as success hides failures from the supervisor
+        # and wastes retry rounds. Surface a short tail as diagnostic context.
         detail = err.strip().splitlines()
+        if not detail and state["tool_outputs"]:
+            detail = [line.strip() for line in state["tool_outputs"][-3:] if line.strip()]
         tail = " / ".join(detail[-2:]) if detail else "no stderr"
         return {
             "ok": False,

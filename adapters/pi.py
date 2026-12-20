@@ -208,6 +208,11 @@ def _common_flags(req, dropped=frozenset()):
 _VALUE_FLAGS = {"--tools", "--exclude-tools"}
 
 
+# Flags in _common_flags that enforce read-only isolation for unconsented
+# remote tasks. Never drop these silently when a CLI version rejects them.
+_RESTRICTED_SECURITY_FLAGS = {"--tools", "--no-mcp", "--no-extensions", "--no-approve"}
+
+
 def _strip_flags(flags, dropped):
     """Remove the flags in `dropped` (and their values) from `flags`.
 
@@ -383,6 +388,14 @@ def main():
                     break
                 except UnknownFlags as e:
                     new = {f for f in e.flags if f not in dropped}
+                    if req.restricted and (new & _RESTRICTED_SECURITY_FLAGS):
+                        blocked = ", ".join(sorted(new & _RESTRICTED_SECURITY_FLAGS))
+                        harness.emit(
+                            False,
+                            f"pi rejected required restricted-mode flags ({blocked}); refusing to run unrestricted",
+                            1,
+                        )
+                        return
                     if not new:
                         # Nothing left to drop: the rejection was not about our
                         # optional flags (e.g. --mode json itself) — degrade to

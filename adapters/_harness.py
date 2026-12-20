@@ -1344,6 +1344,44 @@ def prompt_argv(prompt):
     return [prompt]
 
 
+def _exists_on_path(name):
+    """Return True if any searchable PATH entry contains `name` (even non-executable)."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, name)
+        try:
+            if os.path.exists(candidate):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def run_probe(cmd, timeout=15):
+    """Run a short CLI probe with process-tree cleanup on timeout.
+
+    Unlike raw subprocess.run, this spawns in its own process group via _popen
+    and tears down the entire tree via kill_tree if the launcher hangs after
+    spawning helper subprocesses. Returns (returncode, stdout_bytes, stderr_bytes).
+    """
+    proc = _popen(
+        resolve_argv(cmd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=os.environ.copy(),
+        **GROUP_KW,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or b"", err or b""
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        proc.communicate()
+        raise
+
+
 def run_simple(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, label=None, input=None,
                heartbeat_s=0):
     """Full plain-adapter main loop: run cmd and emit the unified result.
@@ -1377,7 +1415,10 @@ def run_simple(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, label=None, input=None,
         elif isinstance(ex, FileNotFoundError):
             diag, code = label + " binary not found", 127
         elif isinstance(ex, PermissionError):
-            diag, code = label + " is not executable", 126
+            if cmd and not os.path.isabs(cmd[0]) and os.sep not in cmd[0] and not _exists_on_path(cmd[0]):
+                diag, code = label + " binary not found", 127
+            else:
+                diag, code = label + " is not executable", 126
         else:
             diag, code = f"{label} spawn failed: {ex}", 1
         # The invocation node never ran — pair it with an error result so
