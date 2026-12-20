@@ -130,6 +130,36 @@ var migrations = []Migration{
 	{Version: 93, Name: "v020_visibility_and_ephemeral", Apply: migrateV93},
 	{Version: 94, Name: "v020_living_partner_core", Apply: migrateV94},
 	{Version: 95, Name: "v020_curiosity_and_peer_society", Apply: migrateV95},
+	{Version: 96, Name: "partner_delivery_and_consent", Apply: migrateV96},
+	{Version: 97, Name: "calendar_origin_peer", Apply: migrateV97},
+	{Version: 98, Name: "peer_group_events", Apply: migrateV98},
+	{Version: 99, Name: "add_hot_path_indexes", Apply: migrateV99},
+}
+
+func migrateV99(tx MigrationExec) error {
+	indexes := []struct {
+		table string
+		stmt  string
+	}{
+		{"tasks", `CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)`},
+		{"tasks", `CREATE INDEX IF NOT EXISTS idx_tasks_session_state ON tasks(session_id, state)`},
+		{"task_events", `CREATE INDEX IF NOT EXISTS idx_task_events_task_type ON task_events(task_id, type, id)`},
+		{"memory_vectors", `CREATE INDEX IF NOT EXISTS idx_memory_vectors_dims_tag ON memory_vectors(dims, model_tag)`},
+		{"memory_entries", `CREATE INDEX IF NOT EXISTS idx_memory_entries_status_observed ON memory_entries(status, observed_at)`},
+	}
+	for _, idx := range indexes {
+		exists, err := tableExistsTx(tx, idx.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if _, err := tx.Exec(idx.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateV83(tx MigrationExec) error {

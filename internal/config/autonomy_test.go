@@ -104,7 +104,7 @@ func TestAutonomySlotLookup(t *testing.T) {
 func TestAutonomyPurposes(t *testing.T) {
 	want := map[string]bool{
 		"sense_summarize": true, "speculative_prep": true, "campaign_pave": true, "collision": true,
-		"code_fix": true, "research": true, "weekly_review": true,
+		"code_fix": true, "research": true, "weekly_review": true, "dream": true, "ephemeral_recheck": true, "journal": true, "curiosity": true,
 	}
 	if len(AutonomyPurposes) != len(want) {
 		t.Fatalf("AutonomyPurposes = %v", AutonomyPurposes)
@@ -166,5 +166,24 @@ slots:
 	if s.Purpose != "sense_summarize" || s.Model != "light" || s.Level != "draft" ||
 		s.Bucket != "organize" || s.DailyLimitTokens != 20000 || s.ActiveHours != "09:00-23:00" || s.AllowedActions == nil {
 		t.Fatalf("slot = %+v", s)
+	}
+}
+
+func TestAutonomyTempoCadenceAndContactBudget(t *testing.T) {
+	off := AutonomyConfig{Tempo: TempoOff}
+	light := AutonomyConfig{Tempo: TempoLight}
+	balanced := AutonomyConfig{Tempo: TempoBalanced}
+	abundant := AutonomyConfig{Tempo: TempoAbundant}
+
+	if off.SweepInterval() != 0 || off.DailyContactBudget() != 0 {
+		t.Fatalf("off cadence=%v budget=%d, want 0/0", off.SweepInterval(), off.DailyContactBudget())
+	}
+	if !(light.SweepInterval() > balanced.SweepInterval() && balanced.SweepInterval() > abundant.SweepInterval() && abundant.SweepInterval() > 0) {
+		t.Fatalf("expected strictly faster cadence from light->balanced->abundant, got %v / %v / %v",
+			light.SweepInterval(), balanced.SweepInterval(), abundant.SweepInterval())
+	}
+	if !(light.DailyContactBudget() < balanced.DailyContactBudget() && balanced.DailyContactBudget() < abundant.DailyContactBudget()) {
+		t.Fatalf("expected strictly higher contact budget from light->balanced->abundant, got %d / %d / %d",
+			light.DailyContactBudget(), balanced.DailyContactBudget(), abundant.DailyContactBudget())
 	}
 }

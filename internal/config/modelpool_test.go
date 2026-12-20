@@ -18,13 +18,16 @@ func TestTempoDefaultsOff(t *testing.T) {
 }
 
 func TestLegacyEnabledMapsToBalanced(t *testing.T) {
-	a := AutonomyConfig{Enabled: true}
+	a := AutonomyConfig{Enabled: true, Slots: []AutonomySlot{{Purpose: "code_fix"}}}
 	a.Normalize()
 	if a.Tempo != TempoBalanced {
 		t.Fatalf("want TempoBalanced for legacy enabled:true, got %q", a.Tempo)
 	}
 	if !a.LegacyEnabled {
 		t.Fatalf("expected LegacyEnabled flag to be set")
+	}
+	if a.TempoAllows("code_fix") {
+		t.Fatal("legacy enabled must not bypass the balanced tier allowlist")
 	}
 }
 
@@ -40,8 +43,11 @@ func TestTempoAllowsPurpose(t *testing.T) {
 	if !light.TempoAllows("speculative_prep") || !light.TempoAllows("sense_summarize") {
 		t.Fatalf("TempoLight must allow speculative_prep and sense_summarize")
 	}
-	if light.TempoAllows("research") || light.TempoAllows("weekly_review") {
-		t.Fatalf("TempoLight must reject research and weekly_review")
+	if !light.TempoAllows("ephemeral_recheck") {
+		t.Fatalf("TempoLight must allow the ephemeral state recheck required by the living-partner light tier")
+	}
+	if light.TempoAllows("research") || light.TempoAllows("weekly_review") || light.TempoAllows("dream") {
+		t.Fatalf("TempoLight must reject research, weekly_review and dream")
 	}
 
 	bal := AutonomyConfig{Tempo: TempoBalanced}
@@ -128,10 +134,40 @@ func TestSlotModelAndPoolMutuallyExclusive(t *testing.T) {
 	}
 }
 
-func TestSimpleModeFallsBackToSingleModel(t *testing.T) {
+func TestSimpleModeClampsToLight(t *testing.T) {
 	a := AutonomyConfig{Tempo: TempoBalanced}
 	a.NormalizeForModels([]ModelConfig{{Name: "solo", Model: "solo-model"}})
+	if a.Tempo != TempoLight || !a.IsEnabled() {
+		t.Fatalf("single-model simple mode must clamp to light, got %q", a.Tempo)
+	}
+
+	light := AutonomyConfig{Tempo: TempoLight}
+	light.NormalizeForModels([]ModelConfig{{Name: "solo", Model: "solo-model"}})
+	if light.Tempo != TempoLight {
+		t.Fatalf("single-model light must stay light, got %q", light.Tempo)
+	}
+
+	off := AutonomyConfig{Tempo: TempoOff}
+	off.NormalizeForModels([]ModelConfig{{Name: "solo", Model: "solo-model"}})
+	if off.Tempo != TempoOff || off.IsEnabled() {
+		t.Fatalf("single-model off must stay off, got %q", off.Tempo)
+	}
+}
+
+func TestNoModelsForcesOff(t *testing.T) {
+	a := AutonomyConfig{Tempo: TempoLight}
+	a.NormalizeForModels(nil)
 	if a.Tempo != TempoOff || a.IsEnabled() {
-		t.Fatalf("single-model simple mode must force tempo=off, got %q", a.Tempo)
+		t.Fatalf("no-model config must force tempo=off, got %q", a.Tempo)
+	}
+}
+
+func TestConfigNormalizeAppliesSimpleMode(t *testing.T) {
+	cfg := Default()
+	cfg.Models = []ModelConfig{{Name: "solo", Model: "solo-model"}}
+	cfg.Assistant.Autonomy.Tempo = TempoAbundant
+	cfg.normalize()
+	if cfg.Assistant.Autonomy.Tempo != TempoLight || !cfg.Assistant.Autonomy.IsEnabled() {
+		t.Fatalf("config normalize kept single-model autonomy at abundant: %+v", cfg.Assistant.Autonomy)
 	}
 }

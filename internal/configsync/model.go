@@ -24,6 +24,7 @@ import (
 )
 
 const Interval = time.Second
+const heartbeatInterval = 5 * time.Second
 const statusPrefix = "runtime_model:"
 
 // Status is an acknowledgement of a specific on-disk revision, not a claim
@@ -46,12 +47,16 @@ type Report struct {
 }
 
 type Watcher struct {
-	mu         sync.Mutex
-	modelOnly  bool
-	db         *sql.DB
-	path, role string
-	current    func() config.RuntimeConfig
-	apply      func(config.RuntimeConfig) error
+	mu          sync.Mutex
+	modelOnly   bool
+	db          *sql.DB
+	path, role  string
+	current     func() config.RuntimeConfig
+	apply       func(config.RuntimeConfig) error
+	lastRaw     []byte
+	lastStatus  Status
+	lastWriteAt time.Time
+	hasLast     bool
 }
 
 func New(db *sql.DB, path, role string, current func() config.ModelConfig, apply func(config.ModelConfig) error) *Watcher {
@@ -96,7 +101,28 @@ func (w *Watcher) Sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	st := Status{PID: os.Getpid(), Role: w.role, Revision: revision(raw), SeenAt: time.Now().Unix()}
+	now := time.Now()
+	// Fast path: when file bytes match the last healthy sync and the runtime
+	// still matches what was applied, skip re-parsing YAML and throttle the
+	// SQLite heartbeat write so idle processes do not churn the WAL every second.
+	if w.hasLast && w.lastStatus.Code == "" && w.lastStatus.Applied && bytes.Equal(raw, w.lastRaw) {
+		if w.db != nil && now.Sub(w.lastWriteAt) < heartbeatInterval {
+			return nil
+		}
+		if w.db == nil {
+			return nil
+		}
+		st := w.lastStatus
+		st.SeenAt = now.Unix()
+		data, _ := json.Marshal(st)
+		if _, err := w.db.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, w.key(), string(data)); err != nil {
+			return err
+		}
+		w.lastStatus = st
+		w.lastWriteAt = now
+		return nil
+	}
+	st := Status{PID: os.Getpid(), Role: w.role, Revision: revision(raw), SeenAt: now.Unix()}
 	cfg, loadErr := config.Load(w.path)
 	after, readErr := os.ReadFile(w.path)
 	if readErr != nil || !bytes.Equal(raw, after) {
@@ -130,6 +156,10 @@ func (w *Watcher) Sync(ctx context.Context) error {
 			return err
 		}
 	}
+	w.lastRaw = append(w.lastRaw[:0], raw...)
+	w.lastStatus = st
+	w.lastWriteAt = now
+	w.hasLast = true
 	if st.Code != "" {
 		return errors.New(st.Code)
 	}

@@ -37,17 +37,15 @@ var ModelSlots = []string{
 // AutonomyTempoPurposes defines the background purpose allowlist for each tempo
 // tier. TempoOff allows nothing; TempoAbundant allows every purpose.
 //
-// "dream" is memory maintenance rather than an initiative: the consolidator
-// runs at every tier above off so the curated tier keeps getting consolidated,
-// and stops dead at off so a node that never opted into autonomy spends zero
-// background tokens.
+// The light tier follows the living-partner cadence table exactly: key schedule preparation
+// and ephemeral state rechecks only. Dream consolidation is model-backed
+// background work and starts at balanced, never at light.
 var AutonomyTempoPurposes = map[Tempo][]string{
 	TempoOff: nil,
 	TempoLight: {
 		"speculative_prep",
 		"sense_summarize",
 		"ephemeral_recheck",
-		"dream",
 	},
 	TempoBalanced: {
 		"speculative_prep",
@@ -56,6 +54,7 @@ var AutonomyTempoPurposes = map[Tempo][]string{
 		"weekly_review",
 		"research",
 		"collision",
+		"curiosity",
 		"journal",
 		"dream",
 	},
@@ -99,6 +98,14 @@ func (p ModelPool) Pick(available []string, now func() int64) (string, bool) {
 // PickWithCapabilities filters pool members by availability and required
 // capabilities, then applies priority or weighted selection.
 func (p ModelPool) PickWithCapabilities(available []string, requiredCaps []string, now func() int64) (string, bool) {
+	return p.PickWithQuota(available, requiredCaps, nil, now)
+}
+
+// PickWithQuota is PickWithCapabilities with optional per-member remaining
+// quota weights for the quota_aware strategy. When quotaWeights is non-nil and
+// strategy == "quota_aware", members with higher remaining quota are preferred
+// proportionally instead of falling back to static weights.
+func (p ModelPool) PickWithQuota(available []string, requiredCaps []string, quotaWeights map[string]int, now func() int64) (string, bool) {
 	availSet := make(map[string]bool, len(available))
 	for _, m := range available {
 		availSet[strings.TrimSpace(m)] = true
@@ -123,11 +130,18 @@ func (p ModelPool) PickWithCapabilities(available []string, requiredCaps []strin
 	}
 	if strat == "weighted" || strat == "quota_aware" {
 		total := 0
-		for _, c := range candidates {
+		weights := make([]int, len(candidates))
+		for i, c := range candidates {
 			w := c.Weight
+			if strat == "quota_aware" && len(quotaWeights) > 0 {
+				if qw, ok := quotaWeights[strings.TrimSpace(c.Model)]; ok && qw > 0 {
+					w = qw
+				}
+			}
 			if w <= 0 {
 				w = 1
 			}
+			weights[i] = w
 			total += w
 		}
 		seed := int64(0)
@@ -138,12 +152,8 @@ func (p ModelPool) PickWithCapabilities(available []string, requiredCaps []strin
 		}
 		r := rand.New(rand.NewSource(seed)).Intn(total)
 		acc := 0
-		for _, c := range candidates {
-			w := c.Weight
-			if w <= 0 {
-				w = 1
-			}
-			acc += w
+		for i, c := range candidates {
+			acc += weights[i]
 			if r < acc {
 				return strings.TrimSpace(c.Model), true
 			}
@@ -151,6 +161,32 @@ func (p ModelPool) PickWithCapabilities(available []string, requiredCaps []strin
 		return strings.TrimSpace(candidates[0].Model), true
 	}
 	return strings.TrimSpace(candidates[0].Model), true
+}
+
+// ResolveEmbeddingPool returns the first registered loopback embedding endpoint
+// and model configured in ModelPools["embedding"], if any. This connects the
+// 6-slot "embedding" pool to the memory embedder instead of leaving it unused.
+func (a AutonomyConfig) ResolveEmbeddingPool(models []ModelConfig) (endpoint, model string) {
+	pool, ok := a.ModelPools["embedding"]
+	if !ok || len(pool.Members) == 0 {
+		return "", ""
+	}
+	for _, mem := range pool.Members {
+		want := strings.TrimSpace(mem.Model)
+		if want == "" {
+			continue
+		}
+		for _, m := range models {
+			if strings.EqualFold(strings.TrimSpace(m.Name), want) || strings.EqualFold(strings.TrimSpace(m.Model), want) {
+				ep := strings.TrimSpace(m.BaseURL)
+				mod := strings.TrimSpace(m.Model)
+				if ep != "" && mod != "" {
+					return ep, mod
+				}
+			}
+		}
+	}
+	return "", ""
 }
 
 func memberHasCaps(m PoolMember, req []string) bool {
@@ -197,7 +233,7 @@ var AutonomyPurposes = []string{
 	"collision",
 	"code_fix",
 	"research",
-	"weekly_review",
+	"weekly_review", "dream", "ephemeral_recheck", "journal", "curiosity",
 }
 
 // The levels a slot may be configured at. sandbox is not one of them: it is
@@ -263,16 +299,26 @@ func (a *AutonomyConfig) Normalize() {
 	a.Enabled = a.Tempo != TempoOff
 }
 
-// NormalizeForModels enforces simple mode: when at most one model is configured
-// in the registry, tempo is forced to TempoOff to avoid surprise background spend.
+// NormalizeForModels keeps simple mode honest: a node with one registered
+// model may run light-tier initiative (deterministic phrasing or the primary
+// model), while balanced and abundant still need a second model so background
+// work stays bounded. With no registered model only off is valid.
 func (a *AutonomyConfig) NormalizeForModels(models []ModelConfig) {
 	if a == nil {
 		return
 	}
 	a.Normalize()
-	if len(models) <= 1 {
+	if len(models) == 0 {
 		a.Tempo = TempoOff
 		a.Enabled = false
+		return
+	}
+	if len(models) == 1 {
+		switch a.Tempo {
+		case TempoBalanced, TempoAbundant:
+			a.Tempo = TempoLight
+		}
+		a.Enabled = a.Tempo != TempoOff
 	}
 }
 
@@ -283,11 +329,6 @@ func (a AutonomyConfig) TempoAllows(purpose string) bool {
 	if t == TempoOff {
 		return false
 	}
-	if a.LegacyEnabled {
-		if _, ok := a.Slot(purpose); ok {
-			return true
-		}
-	}
 	allowed := AutonomyTempoPurposes[t]
 	p := strings.ToLower(strings.TrimSpace(purpose))
 	for _, cand := range allowed {
@@ -296,6 +337,37 @@ func (a AutonomyConfig) TempoAllows(purpose string) bool {
 		}
 	}
 	return false
+}
+
+// SweepInterval returns the minimum background sensory sweep cadence for the
+// active tempo tier so switching tempo genuinely controls background frequency,
+// not just the purpose allowlist.
+func (a AutonomyConfig) SweepInterval() time.Duration {
+	switch a.EffectiveTempo() {
+	case TempoLight:
+		return 10 * time.Minute
+	case TempoBalanced:
+		return 3 * time.Minute
+	case TempoAbundant:
+		return 90 * time.Second
+	default:
+		return 0
+	}
+}
+
+// DailyContactBudget returns the default daily proactive outreach cap for the
+// active tempo tier.
+func (a AutonomyConfig) DailyContactBudget() int {
+	switch a.EffectiveTempo() {
+	case TempoLight:
+		return 2
+	case TempoBalanced:
+		return 3
+	case TempoAbundant:
+		return 6
+	default:
+		return 0
+	}
 }
 
 // AutonomySlot is one row of the schedule.
@@ -327,7 +399,13 @@ func (a AutonomyConfig) Validate() error {
 			return fmt.Errorf("assistant.autonomy.model_pools[%s]: %w", slotName, err)
 		}
 	}
+	seen := make(map[string]bool, len(a.Slots))
 	for i, s := range a.Slots {
+		purpose := strings.TrimSpace(s.Purpose)
+		if seen[purpose] {
+			return fmt.Errorf("assistant.autonomy.slots[%d]: duplicate purpose %q", i, purpose)
+		}
+		seen[purpose] = true
 		if err := s.validate(); err != nil {
 			return fmt.Errorf("assistant.autonomy.slots[%d] (%s): %w", i, s.Purpose, err)
 		}
@@ -482,6 +560,14 @@ func (s AutonomySlot) ModelKnown(models []ModelConfig) bool {
 	return false
 }
 
+// MarshalYAML accepts legacy enabled on input but persists only the canonical tempo.
+func (a AutonomyConfig) MarshalYAML() (any, error) {
+	type plain AutonomyConfig
+	a.Normalize()
+	a.Enabled = false
+	return plain(a), nil
+}
+
 // UpdateAutonomySection persists assistant.autonomy in the config file at
 // path while preserving every other section and its comments: the document is
 // round-tripped as a YAML node and only that one key is replaced. A missing
@@ -514,4 +600,84 @@ func UpdateAutonomySection(path string, a AutonomyConfig) error {
 		&node,
 	)
 	return writeDoc(path, root)
+}
+
+// IsLocalModel reports whether a registered model runs on this machine
+// (Ollama, a local source tag, or a loopback endpoint).
+func IsLocalModel(m ModelConfig) bool {
+	return isLocalModel(m)
+}
+
+// ModelNameKnown reports whether name names a registered model (by alias or
+// model id) or the primary fallback.
+func ModelNameKnown(models []ModelConfig, name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "primary" {
+		return true
+	}
+	for _, m := range models {
+		if strings.TrimSpace(m.Name) == name || strings.TrimSpace(m.Model) == name || m.Alias() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateModels rejects slot and pool references to models the registry does
+// not contain, so a typo cannot silently route background work to nothing.
+func (a AutonomyConfig) ValidateModels(models []ModelConfig) error {
+	for slotName, pool := range a.ModelPools {
+		for _, mem := range pool.Members {
+			if !ModelNameKnown(models, mem.Model) {
+				return fmt.Errorf("assistant.autonomy.model_pools[%s] names model %q, which is not registered", slotName, mem.Model)
+			}
+		}
+	}
+	for _, s := range a.Slots {
+		if !ModelNameKnown(models, s.Model) {
+			return fmt.Errorf("assistant.autonomy.slots (%s) names model %q, which is not registered", s.Purpose, s.Model)
+		}
+		if s.Pool != nil {
+			for _, mem := range s.Pool.Members {
+				if !ModelNameKnown(models, mem.Model) {
+					return fmt.Errorf("assistant.autonomy.slots (%s) pool names model %q, which is not registered", s.Purpose, mem.Model)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// EffectiveSlotModels resolves each semantic slot to the model the router
+// picks first, following ModelRouter's priority: a slot-scoped pool, the
+// global pool for the slot, an explicit slot model, then the fallback (the
+// active model). An empty model in a slot never overrides the fallback.
+func (a AutonomyConfig) EffectiveSlotModels(fallback string) map[string]string {
+	out := make(map[string]string, len(ModelSlots))
+	for _, slotName := range ModelSlots {
+		var matched *AutonomySlot
+		for i := range a.Slots {
+			if SlotForPurpose(a.Slots[i].Purpose) == slotName {
+				matched = &a.Slots[i]
+				break
+			}
+		}
+		picked := ""
+		if matched != nil && matched.Pool != nil && len(matched.Pool.Members) > 0 {
+			picked = strings.TrimSpace(matched.Pool.Members[0].Model)
+		}
+		if picked == "" {
+			if p, ok := a.ModelPools[slotName]; ok && len(p.Members) > 0 {
+				picked = strings.TrimSpace(p.Members[0].Model)
+			}
+		}
+		if picked == "" && matched != nil {
+			picked = strings.TrimSpace(matched.Model)
+		}
+		if picked == "" {
+			picked = strings.TrimSpace(fallback)
+		}
+		out[slotName] = picked
+	}
+	return out
 }

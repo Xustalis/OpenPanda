@@ -11,7 +11,9 @@ import (
 
 const (
 	// MsgPeerNote carries a single-hop social note between same-owner mesh peers.
-	MsgPeerNote = "peer_note"
+	MsgPeerNote   = "peer_note"
+	MsgSocialPull = "social_pull"
+	MsgSocialPush = "social_push"
 	// PeerNoteMaxHops prevents echo chambers and broadcast storms: a received
 	// PeerNote (hops == 1) is never re-broadcast.
 	PeerNoteMaxHops = 1
@@ -50,11 +52,14 @@ func ValidatePeerNoteForSend(n PeerNote, nowUnix int64) error {
 	if strings.EqualFold(strings.TrimSpace(n.Visibility), "private") {
 		return ErrPeerNotePrivate
 	}
-	if n.Hops >= PeerNoteMaxHops {
+	if n.Hops != 0 {
 		return ErrPeerNoteMaxHops
 	}
-	if n.TTL > 0 && nowUnix > n.TTL {
+	if n.TTL > 0 && nowUnix >= n.TTL {
 		return ErrPeerNoteExpired
+	}
+	if len(n.Summary) > 4096 || len(n.FromName) > 256 || n.TTL < 0 || (n.Visibility != "" && n.Visibility != "shared" && n.Visibility != "personal_circle") {
+		return errors.New("bus/peernote: invalid fields")
 	}
 	if strings.TrimSpace(n.Summary) == "" {
 		return errors.New("bus/peernote: summary must not be empty")

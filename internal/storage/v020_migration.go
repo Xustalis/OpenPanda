@@ -21,7 +21,7 @@ func backupBeforeV020(db *sql.DB, currentVersion int) error {
 	var dbPath string
 	rows, err := db.Query(`PRAGMA database_list`)
 	if err != nil {
-		return nil
+		return fmt.Errorf("query database_list before pre-v0.2.0 snapshot: %w", err)
 	}
 	for rows.Next() {
 		var seq int
@@ -45,7 +45,10 @@ func backupBeforeV020(db *sql.DB, currentVersion int) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("backup pre-v0.2.0 snapshot: %w", err)
 	}
-	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod pre-v0.2.0 snapshot: %w", err)
+	}
 	if err := os.Rename(tmpPath, bakPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("commit pre-v0.2.0 snapshot: %w", err)

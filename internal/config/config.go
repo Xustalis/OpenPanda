@@ -519,7 +519,7 @@ type MemoryConfig struct {
 	Collider ColliderConfig `yaml:"collider,omitempty"`
 }
 
-// JournalConfig is the node's own first-person diary (living-partner §7). It
+// JournalConfig is the node's own first-person diary (local journal retention). It
 // lives under data/journal, outside Open Vault, so one node's journal never
 // P2P-replicates onto another.
 type JournalConfig struct {
@@ -1638,6 +1638,9 @@ func hasEphemeralSuffix(s string) bool {
 // is not host:port. Reachability is NOT checked here — peers may come and go
 // at runtime; the daemon's MaintainPeer loop already warns on dial failures.
 func (c *Config) Validate() error {
+	if err := c.Assistant.Autonomy.Validate(); err != nil {
+		return err
+	}
 	if !validResourceClasses[c.Node.ResourceClass] {
 		return fmt.Errorf("config: node.resource_class %q is invalid (want Micro, Standard, or Full)", c.Node.ResourceClass)
 	}
@@ -1817,6 +1820,10 @@ func validateCleartextScope(entry string) error {
 // nil-checks. Load runs it after unmarshal; Default() already carries these
 // values, so this is a no-op for a fresh config.
 func (c *Config) normalize() {
+	// Simple mode is a runtime invariant, not a form-only hint: a node with
+	// at most one registered model stays at tempo=off even when an old config
+	// or a settings request asks for a higher tier.
+	c.Assistant.Autonomy.NormalizeForModels(c.Models)
 	if c.Node.Kind == "" {
 		c.Node.Kind = NodeKindPhysical
 	}

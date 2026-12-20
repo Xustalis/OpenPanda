@@ -177,11 +177,47 @@ type HeartbeatPayload struct {
 	// v0.2.0 single-brain memory & Open Vault replication hints: zero extra
 	// frames flow when converged; any epoch/seq/hash/vault_digest mismatch
 	// triggers a mesh-tier memory_sync_pull automatically.
-	BrainEpoch  int64  `json:"brain_epoch,omitempty"`
-	BrainOwner  string `json:"brain_owner,omitempty"`
-	BrainSeq    int64  `json:"brain_seq,omitempty"`
-	BrainHash   string `json:"brain_hash,omitempty"`
-	VaultDigest string `json:"vault_digest,omitempty"`
+	BrainEpoch       int64             `json:"brain_epoch,omitempty"`
+	BrainOwner       string            `json:"brain_owner,omitempty"`
+	BrainSeq         int64             `json:"brain_seq,omitempty"`
+	BrainHash        string            `json:"brain_hash,omitempty"`
+	VaultDigest      string            `json:"vault_digest,omitempty"`
+	DeliveryReceipts []DeliveryReceipt `json:"delivery_receipts,omitempty"`
+	// Calendar is this node's statement of the schedule rows it authored.
+	// CalendarComplete says the list was not truncated, which is the only
+	// case in which a receiver may prune rows the sender no longer lists.
+	Calendar         []CalendarShare `json:"calendar,omitempty"`
+	CalendarComplete bool            `json:"calendar_complete,omitempty"`
+	// DisplayName and Bio carry the sender's personalized Living Partner
+	// identity card (node_profile) so peer circles show real names and bios
+	// instead of raw node IDs.
+	DisplayName string `json:"display_name,omitempty"`
+	Bio         string `json:"bio,omitempty"`
+}
+
+// DeliveryReceipt identifies an occurrence without sending its text. The
+// claimed writer must match the authenticated peer on the encrypted link.
+type DeliveryReceipt struct {
+	Key  string `json:"key"`
+	By   string `json:"by"`
+	Read bool   `json:"read,omitempty"`
+}
+
+// CalendarShare is one schedule row a same-owner mesh device states it holds.
+// The receiver keeps the higher revision and never compares remote clocks.
+type CalendarShare struct {
+	EventID     string `json:"event_id"`
+	BundleID    string `json:"bundle_id,omitempty"`
+	OwnerPeerID string `json:"owner_peer_id,omitempty"`
+	Title       string `json:"title"`
+	StartAt     int64  `json:"start_at"`
+	EndAt       int64  `json:"end_at"`
+	Kind        string `json:"kind"`
+	NodeKind    string `json:"node_kind"`
+	Status      string `json:"status"`
+	PrepState   string `json:"prep_state"`
+	PrepSummary string `json:"prep_summary,omitempty"`
+	Revision    int64  `json:"revision"`
 }
 
 // LinkMetric is the wire form of one measured edge weight (docs/protocol.md): the round-
