@@ -136,13 +136,20 @@ func (c *Collider) RunWindow(ctx context.Context, unfilteredFragments []string) 
 		return nil, false, nil
 	}
 	since := c.now().Add(-24 * time.Hour).Unix()
-	var used int
+	var spokenUsed, totalCalls int
 	if err := c.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM collider_proposals WHERE created_at >= ?`, since,
-	).Scan(&used); err != nil {
+		`SELECT COALESCE(SUM(CASE WHEN status != 'silent' THEN 1 ELSE 0 END), 0), COUNT(*)
+		 FROM collider_proposals WHERE created_at >= ?`, since,
+	).Scan(&spokenUsed, &totalCalls); err != nil {
 		return nil, false, err
 	}
-	if used >= c.maxDailyCollisions {
+	// Silent evaluations do not consume the daily insight quota, while a hard
+	// safety call ceiling prevents runaway background LLM spend.
+	maxEvalCalls := c.maxDailyCollisions * 4
+	if maxEvalCalls < 8 {
+		maxEvalCalls = 8
+	}
+	if spokenUsed >= c.maxDailyCollisions || totalCalls >= maxEvalCalls {
 		return nil, false, nil
 	}
 
@@ -189,8 +196,13 @@ func (c *Collider) RunWindow(ctx context.Context, unfilteredFragments []string) 
 		return nil, false, err
 	}
 
-	// Natural decay happens alongside the window so unhit items gently sink.
-	_, _ = c.unresolved.Decay(0.90)
+	// Natural decay happens alongside the window so unhit items gently sink,
+	// while the question that sparked a spoken insight is reinforced instead.
+	hitID := ""
+	if shouldSpeak {
+		hitID = prop.UnresolvedID
+	}
+	_, _ = c.unresolved.DecayExcept(0.90, hitID)
 
 	if !shouldSpeak {
 		return &prop, false, nil

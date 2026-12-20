@@ -91,9 +91,9 @@ func TestSensoryBusCalendarWorkspaceWebAndIMAP(t *testing.T) {
 				_, _ = fmt.Fprintf(serverConn, "%s OK logged in\r\n", tag)
 			case strings.HasPrefix(cmd, "EXAMINE"):
 				_, _ = fmt.Fprintf(serverConn, "%s OK [READ-ONLY] examined\r\n", tag)
-			case strings.HasPrefix(cmd, "SEARCH"):
+			case strings.HasPrefix(cmd, "UID SEARCH") || strings.HasPrefix(cmd, "SEARCH"):
 				_, _ = fmt.Fprintf(serverConn, "* SEARCH 101\r\n%s OK search done\r\n", tag)
-			case strings.HasPrefix(cmd, "FETCH"):
+			case strings.HasPrefix(cmd, "UID FETCH") || strings.HasPrefix(cmd, "FETCH"):
 				_, _ = fmt.Fprintf(serverConn, "* 101 FETCH (BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {48}\r\nFrom: committee@contest.org\r\nSubject: Red Header Notice\r\n\r\n)\r\n%s OK fetch done\r\n", tag)
 			case strings.HasPrefix(cmd, "LOGOUT"):
 				_, _ = fmt.Fprintf(serverConn, "* BYE\r\n%s OK bye\r\n", tag)

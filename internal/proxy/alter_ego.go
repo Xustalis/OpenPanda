@@ -37,6 +37,7 @@ type ProxyTrack struct {
 	SuccessCriteria      string   `json:"success_criteria"`
 	PreparedPrompt       string   `json:"prepared_prompt,omitempty"` // compiled with <cognitive_proxy_brief>
 	CommitmentDraftID    string   `json:"commitment_draft_id,omitempty"`
+	DispatchedTaskID     string   `json:"dispatched_task_id,omitempty"`
 }
 
 // DelegationPlan is the structured Alter-Ego workload split ready for OpenPanda's
@@ -54,9 +55,10 @@ type DelegationPlan struct {
 // minimal human decision forks, compiling the user's shareable taste & working
 // rules into every autonomous track via BriefCompiler.
 type AlterEgo struct {
-	db       *sql.DB
-	compiler *commander.BriefCompiler
-	ledger   *defense.CommitmentLedger
+	db        *sql.DB
+	compiler  *commander.BriefCompiler
+	ledger    *defense.CommitmentLedger
+	submitter func(ctx context.Context, tr ProxyTrack, project string) (string, error)
 }
 
 func NewAlterEgo(db *sql.DB) *AlterEgo {
@@ -66,6 +68,13 @@ func NewAlterEgo(db *sql.DB) *AlterEgo {
 		compiler: commander.NewBriefCompiler(lt).WithAuditDB(db),
 		ledger:   defense.NewCommitmentLedger(db),
 	}
+}
+
+// WithSubmitter wires an optional task queue submitter so approved autonomous
+// tracks can be dispatched immediately with per-task brief audit trails.
+func (a *AlterEgo) WithSubmitter(fn func(ctx context.Context, tr ProxyTrack, project string) (string, error)) *AlterEgo {
+	a.submitter = fn
+	return a
 }
 
 // PlanDelegation analyzes an overloaded request, splits out the 60%~80%
@@ -169,8 +178,19 @@ Rules:
 			}
 			plan.DecisionForks = append(plan.DecisionForks, tr)
 		} else {
-			if brief != "" {
-				tr.PreparedPrompt = brief + "\n\n" + tr.Instruction
+			trackBrief := brief
+			if a.submitter != nil {
+				if taskID, serr := a.submitter(ctx, tr, project); serr == nil && strings.TrimSpace(taskID) != "" {
+					tr.DispatchedTaskID = strings.TrimSpace(taskID)
+					if a.compiler != nil {
+						if audited, _, aerr := a.compiler.CompileWithAudit(ctx, tr.DispatchedTaskID, project, tr.Instruction); aerr == nil && audited != "" {
+							trackBrief = audited
+						}
+					}
+				}
+			}
+			if trackBrief != "" {
+				tr.PreparedPrompt = trackBrief + "\n\n" + tr.Instruction
 			} else {
 				tr.PreparedPrompt = tr.Instruction
 			}

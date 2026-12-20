@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/defense"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // Domain identifies the execution boundary of a reasoning turn.
@@ -75,6 +76,9 @@ var s0SecretPatterns = []*regexp.Regexp{
 // ContainsS0Secret returns true if text matches deterministic S0 credential,
 // cookie, private-key, or one-time verification-code patterns.
 func ContainsS0Secret(text string) bool {
+	if security.ClassifySensitivity(text) == security.SensitivityS0 {
+		return true
+	}
 	for _, re := range s0SecretPatterns {
 		if re.MatchString(text) {
 			return true

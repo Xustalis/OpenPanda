@@ -132,6 +132,18 @@ Be brutally honest on ruin_risk and breaks_commitment_or_relationship. Never ign
 		familiarity = 0.50
 	}
 
+	// Deterministic commitment-breach guard: even if the LLM forgot to flag
+	// BreaksCommitmentOrRelationship, detect breach verbs paired with an open
+	// commitment counterparty before ranking.
+	if len(dctx.OpenCommitments) > 0 {
+		for i := range synth.Candidates {
+			if !synth.Candidates[i].BreaksCommitmentOrRelationship &&
+				FlagsCommitmentBreach(synth.Candidates[i].Title+" "+synth.Candidates[i].FailureMode, dctx.OpenCommitments) {
+				synth.Candidates[i].BreaksCommitmentOrRelationship = true
+			}
+		}
+	}
+
 	// Deterministic Go Hard Constraints + Learned Weights override raw LLM preferences.
 	evals := e.Rank(ctx, synth.Candidates)
 	mode := RouteInteraction(familiarity, synth.Reversible, synth.BlastRadius)

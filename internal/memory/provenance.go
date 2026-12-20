@@ -86,6 +86,16 @@ func ClassifyOrigin(hint string, tainted, external bool) OriginClass {
 	return OriginAgent
 }
 
+// ValidOrigin reports whether o is one of the four closed origin classes.
+func ValidOrigin(o OriginClass) bool {
+	switch o {
+	case OriginOwner, OriginAgent, OriginUntrusted, OriginSystem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Promotable is the structural half of the promotion gate: untrusted and
 // system origins can never be promoted, and heartbeat and cron runs produce no
 // durable candidates at all (they only restate runtime instructions).

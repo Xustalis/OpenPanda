@@ -31,6 +31,12 @@ type EntryFilter struct {
 	Limit      int
 }
 
+// EntryLineHash returns the canonical content hash kept in memory_entries for
+// one curated Vault line so SyncEntriesFromVault detects out-of-band edits.
+func EntryLineHash(e Entry) string {
+	return entryLineHash(e)
+}
+
 // entryLineHash is the content hash the index keeps for one curated line. It
 // is what SyncEntriesFromVault compares to decide whether a file line changed.
 func entryLineHash(e Entry) string {
@@ -43,6 +49,19 @@ func entryLineHash(e Entry) string {
 // overwritten, so preference history stays inspectable. S0 content is refused;
 // S1 content is indexed for FTS5 but never vectorized.
 func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer tx.Rollback()
+	e, err = s.upsertEntryTx(ctx, tx, e)
+	if err != nil {
+		return Entry{}, err
+	}
+	return e, tx.Commit()
+}
+
+func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) (Entry, error) {
 	if strings.TrimSpace(e.Content) == "" {
 		return Entry{}, errors.New("memory: entry content must not be empty")
 	}
@@ -77,12 +96,6 @@ func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error)
 	}
 	e.UpdatedAt = now
 	e.ContentSHA256 = entryLineHash(e)
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Entry{}, err
-	}
-	defer tx.Rollback()
 
 	if e.AttrKey != "" {
 		var staleIDs []string
@@ -163,9 +176,6 @@ func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error)
 					triggerVectorDocID(e.EntryID), s.embedder.ModelTag(), len(vec), vec, now)
 			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Entry{}, err
 	}
 	return e, nil
 }
@@ -337,6 +347,9 @@ func (s *LongTermStore) AppendEntryToVaultCAS(ctx context.Context, v *Vault, e E
 	if security.ClassifySensitivity(e.Content) == security.SensitivityS0 {
 		return Entry{}, security.ErrS0Blocked
 	}
+	if e.OriginClass != "" && !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind)) {
+		return Entry{}, fmt.Errorf("memory: origin %q / session %q cannot be written to curated vault", e.OriginClass, e.SessionKind)
+	}
 	path, err := v.CuratedPath(e.Subject, e.Category)
 	if err != nil {
 		return Entry{}, err
@@ -445,13 +458,17 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 			changed++
 		}
 	}
-	active, err := s.ListEntries(ctx, EntryFilter{Status: EntryStatusActive, Limit: 10000})
+	active, err := s.ListEntries(ctx, EntryFilter{
+		Status:     EntryStatusActive,
+		Visibility: []Visibility{VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared},
+		Limit:      10000,
+	})
 	if err != nil {
 		return changed, err
 	}
 	now := s.now().Unix()
 	for _, a := range active {
-		if seen[a.EntryID] {
+		if seen[a.EntryID] || strings.TrimSpace(a.File) == "" {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx,
@@ -465,6 +482,131 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 		changed++
 	}
 	return changed, nil
+}
+
+// RemoveEntryFromVault removes a retired, revoked, or deleted entry's line from
+// its backing Vault file so subsequent SyncEntriesFromVault runs never
+// resurrect it. Best-effort when vault is nil or entry has no backing file.
+func RemoveEntryFromVault(v *Vault, e Entry) {
+	if v == nil || strings.TrimSpace(e.File) == "" {
+		return
+	}
+	removeEntryLines(v, []Entry{e})
+}
+
+// ReplaceEntryLineInVault rewrites an existing curated entry line in place,
+// matching against prev (so keyless entries whose content changed still match)
+// and enforcing path confinement inside the Vault root.
+func ReplaceEntryLineInVault(v *Vault, prev, next Entry) error {
+	if v == nil || strings.TrimSpace(prev.File) == "" {
+		return nil
+	}
+	root := filepath.Clean(v.Root())
+	path := filepath.Clean(filepath.Join(root, filepath.FromSlash(prev.File)))
+	if path != root && !strings.HasPrefix(path, root+string(filepath.Separator)) {
+		return errors.New("memory: curated entry path escapes vault root")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	rendered := FormatEntryLine(next)
+	replaced := false
+	for i, line := range lines {
+		parsed, ok := ParseEntryLine(line)
+		if !ok {
+			continue
+		}
+		if (prev.AttrKey != "" && parsed.Subject == prev.Subject && parsed.AttrKey == prev.AttrKey) ||
+			(parsed.Subject == prev.Subject && parsed.Content == prev.Content) {
+			lines[i] = rendered
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		return nil
+	}
+	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+}
+
+// UpdateEntryLineInVault rewrites an existing curated entry line in place when
+// metadata (such as status, lifecycle, or recheck_at) changes in SQLite,
+// preventing Vault sync from overwriting the updated state.
+func UpdateEntryLineInVault(v *Vault, e Entry) error {
+	if v == nil || strings.TrimSpace(e.File) == "" {
+		return nil
+	}
+	path := filepath.Join(v.Root(), filepath.FromSlash(e.File))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	rendered := FormatEntryLine(e)
+	replaced := false
+	for i, line := range lines {
+		parsed, ok := ParseEntryLine(line)
+		if !ok {
+			continue
+		}
+		if (e.AttrKey != "" && parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey) ||
+			(parsed.Subject == e.Subject && parsed.Content == e.Content) {
+			lines[i] = rendered
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		return nil
+	}
+	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+}
+
+// RestoreEntryToVault ensures a restored curated entry is present in its
+// backing Vault file: updating in place when a matching line still exists, or
+// appending the formatted entry line if a prior cancel removed it.
+func RestoreEntryToVault(v *Vault, e Entry) error {
+	if v == nil || strings.TrimSpace(e.File) == "" {
+		return nil
+	}
+	path := filepath.Join(v.Root(), filepath.FromSlash(e.File))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		return writeFileAtomic(path, []byte(FormatEntryLine(e)+"\n"), 0o600)
+	}
+	trimmed := strings.TrimRight(string(raw), "\n")
+	var lines []string
+	if trimmed != "" {
+		lines = strings.Split(trimmed, "\n")
+	}
+	rendered := FormatEntryLine(e)
+	for i, line := range lines {
+		parsed, ok := ParseEntryLine(line)
+		if !ok {
+			continue
+		}
+		if (e.AttrKey != "" && parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey) ||
+			(parsed.Subject == e.Subject && parsed.Content == e.Content) {
+			lines[i] = rendered
+			return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+		}
+	}
+	lines = append(lines, rendered)
+	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
 // DeleteEntry removes one curated entry from the index for good: the row, its

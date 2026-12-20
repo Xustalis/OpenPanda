@@ -25,6 +25,12 @@ func WithoutPersonalMemory(ctx context.Context) context.Context {
 	return context.WithValue(ctx, scopePersonalAccessKey{}, false)
 }
 
+// PersonalMemoryAllowed reports whether ctx carries an explicit personal-memory
+// access decision from the ask engine (WithPersonalMemory / WithoutPersonalMemory).
+func PersonalMemoryAllowed(ctx context.Context) (allowed, explicit bool) {
+	return personalMemoryAccess(ctx)
+}
+
 func personalMemoryAccess(ctx context.Context) (allowed, explicit bool) {
 	if ctx == nil {
 		return false, false

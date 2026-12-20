@@ -239,7 +239,7 @@ func SynthesizeNarrative(
 
 	fallback := ComposeFallbackNarrative(in, locale)
 	if completer == nil {
-		if existingProse != "" && fallback == "" {
+		if existingProse != "" {
 			return existingProse, "user", nil
 		}
 		return fallback, "auto", nil
@@ -288,6 +288,9 @@ Rules:
 
 	raw, cerr := completer.Complete(ctx, sys, msg.String())
 	if cerr != nil {
+		if existingProse != "" {
+			return existingProse, "user", nil
+		}
 		return fallback, "auto", nil
 	}
 	out := strings.TrimSpace(raw)
@@ -303,6 +306,9 @@ Rules:
 		}
 	}
 	if out == "" || security.ClassifySensitivity(out) == security.SensitivityS0 {
+		if existingProse != "" {
+			return existingProse, "user", nil
+		}
 		return fallback, "auto", nil
 	}
 	return out, "llm", nil
@@ -310,6 +316,36 @@ Rules:
 
 func (v *Vault) narrativePath() string {
 	return filepath.Join(v.root, narrativeFileName)
+}
+
+func stripNarrativeScaffold(body string) string {
+	s := strings.TrimSpace(body)
+	if s == "" {
+		return ""
+	}
+	// Strip scaffold HTML comments and bare "# NARRATIVE" heading so a freshly
+	// seeded profile/NARRATIVE.md reads as empty (allowing fallback synthesis
+	// and keeping the user editor free of boilerplate).
+	for {
+		start := strings.Index(s, "<!--")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start:], "-->")
+		if end < 0 {
+			break
+		}
+		s = strings.TrimSpace(s[:start] + s[start+end+3:])
+	}
+	lines := strings.Split(s, "\n")
+	var kept []string
+	for _, line := range lines {
+		if strings.EqualFold(strings.TrimSpace(line), "# NARRATIVE") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func parseNarrativeFile(raw string) (meta struct {
@@ -320,7 +356,7 @@ func parseNarrativeFile(raw string) (meta struct {
 }, body string) {
 	norm := strings.ReplaceAll(raw, "\r\n", "\n")
 	if !strings.HasPrefix(norm, "---\n") {
-		return meta, strings.TrimSpace(norm)
+		return meta, stripNarrativeScaffold(norm)
 	}
 	rest := norm[4:]
 	end := strings.Index(rest, "\n---\n")
@@ -329,10 +365,10 @@ func parseNarrativeFile(raw string) (meta struct {
 			end = len(rest) - 4
 			body = ""
 		} else {
-			return meta, strings.TrimSpace(norm)
+			return meta, stripNarrativeScaffold(norm)
 		}
 	} else {
-		body = strings.TrimSpace(rest[end+5:])
+		body = stripNarrativeScaffold(rest[end+5:])
 	}
 	header := rest[:end]
 	for _, line := range strings.Split(header, "\n") {

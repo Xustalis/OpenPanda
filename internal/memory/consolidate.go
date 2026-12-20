@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 const (
@@ -40,8 +43,9 @@ const (
 // candidateKinds are the event kinds the consolidator reads. Raw conversation
 // turns are evidence for the semantic distiller, not consolidation input. A
 // card outcome is the user acting on unattended work, so it is both a
-// candidate and the evidence another candidate may need.
-var candidateKinds = []string{"work.observation", "distill.candidate", "work.card_outcome"}
+// candidate and the evidence another candidate may need. Downgraded memory.add
+// writes also enter here so the consolidator can promote repeated observations.
+var candidateKinds = []string{"work.observation", "distill.candidate", "work.card_outcome", "memory.add"}
 
 // ConsolidationReport summarizes one sweep for the scheduler, the diary and the
 // console.
@@ -61,13 +65,24 @@ type Consolidator struct {
 	db         *sql.DB
 	vault      *Vault
 	completer  PromptCompleter
+	embedder   Embedder
 	modelTag   string
 	diary      *DreamDiary
+	journal    *JournalStore
 	unresolved *UnresolvedStore
 	now        func() time.Time
 	// primaryCheck overrides the process-wide primary-brain role for this
 	// consolidator; nil follows the process default.
 	primaryCheck func() bool
+}
+
+// WithEmbedder attaches the configured embedder used when re-indexing Vault
+// entries after a consolidation sweep.
+func (c *Consolidator) WithEmbedder(e Embedder) *Consolidator {
+	if c != nil {
+		c.embedder = e
+	}
+	return c
 }
 
 // lazyCompleter resolves the model at call time, so a node that starts before
@@ -104,6 +119,13 @@ func NewConsolidator(db *sql.DB, vault *Vault, completer PromptCompleter, modelT
 // WithDiary attaches the DREAMS.md diary so an accepted sweep records itself.
 func (c *Consolidator) WithDiary(d *DreamDiary) *Consolidator {
 	c.diary = d
+	return c
+}
+
+// WithJournal attaches the local first-person JournalStore so recent user-audited
+// daily/monthly journals accompany Dream Consolidation as high-SNR context.
+func (c *Consolidator) WithJournal(j *JournalStore) *Consolidator {
+	c.journal = j
 	return c
 }
 
@@ -231,7 +253,11 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 	if err != nil {
 		return rep, err
 	}
-	sys, user := consolidationPrompt(snapshot, eligible)
+	journalBlock := ""
+	if c.journal != nil {
+		journalBlock = FormatDreamJournalInput(c.journal.RecentDreamEntries(7, 2))
+	}
+	sys, user := consolidationPrompt(snapshot, eligible, journalBlock)
 	raw, err := c.completer.Complete(ctx, sys, user)
 	if err != nil {
 		return rep, err
@@ -249,6 +275,10 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 		snap, ok := snapshot[rel]
 		if !ok {
 			rep.Rejected["file:"+rel] = "unknown_path"
+			continue
+		}
+		if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+			rep.Rejected["file:"+rel] = "s0_secret_blocked"
 			continue
 		}
 		newActive := activeEntriesIn(f.Content)
@@ -281,7 +311,11 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 		}
 	}
 
-	if _, err := NewLongTermStore(c.db).SyncEntriesFromVault(ctx, c.vault); err != nil {
+	lt := NewLongTermStore(c.db)
+	if c.embedder != nil {
+		lt.WithEmbedder(c.embedder)
+	}
+	if _, err := lt.SyncEntriesFromVault(ctx, c.vault); err != nil {
 		return rep, err
 	}
 	if c.diary != nil {
@@ -334,7 +368,7 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 	}
 	rows, err := c.db.QueryContext(ctx,
 		`SELECT seq, origin_class, session_kind, payload_json, created_at FROM memory_events
-		 WHERE seq > ? AND deleted_at = 0 AND kind IN (`+placeholders+`) ORDER BY seq ASC`, args...)
+		 WHERE seq > ? AND deleted_at = 0 AND visibility!='private' AND kind IN (`+placeholders+`) ORDER BY seq ASC`, args...)
 	if err != nil {
 		return nil, cursor, err
 	}
@@ -356,7 +390,8 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 		if text == "" {
 			continue
 		}
-		cand := byText[text]
+		groupKey := canonicalCandidateKey(text)
+		cand := byText[groupKey]
 		if cand == nil {
 			cand = &candidate{
 				Text:     text,
@@ -364,8 +399,8 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 				Origins:  map[OriginClass]bool{},
 				Sessions: map[SessionKind]bool{},
 			}
-			byText[text] = cand
-			order = append(order, text)
+			byText[groupKey] = cand
+			order = append(order, groupKey)
 		}
 		day := time.Unix(createdAt, 0).UTC().Format("2006-01-02")
 		seen := time.Unix(createdAt, 0).UTC()
@@ -575,7 +610,7 @@ func (c *Consolidator) saveCursor(ctx context.Context, seq int64) error {
 func (c *Consolidator) recentlyRecalled(ctx context.Context) ([]string, error) {
 	since := c.now().Add(-recallLoopWindow).Unix()
 	rows, err := c.db.QueryContext(ctx,
-		`SELECT content FROM memory_entries WHERE status = 'active' AND last_recalled_at >= ?`, since)
+		`SELECT content FROM memory_entries WHERE status = 'active' AND visibility!='private' AND last_recalled_at >= ?`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +627,7 @@ func (c *Consolidator) recentlyRecalled(ctx context.Context) ([]string, error) {
 }
 
 func (c *Consolidator) activeEntryTexts(ctx context.Context) ([]string, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT content FROM memory_entries WHERE status = 'active'`)
+	rows, err := c.db.QueryContext(ctx, `SELECT content FROM memory_entries WHERE status = 'active' AND visibility!='private'`)
 	if err != nil {
 		return nil, err
 	}
@@ -734,12 +769,14 @@ func parseConsolidationPlan(raw string) (consolidationPlan, error) {
 	return plan, nil
 }
 
-func consolidationPrompt(snapshot map[string]fileSnapshot, eligible []*candidate) (string, string) {
+func consolidationPrompt(snapshot map[string]fileSnapshot, eligible []*candidate, journalBlock ...string) (string, string) {
 	const sys = `You are OpenPanda's memory consolidator. You receive the current curated memory files and a list of candidate observations that already passed the promotion gates. Produce a revised version of each file that needs to change.
 Rules:
 - Merge duplicates, retire superseded entries by key, keep entries compact, preserve source anchors.
 - Every entry is one line: "- <text> <!-- subject:user|self|world|project:<id> category:<c> key:<stable.key> status:active observed:YYYY-MM-DD importance:1-10 trigger:<a,b> source:<ids> -->".
+- For profile/WORLDVIEW.md use subject:self category:belief; for profile/TASTE.md use subject:self category:taste; for profile/RELATIONSHIP.md use subject:self category:milestone.
 - Never invent facts beyond the candidates. Never drop more than half of the existing active entries.
+- If an <audited_local_journal> section is present, use it only as user-audited narrative context; never promote facts absent from Candidates or removed from the journal.
 - Return STRICT JSON only: {"files":[{"path":"<one of the given paths>","content":"<full file content>"}]}.`
 
 	var b strings.Builder
@@ -755,6 +792,11 @@ Rules:
 		if !strings.HasSuffix(snapshot[rel].content, "\n") {
 			b.WriteString("\n")
 		}
+	}
+	if len(journalBlock) > 0 && strings.TrimSpace(journalBlock[0]) != "" {
+		b.WriteString("\n<audited_local_journal>\n")
+		b.WriteString(strings.TrimSpace(journalBlock[0]))
+		b.WriteString("\n</audited_local_journal>\n")
 	}
 	b.WriteString("\nCandidates (each with its source event ids):\n")
 	for _, cand := range eligible {
@@ -776,6 +818,20 @@ func dominantTheme(text string) string {
 		return "general"
 	}
 	return best
+}
+
+var candidateDateStampRe = regexp.MustCompile(`[（(]?\s*\d{4}-\d{2}-\d{2}\s*[）)]?`)
+
+// canonicalCandidateKey normalizes candidate text for multi-day recurrence
+// grouping so embedded date stamps (such as milestones) or minor casing and
+// whitespace differences do not prevent recurrence from accumulating.
+func canonicalCandidateKey(text string) string {
+	s := candidateDateStampRe.ReplaceAllString(text, "")
+	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	if s == "" {
+		return strings.TrimSpace(text)
+	}
+	return s
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

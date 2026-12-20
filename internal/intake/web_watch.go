@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"regexp"
@@ -132,9 +133,14 @@ func readIMAPHeadersOverConn(conn net.Conn, username, password string, maxMessag
 	if _, err := send("A2", `EXAMINE INBOX`); err != nil {
 		return nil, err
 	}
-	searchLines, err := send("A3", `SEARCH UNSEEN`)
+	useUID := true
+	searchLines, err := send("A3", `UID SEARCH UNSEEN`)
 	if err != nil {
-		return nil, err
+		useUID = false
+		searchLines, err = send("A3B", `SEARCH UNSEEN`)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var ids []string
 	for _, l := range searchLines {
@@ -146,10 +152,25 @@ func readIMAPHeadersOverConn(conn net.Conn, username, password string, maxMessag
 	if len(ids) > maxMessages {
 		ids = ids[len(ids)-maxMessages:]
 	}
+	wordDec := new(mime.WordDecoder)
+	decodeHeader := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return ""
+		}
+		if dec, derr := wordDec.DecodeHeader(raw); derr == nil && strings.TrimSpace(dec) != "" {
+			return strings.TrimSpace(dec)
+		}
+		return raw
+	}
 	var out []SensorySignal
 	for i, id := range ids {
 		tag := fmt.Sprintf("F%d", i+1)
-		lines, err := send(tag, fmt.Sprintf(`FETCH %s (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])`, id))
+		fetchCmd := fmt.Sprintf(`FETCH %s (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])`, id)
+		if useUID {
+			fetchCmd = "UID " + fetchCmd
+		}
+		lines, err := send(tag, fetchCmd)
 		if err != nil {
 			continue
 		}
@@ -158,9 +179,9 @@ func readIMAPHeadersOverConn(conn net.Conn, username, password string, maxMessag
 			low := strings.ToLower(l)
 			switch {
 			case strings.HasPrefix(low, "from:"):
-				from = strings.TrimSpace(l[5:])
+				from = decodeHeader(l[5:])
 			case strings.HasPrefix(low, "subject:"):
-				subject = strings.TrimSpace(l[8:])
+				subject = decodeHeader(l[8:])
 			}
 		}
 		if subject == "" {

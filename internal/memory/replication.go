@@ -4,11 +4,14 @@ package memory
 
 import (
 	"context"
+	"crypto/hmac"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -202,6 +205,7 @@ type SyncPushBundle struct {
 	CommonAncestorSeq      int64                   `json:"common_ancestor_seq,omitempty"`
 	PrimaryHeadSeq         int64                   `json:"primary_head_seq"`
 	PrimaryHeadHash        string                  `json:"primary_head_hash,omitempty"`
+	Gaps                   []SyncChainGap          `json:"chain_gaps,omitempty"`
 	Events                 []MemoryEvent           `json:"events,omitempty"`
 	Facts                  []LongTermFact          `json:"facts,omitempty"`
 	Episodes               []Episode               `json:"episodes,omitempty"`
@@ -471,9 +475,14 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 	// 3. Page memory_events strictly past afterSeq, bounded by maxEvents and maxBytes.
 	usedBytes := 0
 	var outboundCheck []OutboundRow
+	secret, err := r.store.deviceHMACSecret(ctx)
+	if err != nil {
+		return SyncPushBundle{}, err
+	}
 	evRows, err := r.db.QueryContext(ctx,
-		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, visibility
-		 FROM memory_events WHERE seq > ? AND visibility != 'private' ORDER BY seq ASC LIMIT ?`,
+		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier,
+ CASE WHEN visibility='private' THEN '' ELSE payload_json END, deleted_at, created_at, visibility, origin_class, session_kind, subject
+ FROM memory_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
 		afterSeq, maxEvents+1,
 	)
 	if err != nil {
@@ -483,25 +492,36 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 		var ev MemoryEvent
 		var vis string
 		if scanErr := evRows.Scan(&ev.EventID, &ev.Seq, &ev.PrevHash, &ev.PayloadHash, &ev.ChainHash,
-			&ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt, &vis); scanErr != nil {
+			&ev.Kind, &ev.Scope, &ev.ProvenanceTier, &ev.PayloadJSON, &ev.DeletedAt, &ev.CreatedAt, &vis, &ev.OriginClass, &ev.SessionKind, &ev.Subject); scanErr != nil {
 			_ = evRows.Close()
 			return SyncPushBundle{}, scanErr
 		}
 		ev.Visibility = NormalizeVisibility(Visibility(vis))
-		if ev.Visibility == VisibilityPrivate || hasPrivatePayloadMarker(ev.PayloadJSON) {
-			continue
-		}
-		if ev.DeletedAt == 0 && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
-			continue
-		}
+		hidden := ev.Visibility == VisibilityPrivate || hasPrivatePayloadMarker(ev.PayloadJSON) || security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 || strings.HasPrefix(ev.EventID, gapPrefix)
 		rowSize := len(ev.PayloadJSON) + 256
-		if len(bundle.Events) >= maxEvents || (len(bundle.Events) > 0 && usedBytes+rowSize > maxBytes/2) {
+		if hidden {
+			rowSize = 320
+		}
+		count := len(bundle.Gaps) + len(bundle.Events)
+		if count >= maxEvents || (count > 0 && usedBytes+rowSize > maxBytes/2) {
 			bundle.HasMore = true
 			break
+		}
+		if hidden {
+			// Never replicate even the id, payload digest, timestamp or kind of a hidden event.
+			g := SyncChainGap{Seq: ev.Seq, Prev: ev.PrevHash, Head: ev.ChainHash}
+			g.MAC = g.mac(secret)
+			bundle.Gaps = append(bundle.Gaps, g)
+			usedBytes += rowSize
+			continue
 		}
 		bundle.Events = append(bundle.Events, ev)
 		outboundCheck = append(outboundCheck, OutboundRow{Kind: "event", ID: ev.EventID, Visibility: ev.Visibility, Content: ev.PayloadJSON})
 		usedBytes += rowSize
+	}
+	if err := evRows.Err(); err != nil {
+		_ = evRows.Close()
+		return SyncPushBundle{}, err
 	}
 	_ = evRows.Close()
 
@@ -883,15 +903,27 @@ func (r *Replicator) ApplyPush(
 	}
 
 	// 3. Apply and verify incoming immutable memory_events strictly in seq order.
-	secret, _ := r.store.deviceHMACSecret(ctx)
-	for _, ev := range bundle.Events {
+	secret, err := r.store.deviceHMACSecret(ctx)
+	if err != nil {
+		return res, err
+	}
+	events, err := bundle.verifiedPage(secret)
+	if err != nil {
+		return res, err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback()
+	for _, ev := range events {
 		if ev.DeletedAt == 0 && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS0 {
 			return res, fmt.Errorf("%w: S0 secret rejected in seq %d", security.ErrS0Blocked, ev.Seq)
 		}
 		expectedPrev := "genesis"
 		if ev.Seq > 1 {
 			var prevChain string
-			err := r.db.QueryRowContext(ctx, `SELECT chain_hash FROM memory_events WHERE seq = ?`, ev.Seq-1).Scan(&prevChain)
+			err := tx.QueryRowContext(ctx, `SELECT chain_hash FROM memory_events WHERE seq = ?`, ev.Seq-1).Scan(&prevChain)
 			if err != nil {
 				return res, fmt.Errorf("%w: missing parent seq %d before seq %d", ErrInvalidSyncChain, ev.Seq-1, ev.Seq)
 			}
@@ -900,7 +932,7 @@ func (r *Replicator) ApplyPush(
 		if ev.PrevHash != expectedPrev {
 			return res, fmt.Errorf("%w: seq %d prev_hash mismatch", ErrInvalidSyncChain, ev.Seq)
 		}
-		if computeChainHash(ev.EventID, ev.PrevHash, ev.PayloadHash, ev.CreatedAt) != ev.ChainHash {
+		if !strings.HasPrefix(ev.EventID, gapPrefix) && computeChainHash(ev.EventID, ev.PrevHash, ev.PayloadHash, ev.CreatedAt) != ev.ChainHash {
 			return res, fmt.Errorf("%w: seq %d chain_hash mismatch", ErrInvalidSyncChain, ev.Seq)
 		}
 		if ev.DeletedAt == 0 {
@@ -914,24 +946,55 @@ func (r *Replicator) ApplyPush(
 		}
 
 		// Idempotent insert or tombstone propagation.
+		var existingID, existingHead string
+		err := tx.QueryRowContext(ctx, `SELECT event_id,chain_hash FROM memory_events WHERE seq=?`, ev.Seq).Scan(&existingID, &existingHead)
+		if err == nil && (existingID != ev.EventID || existingHead != ev.ChainHash) {
+			return res, ErrInvalidSyncChain
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return res, err
+		}
 		var existingDeleted int64
-		err := r.db.QueryRowContext(ctx, `SELECT deleted_at FROM memory_events WHERE event_id = ?`, ev.EventID).Scan(&existingDeleted)
+		err = tx.QueryRowContext(ctx, `SELECT deleted_at FROM memory_events WHERE event_id = ?`, ev.EventID).Scan(&existingDeleted)
 		if errors.Is(err, sql.ErrNoRows) {
-			if _, ierr := r.db.ExecContext(ctx,
-				`INSERT INTO memory_events(event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at)
-				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			if _, ierr := tx.ExecContext(ctx,
+				`INSERT INTO memory_events(event_id, seq, prev_hash, payload_hash, chain_hash, kind, scope, provenance_tier, payload_json, deleted_at, created_at, visibility, origin_class, session_kind, subject)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				ev.EventID, ev.Seq, ev.PrevHash, ev.PayloadHash, ev.ChainHash,
-				ev.Kind, ev.Scope, ev.ProvenanceTier, ev.PayloadJSON, ev.DeletedAt, ev.CreatedAt,
+				ev.Kind, ev.Scope, ev.ProvenanceTier, ev.PayloadJSON, ev.DeletedAt, ev.CreatedAt, NormalizeVisibility(ev.Visibility), ev.OriginClass, ev.SessionKind, ev.Subject,
 			); ierr != nil {
 				return res, ierr
 			}
+			if ev.DeletedAt == 0 && strings.TrimSpace(ev.PayloadJSON) != "" {
+				_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ev.EventID)
+				_, _ = tx.ExecContext(ctx,
+					`INSERT INTO memory_fts(doc_id, kind, scope, tokens) VALUES(?, 'event', ?, ?)`,
+					ev.EventID, ev.Scope, PreTokenizeFTS(ev.PayloadJSON))
+				if r.store != nil && r.store.embedder != nil && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS2 {
+					if vec, verr := r.store.embedder.EmbedInt8(ctx, truncateRunes(ev.PayloadJSON, 2000)); verr == nil && len(vec) > 0 {
+						_, _ = tx.ExecContext(ctx,
+							`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+							 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+							ev.EventID, r.store.embedder.ModelTag(), len(vec), vec, ev.CreatedAt)
+					}
+				}
+			}
 			res.EventsApplied++
-		} else if err == nil && ev.DeletedAt > 0 && existingDeleted == 0 {
-			_, _ = r.db.ExecContext(ctx, `UPDATE memory_events SET payload_json = '', deleted_at = ? WHERE event_id = ?`, ev.DeletedAt, ev.EventID)
+		} else if err != nil {
+			return res, err
+		} else if ev.DeletedAt > 0 && existingDeleted == 0 {
+			if _, err = tx.ExecContext(ctx, `UPDATE memory_events SET payload_json = '', deleted_at = ? WHERE event_id = ?`, ev.DeletedAt, ev.EventID); err != nil {
+				return res, err
+			}
+			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ev.EventID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, ev.EventID)
 			res.DeletionsApplied++
 		}
 	}
 
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
 	// 4. Apply facts and rebuild local FTS5 + S2-only int8 vectors.
 	cur := r.LoadCursor(ctx, peerKey)
 	maxFactsAt := cur.FactsSince
@@ -1011,6 +1074,11 @@ func (r *Replicator) ApplyPush(
 			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ts.ItemID)
 			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, ts.ItemID)
 			res.TombstonesApplied++
+		case "entry":
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_entries WHERE entry_id = ?`, ts.ItemID)
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, ts.ItemID)
+			_, _ = r.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, ts.ItemID, triggerVectorDocID(ts.ItemID))
+			res.TombstonesApplied++
 		case "vault_file":
 			deletedVaultPaths = append(deletedVaultPaths, ts.ItemID)
 		}
@@ -1033,6 +1101,9 @@ func (r *Replicator) ApplyPush(
 		res.VaultFilesApplied = vApplied
 		res.VaultConflicts = vConflicts
 		res.VaultFilesDeleted = vDeleted
+		if vault != nil && r.store != nil && (vApplied > 0 || vDeleted > 0) {
+			_, _ = r.store.SyncEntriesFromVault(ctx, vault)
+		}
 	}
 
 	// 10. Mark acked offline outbox items as flushed.
@@ -1507,11 +1578,23 @@ func (r *Replicator) applyOutboxItem(ctx context.Context, key string, it SyncOut
 		})
 		return err == nil
 	case "upsert_fact":
+		// Legacy replica fact-push op: downgrade to episodic distill candidate
+		// so replicas never bypass the consolidator or curated origin gate.
 		var f LongTermFact
 		if json.Unmarshal([]byte(it.PayloadJSON), &f) != nil || strings.TrimSpace(f.Content) == "" {
 			return true
 		}
-		_, err := r.store.UpsertFact(ctx, f)
+		if r.eventPresent(ctx, key) {
+			return true
+		}
+		candJSON, _ := json.Marshal(map[string]any{
+			"text":     strings.TrimSpace(f.Content),
+			"subject":  strings.TrimSpace(f.Scope),
+			"attr_key": strings.TrimSpace(f.AttrKey),
+			"source":   "replica_outbox",
+		})
+		_, err := r.store.appendEventAt(ctx, key, "distill.candidate", f.Scope, f.Scope, "replica_outbox",
+			OriginAgent, SessionBackground, string(candJSON), it.CreatedAt)
 		return err == nil
 	case "event":
 		// A replica's episodic write: appended to the primary's chain under
@@ -1622,4 +1705,45 @@ func (r *Replicator) ListCursors(ctx context.Context) ([]SyncCursorRecord, error
 		}
 	}
 	return out, rows.Err()
+}
+
+// SyncChainGap authenticates an opaque link in a same-owner replica log.
+// Like a tombstone it preserves the original chain head for cursor comparison.
+type SyncChainGap struct {
+	Seq  int64  `json:"seq"`
+	Prev string `json:"prev"`
+	Head string `json:"head"`
+	MAC  string `json:"mac"`
+}
+
+const gapPrefix = "sync-gap:"
+
+func (g SyncChainGap) mac(secret []byte) string {
+	return computeHMACPayloadHash(secret, fmt.Sprintf("openpanda/opaque-link/v1\x00%d|%s|%s", g.Seq, g.Prev, g.Head))
+}
+func (g SyncChainGap) valid(secret []byte) bool {
+	head, err := hex.DecodeString(g.Head)
+	return err == nil && len(head) == 32 && g.Seq > 0 && len(secret) >= 16 && hmac.Equal([]byte(g.MAC), []byte(g.mac(secret)))
+}
+func (b SyncPushBundle) verifiedPage(secret []byte) ([]MemoryEvent, error) {
+	page := make([]MemoryEvent, 0, len(b.Events)+len(b.Gaps))
+	for _, e := range b.Events {
+		if e.Seq <= 0 || strings.HasPrefix(e.EventID, gapPrefix) || NormalizeVisibility(e.Visibility) == VisibilityPrivate || hasPrivatePayloadMarker(e.PayloadJSON) || (e.DeletedAt != 0 && e.PayloadJSON != "") {
+			return nil, ErrInvalidSyncChain
+		}
+		page = append(page, e)
+	}
+	for _, g := range b.Gaps {
+		if !g.valid(secret) {
+			return nil, ErrInvalidSyncChain
+		}
+		page = append(page, MemoryEvent{Seq: g.Seq, PrevHash: g.Prev, ChainHash: g.Head, PayloadHash: g.MAC, EventID: gapPrefix + g.Head, DeletedAt: 1, Visibility: VisibilityPrivate, Kind: "opaque_link"})
+	}
+	sort.Slice(page, func(i, j int) bool { return page[i].Seq < page[j].Seq })
+	for i, e := range page {
+		if i > 0 && page[i-1].Seq+1 != e.Seq {
+			return nil, ErrInvalidSyncChain
+		}
+	}
+	return page, nil
 }

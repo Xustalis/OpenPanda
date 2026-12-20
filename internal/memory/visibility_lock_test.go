@@ -191,3 +191,102 @@ func TestPrivateSurvivesPromptInjection(t *testing.T) {
 		t.Fatalf("prompt-injected private content leaked into ExportJSON")
 	}
 }
+
+func TestPrivateLinksAcrossReplicationPages(t *testing.T) {
+	ctx := context.Background()
+	src, dst := testdb.Open(t), testdb.Open(t)
+	primary := NewReplicator(src, t.TempDir(), nil)
+	root := t.TempDir()
+	st := NewLongTermStore(src)
+	var ids []string
+	for _, msg := range []string{"hidden1", "hidden2", "share this", "hidden3", "share again", "hidden4"} {
+		e, err := st.AppendEvent(ctx, "user.note", "user", "user_direct", `{"text":"`+msg+`"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(msg, "hidden") {
+			ids = append(ids, e.EventID)
+			if _, err := src.Exec("UPDATE memory_events SET visibility='private' WHERE event_id=?", e.EventID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for page := 0; page < 3; page++ {
+		replica := NewReplicator(dst, root, nil)
+		req, err := replica.BuildPullRequest(ctx, "peer", SyncLeaseInfo{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.MaxEvents = 2
+		b, err := primary.ServePull(ctx, SyncLeaseInfo{OwnerNode: "primary", Epoch: 1}, req, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range append(ids, "hidden") {
+			if bytes.Contains(raw, []byte(id)) {
+				t.Fatal("private data on wire")
+			}
+		}
+		var wire SyncPushBundle
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if len(wire.Gaps) == 0 {
+			t.Fatalf("missing proof on page %d", page)
+		}
+		if page == 1 {
+			bad := b
+			bad.Gaps[0].Head = strings.Repeat("a", 64)
+			if _, err := replica.ApplyPush(ctx, "peer", "primary", "mesh", SyncLeaseInfo{}, bad); !errors.Is(err, ErrInvalidSyncChain) {
+				t.Fatalf("tampered proof accepted: %v", err)
+			}
+		}
+		res, err := replica.ApplyPush(ctx, "peer", "primary", "mesh", SyncLeaseInfo{}, wire)
+		if err != nil || res.LocalHeadSeq != int64((page+1)*2) || res.HasMore != (page < 2) {
+			t.Fatalf("page %d %+v %v", page, res, err)
+		}
+	}
+	if n, err := NewLongTermStore(dst).VerifyChain(ctx); n != 6 || err != nil {
+		t.Fatal(n, err)
+	}
+	var n int
+	if err := dst.QueryRow("SELECT count(*) FROM memory_events WHERE deleted_at=0 AND payload_json LIKE '%share%'").Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if _, err := dst.Exec("UPDATE memory_events SET payload_hash='tampered' WHERE seq=2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewLongTermStore(dst).VerifyChain(ctx); !errors.Is(err, ErrInvalidSyncChain) {
+		t.Fatal(err)
+	}
+}
+
+func TestPrivateDoesNotEnterAutomaticSearch(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := t.Context()
+	st := NewLongTermStore(db)
+	entry, err := st.UpsertEntry(ctx, Entry{Subject: "self", Content: "albatross itinerary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		hits, err := st.Search(ctx, SearchOptions{Query: "albatross itinerary", Kinds: []string{"entry"}, TopK: 3})
+		if err != nil || (len(hits) > 0) != want {
+			t.Fatalf("hits=%+v want=%t err=%v", hits, want, err)
+		}
+	}
+	check(true)
+	if err := st.SetVisibility(ctx, entry.EntryID, VisibilityPrivate); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := st.SetVisibility(ctx, entry.EntryID, VisibilityPersonalCircle); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+}

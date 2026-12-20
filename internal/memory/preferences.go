@@ -172,7 +172,7 @@ func (p *PreferenceEngine) Observe(ctx context.Context, projectID, attrKey, cont
 	// No existing conflict: promote induced rule into memory_facts!
 	// project-scoped rules stay strictly inside project:<id> (ShareableToAgents=false
 	// globally; BriefCompiler explicitly loads current project's own scope).
-	fact, err := p.store.UpsertFact(ctx, LongTermFact{
+	fact, err := p.savePreference(ctx, LongTermFact{
 		Scope:             scope,
 		AttrKey:           attrKey,
 		Content:           content,
@@ -223,11 +223,26 @@ func (p *PreferenceEngine) ResolveConflict(ctx context.Context, conflictID strin
 	).Scan(&c.ConflictID, &c.Scope, &c.AttrKey, &c.ExistingFactID, &c.ExistingContent, &c.ProposedContent, &c.Status, &c.CreatedAt); err != nil {
 		return err
 	}
+	if c.Status != "pending_confirm" {
+		return errors.New("memory/preferences: conflict already resolved")
+	}
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	now := p.now().Unix()
 	status := "kept_old"
 	if acceptProposed {
 		status = "accepted_new"
-		if _, err := p.store.UpsertFact(ctx, LongTermFact{
+		var current string
+		if err := tx.QueryRowContext(ctx, `SELECT fact_id FROM memory_facts WHERE scope=? AND attr_key=? AND valid_to=0`, c.Scope, c.AttrKey).Scan(&current); err != nil {
+			return err
+		}
+		if current != c.ExistingFactID {
+			return errors.New("memory/preferences: stale conflict")
+		}
+		if _, err := p.savePreferenceTx(ctx, tx, LongTermFact{
 			Scope:             c.Scope,
 			AttrKey:           c.AttrKey,
 			Content:           c.ProposedContent,
@@ -238,11 +253,48 @@ func (p *PreferenceEngine) ResolveConflict(ctx context.Context, conflictID strin
 			return err
 		}
 	}
-	_, err := p.db.ExecContext(ctx,
-		`UPDATE preference_conflicts SET status = ?, resolved_at = ? WHERE conflict_id = ?`,
-		status, now, c.ConflictID,
-	)
-	return err
+	res, err := tx.ExecContext(ctx, `UPDATE preference_conflicts SET status=?,resolved_at=? WHERE conflict_id=? AND status='pending_confirm'`, status, now, c.ConflictID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return errors.New("memory/preferences: conflict already resolved")
+	}
+	return tx.Commit()
+}
+
+func (p *PreferenceEngine) savePreference(ctx context.Context, f LongTermFact) (LongTermFact, error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return LongTermFact{}, err
+	}
+	defer tx.Rollback()
+	fact, err := p.savePreferenceTx(ctx, tx, f)
+	if err != nil {
+		return LongTermFact{}, err
+	}
+	return fact, tx.Commit()
+}
+
+// Keep the curated brief and the conflict history in the same transaction.
+func (p *PreferenceEngine) savePreferenceTx(ctx context.Context, tx *sql.Tx, f LongTermFact) (LongTermFact, error) {
+	var protected bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_entries WHERE subject=? AND attr_key=? AND status='active' AND (visibility='private' OR category!='preference'))`, f.Scope, f.AttrKey).Scan(&protected); err != nil {
+		return LongTermFact{}, err
+	}
+	if protected {
+		return LongTermFact{}, errors.New("memory/preferences: protected entry already exists")
+	}
+	fact, err := p.store.upsertFactTx(ctx, tx, f)
+	if err != nil {
+		return LongTermFact{}, err
+	}
+	origin := OriginOwner
+	if f.ProvenanceTier == "induced_preference" {
+		origin = OriginAgent
+	}
+	_, err = p.store.upsertEntryTx(ctx, tx, Entry{Subject: f.Scope, AttrKey: f.AttrKey, Category: "preference", Content: f.Content, Confidence: f.Confidence, OriginClass: string(origin), Shareable: f.ShareableToAgents, SourceIDs: []string{fact.FactID}})
+	return fact, err
 }
 
 // PromoteProjectPrefToUser promotes a project preference to global user scope
@@ -258,35 +310,31 @@ func (p *PreferenceEngine) PromoteProjectPrefToUser(ctx context.Context, attrKey
 		return LongTermFact{}, security.ErrS0Blocked
 	}
 
-	// Count distinct project scopes where this attr_key has been observed or promoted.
-	projects := make(map[string]bool)
-	if rows, err := p.db.QueryContext(ctx,
-		`SELECT DISTINCT scope FROM memory_facts WHERE attr_key = ? AND valid_to = 0 AND scope LIKE 'project:%'`, attrKey,
-	); err == nil {
-		for rows.Next() {
-			var sc string
-			if rows.Scan(&sc) == nil && sc != "" {
-				projects[sc] = true
-			}
-		}
-		_ = rows.Close()
+	// Require matching content, not merely two uses of the same key.
+	projects := map[string]bool{}
+	rows, err := p.db.QueryContext(ctx, `SELECT scope,content FROM memory_facts WHERE attr_key=? AND valid_to=0 AND scope LIKE 'project:%' UNION SELECT scope,content FROM preference_observations WHERE attr_key=? AND scope LIKE 'project:%'`, attrKey, attrKey)
+	if err != nil {
+		return LongTermFact{}, err
 	}
-	if rows, err := p.db.QueryContext(ctx,
-		`SELECT DISTINCT scope FROM preference_observations WHERE attr_key = ? AND scope LIKE 'project:%'`, attrKey,
-	); err == nil {
-		for rows.Next() {
-			var sc string
-			if rows.Scan(&sc) == nil && sc != "" {
-				projects[sc] = true
-			}
+	for rows.Next() {
+		var scope, value string
+		if err := rows.Scan(&scope, &value); err != nil {
+			rows.Close()
+			return LongTermFact{}, err
 		}
-		_ = rows.Close()
+		if normalizePrefText(value) == normalizePrefText(content) {
+			projects[scope] = true
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return LongTermFact{}, err
 	}
 	if len(projects) < minProjectsToPromoteUser {
 		return LongTermFact{}, fmt.Errorf("%w (found %d project(s))", ErrCrossProjectPromotionBlocked, len(projects))
 	}
 
-	return p.store.UpsertFact(ctx, LongTermFact{
+	return p.savePreference(ctx, LongTermFact{
 		Scope:             "user",
 		AttrKey:           attrKey,
 		Content:           content,
@@ -316,7 +364,7 @@ func (p *PreferenceEngine) RecordInterviewAnswer(ctx context.Context, attrKey, a
 	if attrKey == "" || answer == "" {
 		return LongTermFact{}, fmt.Errorf("memory/preferences: attr_key and answer are required")
 	}
-	return p.store.UpsertFact(ctx, LongTermFact{
+	return p.savePreference(ctx, LongTermFact{
 		Scope:             "user",
 		AttrKey:           attrKey,
 		Content:           answer,

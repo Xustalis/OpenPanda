@@ -54,6 +54,21 @@ func TestLLMColliderModelParsingAndFallback(t *testing.T) {
 	if err != nil || !res3.Silent {
 		t.Fatalf("expected silent on nil completer, got res=%+v err=%v", res3, err)
 	}
+
+	// Multi-candidate diverge-then-evaluate payload selects the strongest
+	// examined candidate and caps candidates that omit a counterexample.
+	multi := NewLLMColliderModel(func() PromptCompleter {
+		return &stubCompleter{resp: `{
+			"candidates": [
+				{"unresolved_id":"u1","trigger_fragment":"a","insight_md":"Unexamined high confidence claim","counterexample":"","novelty":0.95,"relevance":0.95,"falsifiability":0.95,"confidence":0.99},
+				{"unresolved_id":"u1","trigger_fragment":"b","insight_md":"Checked cross-domain insight","counterexample":"Fails when schema changes non-monotonically","if_wrong_impact":"Extra rebuild cost","novelty":0.90,"relevance":0.88,"falsifiability":0.92,"confidence":0.90}
+			]
+		}`}
+	})
+	resMulti, err := multi.Collide(context.Background(), items, frags)
+	if err != nil || resMulti.Silent || resMulti.InsightMD != "Checked cross-domain insight" || resMulti.Confidence < 0.85 {
+		t.Fatalf("expected examined multi-candidate winner, got %+v err=%v", resMulti, err)
+	}
 }
 
 func TestColliderWiredToOnDreamAndDailyFragments(t *testing.T) {

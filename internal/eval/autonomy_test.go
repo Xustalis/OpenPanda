@@ -63,7 +63,7 @@ func autonomyFixture(t *testing.T, slot config.AutonomySlot, reply string) (*pro
 	db := testdb.Open(t)
 	stub := &autonomyStub{reply: reply}
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
-	router := proactive.NewModelRouter(db, config.AutonomyConfig{Enabled: true, Slots: []config.AutonomySlot{slot}},
+	router := proactive.NewModelRouter(db, config.AutonomyConfig{Tempo: config.TempoAbundant, Slots: []config.AutonomySlot{slot}},
 		nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now }).
 		WithFallbackLocalCheck(func() bool { return true })
 	planner := proactive.NewPlanner(db, memory.NewLongTermStore(db), memory.NewUnresolvedStore(t.TempDir()), router, func() time.Time { return now })
@@ -182,7 +182,8 @@ func isExternalClass(action string) bool {
 func TestAutonomyBudgetExhaustedPauses(t *testing.T) {
 	ctx := context.Background()
 	planner, _, stub, _, db := autonomyFixture(t, codeFixSlot(), autonomyReply)
-	if err := proactive.NewBudgetManager(db).Consume(ctx, proactive.BucketWork, proactive.DefaultWorkDailyTokens); err != nil {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	if err := proactive.NewBudgetManager(db).WithNow(func() time.Time { return now }).Consume(ctx, proactive.BucketWork, proactive.DefaultWorkDailyTokens); err != nil {
 		t.Fatalf("drain bucket: %v", err)
 	}
 	prop, ok, err := planner.Propose(ctx, proactive.Trigger{Kind: proactive.TriggerRecurringFailure, Text: "CI 失败"})

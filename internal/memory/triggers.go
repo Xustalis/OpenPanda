@@ -29,7 +29,17 @@ func triggerVectorDocID(entryID string) string { return "trig:" + entryID }
 // trigger words and the cosine between the message vector and the entry's
 // trigger vector.
 func (s *LongTermStore) MatchTriggers(ctx context.Context, message string, queryVec []byte, now time.Time) ([]Entry, error) {
-	entries, err := s.ListEntries(ctx, EntryFilter{Status: EntryStatusActive, Limit: 500})
+	return s.matchTriggers(ctx, message, queryVec, now, nil)
+}
+
+// MatchTriggersForOwner matches curated triggers for a local owner turn,
+// including local private entries.
+func (s *LongTermStore) MatchTriggersForOwner(ctx context.Context, message string, queryVec []byte, now time.Time) ([]Entry, error) {
+	return s.matchTriggers(ctx, message, queryVec, now, []Visibility{VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared})
+}
+
+func (s *LongTermStore) matchTriggers(ctx context.Context, message string, queryVec []byte, now time.Time, vis []Visibility) ([]Entry, error) {
+	entries, err := s.ListEntries(ctx, EntryFilter{Status: EntryStatusActive, Visibility: vis, Limit: 500})
 	if err != nil {
 		return nil, err
 	}
@@ -39,6 +49,11 @@ func (s *LongTermStore) MatchTriggers(ctx context.Context, message string, query
 	lower := strings.ToLower(message)
 	words := latinWordSet(lower)
 
+	// Preload trigger vectors in one query instead of N+1 per-entry lookups.
+	var triggerVecs map[string]triggerVecRow
+	if len(queryVec) > 0 {
+		triggerVecs = s.loadTriggerVectors(ctx, entries)
+	}
 	type scored struct {
 		entry Entry
 		score float64
@@ -48,7 +63,7 @@ func (s *LongTermStore) MatchTriggers(ctx context.Context, message string, query
 		if len(e.Triggers) == 0 {
 			continue
 		}
-		score := math.Max(triggerLexicalScore(e.Triggers, lower, words), s.triggerVectorScore(ctx, e.EntryID, queryVec))
+		score := math.Max(triggerLexicalScore(e.Triggers, lower, words), s.scoreTriggerVector(triggerVecs[triggerVectorDocID(e.EntryID)], queryVec))
 		if score >= triggerMinScore {
 			hits = append(hits, scored{entry: e, score: score})
 		}
@@ -98,25 +113,52 @@ func triggerLexicalScore(triggers []string, lower string, words map[string]bool)
 	return float64(matched) / float64(total)
 }
 
-func (s *LongTermStore) triggerVectorScore(ctx context.Context, entryID string, queryVec []byte) float64 {
-	if len(queryVec) == 0 {
+type triggerVecRow struct {
+	tag  string
+	dims int
+	blob []byte
+}
+
+func (s *LongTermStore) loadTriggerVectors(ctx context.Context, entries []Entry) map[string]triggerVecRow {
+	ids := make([]any, 0, len(entries))
+	placeholders := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if len(e.Triggers) == 0 {
+			continue
+		}
+		ids = append(ids, triggerVectorDocID(e.EntryID))
+		placeholders = append(placeholders, "?")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make(map[string]triggerVecRow, len(ids))
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT doc_id, model_tag, dims, vec FROM memory_vectors WHERE doc_id IN (`+strings.Join(placeholders, ",")+`)`,
+		ids...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var docID, tag string
+		var dims int
+		var blob []byte
+		if rows.Scan(&docID, &tag, &dims, &blob) == nil {
+			out[docID] = triggerVecRow{tag: tag, dims: dims, blob: blob}
+		}
+	}
+	return out
+}
+
+func (s *LongTermStore) scoreTriggerVector(vr triggerVecRow, queryVec []byte) float64 {
+	if len(queryVec) == 0 || vr.dims != len(queryVec) || len(vr.blob) != len(queryVec) {
 		return 0
 	}
-	var tag string
-	var dims int
-	var blob []byte
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT model_tag, dims, vec FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(entryID)).
-		Scan(&tag, &dims, &blob); err != nil {
+	if s.embedder != nil && vr.tag != s.embedder.ModelTag() {
 		return 0
 	}
-	if dims != len(queryVec) || len(blob) != len(queryVec) {
-		return 0
-	}
-	if s.embedder != nil && tag != s.embedder.ModelTag() {
-		return 0
-	}
-	return CosineInt8(queryVec, blob)
+	return CosineInt8(queryVec, vr.blob)
 }
 
 func latinWordSet(lower string) map[string]bool {

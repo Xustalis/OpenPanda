@@ -48,6 +48,12 @@ var (
 	hashTagRe  = regexp.MustCompile(`(?:^|\s)#([A-Za-z0-9_\-\p{Han}]{2,32})`)
 )
 
+type vaultFileMeta struct {
+	mtime int64
+	size  int64
+	hash  string
+}
+
 // VaultSyncer incrementally indexes mounted external Obsidian vaults into
 // LongTermStore (FTS5 + optional int8 vectors) using mtime+sha256 change
 // detection and provides conflict-safe CAS writeback for read_write mounts.
@@ -58,7 +64,8 @@ type VaultSyncer struct {
 	now    func() time.Time
 
 	mu     sync.Mutex
-	hashes map[string]string // absPath -> last indexed sha256
+	hashes map[string]string        // absPath -> last indexed sha256
+	metas  map[string]vaultFileMeta // absPath -> last mtime+size+sha256
 }
 
 func NewVaultSyncer(db *sql.DB, mounts []VaultMount) *VaultSyncer {
@@ -84,6 +91,7 @@ func NewVaultSyncer(db *sql.DB, mounts []VaultMount) *VaultSyncer {
 		mounts: norm,
 		now:    time.Now,
 		hashes: make(map[string]string),
+		metas:  make(map[string]vaultFileMeta),
 	}
 }
 
@@ -118,6 +126,15 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 			if err != nil || fi.Size() == 0 || fi.Size() > 512*1024 {
 				return nil
 			}
+			mtime := fi.ModTime().UnixNano()
+			size := fi.Size()
+			s.mu.Lock()
+			if meta, ok := s.metas[path]; ok && meta.mtime == mtime && meta.size == size {
+				s.mu.Unlock()
+				return nil
+			}
+			s.mu.Unlock()
+
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				return nil
@@ -127,6 +144,7 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 
 			s.mu.Lock()
 			prev := s.hashes[path]
+			s.metas[path] = vaultFileMeta{mtime: mtime, size: size, hash: hashHex}
 			if prev == hashHex {
 				s.mu.Unlock()
 				return nil
@@ -137,6 +155,10 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 			text := string(raw)
 			if security.ClassifySensitivity(text) == security.SensitivityS0 {
 				return nil // never index notes containing raw secrets
+			}
+			vis := VisibilityPersonalCircle
+			if isPrivateVaultContent(text) {
+				vis = VisibilityPrivate
 			}
 			rel, _ := filepath.Rel(m.Path, path)
 			title, tags, links, excerpt := parseMarkdownMetadata(rel, text)
@@ -161,8 +183,9 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 					summary += " [[" + strings.Join(links, "]] [[") + "]]"
 				}
 				docID := "ep-vault-" + hashHex[:12]
-				// Replace previous index entry for same vault_path so FTS stays clean.
+				// Replace previous index entry (FTS + vectors) for same vault_path so indices stay clean.
 				_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = 'vault_note' AND vault_path = ?)`, path)
+				_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (SELECT episode_id FROM memory_episodes WHERE granularity = 'vault_note' AND vault_path = ?)`, path)
 				_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_episodes WHERE granularity = 'vault_note' AND vault_path = ?`, path)
 				_, _ = s.store.RecordEpisode(ctx, Episode{
 					EpisodeID:      docID,
@@ -171,6 +194,7 @@ func (s *VaultSyncer) SyncOnce(ctx context.Context) ([]VaultNoteChange, error) {
 					VaultPath:      path,
 					Summary:        summary,
 					GeneratorModel: "vault_sync",
+					Visibility:     vis,
 					CreatedAt:      s.now().UTC().Unix(),
 				})
 			}

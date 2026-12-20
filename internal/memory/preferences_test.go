@@ -74,6 +74,10 @@ func TestPreferencePipelineInductionConflictIsolationAndInterview(t *testing.T) 
 	if _, err := pe.PromoteProjectPrefToUser(ctx, "code.style", "统一错误处理风格", false); !errors.Is(err, ErrCrossProjectPromotionBlocked) {
 		t.Fatalf("expected promotion blocked without user confirmation, got %v", err)
 	}
+	if _, err := pe.PromoteProjectPrefToUser(ctx, "code.style", "统一错误处理风格", true); !errors.Is(err, ErrCrossProjectPromotionBlocked) {
+		t.Fatal("unrelated project content counted as agreement")
+	}
+	_, _ = pe.Observe(ctx, "gamma", "code.style", "统一错误处理风格", "implicit")
 	userFact, err := pe.PromoteProjectPrefToUser(ctx, "code.style", "统一错误处理风格", true)
 	if err != nil || userFact.Scope != "user" || !userFact.ShareableToAgents {
 		t.Fatalf("expected promoted global user preference, got %+v err=%v", userFact, err)

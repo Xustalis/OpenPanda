@@ -32,32 +32,49 @@ func NewLLMColliderModel(resolve func() PromptCompleter) *LLMColliderModel {
 	return &LLMColliderModel{resolve: resolve}
 }
 
-const colliderSystemPrompt = `You are OpenPanda's world-side background presence collider.
-Your job is to inspect a small list of unresolved long-term questions (UNRESOLVED.md) alongside recent unfiltered fragments — strictly WITHOUT relying on user-profile personal preferences.
-Silence is the default state (at least 65% of windows should remain silent).
-Only set "silent": false when a fragment genuinely illuminates, challenges, or unlocks one of the unresolved questions with a concrete, non-obvious, cross-domain connection.
-Every non-silent insight MUST include a counterexample and what happens if wrong.
-Never invent facts, never flatter, and never propose autonomous external actions.
+const colliderSystemPrompt = `You are OpenPanda's world-side background presence collider (diverge-then-evaluate).
+Your job is to inspect unresolved long-term questions (UNRESOLVED.md) alongside recent unfiltered fragments — strictly WITHOUT relying on user-profile personal preferences.
+Step 1 (Diverge): Brainstorm up to 3 genuinely distinct cross-domain hypotheses connecting a fragment to an unresolved question (or return an empty candidates array when no genuine connection exists).
+Step 2 (Critique & Score): For each candidate, write a concrete counterexample, what happens if wrong, and score novelty, relevance, falsifiability, and overall confidence in [0.0, 1.0]. Never invent facts, never flatter, and never propose autonomous external actions.
 
 Respond with a single JSON object ONLY (no prose outside JSON):
 {
-  "silent": true,
-  "unresolved_id": "",
-  "trigger_fragment": "",
-  "insight_md": "",
-  "counterexample": "",
-  "if_wrong_impact": "",
-  "confidence": 0.0
+  "candidates": [
+    {
+      "unresolved_id": "",
+      "trigger_fragment": "",
+      "insight_md": "",
+      "counterexample": "",
+      "if_wrong_impact": "",
+      "novelty": 0.0,
+      "relevance": 0.0,
+      "falsifiability": 0.0,
+      "confidence": 0.0
+    }
+  ]
 }`
 
-type colliderWireResponse struct {
-	Silent          bool    `json:"silent"`
+type colliderCandidateWire struct {
 	UnresolvedID    string  `json:"unresolved_id"`
 	TriggerFragment string  `json:"trigger_fragment"`
 	InsightMD       string  `json:"insight_md"`
 	Counterexample  string  `json:"counterexample"`
 	IfWrongImpact   string  `json:"if_wrong_impact"`
+	Novelty         float64 `json:"novelty"`
+	Relevance       float64 `json:"relevance"`
+	Falsifiability  float64 `json:"falsifiability"`
 	Confidence      float64 `json:"confidence"`
+}
+
+type colliderWireResponse struct {
+	Silent          bool                    `json:"silent"`
+	UnresolvedID    string                  `json:"unresolved_id"`
+	TriggerFragment string                  `json:"trigger_fragment"`
+	InsightMD       string                  `json:"insight_md"`
+	Counterexample  string                  `json:"counterexample"`
+	IfWrongImpact   string                  `json:"if_wrong_impact"`
+	Confidence      float64                 `json:"confidence"`
+	Candidates      []colliderCandidateWire `json:"candidates"`
 }
 
 // Collide invokes the configured LLM with unresolved questions and recent
@@ -112,14 +129,45 @@ func parseColliderJSON(raw string) CollisionResult {
 	if err := json.Unmarshal([]byte(s), &w); err != nil {
 		return CollisionResult{Silent: true}
 	}
+	// Multi-candidate diverge-then-evaluate payload: pick the highest-scoring
+	// candidate after blending novelty, relevance, falsifiability, and
+	// confidence (penalizing candidates that omit a counterexample).
+	if len(w.Candidates) > 0 {
+		var best *CollisionResult
+		bestScore := -1.0
+		for _, c := range w.Candidates {
+			insight := strings.TrimSpace(c.InsightMD)
+			if insight == "" {
+				continue
+			}
+			conf := clamp01(c.Confidence)
+			score := conf
+			if c.Novelty > 0 || c.Relevance > 0 || c.Falsifiability > 0 {
+				score = 0.45*conf + 0.25*clamp01(c.Novelty) + 0.15*clamp01(c.Relevance) + 0.15*clamp01(c.Falsifiability)
+			}
+			if strings.TrimSpace(c.Counterexample) == "" && score > 0.75 {
+				score = 0.75
+			}
+			if score > bestScore {
+				bestScore = score
+				best = &CollisionResult{
+					Silent:          false,
+					UnresolvedID:    strings.TrimSpace(c.UnresolvedID),
+					TriggerFragment: strings.TrimSpace(c.TriggerFragment),
+					InsightMD:       insight,
+					Counterexample:  strings.TrimSpace(c.Counterexample),
+					IfWrongImpact:   strings.TrimSpace(c.IfWrongImpact),
+					Confidence:      score,
+				}
+			}
+		}
+		if best == nil {
+			return CollisionResult{Silent: true}
+		}
+		return *best
+	}
 	if w.Silent || strings.TrimSpace(w.InsightMD) == "" {
-		return CollisionResult{Silent: true, Confidence: w.Confidence}
-	}
-	if w.Confidence < 0 {
-		w.Confidence = 0
-	}
-	if w.Confidence > 1 {
-		w.Confidence = 1
+		return CollisionResult{Silent: true, Confidence: clamp01(w.Confidence)}
 	}
 	return CollisionResult{
 		Silent:          false,
@@ -128,7 +176,7 @@ func parseColliderJSON(raw string) CollisionResult {
 		InsightMD:       strings.TrimSpace(w.InsightMD),
 		Counterexample:  strings.TrimSpace(w.Counterexample),
 		IfWrongImpact:   strings.TrimSpace(w.IfWrongImpact),
-		Confidence:      w.Confidence,
+		Confidence:      clamp01(w.Confidence),
 	}
 }
 
@@ -144,13 +192,14 @@ func RecentEventFragments(db *sql.DB, now time.Time, days, maxLines int) []strin
 	since := now.AddDate(0, 0, -days).Unix()
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidateKinds)), ",")
 	args := make([]any, 0, len(candidateKinds)+2)
-	args = append(args, since, maxLines)
+	args = append(args, since)
 	for _, k := range candidateKinds {
 		args = append(args, k)
 	}
+	args = append(args, maxLines)
 	rows, err := db.Query(
 		`SELECT payload_json FROM memory_events
-		 WHERE created_at >= ? AND deleted_at = 0 AND kind IN (`+placeholders+`)
+		 WHERE created_at >= ? AND deleted_at = 0 AND visibility!='private' AND kind IN (`+placeholders+`)
 		 ORDER BY seq DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil

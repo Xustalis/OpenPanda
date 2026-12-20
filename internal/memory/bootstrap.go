@@ -22,24 +22,35 @@ const (
 // fence; everything the assistant knows about itself, the world and the active
 // project is fenced as data. The episodic tier is never injected here.
 func BuildBootstrap(ctx context.Context, s *LongTermStore, projectKey string, now time.Time) (string, error) {
+	return buildBootstrap(ctx, s, projectKey, now, nil)
+}
+
+// BuildBootstrapForOwner renders the curated tier for a local owner turn,
+// including local private entries while preserving the exact same budgets.
+// Must never be used for outbound, shared, or delegated agent prompts.
+func BuildBootstrapForOwner(ctx context.Context, s *LongTermStore, projectKey string, now time.Time) (string, error) {
+	return buildBootstrap(ctx, s, projectKey, now, []Visibility{VisibilityPrivate, VisibilityPersonalCircle, VisibilityShared})
+}
+
+func buildBootstrap(ctx context.Context, s *LongTermStore, projectKey string, now time.Time, vis []Visibility) (string, error) {
 	if s == nil {
 		return "", nil
 	}
-	user, err := s.ListEntries(ctx, EntryFilter{Subjects: []string{"user"}, Status: EntryStatusActive, Limit: 200})
+	user, err := s.ListEntries(ctx, EntryFilter{Subjects: []string{"user"}, Status: EntryStatusActive, Visibility: vis, Limit: 200})
 	if err != nil {
 		return "", err
 	}
-	self, err := s.ListEntries(ctx, EntryFilter{Subjects: []string{"self"}, Status: EntryStatusActive, Limit: 200})
+	self, err := s.ListEntries(ctx, EntryFilter{Subjects: []string{"self"}, Status: EntryStatusActive, Visibility: vis, Limit: 200})
 	if err != nil {
 		return "", err
 	}
-	world, err := s.ListEntries(ctx, EntryFilter{Subjects: []string{"world"}, Status: EntryStatusActive, Limit: 200})
+	world, err := s.ListEntries(ctx, EntryFilter{Subjects: []string{"world"}, Status: EntryStatusActive, Visibility: vis, Limit: 200})
 	if err != nil {
 		return "", err
 	}
 	var project []Entry
 	if pk := strings.TrimSpace(projectKey); pk != "" {
-		project, err = s.ListEntries(ctx, EntryFilter{Subjects: []string{"project:" + pk}, Status: EntryStatusActive, Limit: 200})
+		project, err = s.ListEntries(ctx, EntryFilter{Subjects: []string{"project:" + pk}, Status: EntryStatusActive, Visibility: vis, Limit: 200})
 		if err != nil {
 			return "", err
 		}

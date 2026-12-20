@@ -50,21 +50,9 @@ func TestPreferenceUnderstandingAdversarialBenchmark(t *testing.T) {
 	}
 
 	// 3. User-declared global preference + superseded old preference.
-	_, _ = st.UpsertFact(ctx, memory.LongTermFact{
-		Scope: "user", AttrKey: "preference.reply_style", Content: "旧偏好：长篇大论先讲背景再给结论",
-		ProvenanceTier: "user_declared", ShareableToAgents: true,
-	})
-	_, _ = pe.RecordInterviewAnswer(ctx, "preference.reply_style", "结论先行，直接指出问题与行动项", true)
-
-	// 3b. The brief is compiled from the curated tier, so the settled
-	//     preferences are mirrored as entries, with the old wording retired.
-	for _, en := range []memory.Entry{
-		{Subject: "user", Category: "preference", AttrKey: "preference.reply_style", Content: "旧偏好：长篇大论先讲背景再给结论", Status: memory.EntryStatusSuperseded},
-		{Subject: "user", Category: "preference", AttrKey: "preference.reply_style", Content: "结论先行，直接指出问题与行动项", Status: memory.EntryStatusActive, Shareable: true},
-		{Subject: "project:robot", Category: "project", AttrKey: "build.cgo", Content: "固件与桌面端严格保持零 CGO 编译", Status: memory.EntryStatusActive},
-	} {
-		if _, err := st.UpsertEntry(ctx, en); err != nil {
-			t.Fatalf("seed entry %s: %v", en.AttrKey, err)
+	for _, answer := range []string{"旧偏好：长篇大论先讲背景再给结论", "结论先行，直接指出问题与行动项"} {
+		if _, err := pe.RecordInterviewAnswer(ctx, "preference.reply_style", answer, true); err != nil {
+			t.Fatal(err)
 		}
 	}
 

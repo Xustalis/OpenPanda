@@ -97,6 +97,118 @@ func (j *JournalStore) WriteDaily(_ context.Context, day string, body string) (s
 	return target, nil
 }
 
+func validateJournalKey(granularity, periodKey string) (string, string, error) {
+	gran := strings.ToLower(strings.TrimSpace(granularity))
+	switch gran {
+	case "daily", "monthly", "yearly":
+	default:
+		return "", "", fmt.Errorf("memory/journal: invalid granularity %q", granularity)
+	}
+	key := strings.TrimSpace(periodKey)
+	if key == "" || strings.ContainsAny(key, `/\`) || strings.Contains(key, "..") {
+		return "", "", fmt.Errorf("memory/journal: invalid period key %q", periodKey)
+	}
+	return gran, key, nil
+}
+
+// UpdateEntry overwrites an existing local journal entry on the user's audit
+// panel so biased or mistaken observations are corrected before the next dream
+// consolidation sweep reads them.
+func (j *JournalStore) UpdateEntry(granularity, periodKey, body string) error {
+	gran, key, err := validateJournalKey(granularity, periodKey)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(body) == "" {
+		return errors.New("memory/journal: journal body must not be empty")
+	}
+	dir := filepath.Join(j.root, gran)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, key+".md")
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	return atomicWriteFile(target, []byte(body))
+}
+
+// DeleteEntry removes a journal entry from disk so deleted observations never
+// feed subsequent dream consolidation or recall.
+func (j *JournalStore) DeleteEntry(granularity, periodKey string) error {
+	gran, key, err := validateJournalKey(granularity, periodKey)
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(j.root, gran, key+".md")
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// RollUpCompletedBefore rolls up any completed months strictly prior to
+// now's YYYY-MM and any completed years strictly prior to now's YYYY, leaving
+// the in-progress current month and year untouched.
+func (j *JournalStore) RollUpCompletedBefore(ctx context.Context, now time.Time) (rolledMonths int, rolledYears int, err error) {
+	curMonth := now.Format("2006-01")
+	if dailies, lerr := j.List("daily"); lerr == nil && len(dailies) > 0 {
+		months := map[string]bool{}
+		var monthKeys []string
+		for _, d := range dailies {
+			if len(d.PeriodKey) < 7 {
+				continue
+			}
+			mk := d.PeriodKey[:7]
+			if mk >= curMonth || months[mk] {
+				continue
+			}
+			months[mk] = true
+			monthKeys = append(monthKeys, mk)
+		}
+		sort.Strings(monthKeys)
+		for _, mk := range monthKeys {
+			monthTarget := filepath.Join(j.root, "monthly", mk+".md")
+			if _, serr := os.Stat(monthTarget); serr == nil {
+				continue
+			}
+			if _, rerr := j.rollUpMonthFor(ctx, mk, dailies); rerr != nil {
+				return rolledMonths, rolledYears, rerr
+			}
+			rolledMonths++
+		}
+	}
+
+	curYear := now.Format("2006")
+	if monthlies, lerr := j.List("monthly"); lerr == nil && len(monthlies) > 0 {
+		years := map[string]bool{}
+		var yearKeys []string
+		for _, m := range monthlies {
+			if len(m.PeriodKey) < 4 {
+				continue
+			}
+			yk := m.PeriodKey[:4]
+			if yk >= curYear || years[yk] {
+				continue
+			}
+			years[yk] = true
+			yearKeys = append(yearKeys, yk)
+		}
+		sort.Strings(yearKeys)
+		for _, yk := range yearKeys {
+			yearTarget := filepath.Join(j.root, "yearly", yk+".md")
+			if _, serr := os.Stat(yearTarget); serr == nil {
+				continue
+			}
+			if _, rerr := j.rollUpYearFor(ctx, yk, monthlies); rerr != nil {
+				return rolledMonths, rolledYears, rerr
+			}
+			rolledYears++
+		}
+	}
+	return rolledMonths, rolledYears, nil
+}
+
 // RollUp distills daily journals into a monthly journal (period="month") or
 // monthly journals into a yearly journal (period="year").
 func (j *JournalStore) RollUp(ctx context.Context, period string) (string, error) {
@@ -118,14 +230,16 @@ func (j *JournalStore) rollUpMonth(ctx context.Context) (string, error) {
 	if len(dailies) == 0 {
 		return "", errors.New("memory/journal: no daily entries to roll up")
 	}
-	// List is newest-first. Rolling up the newest month would distill a month
-	// that is still being written and archive its days out from under it, so
-	// the oldest month goes first. A month that already has a monthly file is
-	// done and is returned as is.
+	// List is newest-first; the oldest month goes first and stays idempotent
+	// once rolled up. Multi-month catch-up uses RollUpCompletedBefore.
 	monthKey := dailies[len(dailies)-1].PeriodKey
 	if len(monthKey) >= 7 {
 		monthKey = monthKey[:7]
 	}
+	return j.rollUpMonthFor(ctx, monthKey, dailies)
+}
+
+func (j *JournalStore) rollUpMonthFor(ctx context.Context, monthKey string, dailies []JournalEntry) (string, error) {
 	dir := filepath.Join(j.root, "monthly")
 	target := filepath.Join(dir, monthKey+".md")
 	if _, err := os.Stat(target); err == nil {
@@ -170,12 +284,14 @@ func (j *JournalStore) rollUpYear(ctx context.Context) (string, error) {
 	if len(monthlies) == 0 {
 		return "", errors.New("memory/journal: no monthly entries to roll up")
 	}
-	// Same rule as the monthly roll-up: oldest first, already-distilled years
-	// are left alone.
 	yearKey := monthlies[len(monthlies)-1].PeriodKey
 	if len(yearKey) >= 4 {
 		yearKey = yearKey[:4]
 	}
+	return j.rollUpYearFor(ctx, yearKey, monthlies)
+}
+
+func (j *JournalStore) rollUpYearFor(ctx context.Context, yearKey string, monthlies []JournalEntry) (string, error) {
 	dir := filepath.Join(j.root, "yearly")
 	target := filepath.Join(dir, yearKey+".md")
 	if _, err := os.Stat(target); err == nil {
@@ -204,21 +320,22 @@ func (j *JournalStore) rollUpYear(ctx context.Context) (string, error) {
 // copy the whole entry into the monthly file and defeat the point of rolling
 // up; the first sentence is what a month is made of.
 func distillEntryLine(content string) string {
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
-		return ""
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+		if idx := strings.Index(trimmed, "。"); idx >= 0 && idx > 0 {
+			return trimmed[:idx+len("。")]
+		}
+		runes := []rune(trimmed)
+		if len(runes) > 80 {
+			return string(runes[:80]) + "…"
+		}
+		return trimmed
 	}
-	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
-		trimmed = strings.TrimSpace(trimmed[:idx])
-	}
-	if idx := strings.Index(trimmed, "。"); idx >= 0 && idx > 0 {
-		return trimmed[:idx+len("。")]
-	}
-	runes := []rune(trimmed)
-	if len(runes) > 80 {
-		return string(runes[:80]) + "…"
-	}
-	return trimmed
+	return ""
 }
 
 func (j *JournalStore) distillEntries(ctx context.Context, kind, periodKey string, entries []JournalEntry) string {
@@ -573,18 +690,29 @@ func (j *JournalStore) PromotedEntries(ctx context.Context, st *LongTermStore, l
 // memory. The `asserted` flag is left alone for the same reason Promote leaves
 // it: a withdrawal is not a retraction of something the user said.
 func (j *JournalStore) RevokePromotion(ctx context.Context, st *LongTermStore, entryID string) error {
+	return j.RevokePromotionWithVault(ctx, st, nil, entryID)
+}
+
+// RevokePromotionWithVault withdraws a previously promoted entry from SQLite,
+// FTS, vectors (including trigger vector), and the backing Vault file so
+// subsequent SyncEntriesFromVault sweeps cannot resurrect it.
+func (j *JournalStore) RevokePromotionWithVault(ctx context.Context, st *LongTermStore, vault *Vault, entryID string) error {
 	if st == nil {
 		return errors.New("memory/journal: nil LongTermStore")
 	}
 	now := j.now().UTC().Unix()
 	id := strings.TrimSpace(entryID)
+	entry, _ := st.GetEntry(ctx, id)
 	if _, err := st.db.ExecContext(ctx,
 		`UPDATE memory_entries SET status = ?, valid_to = ?, updated_at = ? WHERE entry_id = ?`,
 		EntryStatusSuperseded, now, now, id); err != nil {
 		return err
 	}
 	_, _ = st.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id)
-	_, _ = st.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id)
+	_, _ = st.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, id, triggerVectorDocID(id))
+	if vault != nil && entry.EntryID != "" {
+		RemoveEntryFromVault(vault, entry)
+	}
 	return nil
 }
 
@@ -593,7 +721,88 @@ func (j *JournalStore) RevokePromotion(ctx context.Context, st *LongTermStore, e
 func FormatDreamJournalInput(entries []JournalEntry) string {
 	var sb strings.Builder
 	for _, e := range entries {
-		fmt.Fprintf(&sb, "## %s (%s)\n%s\n\n", e.PeriodKey, e.Granularity, strings.TrimSpace(e.Content))
+		body := strings.TrimSpace(e.Content)
+		if body == "" {
+			continue
+		}
+		fmt.Fprintf(&sb, "## %s (%s)\n%s\n\n", e.PeriodKey, e.Granularity, body)
 	}
 	return sb.String()
+}
+
+// RecentDreamEntries collects up to maxDaily recent daily entries and
+// maxMonthly recent monthly entries for Dream Consolidation context.
+func (j *JournalStore) RecentDreamEntries(maxDaily, maxMonthly int) []JournalEntry {
+	if j == nil {
+		return nil
+	}
+	var out []JournalEntry
+	if maxDaily > 0 {
+		if dailies, err := j.List("daily"); err == nil {
+			if len(dailies) > maxDaily {
+				dailies = dailies[:maxDaily]
+			}
+			out = append(out, dailies...)
+		}
+	}
+	if maxMonthly > 0 {
+		if monthlies, err := j.List("monthly"); err == nil {
+			if len(monthlies) > maxMonthly {
+				monthlies = monthlies[:maxMonthly]
+			}
+			out = append(out, monthlies...)
+		}
+	}
+	return out
+}
+
+// SearchArchive searches local journals for long-horizon recall, strictly
+// prioritizing yearly -> monthly -> daily summaries.
+func (j *JournalStore) SearchArchive(query string, limit int) []JournalEntry {
+	if j == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	qTokens := tokenize(query)
+	rawLower := strings.ToLower(strings.TrimSpace(query))
+	if len(qTokens) == 0 && rawLower == "" {
+		return nil
+	}
+
+	var hits []JournalEntry
+	for _, gran := range []string{"yearly", "monthly", "daily"} {
+		entries, err := j.List(gran)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if journalMatchesQuery(e, rawLower, qTokens) {
+				hits = append(hits, e)
+				if len(hits) >= limit {
+					return hits
+				}
+			}
+		}
+	}
+	return hits
+}
+
+func journalMatchesQuery(e JournalEntry, rawLower string, qTokens map[string]struct{}) bool {
+	hay := strings.ToLower(e.PeriodKey + "\n" + e.Content)
+	if rawLower != "" && len([]rune(rawLower)) >= 2 && strings.Contains(hay, rawLower) {
+		return true
+	}
+	if len(qTokens) == 0 {
+		return false
+	}
+	eTokens := tokenize(hay)
+	matched := 0
+	for tok := range qTokens {
+		if _, ok := eTokens[tok]; ok {
+			matched++
+		}
+	}
+	return matched > 0
 }

@@ -60,22 +60,31 @@ func (s *LongTermStore) ListDueRechecks(ctx context.Context, now time.Time) ([]E
 // archiving or deleting a durable entry here would take it out of the curated
 // tier behind the normal paths' backs.
 func (s *LongTermStore) RetireEphemeral(ctx context.Context, entryID, disposition string) error {
+	return s.RetireEphemeralWithVault(ctx, nil, entryID, disposition)
+}
+
+// RetireEphemeralWithVault closes out an ephemeral entry in SQLite AND removes
+// or archives its line in the backing Vault file so SyncEntriesFromVault never
+// resurrects it on the next turn.
+func (s *LongTermStore) RetireEphemeralWithVault(ctx context.Context, vault *Vault, entryID, disposition string) error {
 	id := strings.TrimSpace(entryID)
 	disp := strings.ToLower(strings.TrimSpace(disposition))
 	if disp != "delete" && disp != "archive" {
 		return fmt.Errorf("memory: invalid ephemeral disposition %q (want delete or archive)", disposition)
 	}
-	var lifecycle string
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT lifecycle FROM memory_entries WHERE entry_id = ?`, id,
-	).Scan(&lifecycle); err != nil {
+	entry, err := s.GetEntry(ctx, id)
+	if err != nil {
 		return err
 	}
-	if lifecycle != LifecycleEphemeral {
-		return fmt.Errorf("memory: entry %q has lifecycle %q, not %q", id, lifecycle, LifecycleEphemeral)
+	if entry.Lifecycle != LifecycleEphemeral {
+		return fmt.Errorf("memory: entry %q has lifecycle %q, not %q", id, entry.Lifecycle, LifecycleEphemeral)
 	}
 	if disp == "delete" {
-		return s.DeleteEntry(ctx, id)
+		if err := s.DeleteEntry(ctx, id); err != nil {
+			return err
+		}
+		RemoveEntryFromVault(vault, entry)
+		return nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -97,5 +106,10 @@ func (s *LongTermStore) RetireEphemeral(ctx context.Context, entryID, dispositio
 		`DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, id, triggerVectorDocID(id)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	entry.Status = EntryStatusArchivedHistory
+	_ = UpdateEntryLineInVault(vault, entry)
+	return nil
 }

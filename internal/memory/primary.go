@@ -40,6 +40,15 @@ func (s *LongTermStore) SetPrimaryFunc(f func() bool) {
 	s.primary.Store(f)
 }
 
+// IsDefaultPrimary reports whether the process-wide brain role currently
+// permits curated writes (defaults to true when unset).
+func IsDefaultPrimary() bool {
+	if f, _ := defaultPrimary.Load().(func() bool); f != nil {
+		return f()
+	}
+	return true
+}
+
 // isPrimary reports whether this node may write the event chain directly. A
 // store nobody configured is the primary.
 func (s *LongTermStore) isPrimary() bool {

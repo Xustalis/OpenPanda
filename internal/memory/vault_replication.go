@@ -149,9 +149,11 @@ func ScanVaultManifest(vaultRoot string, mounts []VaultMount) (string, map[strin
 			if security.ClassifySensitivity(string(raw)) == security.SensitivityS0 {
 				return nil // hard boundary: S0 secrets never leave the device
 			}
-			if isPrivateVaultContent(string(raw)) {
+			sanitized, okSync := sanitizeVaultContentForSync(string(raw))
+			if !okSync {
 				return nil // hard boundary: private notes never leave the device
 			}
+			sanBytes := []byte(sanitized)
 			rel, err := filepath.Rel(root, path)
 			if err != nil {
 				return nil
@@ -165,9 +167,9 @@ func ScanVaultManifest(vaultRoot string, mounts []VaultMount) (string, map[strin
 			}
 			stamps[key] = VaultFileStamp{
 				RelPath: key,
-				SHA256:  sha256Hex(raw),
+				SHA256:  sha256Hex(sanBytes),
 				ModTime: fi.ModTime().UTC().Unix(),
-				Size:    int64(len(raw)),
+				Size:    int64(len(sanBytes)),
 			}
 			return nil
 		})
@@ -209,6 +211,52 @@ func isPrivateVaultContent(content string) bool {
 		}
 	}
 	return false
+}
+
+// sanitizeVaultContentForSync prepares a Vault file for cross-node replication:
+//   - Files with file-level `visibility: private` frontmatter/directive are
+//     excluded in full (returns "", false).
+//   - In shared curated files (such as profile/USER.md), individual lines
+//     marked `visibility:private` are stripped while non-private lines continue
+//     replicating. If stripping leaves no meaningful content, returns "", false.
+func sanitizeVaultContentForSync(content string) (string, bool) {
+	if strings.TrimSpace(content) == "" {
+		return "", false
+	}
+	lines := strings.Split(content, "\n")
+	kept := make([]string, 0, len(lines))
+	strippedAny := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if lower == "visibility: private" || lower == "visibility:private" {
+			return "", false
+		}
+		if parsed, ok := ParseEntryLine(line); ok && parsed.Visibility == VisibilityPrivate {
+			strippedAny = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !strippedAny {
+		return content, true
+	}
+	hasMeaningful := false
+	for _, line := range kept {
+		t := strings.TrimSpace(line)
+		if t != "" && !strings.HasPrefix(t, "#") && t != "---" {
+			hasMeaningful = true
+			break
+		}
+	}
+	if !hasMeaningful {
+		return "", false
+	}
+	out := strings.Join(kept, "\n")
+	if strings.HasSuffix(content, "\n") && !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	return out, true
 }
 
 func sanitizeMountLabel(label, path string) string {
@@ -335,18 +383,23 @@ func DiffVaultFiles(vaultRoot string, mounts []VaultMount, peerStamps map[string
 		if security.ClassifySensitivity(text) == security.SensitivityS0 {
 			continue
 		}
-		if len(files) >= maxFiles || (len(files) > 0 && totalBytes+len(raw) > maxBytes) {
+		sanitized, okSync := sanitizeVaultContentForSync(text)
+		if !okSync {
+			continue
+		}
+		sanBytes := []byte(sanitized)
+		if len(files) >= maxFiles || (len(files) > 0 && totalBytes+len(sanBytes) > maxBytes) {
 			hasMore = true
 			break
 		}
 		st := stamps[k]
 		files = append(files, VaultFilePayload{
 			RelPath: k,
-			SHA256:  sha256Hex(raw),
+			SHA256:  sha256Hex(sanBytes),
 			ModTime: st.ModTime,
-			Content: text,
+			Content: sanitized,
 		})
-		totalBytes += len(raw)
+		totalBytes += len(sanBytes)
 		nextCursor = k
 	}
 	return digest, files, nextCursor, hasMore, nil

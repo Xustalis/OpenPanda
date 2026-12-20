@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // rrfK is the reciprocal-rank-fusion constant: a document found at rank r by
@@ -57,19 +58,45 @@ func (s *LongTermStore) SearchMulti(ctx context.Context, queries []string, opts 
 		perQuery = multiQueryMaxPerAngle
 	}
 
+	// Embed distinct expanded angles in parallel (reusing opts.QueryVec for
+	// angle 0) so each angle drives both lexical and semantic recall.
+	type angleResult struct {
+		hits []SearchHit
+		err  error
+	}
+	results := make([]angleResult, len(cleaned))
+	var wg sync.WaitGroup
+	for idx, q := range cleaned {
+		wg.Add(1)
+		go func(i int, query string) {
+			defer wg.Done()
+			o := opts
+			o.Query = query
+			o.TopK = perQuery
+			if i == 0 {
+				o.QueryVec = queryVec
+			} else {
+				o.QueryVec = nil
+				if v, _, verr := s.EmbedQuery(ctx, query); verr == nil && len(v) > 0 {
+					o.QueryVec = v
+				} else {
+					o.QueryVec = queryVec
+				}
+			}
+			res, rerr := s.Search(ctx, o)
+			results[i] = angleResult{hits: res, err: rerr}
+		}(idx, q)
+	}
+	wg.Wait()
+
 	scores := make(map[string]float64)
 	hits := make(map[string]SearchHit)
 	var order []string
-	for _, q := range cleaned {
-		o := opts
-		o.Query = q
-		o.QueryVec = queryVec
-		o.TopK = perQuery
-		res, err := s.Search(ctx, o)
-		if err != nil {
-			return nil, err
+	for _, r := range results {
+		if r.err != nil {
+			return nil, r.err
 		}
-		for i, h := range res {
+		for i, h := range r.hits {
 			if _, seen := hits[h.DocID]; !seen {
 				hits[h.DocID] = h
 				order = append(order, h.DocID)

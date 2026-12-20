@@ -138,6 +138,7 @@ var annotationKeys = map[string]bool{
 	"subject": true, "category": true, "key": true, "status": true,
 	"observed": true, "importance": true, "trigger": true, "source": true,
 	"project": true, "visibility": true, "lifecycle": true, "bundle": true,
+	"recheck_at": true, "shareable": true, "asserted": true, "origin": true, "source_peer": true,
 }
 
 // ParseEntryLine parses one curated entry line. The content is everything
@@ -236,6 +237,22 @@ func applyAnnotations(e *Entry, comment string) {
 			}
 		case "bundle":
 			e.BundleID = joined
+		case "recheck_at":
+			if ts, err := strconv.ParseInt(joined, 10, 64); err == nil && ts >= 0 {
+				e.RecheckAt = ts
+			} else if t, err := time.Parse(time.RFC3339, joined); err == nil {
+				e.RecheckAt = t.UTC().Unix()
+			}
+		case "shareable":
+			e.Shareable = joined == "true" || joined == "1"
+		case "asserted":
+			e.Asserted = joined == "true" || joined == "1"
+		case "origin":
+			if ValidOrigin(OriginClass(joined)) {
+				e.OriginClass = joined
+			}
+		case "source_peer":
+			e.SourcePeerID = joined
 		}
 	}
 	for _, tok := range strings.Fields(comment) {
@@ -272,10 +289,34 @@ func splitList(s, sep string) []string {
 // FormatEntryLine renders an entry as one curated line. Empty fields are
 // omitted; subject, key and status are always written so a later parse and a
 // hand edit agree on what the line is.
+// ValidateEntryLineText rejects multi-line text or HTML comment delimiters
+// that would break single-line curated Vault annotation parsing and bypass
+// line-scoped visibility:private replication filters.
+func ValidateEntryLineText(content string) error {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return errors.New("memory: content is required")
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return errors.New("memory: curated entry must be a single line")
+	}
+	if strings.Contains(trimmed, "<!--") || strings.Contains(trimmed, "-->") {
+		return errors.New("memory: curated entry must not contain HTML comment markers")
+	}
+	return nil
+}
+
+func sanitizeEntryLineContent(content string) string {
+	s := strings.Join(strings.Fields(content), " ")
+	s = strings.ReplaceAll(s, "<!--", "")
+	s = strings.ReplaceAll(s, "-->", "")
+	return strings.TrimSpace(s)
+}
+
 func FormatEntryLine(e Entry) string {
 	var b strings.Builder
 	b.WriteString("- ")
-	b.WriteString(strings.TrimSpace(e.Content))
+	b.WriteString(sanitizeEntryLineContent(e.Content))
 	b.WriteString(" <!--")
 	b.WriteString(" subject:" + e.Subject)
 	if e.Category != "" {
@@ -308,8 +349,23 @@ func FormatEntryLine(e Entry) string {
 	if e.Lifecycle == LifecycleEphemeral {
 		b.WriteString(" lifecycle:" + e.Lifecycle)
 	}
+	if e.RecheckAt > 0 {
+		b.WriteString(fmt.Sprintf(" recheck_at:%d", e.RecheckAt))
+	}
 	if e.BundleID != "" {
 		b.WriteString(" bundle:" + e.BundleID)
+	}
+	if e.Shareable {
+		b.WriteString(" shareable:true")
+	}
+	if e.Asserted {
+		b.WriteString(" asserted:true")
+	}
+	if e.OriginClass != "" && e.OriginClass != string(OriginAgent) && ValidOrigin(OriginClass(e.OriginClass)) {
+		b.WriteString(" origin:" + e.OriginClass)
+	}
+	if e.SourcePeerID != "" {
+		b.WriteString(" source_peer:" + e.SourcePeerID)
 	}
 	b.WriteString(" -->")
 	return b.String()

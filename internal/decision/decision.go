@@ -135,6 +135,10 @@ func (e *Engine) LearnFromOutcome(ctx context.Context, chosen, rejected Candidat
 		return v
 	}
 	w.Efficiency = clamp(w.Efficiency+lr*(chosen.Efficiency-rejected.Efficiency), 0.10, 0.50)
+	// EnergyFriction is subtracted in Rank, so choosing the lower-friction
+	// option (rejected.EnergyFriction > chosen.EnergyFriction) raises the
+	// sensitivity weight for energy cost.
+	w.EnergyFriction = clamp(w.EnergyFriction+lr*(rejected.EnergyFriction-chosen.EnergyFriction), 0.05, 0.45)
 	w.CampaignProgress = clamp(w.CampaignProgress+lr*(chosen.CampaignProgress-rejected.CampaignProgress), 0.10, 0.50)
 	w.SocialCapital = clamp(w.SocialCapital+lr*(chosen.SocialCapitalImpact-rejected.SocialCapitalImpact), 0.25, 0.60)
 	w.OptionValue = clamp(w.OptionValue+lr*(chosen.AsymmetricOptionValue-rejected.AsymmetricOptionValue), 0.15, 0.50)

@@ -110,7 +110,7 @@ func (w *Worktrees) EnsureFrom(ctx context.Context, id, base string) (string, er
 		if out, err := cmd.CombinedOutput(); err != nil {
 			retry := executil.CommandContext(ctx, "git", "-C", w.repo, "worktree", "add", path, Branch(id))
 			if out2, err2 := retry.CombinedOutput(); err2 != nil {
-				return fmt.Errorf("sessions: git worktree add: %v / %s / %v", err, strings.TrimSpace(string(out)), wrapErr(err2, out2))
+				return fmt.Errorf("sessions: git worktree add: %w / %s / %v", err, strings.TrimSpace(string(out)), wrapErr(err2, out2))
 			}
 		}
 		return nil
@@ -136,6 +136,13 @@ func wrapErr(err error, out []byte) string {
 		return msg
 	}
 	return err.Error()
+}
+
+func wrapCmdErr(err error, out []byte) error {
+	if msg := strings.TrimSpace(string(out)); msg != "" {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	return err
 }
 
 // Fork carves a child worktree out of the parent's code state rather than
@@ -478,7 +485,7 @@ func (w *Worktrees) Merge(ctx context.Context, id string, message string) (strin
 	// still merge.
 	add := executil.CommandContext(ctx, "git", "-C", wt, "add", "-A")
 	if out, err := add.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("sessions: git add: %s", wrapErr(err, out))
+		return "", fmt.Errorf("sessions: git add: %w", wrapCmdErr(err, out))
 	}
 	staged := executil.CommandContext(ctx, "git", "-C", wt, "diff", "--cached", "--quiet", "HEAD")
 	if err := staged.Run(); err != nil { // exit 1 = something staged, commit it
@@ -489,7 +496,7 @@ func (w *Worktrees) Merge(ctx context.Context, id string, message string) (strin
 			"-c", "user.name=OpenPanda", "-c", "user.email=openpanda@localhost",
 			"commit", "-m", message)
 		if out, err := commit.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("sessions: git commit: %s", wrapErr(err, out))
+			return "", fmt.Errorf("sessions: git commit: %w", wrapCmdErr(err, out))
 		}
 	}
 	preSHA := w.revParse(ctx, "HEAD")
@@ -522,13 +529,13 @@ func (w *Worktrees) Merge(ctx context.Context, id string, message string) (strin
 				if listErr == nil && len(unmerged) > 0 {
 					abort := executil.CommandContext(cleanup, "git", "-C", w.repo, "merge", "--abort")
 					if abortOut, abortErr := abort.CombinedOutput(); abortErr != nil {
-						return "", fmt.Errorf("sessions: abort conflicted session merge: %s", wrapErr(abortErr, abortOut))
+						return "", fmt.Errorf("sessions: abort conflicted session merge: %w", wrapCmdErr(abortErr, abortOut))
 					}
 					return "", ErrMergeConflict
 				}
 			}
 		}
-		return "", fmt.Errorf("sessions: git merge: %s", wrapErr(err, out))
+		return "", fmt.Errorf("sessions: git merge: %w", wrapCmdErr(err, out))
 	}
 	// Finish bookkeeping even if the request ends after Git commits the
 	// merge. A retry only sees an up-to-date branch once HEAD is advanced.
@@ -577,7 +584,7 @@ func (w *Worktrees) restoreUnrecordedMerge(ctx context.Context, headRef, preSHA,
 	// Git merge permits unrelated local edits. Reset only the merge's
 	// changes, and let Git refuse to overwrite newly conflicting edits.
 	if out, err := executil.CommandContext(ctx, "git", "-C", w.repo, "reset", "--merge", preSHA).CombinedOutput(); err != nil {
-		return fmt.Errorf("sessions: record merge rollback: %s; restore checkout: %s", recordError, wrapErr(err, out))
+		return fmt.Errorf("sessions: record merge rollback: %s; restore checkout: %w", recordError, wrapCmdErr(err, out))
 	}
 	return fmt.Errorf("sessions: record merge rollback: %s; checkout restored", recordError)
 }
@@ -653,7 +660,7 @@ func (w *Worktrees) Revert(ctx context.Context, id string) (string, error) {
 	case head == merged && pre != "":
 		// Nothing landed on top of the merge — erasing it is exact.
 		if out, err := executil.CommandContext(ctx, "git", "-C", w.repo, "reset", "--hard", pre).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("sessions: git reset: %s", wrapErr(err, out))
+			return "", fmt.Errorf("sessions: git reset: %w", wrapCmdErr(err, out))
 		}
 	case w.isAncestor(ctx, merged, "HEAD"):
 		// Later work sits on top: revert the merge commit so history and the
@@ -676,12 +683,12 @@ func (w *Worktrees) Revert(ctx context.Context, id string) (string, error) {
 					w.revParse(cleanup, "HEAD") == head {
 					abort := executil.CommandContext(cleanup, "git", "-C", w.repo, "revert", "--abort")
 					if abortOut, abortErr := abort.CombinedOutput(); abortErr != nil {
-						return "", fmt.Errorf("sessions: abort failed session revert: %s", wrapErr(abortErr, abortOut))
+						return "", fmt.Errorf("sessions: abort failed session revert: %w", wrapCmdErr(abortErr, abortOut))
 					}
 					return "", ErrRevertConflict
 				}
 			}
-			return "", fmt.Errorf("sessions: git revert: %s", wrapErr(err, out))
+			return "", fmt.Errorf("sessions: git revert: %w", wrapCmdErr(err, out))
 		}
 	default:
 		return "", errors.New("sessions: merge commit is no longer on this branch — history was rewritten; revert by hand")

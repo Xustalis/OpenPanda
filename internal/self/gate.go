@@ -21,6 +21,7 @@ var GateLegs = []string{
 	"staticcheck",
 	"build",
 	"adapter-test",
+	"eval-assistant",
 	"test",
 	"race-focused",
 }

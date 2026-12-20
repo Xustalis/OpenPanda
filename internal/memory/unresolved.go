@@ -218,9 +218,17 @@ func (s *UnresolvedStore) ListActive(minWeight float64) ([]UnresolvedItem, error
 // Decay multiplies every item's weight by factor (e.g. 0.85 per dream cycle)
 // and drops items that sink below unresolvedMinWeight.
 func (s *UnresolvedStore) Decay(factor float64) (remaining int, err error) {
+	return s.DecayExcept(factor, "")
+}
+
+// DecayExcept multiplies unhit items' weights by factor and drops those below
+// unresolvedMinWeight, while preserving and gently reinforcing hitID (the item
+// that just sparked a valid collision insight).
+func (s *UnresolvedStore) DecayExcept(factor float64, hitID string) (remaining int, err error) {
 	if factor <= 0 || factor >= 1 {
 		factor = 0.85
 	}
+	hitID = strings.TrimSpace(hitID)
 	release, err := lockRoot(s.dir)
 	if err != nil {
 		return 0, err
@@ -231,8 +239,18 @@ func (s *UnresolvedStore) Decay(factor float64) (remaining int, err error) {
 	if err != nil {
 		return 0, err
 	}
+	now := time.Now().Unix()
+	if s.now != nil {
+		now = s.now().Unix()
+	}
 	var kept []UnresolvedItem
 	for _, it := range items {
+		if hitID != "" && it.ID == hitID {
+			it.Weight = min(1.0, it.Weight+0.10)
+			it.LastHit = now
+			kept = append(kept, it)
+			continue
+		}
 		it.Weight *= factor
 		if it.Weight >= unresolvedMinWeight {
 			kept = append(kept, it)

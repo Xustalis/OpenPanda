@@ -49,6 +49,12 @@ const (
 // pass the turn's clock; the edges are computed from observed dates, which
 // the entries carry themselves.
 func (s *LongTermStore) RelatedEntries(ctx context.Context, seeds []string, limit int, now time.Time) ([]Entry, error) {
+	return s.RelatedEntriesWithOptions(ctx, seeds, limit, now, false)
+}
+
+// RelatedEntriesWithOptions is RelatedEntries with explicit control over
+// whether local owner-private neighbours may be included (default false).
+func (s *LongTermStore) RelatedEntriesWithOptions(ctx context.Context, seeds []string, limit int, now time.Time, includePrivate bool) ([]Entry, error) {
 	if limit <= 0 {
 		limit = relatedDefaultLimit
 	}
@@ -70,7 +76,7 @@ func (s *LongTermStore) RelatedEntries(ctx context.Context, seeds []string, limi
 		if err != nil {
 			return nil, err
 		}
-		if e.Status != EntryStatusActive {
+		if e.Status != EntryStatusActive || (!includePrivate && e.Visibility == VisibilityPrivate) {
 			continue
 		}
 		seedEntries = append(seedEntries, e)
@@ -79,7 +85,7 @@ func (s *LongTermStore) RelatedEntries(ctx context.Context, seeds []string, limi
 		return nil, nil
 	}
 
-	edges, err := s.relatedEdges(ctx, seedEntries)
+	edges, err := s.relatedEdges(ctx, seedEntries, includePrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +118,7 @@ func (s *LongTermStore) RelatedEntries(ctx context.Context, seeds []string, limi
 	out := make([]Entry, 0, len(order))
 	for _, id := range order {
 		e, err := s.GetEntry(ctx, id)
-		if err != nil || e.Status != EntryStatusActive {
+		if err != nil || e.Status != EntryStatusActive || (!includePrivate && e.Visibility == VisibilityPrivate) {
 			continue
 		}
 		out = append(out, e)
@@ -122,13 +128,17 @@ func (s *LongTermStore) RelatedEntries(ctx context.Context, seeds []string, limi
 
 // relatedEdges collects the one-hop edges out of the seeds. Each kind is one
 // indexed lookup; the three overlap, and the caller merges them.
-func (s *LongTermStore) relatedEdges(ctx context.Context, seeds []Entry) ([]Edge, error) {
+func (s *LongTermStore) relatedEdges(ctx context.Context, seeds []Entry, includePrivate bool) ([]Edge, error) {
+	visClause := ` AND visibility != 'private'`
+	if includePrivate {
+		visClause = ``
+	}
 	var edges []Edge
 	for _, seed := range seeds {
 		if prefix := keyPrefix(seed.AttrKey); prefix != "" {
 			rows, err := s.db.QueryContext(ctx,
 				`SELECT entry_id FROM memory_entries
-				 WHERE status = 'active' AND subject = ? AND attr_key LIKE ? ESCAPE '\' AND attr_key != ? AND entry_id != ?`,
+				 WHERE status = 'active'`+visClause+` AND subject = ? AND attr_key LIKE ? ESCAPE '\' AND attr_key != ? AND entry_id != ?`,
 				seed.Subject, escapeLike(prefix)+"%", seed.AttrKey, seed.EntryID)
 			if err != nil {
 				return nil, err
@@ -148,7 +158,7 @@ func (s *LongTermStore) relatedEdges(ctx context.Context, seeds []Entry) ([]Edge
 			}
 			rows, err := s.db.QueryContext(ctx,
 				`SELECT entry_id FROM memory_entries
-				 WHERE status = 'active' AND source_ids LIKE ? ESCAPE '\' AND entry_id != ?`,
+				 WHERE status = 'active'`+visClause+` AND source_ids LIKE ? ESCAPE '\' AND entry_id != ?`,
 				`%"`+escapeLike(source)+`"%`, seed.EntryID)
 			if err != nil {
 				return nil, err
@@ -166,7 +176,7 @@ func (s *LongTermStore) relatedEdges(ctx context.Context, seeds []Entry) ([]Edge
 			start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC).Unix()
 			rows, err := s.db.QueryContext(ctx,
 				`SELECT entry_id FROM memory_entries
-				 WHERE status = 'active' AND subject = ? AND observed_at >= ? AND observed_at < ? AND entry_id != ?`,
+				 WHERE status = 'active'`+visClause+` AND subject = ? AND observed_at >= ? AND observed_at < ? AND entry_id != ?`,
 				seed.Subject, start, start+24*60*60, seed.EntryID)
 			if err != nil {
 				return nil, err

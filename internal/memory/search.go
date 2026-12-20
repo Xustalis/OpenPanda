@@ -54,6 +54,9 @@ type SearchOptions struct {
 	// IncludeOutbox adds this node's own episodic writes that have not been
 	// flushed to the primary yet, so a replica reads what it just wrote.
 	IncludeOutbox bool
+	// IncludePrivate opts in to local owner-private rows. Must ONLY be set for
+	// local owner-interactive queries, never for outbound/agent/P2P paths.
+	IncludePrivate bool
 }
 
 type searchCand struct {
@@ -170,7 +173,7 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 			meta, ok = outboxDocs[c.id]
 		}
 		if !ok {
-			meta, ok = s.resolveDoc(ctx, c.id, c.kind)
+			meta, ok = s.resolveDoc(ctx, c.id, c.kind, opts.IncludePrivate)
 		}
 		if !ok || meta.content == "" {
 			continue
@@ -241,8 +244,8 @@ const outboxSearchLimit = 50
 // their vector is computed now, for this search only.
 func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, queryVec []byte, cands map[string]*searchCand, order *[]string) map[string]docMeta {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT payload_json FROM memory_sync_outbox
-		 WHERE op_kind = 'event' AND flushed_at = 0 ORDER BY created_at DESC LIMIT ?`, outboxSearchLimit)
+		`SELECT idempotency_key, op_kind, payload_json, created_at FROM memory_sync_outbox
+		 WHERE op_kind IN ('event', 'quick_capture') AND flushed_at = 0 ORDER BY created_at DESC LIMIT ?`, outboxSearchLimit)
 	if err != nil {
 		return nil
 	}
@@ -254,12 +257,23 @@ func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, quer
 	}
 	docs := make(map[string]docMeta)
 	for rows.Next() {
-		var raw string
-		if rows.Scan(&raw) != nil {
+		var key, opKind, raw string
+		var createdAt int64
+		if rows.Scan(&key, &opKind, &raw, &createdAt) != nil {
 			continue
 		}
 		var body outboxEvent
-		if json.Unmarshal([]byte(raw), &body) != nil || body.EventID == "" {
+		if opKind == "quick_capture" {
+			body = outboxEvent{
+				EventID:     key,
+				Kind:        "quick_capture",
+				Scope:       "user",
+				Subject:     "user",
+				OriginClass: string(OriginOwner),
+				Payload:     raw,
+				CreatedAt:   createdAt,
+			}
+		} else if json.Unmarshal([]byte(raw), &body) != nil || body.EventID == "" {
 			continue
 		}
 		if _, exists := cands[body.EventID]; exists {
@@ -486,7 +500,7 @@ func (m docMeta) hasProject(key string) bool {
 // resolveDoc loads the content and ranking metadata of one indexed document.
 // An empty kind (a vector-only candidate the lexical path never saw) is
 // resolved from the index, then by trying each kind.
-func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMeta, bool) {
+func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string, includePrivate bool) (docMeta, bool) {
 	if kind == "" {
 		var indexed string
 		if err := s.db.QueryRowContext(ctx, `SELECT kind FROM memory_fts WHERE doc_id = ? LIMIT 1`, id).Scan(&indexed); err == nil {
@@ -495,7 +509,7 @@ func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMet
 	}
 	if kind == "" {
 		for _, k := range []string{"entry", "event", "episode", "fact"} {
-			if m, ok := s.resolveDoc(ctx, id, k); ok {
+			if m, ok := s.resolveDoc(ctx, id, k, includePrivate); ok {
 				return m, true
 			}
 		}
@@ -508,13 +522,17 @@ func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMet
 		}
 		return docMeta{kind: kind, subject: subject, content: content, ts: ts}, true
 	}
+	visClause := ` AND visibility!='private'`
+	if includePrivate {
+		visClause = ``
+	}
 	switch kind {
 	case "event":
 		var m docMeta
 		var origin string
 		m.kind = "event"
 		err := s.db.QueryRowContext(ctx,
-			`SELECT payload_json, subject, created_at, origin_class FROM memory_events WHERE event_id = ? AND deleted_at = 0`, id).
+			`SELECT payload_json, subject, created_at, origin_class FROM memory_events WHERE event_id = ? AND deleted_at = 0`+visClause, id).
 			Scan(&m.content, &m.subject, &m.ts, &origin)
 		m.importance = eventImportance(OriginClass(origin), m.content)
 		return m, err == nil
@@ -524,7 +542,7 @@ func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMet
 		var projects string
 		m.kind = "entry"
 		err := s.db.QueryRowContext(ctx,
-			`SELECT content, subject, importance, observed_at, updated_at, project_keys FROM memory_entries WHERE entry_id = ? AND status = 'active'`, id).
+			`SELECT content, subject, importance, observed_at, updated_at, project_keys FROM memory_entries WHERE entry_id = ? AND status = 'active'`+visClause, id).
 			Scan(&m.content, &m.subject, &m.importance, &observed, &updated, &projects)
 		m.ts = observed
 		if m.ts == 0 {
@@ -537,14 +555,14 @@ func (s *LongTermStore) resolveDoc(ctx context.Context, id, kind string) (docMet
 		m.kind = "episode"
 		m.subject = "episode"
 		err := s.db.QueryRowContext(ctx,
-			`SELECT summary, granularity, created_at FROM memory_episodes WHERE episode_id = ?`, id).
+			`SELECT summary, granularity, created_at FROM memory_episodes WHERE episode_id = ?`+visClause, id).
 			Scan(&m.content, &m.granularity, &m.ts)
 		return m, err == nil
 	case "fact":
 		var m docMeta
 		m.kind = "fact"
 		err := s.db.QueryRowContext(ctx,
-			`SELECT content, scope, updated_at FROM memory_facts WHERE fact_id = ? AND valid_to = 0`, id).
+			`SELECT content, scope, updated_at FROM memory_facts WHERE fact_id = ? AND valid_to = 0`+visClause, id).
 			Scan(&m.content, &m.subject, &m.ts)
 		return m, err == nil
 	}

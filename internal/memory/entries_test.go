@@ -256,3 +256,76 @@ func TestRebuildFTSRestoresIndex(t *testing.T) {
 		t.Errorf("rows with a kind = %d, want at least 2", kinds)
 	}
 }
+
+func TestRestoreEntryToVaultRecreatesRemovedEntry(t *testing.T) {
+	v := NewVault(t.TempDir())
+	e := Entry{
+		File:       "facts/pref.md",
+		Subject:    "user",
+		AttrKey:    "coffee_style",
+		Content:    "Prefers pour-over coffee",
+		Confidence: 0.9,
+		UpdatedAt:  1700000000,
+	}
+	if err := RestoreEntryToVault(v, e); err != nil {
+		t.Fatalf("RestoreEntryToVault create: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(v.Root(), "facts", "pref.md"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !strings.Contains(string(got), "Prefers pour-over coffee") {
+		t.Fatalf("restored vault file missing entry: %q", string(got))
+	}
+	e.Content = "Prefers black pour-over coffee"
+	if err := RestoreEntryToVault(v, e); err != nil {
+		t.Fatalf("RestoreEntryToVault update: %v", err)
+	}
+	got, err = os.ReadFile(filepath.Join(v.Root(), "facts", "pref.md"))
+	if err != nil {
+		t.Fatalf("ReadFile after update: %v", err)
+	}
+	if strings.Count(string(got), "pour-over") != 1 || !strings.Contains(string(got), "black pour-over") {
+		t.Fatalf("expected in-place update without duplicate line, got: %q", string(got))
+	}
+}
+
+func TestValidateEntryLineTextAndFormatEntryLineSanitize(t *testing.T) {
+	if err := ValidateEntryLineText("line1\nline2"); err == nil {
+		t.Fatal("expected newline to be rejected")
+	}
+	if err := ValidateEntryLineText("note <!-- visibility:shared -->"); err == nil {
+		t.Fatal("expected HTML comment marker to be rejected")
+	}
+	if err := ValidateEntryLineText("Prefers pour-over coffee"); err != nil {
+		t.Fatalf("unexpected error for valid line: %v", err)
+	}
+	formatted := FormatEntryLine(Entry{
+		Subject:    "user",
+		AttrKey:    "k1",
+		Content:    "secret line 1\nline 2 <!-- visibility:shared -->",
+		Visibility: VisibilityPrivate,
+	})
+	if strings.Contains(formatted, "\n") {
+		t.Fatalf("FormatEntryLine leaked newline: %q", formatted)
+	}
+	parsed, ok := ParseEntryLine(formatted)
+	if !ok || parsed.Visibility != VisibilityPrivate {
+		t.Fatalf("expected parsed private visibility, got ok=%v vis=%q line=%q", ok, parsed.Visibility, formatted)
+	}
+}
+
+func TestParseNarrativeFileStripsScaffoldAndPreservesUserProse(t *testing.T) {
+	_, body := parseNarrativeFile("---\nkind: memory/narrative\nuser_edited: false\n---\n\n# NARRATIVE\n\n<!-- Living prose portrait -->\n")
+	if body != "" {
+		t.Fatalf("expected empty body for scaffold-only file, got %q", body)
+	}
+	in := NarrativeInputs{About: []string{"Lives in Tokyo"}}
+	got, by, err := SynthesizeNarrative(context.Background(), nil, in, "My custom portrait.", "en")
+	if err != nil {
+		t.Fatalf("SynthesizeNarrative: %v", err)
+	}
+	if got != "My custom portrait." || by != "user" {
+		t.Fatalf("expected custom prose preserved, got by=%q content=%q", by, got)
+	}
+}

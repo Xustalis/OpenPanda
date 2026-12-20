@@ -42,10 +42,11 @@ var InteractionLookupTable = [3][3][3]InteractionMode{
 		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // partially reversible
 		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // fully reversible
 	},
-	// Familiarity = HIGH (2)
+	// Familiarity = HIGH (2): domain experts keep light steering on partially
+	// reversible low-blast work rather than silent auto-convergence.
 	{
 		{ModeTranslateAndEscalate, ModeTranslateAndEscalate, ModeTranslateAndEscalate}, // irreversible
-		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // partially reversible
+		{ModeRecommendSingle, ModeRecommendSingle, ModeTranslateAndEscalate},           // partially reversible
 		{ModeConvergeAndProceed, ModeRecommendSingle, ModeTranslateAndEscalate},        // fully reversible
 	},
 }
@@ -68,6 +69,16 @@ func RouteInteractionTable(familiarityTier, reversibilityTier, blastRadiusTier i
 // via the deterministic 3x3x3 InteractionLookupTable.
 // blastRadius is "low" | "medium" | "high".
 func RouteInteraction(domainFamiliarity float64, reversible bool, blastRadius string) InteractionMode {
+	rev := "irreversible"
+	if reversible {
+		rev = "reversible"
+	}
+	return RouteInteraction3Tier(domainFamiliarity, rev, blastRadius)
+}
+
+// RouteInteraction3Tier indexes the full 3x3x3 InteractionLookupTable using
+// explicit 3-tier reversibility ("irreversible" | "partially_reversible" | "reversible").
+func RouteInteraction3Tier(domainFamiliarity float64, reversibility string, blastRadius string) InteractionMode {
 	famTier := 1
 	if domainFamiliarity < 0.45 {
 		famTier = 0
@@ -75,8 +86,11 @@ func RouteInteraction(domainFamiliarity float64, reversible bool, blastRadius st
 		famTier = 2
 	}
 	revTier := 0
-	if reversible {
+	switch strings.ToLower(strings.TrimSpace(reversibility)) {
+	case "reversible", "fully_reversible", "full":
 		revTier = 2
+	case "partially_reversible", "partial":
+		revTier = 1
 	}
 	radTier := 1
 	switch strings.ToLower(strings.TrimSpace(blastRadius)) {
