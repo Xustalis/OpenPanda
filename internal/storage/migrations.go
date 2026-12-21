@@ -135,6 +135,9 @@ var migrations = []Migration{
 	{Version: 98, Name: "peer_group_events", Apply: migrateV98},
 	{Version: 99, Name: "add_hot_path_indexes", Apply: migrateV99},
 	{Version: 100, Name: "add_v020_partner_hot_path_indexes", Apply: migrateV100},
+	{Version: 101, Name: "egress_pause_and_source_privacy", Apply: migrateV101},
+	{Version: 102, Name: "device_sessions", Apply: migrateV102},
+	{Version: 103, Name: "proactive_adoption_events", Apply: migrateV103},
 }
 
 // migrateV100 adds missing hot-path indexes for living-partner, peer-note,

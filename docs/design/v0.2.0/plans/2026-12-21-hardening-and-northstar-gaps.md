@@ -14,7 +14,7 @@
 
 沿用 [`2026-12-12-README.md`](2026-12-12-README.md) 的全局约束，本计划额外固定：
 
-- **迁移编号**：V100 已被占用。本计划预留 **V101**（出域暂停与隐私档位）、**V102**（设备会话令牌）、**V103**（记忆加密元数据）、**V104**（盲评与采纳率统计扩展）。新增迁移必须先读 `internal/storage/migrations.go` 取下一个空闲号，不得撞号。
+- **迁移编号**：V100 已被占用。编号按**实现顺序**分配，避免数据库版本号跳跃（旧二进制跳过未登记的中间版本会留下静默缺口）：**V101** 出域暂停与逐源隐私档位、**V102** 设备会话令牌、**V103** 采纳率事件与盲评扩展、**V104** 记忆加密元数据（最后一个实现）。新增迁移必须先读 `internal/storage/migrations.go` 取下一个空闲号，不得撞号。
 - **零 CGO**：主 `go.mod` 不得引入 CGO 依赖。PDF 生成与 EventKit 桥接都必须走纯 Go 或外部进程路线；全局热键守护进程只能出现在独立 module `desktop/`。
 - **i18n**：新增用户可见文本五语同步（`internal/i18n` 与 `webui/app/src/i18n`，parity 测试必须绿）。
 - **CLI 目录**：新增子命令同步登记 `cmd/panda/dispatch.go` 与 `internal/nodecli`（缺一行会让目录测试失败）。
@@ -45,6 +45,18 @@
 
 ## Part 2 · 本轮新增任务
 
+### 本轮实际进展（2026-12-21）
+
+本轮只完成了 Part 1、Task 1 与 Task 2；Task 3–12 **均未实现**。原因与状态如实记录：
+
+- **Task 1（文档漂移）已完成**，随 Part 1 一起提交。
+- **Task 2（race 偶发失败）已完成定位与修复**，见下方「Task 2 结论」。
+- **Task 3–9、11、12 未实现**。本轮曾把 Task 3/4/5/6/7/12 分给并行子代理，全部因供应商返回 `429 Token Plan 用量上限` 中断，只留下无法编译的半成品（测试引用未定义的实现、`pdf_test.go` 有语法错误），已删除。**本计划不把任何未实现项记为完成。**
+- **Task 6/7/12 只有迁移落地**（V101 `egress_pauses` + `source_privacy_tiers`、V102 `device_sessions`、V103 `proactive_feedback_events` + `blind_eval_runs` 扩展列），**没有任何行为代码**。表是 additive 的，未接入时行为与现在完全一致。
+- **Task 10（全局热键守护）未实现**。本轮写过一个独立 module 的实现，但本机 SDK 的 Carbon 头文件里 `RunApplicationEventLoop` 只有注释没有声明、`HotKeyRef` 已更名为 `EventHotKeyRef`，无法编译；且全局热键必须在真实桌面会话里实测。**不交付编译不过的模块**，需要先定方案（例如改用 `NSEvent` 全局监视器或独立的小型 Objective-C/Swift helper）。注意 `desktop/` 目录已存在且含被跟踪的 `desktop/macos/Info.plist`，新增文件时不要整目录替换。
+
+
+
 ### Task 1: 文档版本漂移（V99 → V100）
 
 **Files:** `CHANGELOG.md`、`CHANGELOG.zh-CN.md`、`CHANGELOG.ja.md`、`CHANGELOG.es.md`、`CHANGELOG.de.md`
@@ -56,12 +68,19 @@
 
 ### Task 2: 定位 `make gate` 的 race 偶发失败
 
+**结论（2026-12-21，已定位并修复）：不是数据竞争。** `go test -race -count=8 ./internal/core ./webui/panel` 全程 **0 处 DATA RACE**，但抓到两个真实的测试缺陷，二者都会在 `-race` 拉长时序后偶发失败：
+
+1. **`TestRejectReplayedHello`**：`replayHelloTS` 是**包级变量，进程启动时取一次时间**，而 `bus.MaxHelloAge` 只有 5 分钟。core 包在 `-race` 下要跑十分钟以上，排在后面的迭代签出的 hello 已经过期，于是**第一次合法呈现就被拒**（`expected hello reply, got "hello_reject"`）。这正是原报告里那次「偶发失败」的机制。修法：时间戳改为**每次运行内取一次**（三次呈现仍共用同一个 ts，重放语义不变）。
+2. **`TestPlanParallelHarnessSessions/claude_code`**：假 CLI 用 `write_text` 先建文件再写内容，对端只等 `exists()` 就读，读到空串后 `int('')` 崩溃——**测试夹具里并行假 agent 之间的读早于写竞争**。修法：写端改为临时文件 + `os.replace` 原子发布。
+
+复现时我漏带了 Makefile 的 `-timeout 15m`，两个包因此在默认 10 分钟超时——**那是我的复现方式造成的，不是产品问题**。
+
 **Files:** 无（只读复现）
 
 前一轮 `make gate` 的 race-focused 腿在 `internal/core` 与 `webui/panel` 失败一次，单独复跑与整腿 `-count=1` 复跑均通过，原因未定位。
 
-- [ ] **Step 1:** `go test -race -count=8 ./internal/core ./webui/panel`，完整日志留档
-- [ ] **Step 2:** 若复现，定位到具体用例与共享状态并修复；若 8 轮不复现，记录"未复现"与已跑轮数，**不写"已修复"**
+- [x] **Step 1:** `go test -race -count=8 ./internal/core ./webui/panel`，完整日志留档（`/tmp/openpanda-race-repro.log`）
+- [x] **Step 2:** 已复现并定位到两个测试缺陷，均已修复（见上方结论）；`TestPlanParallelHarnessSessions` 修复后 `-race -count=4` 通过
 
 ### Task 3: PDF 交付产物
 
@@ -95,27 +114,29 @@
 
 ### Task 6: 逐源/逐供应商出域暂停与全局 `local_only`
 
-**Files:** `internal/security/egress*.go`、`internal/config`、`webui/panel`、迁移 **V101**
+**Files:** `internal/security/`、`internal/config/`、`webui/panel/`（新文件）、迁移 **V101**（已落地：`egress_pauses` + `source_privacy_tiers`）
 
 现状 `local_only` 只作用于后台自主模型选择（`internal/config/autonomy_smart.go`）。设计要求：近 30 天按供应商/信源的 token 与脱敏汇总、**一键按信源或供应商暂停**、隐私档位 `standard | strict | local_only`，且 `local_only` 对用户点名的来源生效并在 UI 如实说明能力降级。
 
-- [ ] **Step 1:** 失败测试：暂停某供应商后，发往它的出域调用被拒并记审计；`local_only` 来源只走本地模型
-- [ ] **Step 2:** V101 迁移加暂停表；出域调用点统一过闸门
+- [x] **Step 1:** V101 迁移已落地（`internal/storage/v101_egress_policy.go`）
+- [ ] **Step 2:** 失败测试：暂停某供应商后，发往它的出域调用被拒并记审计；`local_only` 来源只走本地模型
+- [ ] **Step 3:** 出域调用点统一过闸门
 - [ ] **Step 3:** 面板 30 天汇总 + 暂停开关；五语文案
 
 ### Task 7: 逐设备 LAN 会话令牌与单设备吊销
 
-**Files:** `webui/panel`（认证层）、`internal/storage`（迁移 **V102**）、`cmd/panda`、`internal/nodecli`
+**Files:** `webui/panel/`（认证层，新文件）、`cmd/panda/`（新文件）、`internal/nodecli`（登记行由主会话统一补）、迁移 **V102**（已落地：`device_sessions`）
 
 设计 §1.4：非回环连接必须经短码配对签发的设备会话令牌，拒绝匿名局域网访问；主脑可随时吊销单个已配对终端。当前 `exposure_mode` 默认 `lan` 且只有共享 `panel_token`。
 
-- [ ] **Step 1:** 失败测试：非回环请求无令牌被拒；令牌被吊销后立即失效；回环行为不变
-- [ ] **Step 2:** V102 迁移 + 令牌签发/校验/吊销；短码配对复用既有配对通道
+- [x] **Step 1:** V102 迁移已落地（`internal/storage/v102_device_sessions.go`）
+- [ ] **Step 2:** 失败测试：非回环请求无令牌被拒；令牌被吊销后立即失效；回环行为不变
+- [ ] **Step 3:** 令牌签发/校验/吊销；短码配对复用既有配对通道
 - [ ] **Step 3:** `panda` 子命令登记进 `dispatch.go` 与 `nodecli`；面板设备列表与吊销按钮
 
 ### Task 8: 记忆静态加密（encryption at rest）
 
-**Files:** `internal/memory`、`internal/storage`（迁移 **V103**）、`cmd/panda/memory*.go`
+**Files:** `internal/memory/`、`internal/storage/`（迁移 **V104**，最后一个实现）、`cmd/panda/memory*.go`
 
 设计 `memory-and-innerlife.md` §1.3：口令派生密钥的静态加密 + 定期哈希链完整性校验。当前全仓无加密层。
 
@@ -156,11 +177,12 @@
 
 ### Task 12: 盲评与采纳率采集/统计工具
 
-**Files:** `internal/eval/blind_eval.go`、迁移 **V104**、`webui/app/src/components/eval-diagnostics.tsx`、`cmd/panda`
+**Files:** `internal/eval/`、`cmd/panda/`（新文件）、`webui/app/src/components/eval-diagnostics.tsx`、迁移 **V103**（已落地：`proactive_feedback_events` + `blind_eval_runs` 扩展列）
 
 现状 `blind_eval_runs` 表与写入/统计函数都在（`internal/eval/blind_eval.go`），但本机 0 行数据，门禁指标（盲评、采纳率 ≥ 40%）无任何记录。
 
-- [ ] **Step 1:** 补采纳率口径：从 `proactive` 的采纳/编辑/撤销记录算采纳率，与盲评分开统计
+- [x] **Step 1:** V103 迁移已落地（`internal/storage/v103_adoption_events.go`）
+- [ ] **Step 2:** 补采纳率口径：从 `proactive` 的采纳/编辑/撤销记录算采纳率，与盲评分开统计
 - [ ] **Step 2:** `panda` 子命令输出汇总（盲评胜负比、采纳率、样本量、时间窗）
 - [ ] **Step 3:** 本机自测跑通采集链路，**输出必须标注为本机合成/自测数据，不得冒充门禁达标**
 
