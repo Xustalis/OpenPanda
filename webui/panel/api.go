@@ -465,3 +465,32 @@ func (h *handler) createProject(w http.ResponseWriter, r *http.Request) {
 	entries, chars := h.projectMemorySize(p.Name)
 	writeJSON(w, projectView{Project: p, Active: enter, Entries: entries, Chars: chars})
 }
+
+// registerPrivacyRoutes adds the egress-privacy and device-session routes to a
+// panel mux.
+//
+// NOT WIRED: New() does not call this yet, and deviceAuthHandler is not in the
+// auth chain, so neither the routes nor the device gate are served. Enabling
+// them is a deliberate decision, not an oversight: the gate keys on the
+// request's RemoteAddr, and 128 existing panel tests build requests through
+// httptest.NewRequest, whose default RemoteAddr is a non-loopback address, so
+// wiring it as-is refuses all of them. Until that contract is settled —
+// per-request enforcement with a test migration, or enforcement tied to the
+// panel's bind address — nothing here changes production behaviour.
+func (h *handler) registerPrivacyRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/privacy/egress", h.privacySummary)
+	mux.HandleFunc("POST /api/privacy/pause", h.privacySetPause)
+	mux.HandleFunc("POST /api/privacy/tier", h.privacySetTier)
+	mux.HandleFunc("GET /api/devices", h.listDevices)
+	mux.HandleFunc("POST /api/devices/pair", h.createDevicePair)
+	mux.HandleFunc("POST /api/devices/pair/claim", h.claimDevicePair)
+	mux.HandleFunc("POST /api/devices/{id}/revoke", h.revokeDevice)
+}
+
+// deviceAuthHandler is the auth middleware hook: it wraps the panel's existing
+// auth chain with the per-device session gate, so a non-loopback console
+// connection must carry a live device token before the panel token is even
+// consulted. Loopback requests pass through unchanged.
+func (h *handler) deviceAuthHandler(next http.Handler) http.Handler {
+	return h.deviceSessionGate(next)
+}
