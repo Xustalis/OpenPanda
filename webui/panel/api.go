@@ -477,6 +477,8 @@ func (h *handler) createProject(w http.ResponseWriter, r *http.Request) {
 // wiring it as-is refuses all of them. Until that contract is settled —
 // per-request enforcement with a test migration, or enforcement tied to the
 // panel's bind address — nothing here changes production behaviour.
+//
+//lint:ignore U1000 deliberately not wired; see the note below and the gate decision in plan 6
 func (h *handler) registerPrivacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/privacy/egress", h.privacySummary)
 	mux.HandleFunc("POST /api/privacy/pause", h.privacySetPause)
@@ -491,6 +493,8 @@ func (h *handler) registerPrivacyRoutes(mux *http.ServeMux) {
 // auth chain with the per-device session gate, so a non-loopback console
 // connection must carry a live device token before the panel token is even
 // consulted. Loopback requests pass through unchanged.
+//
+//lint:ignore U1000 deliberately not wired; see the note above
 func (h *handler) deviceAuthHandler(next http.Handler) http.Handler {
 	return h.deviceSessionGate(next)
 }
