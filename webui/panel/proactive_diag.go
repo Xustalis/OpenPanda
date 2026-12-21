@@ -61,9 +61,9 @@ func (h *handler) assistantProactiveDiagnostics(w http.ResponseWriter, r *http.R
 		subscriptions = 0
 	}
 	runnerActive := false
-	var leaseUntil int64
-	if err := h.db.QueryRowContext(r.Context(), `SELECT COALESCE(MAX(lease_until), 0) FROM brain_lease`).Scan(&leaseUntil); err == nil {
-		runnerActive = leaseUntil > time.Now().Unix()
+	var lastHeartbeat int64
+	if err := h.db.QueryRowContext(r.Context(), `SELECT COALESCE(MAX(last_heartbeat_at), 0) FROM brain_lease`).Scan(&lastHeartbeat); err == nil && lastHeartbeat > 0 {
+		runnerActive = time.Now().Unix()-lastHeartbeat <= int64(core.DefaultBrainOfflineAfter/time.Second)
 	}
 	writeJSON(w, map[string]any{
 		"ok":          true,

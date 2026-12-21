@@ -201,6 +201,14 @@ func (h *handler) assistantCreateGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("unknown action_class"))
 		return
 	}
+	scopeJSON := strings.TrimSpace(req.ScopeJSON)
+	if scopeJSON == "" {
+		scopeJSON = "{}"
+	}
+	if !json.Valid([]byte(scopeJSON)) {
+		writeErr(w, http.StatusBadRequest, errors.New("scope_json must be valid JSON"))
+		return
+	}
 	var ttl time.Duration
 	if req.TTLHours < 0 {
 		writeErr(w, http.StatusBadRequest, errors.New("ttl_hours must not be negative"))
@@ -209,7 +217,7 @@ func (h *handler) assistantCreateGrant(w http.ResponseWriter, r *http.Request) {
 	if req.TTLHours > 0 {
 		ttl = time.Duration(req.TTLHours) * time.Hour
 	}
-	grant, err := defense.NewGrantStore(h.db).CreateUserGrant(r.Context(), className, req.ScopeJSON, ttl, "user_confirmed")
+	grant, err := defense.NewGrantStore(h.db).CreateUserGrant(r.Context(), className, scopeJSON, ttl, "user_confirmed")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return

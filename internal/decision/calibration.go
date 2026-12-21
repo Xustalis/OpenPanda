@@ -142,13 +142,48 @@ func (e *Engine) ProposeProtectedRelationship(ctx context.Context, name, relatio
 }
 
 // ConfirmProtectedRelationship activates deterministic hard-constraint protection
-// for a proposed relationship after explicit user confirmation.
+// for a proposed relationship after explicit user confirmation. When personID
+// is not already known, it registers a confirmed entry for that ID so the
+// console's manual confirmation form works without a prior proposal.
 func (e *Engine) ConfirmProtectedRelationship(ctx context.Context, personID string) error {
+	personID = strings.TrimSpace(personID)
+	if personID == "" {
+		return fmt.Errorf("decision: protected relationship person id is required")
+	}
 	_, err := e.db.ExecContext(ctx,
-		`UPDATE protected_relationships SET status = 'confirmed', updated_at = ? WHERE person_id = ?`,
-		e.now().Unix(), strings.TrimSpace(personID),
+		`INSERT INTO protected_relationships(person_id, name, relation, status, note, updated_at)
+		 VALUES(?, ?, '', 'confirmed', '', ?)
+		 ON CONFLICT(person_id) DO UPDATE SET status = 'confirmed', updated_at = excluded.updated_at`,
+		personID, personID, e.now().Unix(),
 	)
 	return err
+}
+
+// ListProtectedRelationships returns proposed and confirmed protected people so
+// the console can surface proposals for explicit confirmation. Ranking still
+// uses ListConfirmedProtectedRelationships and never honors unconfirmed rows.
+func (e *Engine) ListProtectedRelationships(ctx context.Context) ([]ProtectedRelationship, error) {
+	if e == nil || e.db == nil {
+		return nil, nil
+	}
+	rows, err := e.db.QueryContext(ctx,
+		`SELECT person_id, name, relation, status, note, updated_at
+		 FROM protected_relationships
+		 WHERE status IN ('proposed', 'confirmed')
+		 ORDER BY CASE status WHEN 'proposed' THEN 0 ELSE 1 END, name ASC, person_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProtectedRelationship
+	for rows.Next() {
+		var pr ProtectedRelationship
+		if err := rows.Scan(&pr.PersonID, &pr.Name, &pr.Relation, &pr.Status, &pr.Note, &pr.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, pr)
+	}
+	return out, rows.Err()
 }
 
 // ListConfirmedProtectedRelationships returns all user-confirmed protected people.

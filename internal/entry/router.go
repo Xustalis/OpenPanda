@@ -158,14 +158,20 @@ func ParseOutput(raw string) (Output, error) {
 		return Output{}, fmt.Errorf("entry: empty model output")
 	}
 
-	// Strip markdown fences the model may wrap the JSON in.
-	raw = stripFences(raw)
-
-	// Fast path: the whole text is a structured directive.
-	if out, ok, err := decodeEnvelope(raw); err != nil {
-		return Output{}, err
-	} else if ok {
-		return out, nil
+	// Try the response as-is first. A fenced body is only unwrapped when it is
+	// itself a JSON object (a directive the model wrapped in ```json); a fenced
+	// prose or code answer must stay intact, including its closing fence and
+	// everything after it.
+	bodies := []string{raw}
+	if fenced, ok := fencedJSONBody(raw); ok {
+		bodies = append(bodies, fenced)
+	}
+	for _, body := range bodies {
+		if out, ok, err := decodeEnvelope(body); err != nil {
+			return Output{}, err
+		} else if ok {
+			return out, nil
+		}
 	}
 
 	// The model sometimes prefixes a structured directive with prose — a short
@@ -193,15 +199,17 @@ func ParseOutput(raw string) (Output, error) {
 	// scope and target were lost, and the runtime dispatches the wrong work.
 	// Strict decoding turns that into a refusal, which the ask loop retries
 	// through the task_submit tool — a path that cannot truncate mid-message.
-	if strings.HasPrefix(raw, "{") && declaresDirectiveKind(raw) {
-		if fixed, ok := closeTruncatedJSON(raw); ok {
-			if out, ok, err := decodeRepairedEnvelope(fixed); err != nil {
-				return Output{}, err
-			} else if ok {
-				return out, nil
+	for _, body := range bodies {
+		if strings.HasPrefix(body, "{") && declaresDirectiveKind(body) {
+			if fixed, ok := closeTruncatedJSON(body); ok {
+				if out, ok, err := decodeRepairedEnvelope(fixed); err != nil {
+					return Output{}, err
+				} else if ok {
+					return out, nil
+				}
 			}
+			return Output{}, ErrDirectiveProse
 		}
-		return Output{}, ErrDirectiveProse
 	}
 
 	// Nothing parsed, yet the text still announces a directive: the model wrote
@@ -348,21 +356,27 @@ func resolveEnvelopeKind(envelope envelopeBody) (Output, bool, error) {
 	}
 }
 
-// stripFences removes a surrounding ```json / ``` fence if present.
-func stripFences(s string) string {
+// fencedJSONBody returns the body of a ```json fence only when that body is a
+// JSON object. Fenced prose or source code is not a directive wrapper and is
+// left alone.
+func fencedJSONBody(s string) (string, bool) {
 	if !strings.HasPrefix(s, "```") {
-		return s
+		return "", false
 	}
-	// Drop the opening fence line (optionally ```json).
 	rest := s[3:]
 	if i := strings.IndexByte(rest, '\n'); i >= 0 {
 		rest = rest[i+1:]
+	} else {
+		return "", false
 	}
-	// Drop the trailing closing fence.
 	if idx := strings.LastIndex(rest, "```"); idx >= 0 {
-		rest = strings.TrimSpace(rest[:idx])
+		rest = rest[:idx]
 	}
-	return rest
+	rest = strings.TrimSpace(rest)
+	if !strings.HasPrefix(rest, "{") {
+		return "", false
+	}
+	return rest, true
 }
 
 // extractJSONObject returns the first balanced JSON object in s — from the

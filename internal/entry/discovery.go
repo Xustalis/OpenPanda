@@ -12,6 +12,22 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
+// discoveryAliases bridges common Chinese capability words to the English
+// vocabulary tool names and descriptions use, so tool_search works for a
+// Chinese request even though the tool catalog is written in English.
+var discoveryAliases = []struct{ zh, en string }{
+	{"记住", "memory add remember"}, {"忘记", "memory remove forget"}, {"记忆", "memory"},
+	{"回忆", "memory search recall"}, {"队列", "queue taskq task"}, {"待办", "task taskq"},
+	{"提醒", "reminder"}, {"日程", "calendar schedule"}, {"日历", "calendar"},
+	{"模型", "model"}, {"状态", "status"}, {"系统", "system"}, {"时间", "time"},
+	{"天气", "weather"}, {"网页", "web fetch"}, {"抓取", "fetch"}, {"搜索", "search"},
+	{"技能", "skill"}, {"文档", "document"}, {"工作区", "workspace"}, {"目标", "goal"},
+	{"计划", "plan"}, {"决策", "decision"}, {"电脑", "computer"}, {"桌面", "computer"},
+	{"浏览器", "browser ego_browser"}, {"代理", "proxy"}, {"承诺", "commitment"},
+	{"意图", "intent"}, {"项目", "project"}, {"卡片", "card"}, {"伙伴", "partner"},
+	{"安装", "install"}, {"删除", "delete remove"},
+}
+
 // EnableDiscovery narrows schemas on this request's private registry, while
 // leaving execution and permission metadata intact. Discovery is reversible
 // and additive: an unfamiliar capability can always be found by catalog page.
@@ -47,7 +63,13 @@ func (r *Registry) bindDiscoveryTool() {
 				score int
 			}
 			items := make([]item, 0)
-			tokens := util.Tokenize(query)
+			expanded := query
+			for _, alias := range discoveryAliases {
+				if strings.Contains(query, alias.zh) {
+					expanded += " " + alias.en
+				}
+			}
+			tokens := util.Tokenize(expanded)
 			for name, t := range r.tools {
 				if name == "tool_search" {
 					continue

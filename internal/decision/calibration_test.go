@@ -101,3 +101,50 @@ func TestDecisionColdStartDeliberateFilterProtectedListAndReplay(t *testing.T) {
 		t.Fatalf("unexpected ReplayCalibration report: %+v", rep)
 	}
 }
+
+func TestProtectedRelationshipListAndManualConfirm(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	eng := NewEngine(db)
+
+	proposed, err := eng.ProposeProtectedRelationship(ctx, "张教授", "导师", "长期合作")
+	if err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	if err := eng.ConfirmProtectedRelationship(ctx, "manual-person"); err != nil {
+		t.Fatalf("manual confirm: %v", err)
+	}
+	if err := eng.ConfirmProtectedRelationship(ctx, "  "); err == nil {
+		t.Fatal("empty person id must be rejected")
+	}
+
+	all, err := eng.ListProtectedRelationships(ctx)
+	if err != nil {
+		t.Fatalf("list all: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("list all = %+v, want proposed + manual confirmed", all)
+	}
+	if all[0].PersonID != proposed.PersonID || all[0].Status != "proposed" {
+		t.Fatalf("proposed relationship must be listed first: %+v", all)
+	}
+	if all[1].PersonID != "manual-person" || all[1].Status != "confirmed" || all[1].Name != "manual-person" {
+		t.Fatalf("manual confirmed row = %+v", all[1])
+	}
+
+	if err := eng.ConfirmProtectedRelationship(ctx, proposed.PersonID); err != nil {
+		t.Fatalf("confirm proposed: %v", err)
+	}
+	confirmed, err := eng.ListConfirmedProtectedRelationships(ctx)
+	if err != nil {
+		t.Fatalf("list confirmed: %v", err)
+	}
+	if len(confirmed) != 2 {
+		t.Fatalf("confirmed = %+v, want both rows", confirmed)
+	}
+	for _, pr := range confirmed {
+		if pr.PersonID == proposed.PersonID && pr.Name != "张教授" {
+			t.Fatalf("confirm must preserve proposal metadata: %+v", pr)
+		}
+	}
+}

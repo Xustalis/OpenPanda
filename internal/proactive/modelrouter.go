@@ -58,11 +58,11 @@ func NewModelRouter(db *sql.DB, cfg config.AutonomyConfig, models map[string]fun
 	if now == nil {
 		now = time.Now
 	}
-	shared := NewBudgetManager(db)
-	shared.now = now
-	slots := NewBudgetManager(db)
-	slots.now = now
 	cfg.Normalize()
+	shared := NewBudgetManagerForAutonomy(db, cfg)
+	slots := NewBudgetManager(db)
+	shared.now = now
+	slots.now = now
 	for _, slot := range cfg.Slots {
 		if slot.DailyLimitTokens > 0 {
 			slots.SetDailyLimit(slotBucket(slot), slot.DailyLimitTokens)
@@ -109,6 +109,17 @@ func (r *ModelRouter) UsesFallback(slot config.AutonomySlot) bool {
 	}
 	name := strings.TrimSpace(slot.Model)
 	return name == "" || name == "primary"
+}
+
+// defaultSlotBucket mirrors the fallback Complete applies when a slot has no
+// explicit bucket: organizing purposes draw from organize, the rest from work.
+func defaultSlotBucket(purpose string) string {
+	switch strings.ToLower(strings.TrimSpace(purpose)) {
+	case "dream", "collision", "sense_summarize", "journal", "curiosity", "weekly_review", "research", "ephemeral_recheck":
+		return BucketOrganize
+	default:
+		return BucketWork
+	}
 }
 
 // slotBucket names the per-slot budget row that carries the slot's own daily
@@ -382,11 +393,7 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 	var charges []charge
 	if !strings.EqualFold(strings.TrimSpace(purpose), "primary") {
 		if slot.Bucket == "" {
-			slot.Bucket = BucketWork
-			switch purpose {
-			case "dream", "collision", "sense_summarize", "journal", "curiosity", "weekly_review", "research", "ephemeral_recheck":
-				slot.Bucket = BucketOrganize
-			}
+			slot.Bucket = defaultSlotBucket(purpose)
 		}
 		charges = append(charges, charge{r.budgets, slot.Bucket})
 		if slot.DailyLimitTokens > 0 {

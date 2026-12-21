@@ -96,8 +96,8 @@ func TestSearchMergesKeywordAndVector(t *testing.T) {
 	if b.Sem != 0 {
 		t.Errorf("keyword-only semantic score = %v, want 0", b.Sem)
 	}
-	if b.KW < 0.999 {
-		t.Errorf("the only keyword match must normalize to 1, got %v", b.KW)
+	if b.KW <= 0 || b.KW >= 1 {
+		t.Errorf("the keyword match must carry an absolute normalized score in (0,1), got %v", b.KW)
 	}
 	if want := semanticWeight*a.Sem + keywordWeight*a.KW; absDiff(a.Rel, want) > 1e-9 {
 		t.Errorf("vector-only Rel = %v, want %v", a.Rel, want)
@@ -369,8 +369,8 @@ func TestSearchScoresLexicallyWhenVectorsAreNotComparable(t *testing.T) {
 			top = h.KW
 		}
 	}
-	if top < 0.999 {
-		t.Errorf("the strongest lexical match normalizes to %v, want 1: %+v", top, hits)
+	if top <= 0 || top > 1 {
+		t.Errorf("the strongest lexical match normalizes to %v, want a value in (0,1]: %+v", top, hits)
 	}
 }
 
@@ -424,8 +424,8 @@ func TestSearchOutboxCandidateDoesNotRescaleIndexedScores(t *testing.T) {
 	if !ok {
 		t.Fatalf("the indexed match was dropped by an unflushed event's token count: %+v", hits)
 	}
-	if h.KW < 0.999 {
-		t.Fatalf("the only indexed lexical match normalizes to %v, want 1", h.KW)
+	if h.KW <= 0 || h.KW >= 1 {
+		t.Fatalf("the indexed lexical match normalizes to %v, want a value in (0,1)", h.KW)
 	}
 	if _, ok := hitByID(hits, "ev-pending"); !ok {
 		t.Fatalf("the unflushed event itself is missing: %+v", hits)

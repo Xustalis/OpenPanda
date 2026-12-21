@@ -171,6 +171,9 @@ type candidate struct {
 	// UserActed is set when one of the candidate's events records the user
 	// acting on its result (accepted or edited a card).
 	UserActed bool
+	// Explicit is set when the owner stated this in a clean turn; it skips
+	// the recurrence and score gates while keeping every structural gate.
+	Explicit bool
 }
 
 type fileSnapshot struct {
@@ -423,6 +426,9 @@ func (c *Consolidator) light(ctx context.Context, cursor int64) ([]*candidate, i
 		if payloadUserActed(payload) {
 			cand.UserActed = true
 		}
+		if payloadExplicit(payload) {
+			cand.Explicit = true
+		}
 		if cand.Count == 1 || seen.Before(cand.First) {
 			cand.First = seen
 		}
@@ -485,6 +491,15 @@ func payloadUserActed(payload string) bool {
 	}
 	acted, _ := fields["user_acted"].(bool)
 	return acted
+}
+
+func payloadExplicit(payload string) bool {
+	var fields map[string]any
+	if json.Unmarshal([]byte(payload), &fields) != nil {
+		return false
+	}
+	explicit, _ := fields["explicit"].(bool)
+	return explicit
 }
 
 // recordContradictions opens a question for every pair of active curated
@@ -554,19 +569,21 @@ func (c *Consolidator) gateOne(cand *candidate, recalled, existing []string) str
 			return "recall_loop"
 		}
 	}
-	if cand.Count < consolidationMinCount || len(cand.Days) < consolidationMinDays {
-		return "insufficient_recurrence"
-	}
-	score := scoreCandidate(
-		noveltySignal(cand.Text, existing),
-		frequencySignal(cand.Count),
-		queryDiversitySignal(len(cand.Days)),
-		recencySignal(cand.Last, c.now()),
-		consolidationSignal(cand.First, cand.Last),
-		conceptualSignal(cand.Text),
-	)
-	if score < consolidationMinScore {
-		return "low_score"
+	if !cand.Explicit {
+		if cand.Count < consolidationMinCount || len(cand.Days) < consolidationMinDays {
+			return "insufficient_recurrence"
+		}
+		score := scoreCandidate(
+			noveltySignal(cand.Text, existing),
+			frequencySignal(cand.Count),
+			queryDiversitySignal(len(cand.Days)),
+			recencySignal(cand.Last, c.now()),
+			consolidationSignal(cand.First, cand.Last),
+			conceptualSignal(cand.Text),
+		)
+		if score < consolidationMinScore {
+			return "low_score"
+		}
 	}
 	return ""
 }

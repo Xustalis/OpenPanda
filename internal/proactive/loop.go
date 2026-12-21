@@ -404,12 +404,67 @@ func (s *LoopStore) PolicyWeight(ctx context.Context, key string) float64 {
 	return w
 }
 
+// PolicySuppressed reports whether a policy key's learned weight sits below
+// the suppression floor.
+func (s *LoopStore) PolicySuppressed(ctx context.Context, key string) bool {
+	return s.PolicyWeight(ctx, key) < PolicySuppressThreshold
+}
+
+// SourceAllowed reports whether a sensory source (imap_readonly, workspace_watch,
+// web_watch, rss_macro...) may still drive proactive work.
+func (s *LoopStore) SourceAllowed(ctx context.Context, source string) bool {
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "" {
+		return true
+	}
+	return !s.PolicySuppressed(ctx, "source:"+source)
+}
+
+// DraftAlignmentHint renders the learned draft-alignment weight as a short
+// instruction for the draft writer; the neutral weight produces no hint.
+func (s *LoopStore) DraftAlignmentHint(ctx context.Context) string {
+	w := s.PolicyWeight(ctx, "style:draft_alignment")
+	switch {
+	case w <= 0.45:
+		return "The user has recently rewritten drafts heavily: stay minimal, follow the user's own wording and structure, and avoid adding style or extra sections."
+	case w >= 0.55:
+		return "The user usually adopts drafts nearly verbatim: keep the current structure and expression conventions."
+	default:
+		return ""
+	}
+}
+
+func (s *LoopStore) inWorkdayDaytime() bool {
+	now := time.Now()
+	if s != nil && s.now != nil {
+		now = s.now()
+	}
+	if wd := now.Weekday(); wd == time.Saturday || wd == time.Sunday {
+		return false
+	}
+	h := now.Hour()
+	return h >= 9 && h < 18
+}
+
 // KindAllowed reports whether implicit user feedback still permits surfacing
-// proactive output of the given kind.
+// proactive output of the given kind. Natural-language corrections land in
+// the same table: nl.restraint suppresses everything, timing:workday_daytime
+// suppresses during weekday daytime, and source:imap_readonly suppresses
+// mail-sourced work.
 func (s *LoopStore) KindAllowed(ctx context.Context, kind string) bool {
 	kind = strings.TrimSpace(kind)
 	if kind == "" {
 		return true
+	}
+	if s.PolicySuppressed(ctx, "nl.restraint") {
+		return false
+	}
+	if s.inWorkdayDaytime() && s.PolicySuppressed(ctx, "timing:workday_daytime") {
+		return false
+	}
+	lower := strings.ToLower(kind)
+	if (strings.Contains(lower, "mail") || strings.Contains(lower, "email")) && !s.SourceAllowed(ctx, "imap_readonly") {
+		return false
 	}
 	return s.PolicyWeight(ctx, "kind:"+kind) >= PolicySuppressThreshold
 }
@@ -417,24 +472,30 @@ func (s *LoopStore) KindAllowed(ctx context.Context, kind string) bool {
 // AdjustedConfidenceThreshold modulates a base confidence threshold using the
 // learned PolicyWeight for kind. At the neutral default (0.5) it returns base
 // unchanged; dismissals raise the bar aggressively while acceptances lower it
-// conservatively.
+// conservatively. Missed-opportunity feedback (perception:<kind>) lifts
+// sensitivity by lowering the bar.
 func (s *LoopStore) AdjustedConfidenceThreshold(ctx context.Context, kind string, base float64) float64 {
-	w := s.PolicyWeight(ctx, "kind:"+strings.TrimSpace(kind))
+	kind = strings.TrimSpace(kind)
+	w := s.PolicyWeight(ctx, "kind:"+kind)
+	threshold := base
 	if w < 0.5 {
-		adj := base + (0.5-w)*0.4
-		if adj > 0.98 {
-			return 0.98
+		threshold = base + (0.5-w)*0.4
+		if threshold > 0.98 {
+			threshold = 0.98
 		}
-		return adj
-	}
-	if w > 0.5 {
-		adj := base - (w-0.5)*0.15
-		if adj < 0.55 {
-			return 0.55
+	} else if w > 0.5 {
+		threshold = base - (w-0.5)*0.15
+		if threshold < 0.55 {
+			threshold = 0.55
 		}
-		return adj
 	}
-	return base
+	if pw := s.PolicyWeight(ctx, "perception:"+kind); pw > 0.5 {
+		threshold -= (pw - 0.5) * 0.4
+		if threshold < 0.4 {
+			threshold = 0.4
+		}
+	}
+	return threshold
 }
 
 // AdjustedCooldown scales a base cooldown duration by learned PolicyWeight for
@@ -644,7 +705,7 @@ func (s *LoopStore) ApplyNLCorrection(ctx context.Context, text string) (string,
 		dim = "timing"
 		key = "timing:workday_daytime"
 	}
-	if err := s.RecordImplicitFeedback(ctx, key, dim, -0.25); err != nil {
+	if err := s.RecordImplicitFeedback(ctx, key, dim, -0.35); err != nil {
 		return "", err
 	}
 	return "已记住你的偏好并下调对应场景的主动打扰频率（" + key + "）。", nil

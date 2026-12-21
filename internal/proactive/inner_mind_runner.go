@@ -395,6 +395,25 @@ func (r *InnerMindRunner) activeTempoGate() *TempoGate {
 	return r.gate
 }
 
+func (r *InnerMindRunner) currentAutonomy() config.AutonomyConfig {
+	if r == nil {
+		return config.AutonomyConfig{}
+	}
+	if r.cfg.ResolveAutonomy != nil {
+		return r.cfg.ResolveAutonomy()
+	}
+	if r.gate != nil {
+		return r.gate.cfg
+	}
+	return config.AutonomyConfig{}
+}
+
+func (r *InnerMindRunner) budgetManager() *BudgetManager {
+	bm := NewBudgetManagerForAutonomy(r.db, r.currentAutonomy())
+	bm.now = r.now
+	return bm
+}
+
 func (r *InnerMindRunner) resolvePartnerTitle(ctx context.Context) string {
 	nodeID := strings.TrimSpace(r.cfg.NodeID)
 	if nodeID != "" && r.db != nil {
@@ -772,8 +791,7 @@ func (r *InnerMindRunner) composeMessage(ctx context.Context, partnerTitle strin
 			sensitivity := sess.HighestSensitivity()
 			redacted := sess.Redacted()
 			mapping := sess.Mapping()
-			bm := NewBudgetManager(r.db)
-			bm.now = r.now
+			bm := r.budgetManager()
 			if bm.CanSpend(ctx, BucketWork, 400) == nil {
 				cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 				out, err := client.Complete(cctx, cleanSys, cleanUser)

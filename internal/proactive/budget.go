@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 )
 
@@ -73,6 +74,40 @@ func NewBudgetManager(db *sql.DB) *BudgetManager {
 			BucketWork:       DefaultWorkDailyTokens,
 		},
 	}
+}
+
+// autonomyBucketLimits sums the per-slot ceilings by shared bucket. Buckets
+// without explicit slot ceilings keep BudgetManager's defaults.
+func autonomyBucketLimits(slots []config.AutonomySlot) map[string]int64 {
+	totals := map[string]int64{}
+	for _, slot := range slots {
+		if slot.DailyLimitTokens <= 0 {
+			continue
+		}
+		bucket := strings.TrimSpace(slot.Bucket)
+		if bucket == "" {
+			bucket = defaultSlotBucket(slot.Purpose)
+		}
+		if bucket != BucketOrganize && bucket != BucketWork {
+			continue
+		}
+		totals[bucket] += slot.DailyLimitTokens
+	}
+	return totals
+}
+
+// NewBudgetManagerForAutonomy derives the shared organize/work ceilings from
+// the schedule so a user's daily autonomy budget is not silently throttled by
+// the legacy 50k/100k default bucket caps.
+func NewBudgetManagerForAutonomy(db *sql.DB, cfg config.AutonomyConfig) *BudgetManager {
+	bm := NewBudgetManager(db)
+	cfg.Normalize()
+	for bucket, total := range autonomyBucketLimits(cfg.Slots) {
+		if total > 0 {
+			bm.SetDailyLimit(bucket, total)
+		}
+	}
+	return bm
 }
 
 // WithEpoch pins budget mutations to the monotonic Brain epoch fence.

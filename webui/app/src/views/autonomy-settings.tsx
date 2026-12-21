@@ -17,7 +17,13 @@ import { navigate } from '../nav'
 import { Icon } from '../components/icons'
 import { toast, toastError } from '../components/toast'
 import { silenceReasonText } from '../components/proactive-reasons'
-import { defaultTempo, type AutonomyTempo } from './settings/model-pool'
+import { type AutonomyTempo } from './settings/model-pool'
+import {
+  mergePendingGuardrails,
+  normalizeAutonomyInterpretation,
+  normalizeAutonomyPolicy,
+  normalizeProactiveDiagnostics,
+} from './autonomy-settings.ts'
 
 const TEMPO_TIERS: Array<{ id: AutonomyTempo; labelKey: string }> = [
   { id: 'off', labelKey: 'partner.tempoOff' },
@@ -48,19 +54,6 @@ const HOURS_PRESETS = [
   { value: '08:00-20:00', label: '08:00–20:00' },
   { value: '', label: '' },
 ] as const
-
-function fallbackPolicy(meta: AssistantAutonomy): AutonomyPolicy {
-  if (meta.policy) return meta.policy
-  return {
-    tempo: meta.tempo ?? defaultTempo(),
-    capabilities: { sensing: true, thinking: true, sandbox: false, research: false },
-    active_hours: '',
-    daily_budget_tier: 'standard',
-    daily_budget: 200_000,
-    model_strategy: 'auto',
-    external_actions: false,
-  }
-}
 
 function defaultCapsForTempo(tempo: AutonomyTempo): AutonomyCapabilities {
   if (tempo === 'light') return { sensing: true, thinking: false, sandbox: false, research: false }
@@ -98,6 +91,7 @@ export function AutonomySettingsView() {
   const [relInput, setRelInput] = useState('')
   const [relBusy, setRelBusy] = useState(false)
   const aliveRef = useRef(true)
+  const suppressBlurSaveRef = useRef(false)
 
   useLocaleRerender()
 
@@ -105,13 +99,16 @@ export function AutonomySettingsView() {
     try {
       const res = await api.assistantAutonomy()
       if (!aliveRef.current) return
-      const pol = fallbackPolicy(res)
+      const pol = normalizeAutonomyPolicy(res)
       setLoadError('')
       setMeta(res)
       setPolicy(pol)
       setCustomHours(pol.active_hours || '')
       setCustomBudgetK(pol.daily_budget > 0 ? String(Math.round(pol.daily_budget / 1000)) : '')
-      setGrantClass((cur) => cur || res.action_classes?.[0] || '')
+      setGrantClass((cur) => {
+        const classes = res.action_classes ?? []
+        return cur && classes.includes(cur) ? cur : classes[0] ?? ''
+      })
     } catch (err) {
       if (!aliveRef.current) return
       setLoadError(err instanceof Error ? err.message : t('autonomy.loadError'))
@@ -122,7 +119,9 @@ export function AutonomySettingsView() {
   async function loadRelationships() {
     try {
       const res = await api.assistantProtectedRelationships()
-      if (aliveRef.current) setRelationships(res.relationships ?? [])
+      if (aliveRef.current) {
+        setRelationships((res.relationships ?? []).filter((r) => r && r.status !== 'removed'))
+      }
     } catch {
       /* additive panel */
     }
@@ -131,7 +130,7 @@ export function AutonomySettingsView() {
   async function loadDiagnostics() {
     try {
       const res = await api.assistantProactiveDiagnostics()
-      if (aliveRef.current) setDiag(res)
+      if (aliveRef.current) setDiag(normalizeProactiveDiagnostics(res))
     } catch {
       /* diagnostics are additive: a failure leaves the panel hidden */
     }
@@ -157,7 +156,7 @@ export function AutonomySettingsView() {
     return (
       <section class="memory-page autonomy-page" role="alert">
         <p class="gate-error">{loadError}</p>
-        <button type="button" class="btn small" onClick={() => { setLoadError(''); void reloadAll(); void loadDiagnostics() }}>
+        <button type="button" class="btn small" onClick={() => { setLoadError(''); void reloadAll(); void loadDiagnostics(); void loadRelationships() }}>
           {t('common.retry')}
         </button>
       </section>
@@ -167,28 +166,76 @@ export function AutonomySettingsView() {
     return <section class="memory-page autonomy-page"><p class="dim">{t('common.loading')}</p></section>
   }
 
-  const registeredCount = (meta.registered_models ?? meta.models ?? []).length
+  const slots = meta.slots ?? []
+  const actionClasses = meta.action_classes ?? []
+  const modelNames = meta.models?.length
+    ? meta.models
+    : (meta.registered_models ?? []).map((m) => m.id || m.name || m.model).filter(Boolean)
+  const registeredCount = Math.max(meta.registered_models?.length ?? 0, meta.models?.length ?? 0)
   const zeroModels = registeredCount === 0
+  const simpleMode = meta.simple_mode ?? registeredCount <= 1
+  const summaryLines = meta.summary ?? []
+  const recommendedModel = meta.recommended_model || ''
+  const localModel = meta.local_model || ''
+  const customHoursValid = customHours.trim() === '' || /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.test(customHours.trim())
+  const diagData = diag?.diagnostics
+  const diagDelivery = diag?.delivery
+  const blockingReasons: ProactiveSilenceReason[] = (diagData?.reasons ?? []).filter((r) => r?.blocking)
+  const activePools = Object.entries(meta.model_pools ?? {}).filter(([k, p]) => k !== 'embedding' && (p?.members?.length ?? 0) > 0)
+  const activeGrants = meta.grants_detail ?? []
+  const paused = meta.paused ?? diagData?.paused ?? false
+  const previewChanges = preview?.changes ?? []
+  const pinnedCustom = policy.model_strategy?.startsWith('custom:') ? policy.model_strategy.slice('custom:'.length) : ''
+  const showPinnedCustom = pinnedCustom !== '' && !modelNames.includes(pinnedCustom)
   const actionLabel = (ac: string) => t(`autonomy.action.${ac}`, ac)
   const bucketLabel = (bucket: string) => t(`autonomy.bucket.${bucket}`, bucket)
 
-  async function applyPolicy(next: AutonomyPolicy): Promise<boolean> {
+  async function applyPolicy(
+    next: AutonomyPolicy,
+    opts: { toastSaved?: boolean; explicit?: Array<'hours' | 'budget'> } = {},
+  ): Promise<boolean> {
+    // A pointer moving focus to another control suppresses the custom input's
+    // blur save so that control stays clickable. Fold still-pending valid
+    // custom values into this save unless the action itself owns that field.
+    const payload = mergePendingGuardrails(
+      next,
+      policy,
+      { hours: customHours, hoursValid: customHoursValid, budgetK: customBudgetK },
+      opts.explicit,
+    )
+    if (zeroModels && payload.tempo !== 'off') {
+      toast(t('autonomy.zeroModelNotice'), 'info')
+      return false
+    }
+    if (simpleMode && !zeroModels && payload.tempo !== 'off' && payload.tempo !== 'light') {
+      toast(t('autonomy.singleModelOnlyLight'), 'info')
+      return false
+    }
     if (savingRef.current) return false
     savingRef.current = true
     setSaving(true)
     try {
-      const res = await api.assistantSaveAutonomy({ policy: next })
-      const resolved = fallbackPolicy(res)
+      const res = await api.assistantSaveAutonomy({ policy: payload })
+      if (!aliveRef.current) return false
+      const resolved = normalizeAutonomyPolicy(res)
       setMeta(res)
       setPolicy(resolved)
       setCustomHours(resolved.active_hours || '')
       setCustomBudgetK(resolved.daily_budget > 0 ? String(Math.round(resolved.daily_budget / 1000)) : '')
+      setGrantClass((cur) => {
+        const classes = res.action_classes ?? []
+        return cur && classes.includes(cur) ? cur : classes[0] ?? ''
+      })
       setPreview(null)
-      toast(t('autonomy.saved'), 'success')
+      if (opts.toastSaved !== false) toast(t('autonomy.saved'), 'success')
       void loadDiagnostics()
       return true
     } catch (err) {
-      toastError(err)
+      if (aliveRef.current) {
+        toastError(err)
+        setCustomHours(policy?.active_hours || '')
+        setCustomBudgetK(policy && policy.daily_budget > 0 ? String(Math.round(policy.daily_budget / 1000)) : '')
+      }
       return false
     } finally {
       savingRef.current = false
@@ -203,7 +250,8 @@ export function AutonomySettingsView() {
     setInterpreting(true)
     try {
       const res = await api.assistantInterpretAutonomy(text)
-      setPreview(res)
+      if (!aliveRef.current) return
+      setPreview(normalizeAutonomyInterpretation(res))
     } catch (err) {
       toastError(err)
     } finally {
@@ -213,7 +261,7 @@ export function AutonomySettingsView() {
 
   function handleTempoClick(nextTempo: AutonomyTempo) {
     if (!policy || saving || policy.tempo === nextTempo) return
-    if (meta?.simple_mode && nextTempo !== 'off' && nextTempo !== 'light') {
+    if (simpleMode && nextTempo !== 'off' && nextTempo !== 'light') {
       toast(t(zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.singleModelOnlyLight'), 'info')
       return
     }
@@ -236,10 +284,10 @@ export function AutonomySettingsView() {
     if (!policy || saving) return
     const nextEnabled = !policy.capabilities[key]
     const nextTempo: AutonomyTempo = nextEnabled && policy.tempo === 'off'
-      ? (meta?.simple_mode ? 'light' : 'balanced')
+      ? (simpleMode ? 'light' : 'balanced')
       : policy.tempo
     if (nextEnabled && !capabilityAllowed(key, nextTempo)) {
-      toast(t(meta?.simple_mode ? (zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.singleModelOnlyLight') : 'autonomy.capLockedHint'), 'info')
+      toast(t(simpleMode ? (zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.singleModelOnlyLight') : 'autonomy.capLockedHint'), 'info')
       return
     }
     void applyPolicy({
@@ -249,21 +297,16 @@ export function AutonomySettingsView() {
     })
   }
 
-  const summaryLines = meta.summary ?? []
-  const recommendedModel = meta.recommended_model || ''
-  const localModel = meta.local_model || ''
-  const customHoursValid = customHours.trim() === '' || /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.test(customHours.trim())
-  const blockingReasons: ProactiveSilenceReason[] = (diag?.diagnostics.reasons ?? []).filter((r) => r.blocking)
-
-  const activePools = Object.entries(meta.model_pools ?? {}).filter(([k, p]) => k !== 'embedding' && (p.members?.length ?? 0) > 0)
-  const activeGrants = meta.grants_detail ?? []
-  const paused = diag?.diagnostics.paused ?? meta.paused ?? false
-
   async function togglePause() {
     if (pauseBusy) return
     setPauseBusy(true)
+    const nextPaused = !paused
     try {
-      await api.assistantSetPaused(!paused)
+      await api.assistantSetPaused(nextPaused)
+      if (aliveRef.current) {
+        setMeta((cur) => (cur ? { ...cur, paused: nextPaused } : cur))
+        setDiag((cur) => (cur ? { ...cur, diagnostics: { ...cur.diagnostics, paused: nextPaused } } : cur))
+      }
       await Promise.all([reloadAll(), loadDiagnostics()])
     } catch (err) {
       toastError(err)
@@ -288,8 +331,15 @@ export function AutonomySettingsView() {
     try {
       await api.assistantCreateGrant(grantClass, scope || '{}', grantTTL)
       setGrantScope('')
-      toast(t('autonomy.grantCreated'), 'success')
-      await reloadAll()
+      // Re-apply the current policy so a code_fix slot synthesized as draft
+      // before the grant existed can upgrade to execute now that it is granted.
+      if (policy) {
+        const resaved = await applyPolicy(policy, { toastSaved: false })
+        if (!resaved && aliveRef.current) await reloadAll()
+      } else if (aliveRef.current) {
+        await reloadAll()
+      }
+      if (aliveRef.current) toast(t('autonomy.grantCreated'), 'success')
     } catch (err) {
       toastError(err)
     } finally {
@@ -330,7 +380,7 @@ export function AutonomySettingsView() {
     if (pushBusy) return
     setPushBusy(true)
     try {
-      if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || typeof Notification === 'undefined') {
         toast(t('autonomy.pushUnsupported'), 'error')
         return
       }
@@ -409,8 +459,17 @@ export function AutonomySettingsView() {
     }
   }
 
+  function handlePointerDown(e: Event) {
+    const target = e.target as HTMLElement | null
+    if (!target?.closest('button, select, a, summary')) return
+    // A pointer moving focus to an interactive control must let that control's
+    // own action win instead of a blur-triggered save disabling it mid-click.
+    suppressBlurSaveRef.current = true
+    window.setTimeout(() => { suppressBlurSaveRef.current = false }, 0)
+  }
+
   return (
-    <section class="memory-page autonomy-page">
+    <section class="memory-page autonomy-page" onPointerDown={handlePointerDown}>
       <header class="memory-head">
         <p class="memory-head-meta">
           {t('autonomy.smartSubtitle')}
@@ -418,7 +477,7 @@ export function AutonomySettingsView() {
       </header>
 
       <div class="memory-overview autonomy-stack">
-        {(zeroModels || meta.simple_mode) && (
+        {(zeroModels || simpleMode) && (
           <div class="card memory-card autonomy-simple-notice" role="status">
             <p>{t(zeroModels ? 'autonomy.zeroModelNotice' : 'autonomy.simpleModeNotice')}</p>
             <button type="button" class="btn small primary" onClick={() => navigate({ view: 'settings', tab: 'models' })}>
@@ -464,8 +523,9 @@ export function AutonomySettingsView() {
                   <button
                     type="button"
                     class="btn small primary"
-                    disabled={saving}
+                    disabled={saving || previewChanges.length === 0 || !preview?.policy}
                     onClick={() => {
+                      if (!preview?.policy) return
                       void applyPolicy(preview.policy).then((ok) => {
                         if (ok) setNlInput('')
                       })
@@ -475,9 +535,9 @@ export function AutonomySettingsView() {
                   </button>
                 </div>
               </div>
-              {preview.changes.length > 0 ? (
+              {previewChanges.length > 0 ? (
                 <ul class="autonomy-preview-changes">
-                  {preview.changes.map((c, i) => <li key={i}>{c}</li>)}
+                  {previewChanges.map((c, i) => <li key={i}>{c}</li>)}
                 </ul>
               ) : (
                 <p class="dim autonomy-preview-empty">
@@ -538,7 +598,7 @@ export function AutonomySettingsView() {
                 disabled={pauseBusy}
                 onClick={() => void togglePause()}
               >
-                {paused ? t('inbox.paused') : t('inbox.pause')}
+                {paused ? t('assistant.resumeProactive') : t('inbox.pause')}
               </button>
               <button
                 type="button"
@@ -550,12 +610,12 @@ export function AutonomySettingsView() {
               </button>
             </div>
           </div>
-          {diag ? (
+          {diagData ? (
             <>
-              <p class={diag.diagnostics.can_speak && !paused ? 'inbox-status ready' : 'inbox-status'}>
-                {paused ? t('autonomy.reason.paused') : diag.diagnostics.can_speak ? t('autonomy.diagReady') : t('autonomy.diagSilent')}
+              <p class={diagData.can_speak && !paused ? 'inbox-status ready' : 'inbox-status'}>
+                {paused ? t('autonomy.reason.paused') : diagData.can_speak ? t('autonomy.diagReady') : t('autonomy.diagSilent')}
               </p>
-              {diag.delivery.runner_active === false && (
+              {diagDelivery?.runner_active === false && (
                 <p class="autonomy-runner-warn" role="status">
                   <Icon name="alert" size={13} />
                   <span>{t('autonomy.diagNoRunner')}</span>
@@ -570,20 +630,20 @@ export function AutonomySettingsView() {
               )}
               <p class="dim autonomy-diagnostics-meta">
                 {t('autonomy.diagMaterial', {
-                  calendar: diag.diagnostics.material.calendar_upcoming,
-                  commitments: diag.diagnostics.material.commitments_due,
-                  ephemeral: diag.diagnostics.material.ephemeral_due,
-                  peer: diag.diagnostics.material.peer_notes,
-                  cards: diag.diagnostics.material.pending_cards,
-                  stage: t(`autonomy.stage.${diag.diagnostics.relationship_stage}`, diag.diagnostics.relationship_stage),
+                  calendar: diagData.material.calendar_upcoming,
+                  commitments: diagData.material.commitments_due,
+                  ephemeral: diagData.material.ephemeral_due,
+                  peer: diagData.material.peer_notes,
+                  cards: diagData.material.pending_cards,
+                  stage: t(`autonomy.stage.${diagData.relationship_stage}`, diagData.relationship_stage),
                 })}
               </p>
               <div class="autonomy-diagnostics-delivery">
                 <span class="dim">
-                  {diag.delivery.os_notify ? t('autonomy.diagOsNotify') : t('autonomy.diagNoOsNotify')}
+                  {diagDelivery?.os_notify ? t('autonomy.diagOsNotify') : t('autonomy.diagNoOsNotify')}
                   {' · '}
-                  {diag.delivery.push_enabled
-                    ? t('autonomy.diagPushCount', { n: diag.delivery.push_subscriptions })
+                  {diagDelivery?.push_enabled
+                    ? t('autonomy.diagPushCount', { n: diagDelivery.push_subscriptions ?? 0 })
                     : t('autonomy.diagPushOff')}
                 </span>
                 <div class="autonomy-diag-actions">
@@ -592,7 +652,7 @@ export function AutonomySettingsView() {
                       {t('autonomy.openPartnerChat')}
                     </button>
                   )}
-                  {diag.delivery.push_enabled && (
+                  {diagDelivery?.push_enabled && (
                     pushEndpoint ? (
                       <button type="button" class="btn small" disabled={pushBusy} onClick={() => void disablePush()}>
                         {pushBusy ? t('autonomy.pushBusy') : t('autonomy.pushUnsubscribe')}
@@ -661,7 +721,7 @@ export function AutonomySettingsView() {
                         type="button"
                         class={`autonomy-seg-btn${active ? ' active' : ''}`}
                         disabled={saving}
-                        onClick={() => void applyPolicy({ ...policy, active_hours: p.value })}
+                        onClick={() => void applyPolicy({ ...policy, active_hours: p.value }, { explicit: ['hours'] })}
                       >
                         {p.value === '' ? t('autonomy.hoursAllDay') : p.label}
                       </button>
@@ -681,7 +741,7 @@ export function AutonomySettingsView() {
                       e.preventDefault()
                       const clean = customHours.trim()
                       if (clean !== (policy.active_hours || '')) {
-                        void applyPolicy({ ...policy, active_hours: clean })
+                        void applyPolicy({ ...policy, active_hours: clean }, { explicit: ['hours'] })
                       }
                     }
                   }}
@@ -691,6 +751,7 @@ export function AutonomySettingsView() {
                       setCustomHours(policy.active_hours || '')
                       return
                     }
+                    if (suppressBlurSaveRef.current) return
                     if (clean !== (policy.active_hours || '')) {
                       void applyPolicy({ ...policy, active_hours: clean })
                     }
@@ -707,7 +768,7 @@ export function AutonomySettingsView() {
               <div class="autonomy-guardrail-controls">
                 <div class="autonomy-pill-group">
                   {BUDGET_PRESETS.map((b) => {
-                    const active = policy.daily_budget_tier === b.tier || Math.abs(policy.daily_budget - b.tokens) <= Math.max(8_000, b.tokens * 0.15)
+                    const active = Math.abs(policy.daily_budget - b.tokens) <= Math.max(8_000, b.tokens * 0.15)
                     return (
                       <button
                         key={b.tier}
@@ -718,7 +779,7 @@ export function AutonomySettingsView() {
                           ...policy,
                           daily_budget_tier: b.tier,
                           daily_budget: b.tokens,
-                        })}
+                        }, { explicit: ['budget'] })}
                       >
                         {t(b.key)}
                       </button>
@@ -741,7 +802,7 @@ export function AutonomySettingsView() {
                         e.preventDefault()
                         const k = Number(customBudgetK)
                         if (Number.isFinite(k) && k >= 5 && k <= 10000) {
-                          void applyPolicy({ ...policy, daily_budget_tier: 'custom', daily_budget: Math.round(k) * 1000 })
+                          void applyPolicy({ ...policy, daily_budget_tier: 'custom', daily_budget: Math.round(k) * 1000 }, { explicit: ['budget'] })
                         } else {
                           toast(t('autonomy.budgetCustomInvalid'), 'error')
                           setCustomBudgetK(policy.daily_budget > 0 ? String(Math.round(policy.daily_budget / 1000)) : '')
@@ -749,6 +810,7 @@ export function AutonomySettingsView() {
                       }
                     }}
                     onBlur={() => {
+                      if (suppressBlurSaveRef.current) return
                       const k = Number(customBudgetK)
                       if (!Number.isFinite(k) || k < 5 || k > 10000) {
                         if (customBudgetK.trim() !== '') toast(t('autonomy.budgetCustomInvalid'), 'error')
@@ -756,7 +818,7 @@ export function AutonomySettingsView() {
                         return
                       }
                       if (Math.round(k) * 1000 !== policy.daily_budget) {
-                        void applyPolicy({ ...policy, daily_budget_tier: 'custom', daily_budget: Math.round(k) * 1000 })
+                        void applyPolicy({ ...policy, daily_budget_tier: 'custom', daily_budget: Math.round(k) * 1000 }, { explicit: ['budget'] })
                       }
                     }}
                   />
@@ -784,7 +846,12 @@ export function AutonomySettingsView() {
                   <option value="local_only" disabled={!localModel}>
                     {t('autonomy.strategyLocalOnly', { model: localModel || t('autonomy.strategyLocalNone') })}
                   </option>
-                  {meta.models.map((m) => (
+                  {showPinnedCustom && (
+                    <option value={`custom:${pinnedCustom}`}>
+                      {t('autonomy.strategyPinned', { model: pinnedCustom })}
+                    </option>
+                  )}
+                  {modelNames.map((m) => (
                     <option key={m} value={`custom:${m}`}>
                       {t('autonomy.strategyPinned', { model: m })}
                     </option>
@@ -834,7 +901,7 @@ export function AutonomySettingsView() {
                 ))}
               </ul>
             )}
-            {meta.action_classes.length > 0 && (
+            {actionClasses.length > 0 && (
               <form class="autonomy-grant-form" onSubmit={(e) => void addGrant(e)}>
                 <select
                   class="input autonomy-grant-select"
@@ -842,7 +909,7 @@ export function AutonomySettingsView() {
                   aria-label={t('autonomy.grantsTitle')}
                   onChange={(e) => setGrantClass((e.target as HTMLSelectElement).value)}
                 >
-                  {meta.action_classes.map((ac) => (
+                  {actionClasses.map((ac) => (
                     <option key={ac} value={ac}>{actionLabel(ac)}</option>
                   ))}
                 </select>
@@ -933,16 +1000,16 @@ export function AutonomySettingsView() {
               <span class="memory-card-name">
                 {t('autonomy.detailsTitle')}
               </span>
-              <span class="autonomy-count-pill">{meta.slots.length}</span>
+              <span class="autonomy-count-pill">{slots.length}</span>
             </span>
           </summary>
 
           <div class="autonomy-advanced-body">
-            {meta.slots.length === 0 ? (
+            {slots.length === 0 ? (
               <p class="dim autonomy-empty">{t('autonomy.empty')}</p>
             ) : (
               <div class="autonomy-debug-list">
-                {meta.slots.map((slot) => (
+                {slots.map((slot) => (
                   <div key={slot.purpose} class="autonomy-debug-row">
                     <div class="autonomy-debug-main">
                       <span class="autonomy-debug-purpose">{t(`autonomy.purpose.${slot.purpose}`)}</span>
@@ -955,7 +1022,7 @@ export function AutonomySettingsView() {
                       <span>·</span>
                       <span>{bucketLabel(slot.bucket)}</span>
                       <span>·</span>
-                      <span class="autonomy-num">{slot.daily_limit_tokens.toLocaleString()} tok</span>
+                      <span class="autonomy-num">{(slot.daily_limit_tokens ?? 0).toLocaleString()} tok</span>
                       {slot.active_hours && (
                         <>
                           <span>·</span>

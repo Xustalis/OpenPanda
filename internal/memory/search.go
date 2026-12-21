@@ -12,14 +12,28 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // Ranking constants (memory-and-autonomy-redesign.md, "排序算法"). The weights decide how a lexical and a
 // semantic signal combine; decay is per tier; importance only exists on curated
 // entries, so events and episodes always use the neutral multiplier.
 const (
-	semanticWeight    = 0.7
-	keywordWeight     = 0.3
+	semanticWeight = 0.7
+	keywordWeight  = 0.3
+	// The zero-dependency n-gram fallback is a lexical approximation, not a
+	// semantic model. When it is the active embedder, keyword evidence carries
+	// more weight and a vector-only candidate must clear a higher cosine floor.
+	degradedSemanticWeight  = 0.45
+	degradedKeywordWeight   = 0.55
+	degradedVectorMinCosine = 0.45
+	// kwScale maps absolute BM25 magnitude into [0,1): kw / (kw + kwScale).
+	// A relative top-1 normalization made the best keyword hit always 1.0, so
+	// every hit passed the relevance threshold regardless of strength.
+	kwScale = 1.0
+	// lexicalFloor keeps a genuine partial-token match whose hybrid score is
+	// modest while still filtering very weak noise.
+	lexicalFloor      = 0.18
 	eventHalfLife     = 180 * 24 * time.Hour
 	noteHalfLife      = 30 * 24 * time.Hour
 	neutralImportance = 5
@@ -40,6 +54,18 @@ const (
 	// per-turn cost on a 10-year index.
 	fullScanBelow = 20
 )
+
+// isDegradedEmbedder reports whether e is the zero-dependency n-gram fallback
+// rather than a real embedding model.
+func isDegradedEmbedder(e Embedder) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := e.(*LocalSemanticEmbedder); ok {
+		return true
+	}
+	return strings.HasPrefix(e.ModelTag(), "local-ngram-int8")
+}
 
 // SearchOptions selects and shapes one retrieval. Empty Kinds or Subjects mean
 // "any". MinScore applies to relevance before decay, so an old but relevant
@@ -127,12 +153,24 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 			kwMax = r.score
 		}
 	}
+	// BM25 magnitudes shrink toward zero on tiny corpora (including the
+	// single-document tests) where IDF is non-positive. Fall back to a
+	// relative scale there so lexical evidence still counts; on a real index
+	// use the absolute kw / (kw + kwScale) mapping.
+	kwScaleEff := kwScale
+	if kwMax > 0 && kwMax < kwScaleEff {
+		kwScaleEff = kwMax * 0.5
+	}
 
 	if len(queryVec) > 0 {
 		fullScan := len(cands) < fullScanBelow
 		if err := s.vectorRecall(ctx, queryVec, cands, &order, fullScan); err != nil {
 			return nil, err
 		}
+	}
+	semWeight, kwWeight := semanticWeight, keywordWeight
+	if isDegradedEmbedder(s.embedder) {
+		semWeight, kwWeight = degradedSemanticWeight, degradedKeywordWeight
 	}
 	var outboxDocs map[string]docMeta
 	if opts.IncludeOutbox {
@@ -142,6 +180,19 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 	type scored struct {
 		hit SearchHit
 		vec []byte
+	}
+	computeRel := func(c *searchCand, kwNorm float64) float64 {
+		switch {
+		case c.semKnown:
+			return semWeight*c.sem + kwWeight*kwNorm
+		case kwNorm > 0:
+			// No vector of the query's model and dimension exists for this
+			// document, so its semantic score is unknown rather than zero.
+			// Scoring it as zero puts the whole lexical path under the
+			// threshold the moment the embedding endpoint is unavailable.
+			return kwNorm
+		}
+		return 0
 	}
 	pool := make([]scored, 0, len(order))
 	for _, id := range order {
@@ -153,31 +204,36 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 		switch {
 		case c.kwAbsolute:
 			kwNorm = c.kw
-		case kwMax > 0:
-			kwNorm = c.kw / kwMax
+		case c.kw > 0:
+			kwNorm = c.kw / (c.kw + kwScaleEff)
 		}
-		rel := 0.0
-		switch {
-		case c.semKnown:
-			rel = semanticWeight*c.sem + keywordWeight*kwNorm
-		case kwNorm > 0:
-			// No vector of the query's model and dimension exists for this
-			// document, so its semantic score is unknown rather than zero.
-			// Scoring it as zero puts the whole lexical path under the
-			// threshold the moment the embedding endpoint is unavailable.
-			rel = kwNorm
+		rel := computeRel(c, kwNorm)
+		meta, metaOK := docMeta{}, false
+		if outboxDocs != nil {
+			meta, metaOK = outboxDocs[c.id]
+		}
+		if !metaOK && (rel >= minScore || c.ftsRank > 0) {
+			meta, metaOK = s.resolveDoc(ctx, c.id, c.kind, opts.IncludePrivate)
+		}
+		if metaOK && c.ftsRank > 0 && rel < minScore {
+			// BM25's IDF term collapses to zero on tiny corpora or when a query
+			// token appears in half the store, leaving a real lexical match
+			// unscored. Fall back to the share of content query tokens the
+			// document carries before rejecting it.
+			if cov := queryTokenCoverage(opts.Query, meta.content); cov > kwNorm {
+				kwNorm = cov
+				rel = computeRel(c, kwNorm)
+			}
 		}
 		if rel < minScore {
-			continue
+			if c.ftsRank == 0 || kwNorm < lexicalFloor {
+				continue
+			}
 		}
-		meta, ok := docMeta{}, false
-		if outboxDocs != nil {
-			meta, ok = outboxDocs[c.id]
+		if !metaOK {
+			meta, metaOK = s.resolveDoc(ctx, c.id, c.kind, opts.IncludePrivate)
 		}
-		if !ok {
-			meta, ok = s.resolveDoc(ctx, c.id, c.kind, opts.IncludePrivate)
-		}
-		if !ok || meta.content == "" {
+		if !metaOK || meta.content == "" {
 			continue
 		}
 		if len(opts.Subjects) > 0 && !containsString(opts.Subjects, meta.subject) {
@@ -348,8 +404,10 @@ type ftsRow struct {
 	score           float64
 }
 
-// ftsRecall runs the lexical path. It first requires every query token; only
-// when neither that nor the relaxed any-token query matches does it give up.
+// ftsRecall runs the lexical path with an OR query so a partial match is
+// never lost when another document matches every token. All-token matches are
+// boosted above partial ones. Stopwords are removed from the query tokens
+// before the MATCH expression is built.
 func (s *LongTermStore) ftsRecall(ctx context.Context, query string, kinds []string, limit int) ([]ftsRow, error) {
 	tokens := ftsQueryTokens(query)
 	if len(tokens) == 0 {
@@ -385,26 +443,58 @@ func (s *LongTermStore) ftsRecall(ctx context.Context, query string, kinds []str
 		}
 		return out, rows.Err()
 	}
-	rows, err := run(" AND ")
+	rows, err := run(" OR ")
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) > 0 {
+	if len(tokens) < 2 {
 		return rows, nil
 	}
-	return run(" OR ")
+	andRows, err := run(" AND ")
+	if err != nil || len(andRows) == 0 {
+		return rows, nil
+	}
+	const allTokenBoost = 1.35
+	byID := make(map[string]int, len(rows))
+	for i, r := range rows {
+		byID[r.id] = i
+	}
+	for _, ar := range andRows {
+		if idx, ok := byID[ar.id]; ok {
+			rows[idx].score = ar.score * allTokenBoost
+		} else {
+			rows = append(rows, ftsRow{id: ar.id, kind: ar.kind, scope: ar.scope, score: ar.score * allTokenBoost})
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].score > rows[j].score })
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
 }
 
 // ftsQueryTokens returns the quoted, deduplicated FTS tokens of a query: Han
 // bigrams for Chinese runs, lowercased words for Latin and numeric runs.
+// Stopwords are dropped unless the query consists only of them.
 func ftsQueryTokens(query string) []string {
 	pre := PreTokenizeFTS(query)
 	if pre == "" {
 		return nil
 	}
+	raw := strings.Fields(pre)
+	kept := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if ftsTokenIsStopword(tok) {
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	if len(kept) == 0 {
+		kept = raw
+	}
 	seen := make(map[string]struct{})
 	var out []string
-	for _, tok := range strings.Fields(pre) {
+	for _, tok := range kept {
 		if _, ok := seen[tok]; ok {
 			continue
 		}
@@ -413,6 +503,44 @@ func ftsQueryTokens(query string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func ftsTokenIsStopword(tok string) bool {
+	tok = strings.ToLower(strings.TrimSpace(tok))
+	if tok == "" {
+		return true
+	}
+	if util.IsStopword(tok) {
+		return true
+	}
+	runes := []rune(tok)
+	if len(runes) == 2 {
+		return util.IsCJKFunctionWord(string(runes[0])) && util.IsCJKFunctionWord(string(runes[1]))
+	}
+	return false
+}
+
+// queryTokenCoverage is the share of the query's content tokens present in a
+// document. It is a fallback keyword score for lexical candidates whose BM25
+// magnitude collapsed to zero.
+func queryTokenCoverage(query, content string) float64 {
+	q := ftsQueryTokens(query)
+	if len(q) == 0 {
+		return 0
+	}
+	docTokens := make(map[string]struct{})
+	for _, tok := range strings.Fields(PreTokenizeFTS(content)) {
+		docTokens[strings.ToLower(tok)] = struct{}{}
+	}
+	matched := 0
+	for _, qt := range q {
+		tok := strings.Trim(qt, `"`)
+		tok = strings.ReplaceAll(tok, `""`, `"`)
+		if _, ok := docTokens[strings.ToLower(tok)]; ok {
+			matched++
+		}
+	}
+	return float64(matched) / float64(len(q))
 }
 
 // vectorRowsSQL builds the statement that reads the vector rows one search
@@ -495,13 +623,18 @@ func (s *LongTermStore) vectorRecall(ctx context.Context, queryVec []byte, cands
 		return err
 	}
 	// A vector-only candidate must still clear the cosine floor, or a single
-	// shared character would make every document look related.
+	// shared character would make every document look related. The fallback
+	// n-gram embedder needs a higher floor than a real model.
+	vecFloor := vectorMinCosine
+	if isDegradedEmbedder(s.embedder) {
+		vecFloor = degradedVectorMinCosine
+	}
 	for _, id := range *order {
 		c := cands[id]
 		if c == nil {
 			continue
 		}
-		if c.ftsRank == 0 && c.sem < vectorMinCosine {
+		if c.ftsRank == 0 && c.sem < vecFloor {
 			delete(cands, id)
 		}
 	}

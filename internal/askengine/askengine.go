@@ -1236,8 +1236,10 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 
 	// The light slot for foreground association (query expansion, in-turn
 	// collision, Lane 2 deep recall): prefer ModelPools["fast"], then
-	// ModelPools["background"], then a models: row named "light", and finally
-	// fall back to the primary client when no dedicated light model is named.
+	// ModelPools["background"], then a models: row named "light". Query
+	// expansion and collision stay off without a dedicated light model (each
+	// would add a foreground model call every turn); deep recall falls back to
+	// the primary client in deepRecallCompleter.
 	var lightCandidates []string
 	if cfg != nil {
 		for _, slotName := range []string{"fast", "background"} {
@@ -2370,6 +2372,29 @@ func (t *usageTracker) final(in, out int64) {
 	t.publish(true)
 }
 
+// discoveryEssentialTool is the initial tool face of an ask. It mirrors the
+// operations coreRules tells the model to use directly, plus the task dispatch
+// bridge; everything else stays discoverable through tool_search.
+func discoveryEssentialTool(name string) bool {
+	switch name {
+	case entry.ToolNameTaskSubmit, "tsync_task_search", "tsync_task_detail", "tsync_work_overview",
+		"task_budget", "skill_search", "skill_show", "propose_plan", "tool_search",
+		"memory_add", "memory_read", "memory_replace", "memory_remove", "memory_search_10y", "vault_read",
+		"time_now", "system_status", "model_list", "weather_get",
+		"taskq_list", "taskq_show", "taskq_priority", "taskq_move",
+		"reminder_list", "reminder_set", "reminder_delete",
+		"web_search", "web_fetch", "web_fetch_extract",
+		"assistant_manage", "intent_manage", "commitment_manage", "decision_evaluate",
+		"cognitive_proxy_plan", "computer_use", "document_read", "workspace_workbench",
+		"obsidian_vault", "deliverable_pack", "skill_manage", "ego_browser_inspect",
+		"calendar_manage", "project_list", "project_enter", "project_exit", "project_create",
+		"skill_list", "skill_discover", "card_list", "card_show", "partner_manage",
+		"schedule_decompose":
+		return true
+	}
+	return strings.HasPrefix(name, "workspace_") || strings.HasSuffix(name, "_goal")
+}
+
 // AskTurnsScoped is the session-aware ask with request-scoped project/workspace.
 func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, prompt string, scope AskScope, authorize bool, cb StreamCallbacks) (res *Result, err error) {
 	background := scope.confirmedImplementation || scope.goalRound
@@ -2774,6 +2799,22 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// trusted entry grants it explicitly; workers and remote delegates never
 	// acquire that capability by selecting a project or naming a directory.
 	// Project execution still loads only its own selective memory manifest.
+	// Resolve and pin the project before assembling the memory block: the
+	// bootstrap reads ScopeProject from this context, so pinning it later left
+	// project:<id> entries out of every project conversation.
+	scopeProj, _ := e.scopeProject(scope)
+	// Pin the turn's project on the context before any tool runs. The memory
+	// and skill tools receive the model's "project" argument, and without this
+	// pin a project conversation could name another project and read or edit
+	// its memory (or load its skills). An empty pin is intentional: a
+	// project-free conversation must refuse project-targeted calls, not fall
+	// back to whatever name the model supplied.
+	ctx = memory.WithScopeProject(ctx, scopeProj)
+	if scope.PersonalMemory {
+		ctx = memory.WithPersonalMemory(ctx)
+	} else {
+		ctx = memory.WithoutPersonalMemory(ctx)
+	}
 	conversationMemory := ""
 	lane1Strong := false
 	deepRecallDone := false
@@ -2865,21 +2906,8 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// / the panel's authorize field) satisfies on-request, and "always"
 	// withholds consent no matter the grant — every tier-2 operation is
 	// decided per-action in the foreground.
-	scopeProj, _ := e.scopeProject(scope)
-	// Pin the turn's project on the context before any tool runs. The memory
-	// and skill tools receive the model's "project" argument, and without this
-	// pin a project conversation could name another project and read or edit
-	// its memory (or load its skills). An empty pin is intentional: a
-	// project-free conversation must refuse project-targeted calls, not fall
-	// back to whatever name the model supplied.
-	ctx = memory.WithScopeProject(ctx, scopeProj)
 	if scope.PermissionMode == defense.ModePlan {
 		ctx = withReadOnlyEntryTools(ctx)
-	}
-	if scope.PersonalMemory {
-		ctx = memory.WithPersonalMemory(ctx)
-	} else {
-		ctx = memory.WithoutPersonalMemory(ctx)
 	}
 	verdict := e.approvalFor(scope.SessionID, scopeProj).withPermission(scope.PermissionMode)
 	toolAuthorized, toolDenied := verdict.gate(authorize)
@@ -3044,9 +3072,7 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 				return planningToolAllowed(tool)
 			})
 		}
-		reg.EnableDiscovery(func(name string) bool {
-			return name == entry.ToolNameTaskSubmit || name == "tsync_task_search" || name == "task_budget" || name == "skill_search" || name == "skill_show" || strings.HasPrefix(name, "workspace_") || strings.HasSuffix(name, "_goal") || name == "propose_plan"
-		})
+		reg.EnableDiscovery(discoveryEssentialTool)
 	}
 
 rounds:
@@ -3151,9 +3177,9 @@ rounds:
 		// summary joins the memory and re-runs synthesis if this round produced
 		// a direct answer without having seen the recalled context.
 		deepRecallAdded := false
-		if out.RecallIntent && !deepRecallDone && !lane1Strong && scope.PersonalMemory && !sessionTainted {
+		if wantsDeepRecall(out, prompt) && !deepRecallDone && !lane1Strong && scope.PersonalMemory && !sessionTainted {
 			deepRecallDone = true
-			if res, ok := e.maybeDeepRecall(withRecallIntent(withAskTaint(ctx, sessionTainted), true), e.associationCompleter(), prompt, lane1Strong, time.Now()); ok {
+			if res, ok := e.maybeDeepRecall(withRecallIntent(withAskTaint(ctx, sessionTainted), true), e.deepRecallCompleter(), prompt, lane1Strong, time.Now()); ok {
 				conversationMemory += "\n\n" + renderDeepRecall(res)
 				deepRecallAdded = true
 			}

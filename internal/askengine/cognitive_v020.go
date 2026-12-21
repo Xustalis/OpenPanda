@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -24,7 +25,6 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/browser"
 	"github.com/Xustalis/OpenPanda/internal/cognition"
 	"github.com/Xustalis/OpenPanda/internal/commander"
-	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/decision"
 	"github.com/Xustalis/OpenPanda/internal/defense"
@@ -72,6 +72,21 @@ func (e *Engine) journalDir() string {
 	return ""
 }
 
+// hasSemanticEmbedder reports whether a real embedding endpoint is configured
+// for this engine (directly or through the autonomy embedding pool). Without
+// one the long-term store falls back to the local n-gram approximation.
+func (e *Engine) hasSemanticEmbedder() bool {
+	if e == nil || e.cfg == nil {
+		return false
+	}
+	if strings.TrimSpace(e.cfg.Assistant.EmbeddingEndpoint) != "" {
+		return true
+	}
+	ep, mod := e.cfg.Assistant.Autonomy.ResolveEmbeddingPool(e.cfg.Models)
+	return strings.TrimSpace(ep) != "" && strings.TrimSpace(mod) != ""
+}
+
+// longTermStore returns the 10-year store used by the ask engine.
 func (e *Engine) longTermStore() *memory.LongTermStore {
 	lt := memory.NewLongTermStore(e.db)
 	if e != nil && e.cfg != nil {
@@ -129,6 +144,35 @@ func (e *Engine) vaultDir() string {
 		return filepath.Join(filepath.Dir(e.cfg.Storage.MemoryPath), "vault")
 	}
 	return ""
+}
+
+// filterProjectScopedHits enforces the isolation wall on retrieval: a
+// conversation only sees project:<current> entries, never another project's,
+// and a project-free conversation sees none. Non-project subjects pass.
+func filterProjectScopedHits(hits []memory.SearchHit, projectKey string) []memory.SearchHit {
+	pk := strings.TrimSpace(projectKey)
+	out := make([]memory.SearchHit, 0, len(hits))
+	for _, h := range hits {
+		subj := strings.TrimSpace(h.Subject)
+		if strings.HasPrefix(subj, "project:") && subj != "project:"+pk {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// formatRecallLine renders one retrieved memory line with its age, so the
+// model can tell "last week" from "last year" instead of guessing a timeframe.
+func formatRecallLine(kind, subject, content string, ageDays float64) string {
+	age := "today"
+	switch {
+	case ageDays >= 1.5:
+		age = fmt.Sprintf("%.0fd ago", ageDays)
+	case ageDays >= 0.5:
+		age = "yesterday"
+	}
+	return fmt.Sprintf("- [%s/%s · %s] %s", kind, subject, age, strings.TrimSpace(content))
 }
 
 // personalMemoryBlock assembles the memory block of the trusted owner
@@ -274,12 +318,13 @@ func (e *Engine) enrichCognitiveMemoryWithStrength(ctx context.Context, prompt, 
 		} else {
 			hits, _ = lt.Search(ctx, recallOpts)
 		}
+		hits = filterProjectScopedHits(hits, projectKey)
 		if len(hits) > 0 {
 			lane1Strong = hits[0].Rel >= deepRecallLane1Strong
 			var lines []string
 			var seedEntryIDs []string
 			for _, h := range hits {
-				lines = append(lines, fmt.Sprintf("- [%s/%s] %s", h.Kind, h.Subject, strings.TrimSpace(h.Content)))
+				lines = append(lines, formatRecallLine(h.Kind, h.Subject, h.Content, h.AgeDays))
 				if h.Kind == "entry" && strings.TrimSpace(h.DocID) != "" {
 					seedEntryIDs = append(seedEntryIDs, h.DocID)
 				}
@@ -484,10 +529,14 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 		return
 	}
 
+	searchDescription := "Search long-term memory across all past facts, preferences, and conversation notes using hybrid lexical and semantic retrieval."
+	if !e.hasSemanticEmbedder() {
+		searchDescription = "Search long-term memory across all past facts, preferences, and conversation notes using lexical BM25 retrieval plus a local n-gram spelling approximation. No embedding endpoint is configured: prefer precise keywords, names and dates, and try several narrower queries or synonyms."
+	}
 	reg.Register(entry.Tool{
 		Name:        "memory_search_10y",
 		ReadOnly:    true,
-		Description: "Search long-term memory across all past facts, preferences, and conversation notes using hybrid lexical and semantic retrieval.",
+		Description: searchDescription,
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
@@ -528,6 +577,10 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			hits, err := e.longTermStore().Search(ctx, opts)
 			if err != nil {
 				return "", err
+			}
+			if personal {
+				proj, _ := memory.ScopeProject(ctx)
+				hits = filterProjectScopedHits(hits, proj)
 			}
 			b, _ := json.Marshal(hits)
 			return string(b), nil
@@ -826,6 +879,24 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 		},
 	})
 
+	decisionCandidateProps := map[string]any{
+		"id":                                map[string]any{"type": "string"},
+		"title":                             map[string]any{"type": "string"},
+		"efficiency":                        map[string]any{"type": "number"},
+		"energy_friction":                   map[string]any{"type": "number"},
+		"campaign_progress":                 map[string]any{"type": "number"},
+		"social_capital_impact":             map[string]any{"type": "number"},
+		"asymmetric_option_value":           map[string]any{"type": "number"},
+		"capped_downside":                   map[string]any{"type": "boolean"},
+		"ruin_risk":                         map[string]any{"type": "boolean"},
+		"breaks_commitment_or_relationship": map[string]any{"type": "boolean"},
+		"failure_mode":                      map[string]any{"type": "string"},
+	}
+	candidateObjectSchema := map[string]any{
+		"type":       "object",
+		"properties": decisionCandidateProps,
+		"required":   []string{"id", "title"},
+	}
 	reg.Register(entry.Tool{
 		Name:        "decision_evaluate",
 		ReadOnly:    false,
@@ -836,28 +907,18 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			"properties": map[string]any{
 				"action": map[string]any{"type": "string", "enum": []string{"evaluate", "record_outcome", "propose_protected"}, "description": "Default 'evaluate'; use 'record_outcome' after user chooses between options; use 'propose_protected' to suggest a user-confirmed protected relationship"},
 				"candidates": map[string]any{
-					"type": "array",
-					"items": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"id":                                map[string]any{"type": "string"},
-							"title":                             map[string]any{"type": "string"},
-							"efficiency":                        map[string]any{"type": "number"},
-							"energy_friction":                   map[string]any{"type": "number"},
-							"campaign_progress":                 map[string]any{"type": "number"},
-							"social_capital_impact":             map[string]any{"type": "number"},
-							"asymmetric_option_value":           map[string]any{"type": "number"},
-							"capped_downside":                   map[string]any{"type": "boolean"},
-							"ruin_risk":                         map[string]any{"type": "boolean"},
-							"breaks_commitment_or_relationship": map[string]any{"type": "boolean"},
-							"failure_mode":                      map[string]any{"type": "string"},
-						},
-						"required": []string{"id", "title"},
-					},
+					"type":  "array",
+					"items": candidateObjectSchema,
 				},
 				"dilemma":             map[string]any{"type": "string", "description": "Natural-language personal or technical dilemma for end-to-end LLM synthesis + deterministic Go hard-constraint veto + Anti-Accept-Machine convergence"},
-				"chosen":              map[string]any{"type": "object", "description": "Chosen Candidate (for action=record_outcome)"},
-				"rejected":            map[string]any{"type": "object", "description": "Rejected Candidate (for action=record_outcome)"},
+				"chosen":              map[string]any{"type": "object", "properties": decisionCandidateProps, "required": []string{"id", "title"}, "description": "Chosen Candidate (for action=record_outcome)"},
+				"rejected":            map[string]any{"type": "object", "properties": decisionCandidateProps, "required": []string{"id", "title"}, "description": "Rejected Candidate (for action=record_outcome)"},
+				"dwell_ms":            map[string]any{"type": "integer", "minimum": 0, "description": "Actual milliseconds the user spent deliberating before choosing; required to learn unless edit_ratio >= 0.05. Omit if unknown — a missing signal is treated as non-deliberate."},
+				"edit_ratio":          map[string]any{"type": "number", "minimum": 0, "maximum": 1, "description": "How much the user edited the chosen option (0 = verbatim, 1 = fully rewritten)"},
+				"reversed":            map[string]any{"type": "boolean", "description": "Whether the user later reversed this choice"},
+				"person_name":         map[string]any{"type": "string", "description": "For action=propose_protected: the person's name"},
+				"relation":            map[string]any{"type": "string", "description": "For action=propose_protected: relationship (mentor, partner, family...)"},
+				"note":                map[string]any{"type": "string", "description": "For action=propose_protected: why this relationship matters"},
 				"domain":              map[string]any{"type": "string", "description": "Optional domain name for Cognitive Twin familiarity lookup"},
 				"reversible":          map[string]any{"type": "boolean", "description": "Whether the decision can be cleanly reversed (default true)"},
 				"blast_radius":        map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
@@ -898,9 +959,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 				if strings.TrimSpace(dilemma) == "" {
 					dilemma = chosen.Title + " vs " + rejected.Title
 				}
-				sig := decision.AcceptanceSignal{
-					DwellMS: 5000, // default deliberate for explicit conversational choices unless caller provides actual dwell
-				}
+				sig := decision.AcceptanceSignal{}
 				if dwell, ok := args["dwell_ms"].(float64); ok && dwell >= 0 {
 					sig.DwellMS = int64(dwell)
 				}
@@ -1428,7 +1487,7 @@ func (e *Engine) runAssistantManageTool(ctx context.Context, args map[string]any
 		intents, _ := intent.NewStore(e.db).List(ctx, "", 20)
 		var campaigns []string
 		for _, it := range intents {
-			if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing) {
+			if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing || it.Status == intent.StatusReviewDue) {
 				campaigns = append(campaigns, it.Title)
 			}
 		}
@@ -1834,8 +1893,8 @@ func (e *Engine) distillOwnerTurn(ctx context.Context, prompt, reply string) {
 		Origin:         memory.OriginOwner,
 		Session:        memory.SessionInteractive,
 		Payload: map[string]any{
-			"prompt":        truncateString(safePrompt, 240),
-			"reply_preview": truncateString(safeReply, 240),
+			"prompt":        truncateString(safePrompt, 1200),
+			"reply_preview": truncateString(safeReply, 1200),
 		},
 	})
 }
@@ -1864,37 +1923,7 @@ func (e *Engine) maybeDistillOwnerTurnSemanticAsync(ctx context.Context, client 
 	var completer memory.PromptCompleter
 	if e.semanticDistiller != nil {
 		completer = e.semanticDistiller
-	} else if client != nil {
-		enabled, explicit := false, false
-		if e.cfg != nil {
-			enabled, explicit = e.cfg.Assistant.SemanticDistillationExplicit()
-		}
-		if explicit && !enabled {
-			return
-		}
-		// Respect TempoGate: when tempo == off and semantic distillation was not
-		// explicitly opted-in, emit zero background LLM calls (living-partner section 1.3).
-		if !explicit && e.cfg != nil && e.cfg.Assistant.Autonomy.EffectiveTempo() == config.TempoOff {
-			return
-		}
-		// Skip implicit background LLM calls against loopback endpoints (e.g. unit-test
-		// httptest mock servers) unless explicitly opted-in via assistant.semantic_distillation: true.
-		if !explicit {
-			keyParts := strings.SplitN(client.Key(), "|", 3)
-			rawBase := ""
-			if len(keyParts) >= 2 {
-				rawBase = strings.TrimSpace(keyParts[1])
-			}
-			if rawBase == "" && e.cfg != nil {
-				rawBase = strings.TrimSpace(e.cfg.Model.BaseURL)
-			}
-			if u, err := url.Parse(rawBase); err == nil {
-				host := strings.ToLower(u.Hostname())
-				if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-					return
-				}
-			}
-		}
+	} else if e.shouldSemanticDistill(client) {
 		completer = client
 	}
 	if completer == nil || len([]rune(strings.TrimSpace(prompt))) < 10 {
@@ -1907,6 +1936,57 @@ func (e *Engine) maybeDistillOwnerTurnSemanticAsync(ctx context.Context, client 
 			e.logWarn("semantic_distill failed", "err", err)
 		}
 	})
+}
+
+// shouldSemanticDistill reports whether a foreground owner turn may run the
+// semantic distiller. Learning is decoupled from the background tempo tier:
+// unless the user set assistant.semantic_distillation=false, it runs on the
+// primary client and is bounded by the organize budget. Only the test binary
+// skips an implicit loopback endpoint (httptest servers are not models); a
+// local Ollama/LM Studio endpoint in the real binary is a real model.
+func (e *Engine) shouldSemanticDistill(client *entry.Client) bool {
+	if e != nil && e.cfg != nil {
+		if enabled, explicit := e.cfg.Assistant.SemanticDistillationExplicit(); explicit {
+			return enabled
+		}
+	}
+	if client == nil {
+		return false
+	}
+	if underTestBinary() && clientEndpointIsLoopback(e, client) {
+		return false
+	}
+	return true
+}
+
+// underTestBinary reports whether this process is a `go test` binary, whose
+// loopback httptest servers are mocks rather than real local models.
+func underTestBinary() bool {
+	if flag.Lookup("test.v") != nil {
+		return true
+	}
+	name := strings.TrimSuffix(os.Args[0], ".exe")
+	return strings.HasSuffix(name, ".test")
+}
+
+func clientEndpointIsLoopback(e *Engine, client *entry.Client) bool {
+	if client == nil {
+		return false
+	}
+	keyParts := strings.SplitN(client.Key(), "|", 3)
+	rawBase := ""
+	if len(keyParts) >= 2 {
+		rawBase = strings.TrimSpace(keyParts[1])
+	}
+	if rawBase == "" && e != nil && e.cfg != nil {
+		rawBase = strings.TrimSpace(e.cfg.Model.BaseURL)
+	}
+	u, err := url.Parse(rawBase)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 // distillOwnerTurnSemantic uses an LLM under BucketOrganize budget to extract
@@ -2024,6 +2104,7 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 		origin = memory.OriginUntrusted
 	}
 	lt := e.longTermStore()
+	projectID, _ := memory.ScopeProject(ctx)
 	for i, f := range parsed.Facts {
 		if i >= 3 || strings.TrimSpace(f.Content) == "" {
 			break
@@ -2036,11 +2117,18 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 			key = "user.note.semantic"
 		}
 		_, _ = lt.AppendWorkObservation(ctx, memory.WorkObservation{
-			Text:    fmt.Sprintf("偏好候选[%s]：%s", key, truncateString(strings.TrimSpace(f.Content), 220)),
-			Kind:    "distill.candidate",
-			Origin:  origin,
-			Session: memory.SessionInteractive,
+			Text:     fmt.Sprintf("偏好候选[%s]：%s", key, truncateString(strings.TrimSpace(f.Content), 220)),
+			Kind:     "distill.candidate",
+			Origin:   origin,
+			Session:  memory.SessionInteractive,
+			Explicit: true,
 		})
+		// Feed the preference pipeline so repeated observations become facts and
+		// a contradicting preference opens a pending_confirm conflict instead of
+		// silently overwriting the old one.
+		if _, oerr := memory.NewPreferenceEngine(e.db).Observe(ctx, projectID, key, strings.TrimSpace(f.Content), "semantic_distill"); oerr != nil {
+			e.logWarn("semantic_distill: observe preference failed", "err", oerr)
+		}
 	}
 	for i, c := range parsed.Corrections {
 		if i >= 2 || strings.TrimSpace(c) == "" {
@@ -2050,10 +2138,11 @@ Rules: emit empty arrays, zero deltas and empty strings when nothing durable was
 			continue
 		}
 		_, _ = lt.AppendWorkObservation(ctx, memory.WorkObservation{
-			Text:    "用户纠正候选：" + truncateString(strings.TrimSpace(c), 220),
-			Kind:    "distill.candidate",
-			Origin:  origin,
-			Session: memory.SessionInteractive,
+			Text:     "用户纠正候选：" + truncateString(strings.TrimSpace(c), 220),
+			Kind:     "distill.candidate",
+			Origin:   origin,
+			Session:  memory.SessionInteractive,
+			Explicit: true,
 		})
 		// Only a correction the owner made in a clean turn is an open question;
 		// one derived from a tainted turn would let external content steer the

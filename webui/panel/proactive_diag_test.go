@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/proactive"
@@ -101,5 +102,50 @@ func TestProactiveDiagnosticsEndpoint(t *testing.T) {
 	}
 	if _, ok := out.Delivery["os_notify"]; !ok {
 		t.Fatalf("delivery missing os_notify: %v", out.Delivery)
+	}
+}
+
+func TestProactiveDiagnosticsRunnerHeartbeat(t *testing.T) {
+	db := testdb.Open(t)
+	store := sessions.NewStore(t.TempDir())
+	cfg := config.Default()
+	cfg.Models = []config.ModelConfig{{Name: "solo", Model: "solo-model"}}
+	h := New(Deps{DB: db, Sessions: store, Cfg: cfg, Token: "test-token"})
+
+	getActive := func() bool {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/assistant/proactive/diagnostics", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Delivery map[string]any `json:"delivery"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		active, _ := out.Delivery["runner_active"].(bool)
+		return active
+	}
+
+	if getActive() {
+		t.Fatal("no brain_lease row must report runner_active=false")
+	}
+	fresh := time.Now().Unix()
+	if _, err := db.Exec(`INSERT INTO brain_lease(lease_id, owner_node, epoch, failover_mode, last_heartbeat_at, last_sync_seq, updated_at) VALUES('primary','self',1,'manual',?,0,?)`, fresh, fresh); err != nil {
+		t.Fatalf("insert brain_lease: %v", err)
+	}
+	if !getActive() {
+		t.Fatal("fresh brain_lease heartbeat must report runner_active=true")
+	}
+	stale := time.Now().Add(-20 * time.Minute).Unix()
+	if _, err := db.Exec(`UPDATE brain_lease SET last_heartbeat_at=? WHERE lease_id='primary'`, stale); err != nil {
+		t.Fatalf("update brain_lease: %v", err)
+	}
+	if getActive() {
+		t.Fatal("stale brain_lease heartbeat must report runner_active=false")
 	}
 }

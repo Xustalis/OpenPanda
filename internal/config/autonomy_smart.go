@@ -205,10 +205,7 @@ func SynthesizeAutonomySlots(policy AutonomyPolicy, models []ModelConfig, grants
 	if totalBudget <= 0 {
 		totalBudget = budgetForTier(policy.DailyBudgetTier, tempo)
 	}
-	var totalWeight int64
-	for _, s := range specs {
-		totalWeight += s.weight
-	}
+	limits := allocateAutonomyBudget(totalBudget, specs)
 
 	grantSet := make(map[string]bool, len(grants))
 	for _, g := range grants {
@@ -222,13 +219,8 @@ func SynthesizeAutonomySlots(policy AutonomyPolicy, models []ModelConfig, grants
 	}
 
 	slots := make([]AutonomySlot, 0, len(specs))
-	for _, sp := range specs {
-		limit := (totalBudget * sp.weight) / totalWeight
-		// Round to nearest 1,000 tokens with a sane 5,000 minimum.
-		limit = ((limit + 500) / 1000) * 1000
-		if limit < 5000 {
-			limit = 5000
-		}
+	for i, sp := range specs {
+		limit := limits[i]
 		level := AutonomyLevelDraft
 		if sp.sandbox && len(sp.actions) > 0 {
 			allGranted := true
@@ -255,6 +247,70 @@ func SynthesizeAutonomySlots(policy AutonomyPolicy, models []ModelConfig, grants
 		})
 	}
 	return slots
+}
+
+// allocateAutonomyBudget spreads the total daily token budget across the
+// synthesized purposes so their ceilings add up to what the user configured.
+// Limits use readable 1,000-token units when possible, dropping to token
+// precision for budgets too small to give every purpose a positive ceiling.
+// Zero means "uncapped" in BudgetManager, so every purpose gets at least one
+// unit whenever the total allows it.
+func allocateAutonomyBudget(total int64, specs []purposeSpec) []int64 {
+	limits := make([]int64, len(specs))
+	if len(specs) == 0 || total <= 0 {
+		return limits
+	}
+	unit := int64(1000)
+	if total < int64(len(specs))*unit || total%unit != 0 {
+		unit = 1
+	}
+	totalUnits := total / unit
+	if totalUnits <= 0 {
+		return limits
+	}
+	var totalWeight int64
+	for _, sp := range specs {
+		totalWeight += sp.weight
+	}
+	if totalWeight <= 0 {
+		return limits
+	}
+	if totalUnits >= int64(len(specs)) {
+		for i := range limits {
+			limits[i] = 1
+		}
+		totalUnits -= int64(len(specs))
+	}
+	extra := make([]int64, len(specs))
+	remainders := make([]float64, len(specs))
+	var assigned int64
+	for i, sp := range specs {
+		exact := float64(totalUnits) * float64(sp.weight) / float64(totalWeight)
+		whole := int64(exact)
+		extra[i] = whole
+		remainders[i] = exact - float64(whole)
+		assigned += whole
+	}
+	for left := totalUnits - assigned; left > 0; left-- {
+		best := -1
+		for i := range specs {
+			if remainders[i] < 0 {
+				continue
+			}
+			if best == -1 || remainders[i] > remainders[best] {
+				best = i
+			}
+		}
+		if best == -1 {
+			break
+		}
+		extra[best]++
+		remainders[best] = -1
+	}
+	for i := range limits {
+		limits[i] = (limits[i] + extra[i]) * unit
+	}
+	return limits
 }
 
 // DefaultCapabilitiesForTempo returns smart default capability groups when no
@@ -444,7 +500,7 @@ func SummarizeAutonomyPolicy(policy AutonomyPolicy, slots []AutonomySlot, grants
 		}
 		if policy.Capabilities.Sandbox {
 			if !tempoAllows("code_fix", "campaign_pave") {
-				blockedCaps = append(blockedCaps, "隔离区修代码（需充沛档）")
+				blockedCaps = append(blockedCaps, "隔离区修代码（需充裕档）")
 			} else if grantSet["fs.write.worktree"] && grantSet["test.run"] {
 				enabledCaps = append(enabledCaps, "隔离区修代码与跑测试（可执行）")
 			} else {
@@ -539,8 +595,8 @@ func formatTokensZH(n int64) string {
 
 var (
 	nlExplicitHoursRe = regexp.MustCompile(`([01]?\d|2[0-3]):([0-5]\d)\s*[-~到至]\s*([01]?\d|2[0-3]):([0-5]\d)`)
-	nlCNHourRangeRe   = regexp.MustCompile(`(?:早[上晨]?|上午)?\s*(\d{1,2})\s*[点时]\s*[-~到至]\s*(?:晚[上间]?|下午)?\s*(\d{1,2})\s*[点时]`)
-	nlQuietAfterRe    = regexp.MustCompile(`(?:晚[上间]?|夜里)?\s*(\d{1,2})\s*[点时](?:以?后|之后).{0,8}(?:别|不|停|勿|静音|安静)`)
+	nlCNHourRangeRe   = regexp.MustCompile(`(早[上晨]?|上午|晚[上间]?|下午|凌晨|中午)?\s*(\d{1,2})\s*[点时]\s*[-~到至]\s*(早[上晨]?|上午|晚[上间]?|下午|凌晨|中午)?\s*(\d{1,2})\s*[点时]`)
+	nlQuietAfterRe    = regexp.MustCompile(`(晚[上间]?|夜里)?\s*(\d{1,2})\s*[点时](?:以?后|之后).{0,8}(?:别|不|停|勿|静音|安静)`)
 	nlBudgetWanRe     = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*万\s*(?:token|tokens|字)?`)
 	nlBudgetKRe       = regexp.MustCompile(`(\d+)\s*[kK]\s*(?:token|tokens)?`)
 	nlBudgetRawRe     = regexp.MustCompile(`(\d{4,7})\s*(?:token|tokens)`)
@@ -551,16 +607,18 @@ var (
 func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) (AutonomyPolicy, []string) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
-		return base, nil
+		return base, []string{}
 	}
 	low := strings.ToLower(text)
 	next := base
 	var changes []string
 
 	// 1. Tempo / on-off
+	explicitOff := false
 	switch {
 	case containsAny(low, "关闭自主", "关掉自主", "完全关闭", "全部关闭", "turn off autonomy", "disable autonomy"):
 		next.Tempo = TempoOff
+		explicitOff = true
 		changes = append(changes, "全局自主节奏 → 关闭（0 Token）")
 	case containsAny(low, "充裕", "深度探索", "积极", "abundant"):
 		next.Tempo = TempoAbundant
@@ -572,7 +630,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 		next.Tempo = TempoLight
 		changes = append(changes, "全局自主节奏 → 轻度")
 	default:
-		if next.Tempo == TempoOff && containsAny(low, "开启", "允许", "打开", "启用", "enable", "allow") {
+		if next.Tempo == TempoOff && nlHasPositiveEnable(text) {
 			next.Tempo = TempoBalanced
 			changes = append(changes, "全局自主节奏 → 均衡（自动启用）")
 		}
@@ -590,12 +648,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 		next.ActiveHours = fmt.Sprintf("%02d:%02d-%02d:%02d", h1, m1, h2, m2)
 		changes = append(changes, "活跃时段 → "+next.ActiveHours)
 	} else if m := nlCNHourRangeRe.FindStringSubmatch(text); m != nil {
-		h1, _ := strconv.Atoi(m[1])
-		h2, _ := strconv.Atoi(m[2])
-		if h2 <= 12 && (strings.Contains(m[0], "晚") || strings.Contains(m[0], "下午")) && h2 < 12 {
-			h2 += 12
-		}
-		if h1 >= 0 && h1 <= 23 && h2 >= 0 && h2 <= 23 {
+		if h1, h2, ok := parseCNHourRange(m[1], m[2], m[3], m[4]); ok {
 			next.ActiveHours = fmt.Sprintf("%02d:00-%02d:00", h1, h2)
 			changes = append(changes, "活跃时段 → "+next.ActiveHours)
 		}
@@ -607,10 +660,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 			changes = append(changes, "活跃时段 → "+next.ActiveHours)
 		}
 	} else if m := nlQuietAfterRe.FindStringSubmatch(text); m != nil {
-		endH, _ := strconv.Atoi(m[1])
-		if endH >= 1 && endH <= 11 && strings.Contains(m[0], "晚") {
-			endH += 12
-		}
+		endH := parseCNHour(m[1], m[2])
 		if endH >= 0 && endH <= 23 {
 			startH := 8
 			if next.ActiveHours != "" && len(next.ActiveHours) >= 2 {
@@ -652,18 +702,19 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 	// so "允许修代码但别发邮件" or "allow thinking but disable code fix" never
 	// applies negation to the preceding positive clause).
 	clauses := nlClauseSplitRe.Split(text, -1)
+	capabilityEnabled := false
+	localOnly := false
+	rejectLocal := false
+	autoStrategy := false
+	rejectAuto := false
 	for _, cl := range clauses {
 		clLow := strings.ToLower(strings.TrimSpace(cl))
 		if clLow == "" {
 			continue
 		}
-		// Strip benign compounds containing "别" ("特别"/"区别"/"分别") and require
-		// a word boundary before English "no " so phrases like "特别想开启调研" or
-		// "piano " never flip into negation.
-		negCheck := strings.NewReplacer("特别", "", "区别", "", "分别", "", "识别", "", "类别", "", "级别", "").Replace(clLow)
-		neg := containsAny(negCheck, "别", "不要", "禁止", "关闭", "关掉", "停用", "不许", "禁用", "don't", "disable", "block", "never") ||
-			nlWordNoRe.MatchString(clLow)
-		pos := !neg && containsAny(clLow, "允许", "开启", "打开", "启用", "可以", "帮我", "allow", "enable", "turn on")
+		neg := nlClauseNegated(clLow)
+		pos := !neg && (containsAny(clLow, "允许", "开启", "打开", "启用", "可以", "帮我", "支持", "可跑", "可修", "可执行", "可做", "可进行", "能用", "能跑", "能修", "能执行", "能做", "allow", "enable", "turn on") ||
+			(!strings.HasPrefix(clLow, "可能") && strings.HasPrefix(clLow, "可")))
 
 		if containsAny(clLow, "发散", "好奇", "碰撞", "记忆", "日记", "thinking", "curiosity", "dream") {
 			if neg {
@@ -671,6 +722,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 				changes = append(changes, "记忆整合与发散思考 → 关闭")
 			} else if pos {
 				next.Capabilities.Thinking = true
+				capabilityEnabled = true
 				changes = append(changes, "记忆整合与发散思考 → 开启")
 			}
 		}
@@ -680,6 +732,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 				changes = append(changes, "感知与行前准备 → 关闭")
 			} else if pos {
 				next.Capabilities.Sensing = true
+				capabilityEnabled = true
 				changes = append(changes, "感知与行前准备 → 开启")
 			}
 		}
@@ -689,6 +742,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 				changes = append(changes, "隔离区实干（修代码/跑测试） → 关闭")
 			} else if pos {
 				next.Capabilities.Sandbox = true
+				capabilityEnabled = true
 				changes = append(changes, "隔离区实干（修代码/跑测试） → 开启")
 			}
 		}
@@ -698,6 +752,7 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 				changes = append(changes, "主动调研 → 关闭")
 			} else if pos {
 				next.Capabilities.Research = true
+				capabilityEnabled = true
 				changes = append(changes, "主动调研 → 开启")
 			}
 		}
@@ -705,24 +760,66 @@ func InterpretAutonomyNL(base AutonomyPolicy, raw string, models []ModelConfig) 
 			next.ExternalActions = false
 			changes = append(changes, "安全护栏 → 已锁定禁止对外动作")
 		}
+		if containsAny(clLow, "仅本地", "本地模型", "只用本地", "local only", "ollama") {
+			if neg {
+				rejectLocal = true
+			} else {
+				localOnly = true
+			}
+		}
+		if containsAny(clLow, "自动选", "自动路由", "最便宜", "最快模型", "auto model") {
+			if neg {
+				rejectAuto = true
+			} else {
+				autoStrategy = true
+			}
+		}
+	}
+
+	// Enabling a capability while autonomy is off should turn the cadence on:
+	// otherwise a preview that visibly enables sandbox/testing/thinking would
+	// still save with tempo=off and do nothing. An explicit "关闭自主" always
+	// wins, and a zero-model node stays off until a model is registered.
+	baseTempo := Tempo(strings.ToLower(strings.TrimSpace(string(base.Tempo))))
+	if !explicitOff && (baseTempo == TempoOff || baseTempo == "") && next.Tempo == TempoOff && capabilityEnabled {
+		switch {
+		case len(models) == 1:
+			next.Tempo = TempoLight
+			changes = append([]string{"全局自主节奏 → 轻度（自动启用）"}, changes...)
+		case len(models) > 1:
+			next.Tempo = TempoBalanced
+			changes = append([]string{"全局自主节奏 → 均衡（自动启用）"}, changes...)
+		}
 	}
 
 	// 5. Model strategy
 	switch {
-	case containsAny(low, "仅本地", "本地模型", "只用本地", "local only", "ollama"):
+	case localOnly && !rejectLocal:
 		next.ModelStrategy = ModelStrategyLocalOnly
 		changes = append(changes, "后台模型策略 → 仅使用本地模型")
-	case containsAny(low, "自动选", "自动路由", "最便宜", "最快模型", "auto model"):
+	case rejectLocal || (autoStrategy && !rejectAuto):
 		next.ModelStrategy = ModelStrategyAuto
 		changes = append(changes, "后台模型策略 → 自动选择最合适的快/廉价模型")
-	default:
+	case !rejectAuto:
 		for _, m := range models {
 			id := modelDisplayID(m)
-			if id != "" && strings.Contains(low, strings.ToLower(id)) {
-				next.ModelStrategy = "custom:" + id
-				changes = append(changes, "后台模型策略 → 指定 "+id)
-				break
+			if id == "" || !strings.Contains(low, strings.ToLower(id)) {
+				continue
 			}
+			negated := false
+			for _, cl := range clauses {
+				clLow := strings.ToLower(strings.TrimSpace(cl))
+				if clLow != "" && strings.Contains(clLow, strings.ToLower(id)) && nlClauseNegated(clLow) {
+					negated = true
+					break
+				}
+			}
+			if negated {
+				continue
+			}
+			next.ModelStrategy = "custom:" + id
+			changes = append(changes, "后台模型策略 → 指定 "+id)
+			break
 		}
 	}
 
@@ -734,6 +831,103 @@ var (
 	nlWordNoRe      = regexp.MustCompile(`\bno\s+`)
 	nlENHourRangeRe = regexp.MustCompile(`(?i)\b(\d{1,2})\s*(am|pm)?\s*(?:to|-|–)\s*(\d{1,2})\s*(am|pm)\b`)
 )
+
+// parseCNHour resolves a Chinese clock time such as "晚上11点" or "早上7点"
+// into a 0-23 hour. Midnight expressed as 晚上12点 / 凌晨12点 / 24点 maps to 0.
+func parseCNHour(prefix, numStr string) int {
+	h, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil || h < 0 || h > 24 {
+		return -1
+	}
+	if h == 24 {
+		h = 0
+	}
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return h
+	}
+	late := strings.Contains(p, "下午") || strings.Contains(p, "晚") || strings.Contains(p, "夜")
+	midnight := strings.Contains(p, "晚") || strings.Contains(p, "夜")
+	noon := strings.Contains(p, "中午")
+	dawn := strings.Contains(p, "凌晨")
+	switch {
+	case h == 12 && midnight:
+		return 0
+	case (late || noon) && h < 12:
+		return h + 12
+	case dawn && h == 12:
+		return 0
+	default:
+		return h
+	}
+}
+
+// parseCNHourRange resolves a Chinese range such as "下午2点到5点" or
+// "晚上11点到1点". When the end has no prefix it inherits the start's day-part
+// with a rollover heuristic, so 下午2点到5点 becomes 14:00-17:00 while
+// 晚上11点到1点 becomes 23:00-01:00.
+func parseCNHourRange(prefix1, hour1, prefix2, hour2 string) (int, int, bool) {
+	h1 := parseCNHour(prefix1, hour1)
+	if h1 < 0 || h1 > 23 {
+		return 0, 0, false
+	}
+	var h2 int
+	if strings.TrimSpace(prefix2) != "" {
+		h2 = parseCNHour(prefix2, hour2)
+	} else {
+		p1 := strings.TrimSpace(prefix1)
+		raw1, _ := strconv.Atoi(strings.TrimSpace(hour1))
+		raw2, _ := strconv.Atoi(strings.TrimSpace(hour2))
+		evening := strings.Contains(p1, "晚") || strings.Contains(p1, "夜")
+		afternoon := strings.Contains(p1, "下午") || strings.Contains(p1, "中午")
+		morning := strings.Contains(p1, "上午") || strings.Contains(p1, "早上")
+		switch {
+		case evening && raw2 <= raw1:
+			if raw2 == 12 {
+				h2 = 0
+			} else {
+				h2 = raw2
+			}
+		case evening || afternoon:
+			h2 = parseCNHour(p1, hour2)
+		case morning && raw2 < raw1:
+			h2 = parseCNHour(p1, hour2)
+			if h2 >= 0 && h2 < 12 {
+				h2 += 12
+			}
+		default:
+			h2 = parseCNHour("", hour2)
+		}
+	}
+	if h2 < 0 || h2 > 23 {
+		return 0, 0, false
+	}
+	return h1, h2, true
+}
+
+// nlHasPositiveEnable reports whether any non-negated clause asks to turn
+// something on, so "don't allow tests" never auto-enables autonomy.
+func nlHasPositiveEnable(text string) bool {
+	for _, cl := range nlClauseSplitRe.Split(text, -1) {
+		clLow := strings.ToLower(strings.TrimSpace(cl))
+		if clLow == "" || nlClauseNegated(clLow) {
+			continue
+		}
+		if containsAny(clLow, "开启", "允许", "打开", "启用", "enable", "allow") {
+			return true
+		}
+	}
+	return false
+}
+
+func nlClauseNegated(clLow string) bool {
+	// Strip benign compounds containing "别" ("特别"/"区别"/"分别") and require
+	// a word boundary before English "no " so phrases like "特别想开启调研" or
+	// "piano " never flip into negation.
+	negCheck := strings.NewReplacer("特别", "", "区别", "", "分别", "", "识别", "", "类别", "", "级别", "").Replace(clLow)
+	return containsAny(negCheck, "别", "不要", "不能", "不可以", "不可", "不用", "无需", "勿", "禁止", "关闭", "关掉", "停用", "不许", "禁用", "don't", "disable", "block", "never") ||
+		nlWordNoRe.MatchString(clLow)
+}
 
 func parse12Or24Hour(numStr, ampm string) int {
 	h, err := strconv.Atoi(strings.TrimSpace(numStr))
@@ -760,7 +954,7 @@ func containsAny(s string, subs ...string) bool {
 
 func dedupeStrings(in []string) []string {
 	seen := make(map[string]bool, len(in))
-	var out []string
+	out := make([]string, 0, len(in))
 	for _, s := range in {
 		if !seen[s] {
 			seen[s] = true

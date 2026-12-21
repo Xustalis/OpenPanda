@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
@@ -23,13 +24,54 @@ func (e conceptEmbedder) ModelTag() string { return "intent-test-embedder" }
 
 func (e conceptEmbedder) EmbedInt8(_ context.Context, text string) ([]byte, error) {
 	acc := make([]float64, e.dims)
-	for _, tok := range strings.Fields(strings.ToLower(text)) {
-		tok = strings.Trim(tok, ".,:;\"'{}[]()")
+	for _, tok := range conceptTokens(text) {
 		if d, ok := e.concepts[tok]; ok {
 			acc[d] += 1
 		}
 	}
 	return memory.QuantizeFloat64ToInt8(acc), nil
+}
+
+// conceptTokens splits Latin/number runs into lowercased words and Han runs
+// into adjacent bigrams, so unspaced Chinese text maps onto concept entries.
+func conceptTokens(text string) []string {
+	var out []string
+	var han []rune
+	var word strings.Builder
+	flushHan := func() {
+		switch len(han) {
+		case 0:
+		case 1:
+			out = append(out, string(han))
+		default:
+			for i := 0; i+1 < len(han); i++ {
+				out = append(out, string(han[i:i+2]))
+			}
+		}
+		han = han[:0]
+	}
+	flushWord := func() {
+		if word.Len() > 0 {
+			out = append(out, strings.ToLower(word.String()))
+			word.Reset()
+		}
+	}
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			flushWord()
+			han = append(han, r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			flushHan()
+			word.WriteRune(r)
+		default:
+			flushWord()
+			flushHan()
+		}
+	}
+	flushWord()
+	flushHan()
+	return out
 }
 
 func TestIntentMatchHybridFindsParaphrase(t *testing.T) {

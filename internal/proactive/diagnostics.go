@@ -133,7 +133,7 @@ func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 	if rhythm.QuietHours {
 		add("quiet_hours", map[string]any{"start": r.cfg.QuietStartHour, "end": r.cfg.QuietEndHour})
 	}
-	bm := NewBudgetManager(r.db)
+	bm := r.budgetManager()
 	for _, b := range []string{BucketOrganize, BucketWork} {
 		st, berr := bm.Status(ctx, b)
 		if berr != nil {

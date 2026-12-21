@@ -55,7 +55,7 @@ const discoverySQL = `WITH sources(kind,id,body,stamp,priority) AS (
   updated_at,1 FROM intents
   WHERE kind IN ('concern','campaign') AND owner IN ('user','joint')
    AND status IN ('active','advancing','dormant','review_due')
-   AND (next_review_at=0 OR next_review_at<=?2)
+   AND (status='review_due' OR next_review_at=0 OR next_review_at<=?2)
  UNION ALL SELECT 'recurring_failure','fail:'||COALESCE(NULLIF(project,''),'default'),
   'Recurring task failures ('||COUNT(*)||') in project '||COALESCE(NULLIF(project,''),'default')||': '||GROUP_CONCAT(title, '; '),
   MAX(updated_at),1 FROM tasks

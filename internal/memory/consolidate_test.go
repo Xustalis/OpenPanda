@@ -98,6 +98,57 @@ func TestConsolidatorPromotesTrustedCandidate(t *testing.T) {
 	}
 }
 
+func TestConsolidatorPromotesSingleExplicitCandidate(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	const text = "偏好候选[style.reply]：回答先给结论"
+	if _, err := st.AppendWorkObservation(ctx, WorkObservation{
+		Text: text, Kind: "distill.candidate", Origin: OriginAgent, Session: SessionInteractive, Explicit: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rewritten := userFileWith(entryLine("user", "user.style.reply", "Always lead with the conclusion."))
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		return planJSON("profile/USER.md", rewritten), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(rep.Rejected) != 0 {
+		t.Fatalf("explicit single-shot candidate was rejected: %v", rep.Rejected)
+	}
+	if stub.calls != 1 {
+		t.Fatalf("completer calls = %d, want 1", stub.calls)
+	}
+}
+
+func TestConsolidatorStillRequiresRecurrenceWithoutExplicitMarker(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	const text = "偏好候选[style.reply]：回答先给结论"
+	if _, err := st.AppendWorkObservation(ctx, WorkObservation{
+		Text: text, Kind: "distill.candidate", Origin: OriginAgent, Session: SessionInteractive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		t.Fatal("an unmarked single observation must not reach the model")
+		return "", nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Rejected[text] != "insufficient_recurrence" {
+		t.Fatalf("rejected = %v", rep.Rejected)
+	}
+}
+
 func TestConsolidatorRejectsUntrustedStructurally(t *testing.T) {
 	db := testdb.Open(t)
 	ctx := context.Background()

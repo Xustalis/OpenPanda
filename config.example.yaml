@@ -816,12 +816,16 @@ channels:
 #       port: 993
 #       username: "you@example.com"
 #       password_env: "OPENPANDA_IMAP_PASS"   # env var name only, never plaintext
+#   # Foreground semantic learning after an owner turn. On by default even when
+#   # autonomy.tempo is off (bounded by the organize budget); set false to disable.
 #   semantic_distillation: true
 #   # Real semantic vectors come from a loopback embedding endpoint; without one the
 #   # n-gram fallback embedder is used and its vectors are tagged as such.
 #   embedding_endpoint: "http://127.0.0.1:11434/api/embeddings"
 #   embedding_model: "nomic-embed-text"
-#   # Expand each message into retrieval angles when a `models:` row is named "light".
+#   # Expand each message into retrieval angles when a `models:` row is named
+#   # "light" (or a fast/background pool is configured). Deep recall falls back
+#   # to the primary model when no light slot is configured.
 #   query_expansion: true
 #   # Cross-subnet memory & Open Vault replication peers (Tailscale/WireGuard/HTTPS/LAN).
 #   # Paired P2P mesh peers also sync automatically over WS/UDP/Blind Relay when trust tier is "mesh".

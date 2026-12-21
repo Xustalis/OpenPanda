@@ -98,3 +98,173 @@ func TestInterpretAutonomyNL(t *testing.T) {
 		t.Fatalf("unexpected summary lines: %v", lines)
 	}
 }
+
+func TestInterpretAutonomyNLNoChangesReturnsNonNilSlice(t *testing.T) {
+	base := AutonomyPolicy{
+		Tempo:           TempoBalanced,
+		Capabilities:    AutonomyCapabilities{Sensing: true},
+		DailyBudgetTier: BudgetTierStandard,
+		DailyBudget:     200_000,
+		ModelStrategy:   ModelStrategyAuto,
+	}
+	for _, text := range []string{"", "随便说点什么"} {
+		next, changes := InterpretAutonomyNL(base, text, nil)
+		if changes == nil {
+			t.Fatalf("InterpretAutonomyNL(%q) returned nil changes", text)
+		}
+		if len(changes) != 0 {
+			t.Fatalf("InterpretAutonomyNL(%q) changes = %v, want empty", text, changes)
+		}
+		if next != base {
+			t.Fatalf("InterpretAutonomyNL(%q) mutated policy: %+v", text, next)
+		}
+	}
+}
+
+func TestInterpretAutonomyNLPlaceholderInstruction(t *testing.T) {
+	base := AutonomyPolicy{
+		Tempo:           TempoBalanced,
+		Capabilities:    AutonomyCapabilities{Sensing: true},
+		DailyBudgetTier: BudgetTierStandard,
+		DailyBudget:     200_000,
+		ModelStrategy:   ModelStrategyAuto,
+	}
+	next, changes := InterpretAutonomyNL(base, "23点后勿扰，每天10万token，可跑测试，勿发邮件", nil)
+	if next.ActiveHours != "08:00-23:00" {
+		t.Fatalf("active hours = %q, want 08:00-23:00", next.ActiveHours)
+	}
+	if next.DailyBudget != 100_000 || next.DailyBudgetTier != BudgetTierStandard {
+		t.Fatalf("budget = %d (%s), want 100000 standard", next.DailyBudget, next.DailyBudgetTier)
+	}
+	if !next.Capabilities.Sandbox {
+		t.Fatal("可跑测试 must enable the sandbox capability")
+	}
+	if next.ExternalActions {
+		t.Fatal("external actions must remain disabled")
+	}
+	joined := strings.Join(changes, "|")
+	if !strings.Contains(joined, "隔离区实干") || !strings.Contains(joined, "安全护栏") {
+		t.Fatalf("changes missing capability/guardrail notes: %v", changes)
+	}
+}
+
+func TestInterpretAutonomyNLChineseTimeRanges(t *testing.T) {
+	cases := []struct {
+		text string
+		want string
+	}{
+		{"晚上9点到早上7点", "21:00-07:00"},
+		{"下午2点到5点", "14:00-17:00"},
+		{"晚上9点到11点", "21:00-23:00"},
+		{"晚上11点到1点", "23:00-01:00"},
+		{"晚上12点后别打扰", "08:00-00:00"},
+		{"晚上11点以后别打扰", "08:00-23:00"},
+		{"23:30到06:30", "23:30-06:30"},
+	}
+	for _, tc := range cases {
+		next, _ := InterpretAutonomyNL(AutonomyPolicy{Tempo: TempoBalanced}, tc.text, nil)
+		if next.ActiveHours != tc.want {
+			t.Errorf("%q active hours = %q, want %q", tc.text, next.ActiveHours, tc.want)
+		}
+	}
+}
+
+func TestInterpretAutonomyNLNegatedModelStrategy(t *testing.T) {
+	models := []ModelConfig{
+		{Name: "local", Model: "llama3", Provider: "ollama"},
+		{Name: "cloud", Model: "cloud-model", Provider: "custom"},
+	}
+	next, _ := InterpretAutonomyNL(AutonomyPolicy{ModelStrategy: ModelStrategyAuto}, "仅本地模型", models)
+	if next.ModelStrategy != ModelStrategyLocalOnly {
+		t.Fatalf("仅本地模型 strategy = %q, want local_only", next.ModelStrategy)
+	}
+	next, changes := InterpretAutonomyNL(AutonomyPolicy{ModelStrategy: ModelStrategyLocalOnly}, "不要本地模型", models)
+	if next.ModelStrategy != ModelStrategyAuto {
+		t.Fatalf("不要本地模型 strategy = %q, want auto (changes=%v)", next.ModelStrategy, changes)
+	}
+	next, changes = InterpretAutonomyNL(AutonomyPolicy{ModelStrategy: ModelStrategyAuto}, "不要用 local 模型", models)
+	if next.ModelStrategy != ModelStrategyAuto || strings.Contains(strings.Join(changes, "|"), "指定") {
+		t.Fatalf("negated model pin must not take effect: strategy=%q changes=%v", next.ModelStrategy, changes)
+	}
+}
+
+func TestSynthesizeAutonomySlotsBudgetMatchesPolicyExactly(t *testing.T) {
+	models := []ModelConfig{
+		{Name: "fast", Model: "fast-model"},
+		{Name: "primary", Model: "primary-model"},
+	}
+	for _, budget := range []int64{5_000, 50_000, 100_000, 200_000, 800_000} {
+		pol := AutonomyPolicy{
+			Tempo:         TempoAbundant,
+			Capabilities:  AutonomyCapabilities{Sensing: true, Thinking: true, Sandbox: true, Research: true},
+			DailyBudget:   budget,
+			ModelStrategy: ModelStrategyAuto,
+		}
+		slots := SynthesizeAutonomySlots(pol, models, nil)
+		if len(slots) != 11 {
+			t.Fatalf("budget %d synthesized %d slots, want 11", budget, len(slots))
+		}
+		var sum int64
+		for _, s := range slots {
+			if s.DailyLimitTokens <= 0 {
+				t.Fatalf("budget %d left %s with no ceiling", budget, s.Purpose)
+			}
+			sum += s.DailyLimitTokens
+		}
+		if sum != budget {
+			t.Fatalf("budget %d allocated %d, want exact match", budget, sum)
+		}
+		inferred := InferAutonomyPolicy(AutonomyConfig{Tempo: TempoAbundant, Slots: slots}, models)
+		if inferred.DailyBudget != budget {
+			t.Fatalf("budget %d inferred as %d", budget, inferred.DailyBudget)
+		}
+	}
+}
+
+func TestInterpretAutonomyNLAutoEnablesFromCapabilityRequestWhenOff(t *testing.T) {
+	models := []ModelConfig{
+		{Name: "fast", Model: "fast-model"},
+		{Name: "primary", Model: "primary-model"},
+	}
+	base := AutonomyPolicy{
+		Tempo:           TempoOff,
+		Capabilities:    AutonomyCapabilities{Sensing: true, Thinking: true},
+		DailyBudgetTier: BudgetTierStandard,
+		DailyBudget:     200_000,
+		ModelStrategy:   ModelStrategyAuto,
+	}
+	next, changes := InterpretAutonomyNL(base, "23点后勿扰，每天10万token，可跑测试，勿发邮件", models)
+	if next.Tempo != TempoBalanced {
+		t.Fatalf("tempo = %q, want balanced auto-enabled (changes=%v)", next.Tempo, changes)
+	}
+	if !next.Capabilities.Sandbox || next.ExternalActions {
+		t.Fatalf("capabilities/guardrails mismatch: %+v", next)
+	}
+	if !strings.Contains(strings.Join(changes, "|"), "自动启用") {
+		t.Fatalf("changes missing auto-enable note: %v", changes)
+	}
+
+	// Explicitly turning autonomy off wins over a capability mention.
+	next, _ = InterpretAutonomyNL(base, "关闭自主，允许跑测试", models)
+	if next.Tempo != TempoOff {
+		t.Fatalf("explicit off was overridden: %q", next.Tempo)
+	}
+
+	// A negated English enable cue must not turn autonomy on.
+	next, _ = InterpretAutonomyNL(base, "don't allow background tests", models)
+	if next.Tempo != TempoOff {
+		t.Fatalf("negated allow enabled tempo: %q", next.Tempo)
+	}
+
+	// A zero-model node cannot enable background work.
+	next, _ = InterpretAutonomyNL(base, "可跑测试", nil)
+	if next.Tempo != TempoOff {
+		t.Fatalf("zero-model node tempo = %q, want off", next.Tempo)
+	}
+
+	// A single-model node auto-enables light rather than balanced.
+	next, _ = InterpretAutonomyNL(base, "可跑测试", models[:1])
+	if next.Tempo != TempoLight {
+		t.Fatalf("single-model tempo = %q, want light", next.Tempo)
+	}
+}

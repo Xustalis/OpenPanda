@@ -158,7 +158,7 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 	}
 	var campaignTitles []string
 	for _, it := range intents {
-		if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing) {
+		if it.Kind == intent.KindCampaign && (it.Status == intent.StatusActive || it.Status == intent.StatusAdvancing || it.Status == intent.StatusReviewDue) {
 			campaignTitles = append(campaignTitles, it.Title)
 		}
 	}
@@ -177,7 +177,13 @@ func (h *handler) assistantPulse(w http.ResponseWriter, r *http.Request) {
 		captures = []memory.Episode{}
 	}
 
-	bm := proactive.NewBudgetManager(h.db)
+	var pulseAuto config.AutonomyConfig
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			pulseAuto = c.Assistant.Autonomy
+		}
+	})
+	bm := proactive.NewBudgetManagerForAutonomy(h.db, pulseAuto)
 	orgSt, _ := bm.Status(ctx, proactive.BucketOrganize)
 	workSt, _ := bm.Status(ctx, proactive.BucketWork)
 
@@ -516,7 +522,11 @@ func (h *handler) saveAutonomyPatch(w http.ResponseWriter, r *http.Request) bool
 	}
 	explicitTempo := req.Tempo != "" || req.Policy != nil || req.Enabled != nil
 	if explicitTempo && len(registeredModels) <= 1 && updated.EffectiveTempo() != config.TempoOff {
-		if len(registeredModels) == 0 || updated.EffectiveTempo() != config.TempoLight {
+		if len(registeredModels) == 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("no models are registered: add a model before enabling autonomous work"))
+			return false
+		}
+		if updated.EffectiveTempo() != config.TempoLight {
 			writeErr(w, http.StatusBadRequest, errors.New("only one model is registered: choose the light cadence, or register a second model to use balanced or abundant"))
 			return false
 		}
@@ -1724,7 +1734,9 @@ func (h *handler) assistantDecisionOutcome(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	dwell := int64(5000)
+	// Missing telemetry means non-deliberate: only an explicit dwell or edit
+	// signal may move decision weights (rubber-stamp clicks must not).
+	dwell := int64(0)
 	if body.DwellMS != nil {
 		dwell = *body.DwellMS
 	}
@@ -2403,7 +2415,7 @@ func (h *handler) assistantProtectedRelationships(w http.ResponseWriter, r *http
 		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
 		return
 	}
-	items, err := decision.NewEngine(h.db).ListConfirmedProtectedRelationships(r.Context())
+	items, err := decision.NewEngine(h.db).ListProtectedRelationships(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -2421,6 +2433,10 @@ func (h *handler) assistantConfirmProtectedRelationship(w http.ResponseWriter, r
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("person id is required"))
+		return
+	}
 	if err := decision.NewEngine(h.db).ConfirmProtectedRelationship(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

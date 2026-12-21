@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
+	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
 // Lane two (memory-and-autonomy-redesign.md, "两车道"): when the classifier says the message asks about
@@ -53,6 +55,34 @@ func recallIntentFromContext(ctx context.Context) (intent, classified bool) {
 	}
 	intent, classified = ctx.Value(recallIntentKey{}).(bool)
 	return intent, classified
+}
+
+// wantsDeepRecall reports whether this turn may run lane two. The classifier
+// can flag recall_intent on a JSON directive, but plain-text answers never
+// carry that flag, so a deterministic time-reference check also opens the lane
+// when lane one found nothing strong.
+func wantsDeepRecall(out entry.Output, prompt string) bool {
+	return out.RecallIntent || entry.RecallIntentLikely(prompt)
+}
+
+// deepRecallCompleter is the model lane two runs on: the light slot when one
+// is configured, otherwise the primary client, so deep recall is not dead on
+// a single-model install. Query expansion and in-turn collision keep using
+// associationCompleter and stay off without a dedicated light model.
+func (e *Engine) deepRecallCompleter() memory.PromptCompleter {
+	if e == nil {
+		return nil
+	}
+	if e.semanticDistiller != nil {
+		return e.semanticDistiller
+	}
+	if e.lightCompleter != nil {
+		return e.lightCompleter
+	}
+	if c := e.client.Load(); c != nil {
+		return c
+	}
+	return nil
 }
 
 // maybeDeepRecall runs the bounded deep recall for one message. It returns
@@ -196,18 +226,15 @@ func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, lim
 	if err != nil || len(list) == 0 {
 		return "[]"
 	}
-	tokens := strings.Fields(q)
 	type hit struct {
 		SessionID string `json:"session_id"`
 		Title     string `json:"title"`
 		Role      string `json:"role"`
 		Snippet   string `json:"snippet"`
+		score     int
 	}
 	var hits []hit
 	for _, meta := range list {
-		if len(hits) >= limit {
-			break
-		}
 		sess, gerr := store.Get(meta.ID)
 		if gerr != nil || sess == nil {
 			continue
@@ -216,34 +243,72 @@ func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, lim
 			continue
 		}
 		safeTitle := security.Redact(sess.Title)
-		for i := len(sess.Turns) - 1; i >= 0 && len(hits) < limit; i-- {
+		for i := len(sess.Turns) - 1; i >= 0; i-- {
 			turn := sess.Turns[i]
 			if strings.TrimSpace(turn.Text) == "" || security.ClassifySensitivity(turn.Text) == security.SensitivityS0 {
 				continue
 			}
-			low := strings.ToLower(turn.Text)
-			matched := strings.Contains(low, q)
-			if !matched && len(tokens) > 1 {
-				matched = true
-				for _, tok := range tokens {
-					if !strings.Contains(low, tok) {
-						matched = false
-						break
-					}
-				}
+			score := scoreTranscriptMatch(q, turn.Text)
+			if score == 0 {
+				continue
 			}
-			if matched {
-				hits = append(hits, hit{
-					SessionID: sess.ID,
-					Title:     safeTitle,
-					Role:      turn.Role,
-					Snippet:   cutRunes(security.Redact(turn.Text), 240),
-				})
-			}
+			hits = append(hits, hit{
+				SessionID: sess.ID,
+				Title:     safeTitle,
+				Role:      turn.Role,
+				Snippet:   cutRunes(security.Redact(turn.Text), 240),
+				score:     score,
+			})
 		}
 	}
-	raw, _ := json.Marshal(hits)
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	type publicHit struct {
+		SessionID string `json:"session_id"`
+		Title     string `json:"title"`
+		Role      string `json:"role"`
+		Snippet   string `json:"snippet"`
+	}
+	out := make([]publicHit, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, publicHit{SessionID: h.SessionID, Title: h.Title, Role: h.Role, Snippet: h.Snippet})
+	}
+	raw, _ := json.Marshal(out)
 	return string(raw)
+}
+
+// scoreTranscriptMatch scores one session turn against a query using the same
+// Han-bigram pre-tokenization as the FTS index, so a Chinese query without
+// whitespace still matches across phrase boundaries. Exact substring hits keep
+// a small bonus; 0 means no match.
+func scoreTranscriptMatch(query, text string) int {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || strings.TrimSpace(text) == "" {
+		return 0
+	}
+	low := strings.ToLower(text)
+	score := 0
+	if strings.Contains(low, q) {
+		score += 4
+	}
+	docTokens := map[string]bool{}
+	for _, tok := range strings.Fields(memory.PreTokenizeFTS(low)) {
+		docTokens[tok] = true
+	}
+	seen := map[string]bool{}
+	for _, tok := range strings.Fields(memory.PreTokenizeFTS(q)) {
+		tok = strings.Trim(tok, `"`)
+		if tok == "" || seen[tok] || util.IsStopword(tok) {
+			continue
+		}
+		seen[tok] = true
+		if docTokens[tok] {
+			score++
+		}
+	}
+	return score
 }
 
 // renderDeepRecall is the context block the following rounds see.

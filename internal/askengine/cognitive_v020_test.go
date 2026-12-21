@@ -389,6 +389,7 @@ func TestRuntimeGuardsGrantStoreCommitmentsComputerUseAndSemanticDistillation(t 
 	}
 	if _, err := decTool.Run(withAskTaint(ctx, false), map[string]any{
 		"action":   "record_outcome",
+		"dwell_ms": float64(4000),
 		"chosen":   map[string]any{"id": "a", "title": "A", "social_capital_impact": 0.9, "asymmetric_option_value": 0.8},
 		"rejected": map[string]any{"id": "b", "title": "B", "social_capital_impact": 0.1, "asymmetric_option_value": 0.1},
 	}); err != nil {

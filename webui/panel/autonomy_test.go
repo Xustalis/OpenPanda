@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/decision"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -243,5 +244,243 @@ func TestSingleModelAutonomyAllowsLightOnly(t *testing.T) {
 	}
 	if reloaded.Assistant.Autonomy.Tempo != config.TempoLight {
 		t.Fatalf("saved tempo = %q, want light", reloaded.Assistant.Autonomy.Tempo)
+	}
+}
+
+func TestAssistantInterpretAutonomyNoChangesReturnsEmptyArray(t *testing.T) {
+	db := testdb.Open(t)
+	cfg := config.Default()
+	cfg.Models = []config.ModelConfig{{Name: "fast", Model: "fast-model"}, {Name: "primary", Model: "primary-model"}}
+	h := New(Deps{DB: db, Cfg: cfg, Token: "test-token"})
+	req := httptest.NewRequest(http.MethodPost, "/api/assistant/autonomy/interpret", bytes.NewBufferString(`{"text":"随便说点什么"}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got := strings.TrimSpace(string(out["changes"])); got != "[]" {
+		t.Fatalf("changes = %s, want [] (never null)", got)
+	}
+	if got := strings.TrimSpace(string(out["summary"])); got == "null" || !strings.HasPrefix(got, "[") {
+		t.Fatalf("summary = %s, want array", got)
+	}
+}
+
+func TestAutonomyPolicyBudgetRoundTripsExactly(t *testing.T) {
+	db := testdb.Open(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.Default()
+	cfg.Models = []config.ModelConfig{{Name: "fast", Model: "fast-model"}, {Name: "primary", Model: "primary-model"}}
+	if err := os.WriteFile(path, []byte("models:\n  - name: fast\n    model: fast-model\n  - name: primary\n    model: primary-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Deps{DB: db, Cfg: cfg, ConfigPath: path, Token: "test-token"})
+	for _, tc := range []struct {
+		budget int64
+		tier   string
+	}{
+		{50_000, config.BudgetTierLow},
+		{200_000, config.BudgetTierStandard},
+		{800_000, config.BudgetTierHigh},
+	} {
+		policy := map[string]any{
+			"tempo":             "abundant",
+			"capabilities":      map[string]bool{"sensing": true, "thinking": true, "sandbox": true, "research": true},
+			"active_hours":      "",
+			"daily_budget_tier": "custom",
+			"daily_budget":      tc.budget,
+			"model_strategy":    "auto",
+			"external_actions":  false,
+		}
+		body, _ := json.Marshal(map[string]any{"policy": policy})
+		req := httptest.NewRequest(http.MethodPut, "/api/assistant/autonomy", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("budget %d status=%d body=%s", tc.budget, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Policy struct {
+				DailyBudget     int64  `json:"daily_budget"`
+				DailyBudgetTier string `json:"daily_budget_tier"`
+			} `json:"policy"`
+			Slots []struct {
+				DailyLimitTokens int64 `json:"daily_limit_tokens"`
+			} `json:"slots"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		var sum int64
+		for _, slot := range out.Slots {
+			sum += slot.DailyLimitTokens
+		}
+		if sum != tc.budget || out.Policy.DailyBudget != tc.budget {
+			t.Fatalf("budget %d: slots sum=%d policy=%d", tc.budget, sum, out.Policy.DailyBudget)
+		}
+		if out.Policy.DailyBudgetTier != tc.tier {
+			t.Fatalf("budget %d tier=%q, want %q", tc.budget, out.Policy.DailyBudgetTier, tc.tier)
+		}
+	}
+}
+
+func TestAssistantRelationshipsEndpointAndConfirm(t *testing.T) {
+	db := testdb.Open(t)
+	cfg := config.Default()
+	h := New(Deps{DB: db, Cfg: cfg, Token: "test-token"})
+	prop, err := decision.NewEngine(db).ProposeProtectedRelationship(context.Background(), "张教授", "导师", "长期合作")
+	if err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	get := func() []decision.ProtectedRelationship {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/assistant/relationships", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Relationships []decision.ProtectedRelationship `json:"relationships"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return out.Relationships
+	}
+	post := func(id string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/assistant/relationships/"+id+"/confirm", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	list := get()
+	if len(list) != 1 || list[0].PersonID != prop.PersonID || list[0].Status != "proposed" {
+		t.Fatalf("initial relationships = %+v, want proposed", list)
+	}
+	if code := post(prop.PersonID); code != http.StatusOK {
+		t.Fatalf("confirm proposed status=%d", code)
+	}
+	if code := post("manual-person"); code != http.StatusOK {
+		t.Fatalf("manual confirm status=%d", code)
+	}
+	list = get()
+	if len(list) != 2 {
+		t.Fatalf("relationships after confirms = %+v", list)
+	}
+	for _, rel := range list {
+		if rel.Status != "confirmed" {
+			t.Fatalf("relationship not confirmed: %+v", rel)
+		}
+	}
+}
+
+func TestAssistantCreateGrantRejectsInvalidScopeJSON(t *testing.T) {
+	db := testdb.Open(t)
+	cfg := config.Default()
+	h := New(Deps{DB: db, Cfg: cfg, Token: "test-token"})
+	req := httptest.NewRequest(http.MethodPost, "/api/assistant/grants", bytes.NewBufferString(`{"action_class":"fs.write.worktree","scope_json":"{bad","ttl_hours":24}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid scope status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAutonomyGrantResynthesisUpgradesCodeFix(t *testing.T) {
+	db := testdb.Open(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.Default()
+	cfg.Models = []config.ModelConfig{{Name: "fast", Model: "fast-model"}, {Name: "primary", Model: "primary-model"}}
+	if err := os.WriteFile(path, []byte("models:\n  - name: fast\n    model: fast-model\n  - name: primary\n    model: primary-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Deps{DB: db, Cfg: cfg, ConfigPath: path, Token: "test-token"})
+	authed := func(req *http.Request) *http.Request {
+		req.Header.Set("Authorization", "Bearer test-token")
+		return req
+	}
+	policyBody := `{"policy":{"tempo":"abundant","capabilities":{"sensing":true,"thinking":true,"sandbox":true,"research":true},"active_hours":"","daily_budget_tier":"high","daily_budget":800000,"model_strategy":"auto","external_actions":false}}`
+	putPolicy := func() {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, authed(httptest.NewRequest(http.MethodPut, "/api/assistant/autonomy", strings.NewReader(policyBody))))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("save policy status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	putPolicy()
+
+	codeFix := func() (level, effective string, missing []string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, authed(httptest.NewRequest(http.MethodGet, "/api/assistant/autonomy", nil)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET autonomy status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Slots []struct {
+				Purpose        string   `json:"purpose"`
+				Level          string   `json:"level"`
+				EffectiveLevel string   `json:"effective_level"`
+				MissingGrants  []string `json:"missing_grants"`
+			} `json:"slots"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range out.Slots {
+			if s.Purpose == "code_fix" {
+				return s.Level, s.EffectiveLevel, s.MissingGrants
+			}
+		}
+		t.Fatal("code_fix slot missing")
+		return "", "", nil
+	}
+
+	if level, effective, missing := codeFix(); level != "draft" || effective != "draft" || len(missing) != 2 {
+		t.Fatalf("before grants: level=%q effective=%q missing=%v", level, effective, missing)
+	}
+	grantIDs := map[string]string{}
+	for _, action := range []string{"fs.write.worktree", "test.run"} {
+		body, _ := json.Marshal(map[string]any{"action_class": action, "scope_json": "{}", "ttl_hours": 168})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, authed(httptest.NewRequest(http.MethodPost, "/api/assistant/grants", bytes.NewReader(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("grant %s status=%d body=%s", action, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Grant defense.Grant `json:"grant"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		grantIDs[action] = out.Grant.GrantID
+		// The console re-applies the policy after adding a grant so slots that
+		// were synthesized as draft can upgrade once all actions are granted.
+		putPolicy()
+	}
+	if level, effective, missing := codeFix(); level != "execute" || effective != "execute" || len(missing) != 0 {
+		t.Fatalf("after grants: level=%q effective=%q missing=%v", level, effective, missing)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authed(httptest.NewRequest(http.MethodDelete, "/api/assistant/grants/"+grantIDs["test.run"], nil)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revoke status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if level, effective, missing := codeFix(); level != "execute" || effective != "draft" || len(missing) != 1 {
+		t.Fatalf("after revoke: level=%q effective=%q missing=%v", level, effective, missing)
 	}
 }

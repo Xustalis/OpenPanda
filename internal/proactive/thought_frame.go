@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -45,6 +46,7 @@ type ThoughtFrameEngine struct {
 	vault         *memory.Vault
 	minConfidence float64
 	now           func() time.Time
+	autonomy      func() config.AutonomyConfig
 }
 
 func NewThoughtFrameEngine(db *sql.DB, vault *memory.Vault) *ThoughtFrameEngine {
@@ -54,6 +56,23 @@ func NewThoughtFrameEngine(db *sql.DB, vault *memory.Vault) *ThoughtFrameEngine 
 		minConfidence: 0.78,
 		now:           time.Now,
 	}
+}
+
+// WithAutonomyResolver lets the engine derive shared budget ceilings from the
+// live autonomy schedule instead of the legacy default bucket caps.
+func (t *ThoughtFrameEngine) WithAutonomyResolver(fn func() config.AutonomyConfig) *ThoughtFrameEngine {
+	t.autonomy = fn
+	return t
+}
+
+func (t *ThoughtFrameEngine) budgetManager() *BudgetManager {
+	auto := config.AutonomyConfig{}
+	if t.autonomy != nil {
+		auto = t.autonomy()
+	}
+	bm := NewBudgetManagerForAutonomy(t.db, auto)
+	bm.now = t.now
+	return bm
 }
 
 // DiscoverEmergentIntent inspects unmatched recent signals (e.g. new Obsidian
@@ -84,8 +103,7 @@ func (t *ThoughtFrameEngine) DiscoverEmergent(
 	if !loop.KindAllowed(ctx, "emergent_discovery") {
 		return nil, ThoughtDecision{}, false, nil
 	}
-	bm := NewBudgetManager(t.db)
-	bm.now = t.now
+	bm := t.budgetManager()
 	if err := bm.CanSpend(ctx, BucketOrganize, 450); err != nil {
 		return nil, ThoughtDecision{}, false, nil
 	}
@@ -212,8 +230,7 @@ func (t *ThoughtFrameEngine) DigestMacroSignals(
 	if !loop.KindAllowed(ctx, "strategic_horizon") {
 		return false, nil
 	}
-	bm := NewBudgetManager(t.db)
-	bm.now = t.now
+	bm := t.budgetManager()
 	if err := bm.CanSpend(ctx, BucketOrganize, 500); err != nil {
 		return false, nil
 	}

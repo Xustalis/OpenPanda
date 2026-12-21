@@ -144,10 +144,11 @@ func NewEvolver(db *sql.DB, _ *memory.Vault) *Evolver {
 
 func (e *Evolver) stage(ctx context.Context, text string, origin memory.OriginClass) error {
 	_, err := e.store.AppendWorkObservation(ctx, memory.WorkObservation{
-		Text:    text,
-		Kind:    "distill.candidate",
-		Origin:  origin,
-		Session: memory.SessionInteractive,
+		Text:     text,
+		Kind:     "distill.candidate",
+		Origin:   origin,
+		Session:  memory.SessionInteractive,
+		Explicit: origin == memory.OriginAgent || origin == memory.OriginOwner,
 	})
 	return err
 }

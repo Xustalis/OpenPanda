@@ -91,6 +91,24 @@ func TestDiscoveryModelLoopAndSchemaCache(t *testing.T) {
 	}
 }
 
+func TestDiscoveryFindsToolsByChineseCapability(t *testing.T) {
+	r := NewRegistry()
+	r.Register(Tool{Name: "memory_add", Description: "Remember only confirmed, reusable long-term facts; upsert by stable key."})
+	r.Register(Tool{Name: "taskq_list", Description: "List queued tasks."})
+	r.Register(Tool{Name: "weather_get", Description: "Fetch the current weather."})
+	r.EnableDiscovery(func(string) bool { return false })
+	search, _ := r.Lookup("tool_search")
+	for query, want := range map[string]string{"记住": "memory_add", "队列": "taskq_list", "天气": "weather_get"} {
+		got, err := search.Run(context.Background(), map[string]any{"query": query})
+		if err != nil {
+			t.Fatalf("tool_search %q: %v", query, err)
+		}
+		if !strings.Contains(got, `"name":"`+want+`"`) {
+			t.Fatalf("query %q did not surface %s: %s", query, want, got)
+		}
+	}
+}
+
 func TestDiscoveryCanBrowseUnmatchedCapabilities(t *testing.T) {
 	r := NewRegistry()
 	for i := 0; i < 19; i++ {

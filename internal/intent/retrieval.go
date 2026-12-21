@@ -129,7 +129,7 @@ func (s *Store) MatchOpportunityHybrid(ctx context.Context, lt *memory.LongTermS
 			continue
 		}
 		switch it.Status {
-		case StatusActive, StatusDormant, StatusAdvancing:
+		case StatusActive, StatusDormant, StatusAdvancing, StatusReviewDue:
 		default:
 			continue
 		}

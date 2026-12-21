@@ -178,3 +178,30 @@ func TestReachNowTestTurnDoesNotConsumeOutreachBudget(t *testing.T) {
 		t.Fatalf("real proactive turn must count: %+v", rhythm)
 	}
 }
+
+func TestDiagnoseUsesAutonomyBudgetLimits(t *testing.T) {
+	db := testdb.Open(t)
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	cfg := config.AutonomyConfig{
+		Tempo: config.TempoLight,
+		Slots: []config.AutonomySlot{
+			{Purpose: "sense_summarize", Bucket: "organize", DailyLimitTokens: 100_000},
+			{Purpose: "speculative_prep", Bucket: "work", DailyLimitTokens: 100_000},
+		},
+	}
+	bm := NewBudgetManagerForAutonomy(db, cfg)
+	bm.now = func() time.Time { return now }
+	if err := bm.Consume(context.Background(), BucketOrganize, 60_000); err != nil {
+		t.Fatalf("consume 60k: %v", err)
+	}
+	runner := NewInnerMindRunner(db, InnerMindRunnerConfig{
+		Sessions:          sessions.NewStore(t.TempDir()),
+		DisableQuietHours: true,
+		ResolveAutonomy:   func() config.AutonomyConfig { return cfg },
+	})
+	runner.now = func() time.Time { return now }
+	diag := runner.Diagnose(context.Background())
+	if hasReason(diag, "budget_exhausted") {
+		t.Fatalf("60k used of 100k organize budget must not report exhaustion: %+v", diag.Reasons)
+	}
+}

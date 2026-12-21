@@ -206,3 +206,32 @@ func TestModelRouterScrubsSecretsBeforeEgress(t *testing.T) {
 		t.Fatalf("the prompt was not scrubbed: %q", light.lastUser)
 	}
 }
+
+func TestModelRouterDerivesSharedBucketLimitsFromSlotCeilings(t *testing.T) {
+	db := testdb.Open(t)
+	cfg := config.AutonomyConfig{
+		Tempo: config.TempoAbundant,
+		Slots: []config.AutonomySlot{
+			{Purpose: "research", Bucket: BucketOrganize, DailyLimitTokens: 120_000},
+			{Purpose: "dream", Bucket: BucketOrganize, DailyLimitTokens: 80_000},
+			{Purpose: "code_fix", Bucket: BucketWork, DailyLimitTokens: 50_000},
+		},
+	}
+	r := NewModelRouter(db, cfg, nil, nil, time.Now)
+	ctx := context.Background()
+	org, err := r.budgets.Status(ctx, BucketOrganize)
+	if err != nil {
+		t.Fatalf("organize status: %v", err)
+	}
+	work, err := r.budgets.Status(ctx, BucketWork)
+	if err != nil {
+		t.Fatalf("work status: %v", err)
+	}
+	if org.DailyLimitTokens != 200_000 || work.DailyLimitTokens != 50_000 {
+		t.Fatalf("derived shared limits = organize %d / work %d, want 200000 / 50000", org.DailyLimitTokens, work.DailyLimitTokens)
+	}
+	// The legacy default of 50k must not throttle a schedule that allocates 200k.
+	if err := r.budgets.Consume(ctx, BucketOrganize, 60_000); err != nil {
+		t.Fatalf("consume 60k of derived 200k organize budget: %v", err)
+	}
+}

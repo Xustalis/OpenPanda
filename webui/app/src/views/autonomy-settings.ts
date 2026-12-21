@@ -8,7 +8,14 @@
  *  The server decides what a row will actually run at (it knows the Grants);
  *  this module keeps the form honest about that before the reader saves. */
 
-import type { AssistantModelPool } from '../api/client'
+import type {
+  AssistantAutonomy,
+  AssistantModelPool,
+  AutonomyCapabilities,
+  AutonomyInterpretResponse,
+  AutonomyPolicy,
+  ProactiveDiagnosticsResponse,
+} from '../api/client'
 
 export interface AutonomySlot {
   pool?: AssistantModelPool
@@ -164,4 +171,140 @@ export function toRequest(state: AutonomyState): AutonomyRequest {
       active_hours: slot.active_hours,
     })),
   }
+}
+
+const DEFAULT_CAPABILITIES: AutonomyCapabilities = {
+  sensing: true,
+  thinking: true,
+  sandbox: false,
+  research: false,
+}
+
+/** Normalize a possibly partial/legacy autonomy response into a policy the
+ *  form can render without null dereferences. */
+export function normalizeAutonomyPolicy(meta: AssistantAutonomy): AutonomyPolicy {
+  const base: AutonomyPolicy = {
+    tempo: meta?.tempo ?? 'off',
+    capabilities: { ...DEFAULT_CAPABILITIES },
+    active_hours: '',
+    daily_budget_tier: 'standard',
+    daily_budget: 200_000,
+    model_strategy: 'auto',
+    external_actions: false,
+  }
+  const p = meta?.policy
+  if (!p) return base
+  return {
+    ...base,
+    ...p,
+    tempo: p.tempo ?? base.tempo,
+    capabilities: { ...base.capabilities, ...(p.capabilities ?? {}) },
+    active_hours: typeof p.active_hours === 'string' ? p.active_hours : base.active_hours,
+    daily_budget_tier: typeof p.daily_budget_tier === 'string' && p.daily_budget_tier
+      ? p.daily_budget_tier
+      : base.daily_budget_tier,
+    daily_budget: typeof p.daily_budget === 'number' && Number.isFinite(p.daily_budget) && p.daily_budget >= 0
+      ? p.daily_budget
+      : base.daily_budget,
+    model_strategy: typeof p.model_strategy === 'string' && p.model_strategy
+      ? p.model_strategy
+      : base.model_strategy,
+    external_actions: typeof p.external_actions === 'boolean' ? p.external_actions : base.external_actions,
+  }
+}
+
+/** The interpret endpoint historically returned `changes: null` when a
+ *  sentence contained no recognized directive. Normalize every list field so
+ *  the preview never dereferences a null array. */
+export function normalizeAutonomyInterpretation(res: AutonomyInterpretResponse): AutonomyInterpretResponse {
+  const raw = (res ?? {}) as AutonomyInterpretResponse
+  return {
+    ...raw,
+    changes: Array.isArray(raw.changes) ? raw.changes : [],
+    summary: Array.isArray(raw.summary) ? raw.summary : [],
+  }
+}
+
+/** Normalize the additive diagnostics payload so every nested field the panel
+ *  reads is present even from an older or partially failing node. */
+export function normalizeProactiveDiagnostics(res: ProactiveDiagnosticsResponse): ProactiveDiagnosticsResponse {
+  const diag = res?.diagnostics
+  const material = diag?.material
+  const rhythm = diag?.rhythm
+  const delivery = res?.delivery
+  return {
+    ok: res?.ok ?? true,
+    diagnostics: {
+      paused: diag?.paused === true,
+      tempo: diag?.tempo ?? 'off',
+      can_speak: diag?.can_speak === true,
+      reasons: Array.isArray(diag?.reasons) ? diag.reasons : [],
+      material: {
+        calendar_upcoming: typeof material?.calendar_upcoming === 'number' ? material.calendar_upcoming : 0,
+        commitments_due: typeof material?.commitments_due === 'number' ? material.commitments_due : 0,
+        ephemeral_due: typeof material?.ephemeral_due === 'number' ? material.ephemeral_due : 0,
+        peer_notes: typeof material?.peer_notes === 'number' ? material.peer_notes : 0,
+        pending_cards: typeof material?.pending_cards === 'number' ? material.pending_cards : 0,
+        curiosity_ready: material?.curiosity_ready === true,
+        candidate_ready: material?.candidate_ready === true,
+      },
+      relationship_stage: typeof diag?.relationship_stage === 'string' ? diag.relationship_stage : 'stranger',
+      relationship_turns: typeof diag?.relationship_turns === 'number' ? diag.relationship_turns : 0,
+      rhythm: {
+        late_night_last_night: rhythm?.late_night_last_night === true,
+        unanswered_streak: typeof rhythm?.unanswered_streak === 'number' ? rhythm.unanswered_streak : 0,
+        budget_remaining: typeof rhythm?.budget_remaining === 'number' ? rhythm.budget_remaining : 0,
+        quiet_hours: rhythm?.quiet_hours === true,
+      },
+      quiet_start_hour: typeof diag?.quiet_start_hour === 'number' ? diag.quiet_start_hour : 23,
+      quiet_end_hour: typeof diag?.quiet_end_hour === 'number' ? diag.quiet_end_hour : 7,
+      ...(typeof diag?.last_proactive_at === 'number' ? { last_proactive_at: diag.last_proactive_at } : {}),
+      has_curiosity_topic: diag?.has_curiosity_topic === true,
+      curiosity_allowed: diag?.curiosity_allowed === true,
+    },
+    delivery: {
+      os_notify: delivery?.os_notify === true,
+      push_enabled: delivery?.push_enabled === true,
+      push_subscriptions: typeof delivery?.push_subscriptions === 'number' ? delivery.push_subscriptions : 0,
+      ...(typeof delivery?.runner_active === 'boolean' ? { runner_active: delivery.runner_active } : {}),
+    },
+  }
+}
+
+export interface PendingGuardrails {
+  hours: string
+  hoursValid: boolean
+  budgetK: string
+}
+
+/** A pointer moving focus to another control suppresses the custom input's
+ *  blur autosave so the clicked control stays usable. When that control saves
+ *  the policy, fold still-pending valid custom values into the payload unless
+ *  the action explicitly owns (or already changed) that field. */
+export function mergePendingGuardrails(
+  next: AutonomyPolicy,
+  current: AutonomyPolicy | null,
+  pending: PendingGuardrails,
+  explicit: ReadonlyArray<'hours' | 'budget'> = [],
+): AutonomyPolicy {
+  if (!current) return next
+  const explicitSet = new Set(explicit)
+  let merged = next
+  const hoursChanged = (next.active_hours ?? '') !== (current.active_hours ?? '')
+  if (!explicitSet.has('hours') && !hoursChanged && pending.hoursValid) {
+    const clean = pending.hours.trim()
+    if (clean !== (current.active_hours ?? '')) {
+      merged = { ...merged, active_hours: clean }
+    }
+  }
+  if (!explicitSet.has('budget') && next.daily_budget === current.daily_budget && pending.budgetK.trim() !== '') {
+    const k = Number(pending.budgetK)
+    if (Number.isFinite(k) && k >= 5 && k <= 10000) {
+      const tokens = Math.round(k) * 1000
+      if (tokens !== current.daily_budget) {
+        merged = { ...merged, daily_budget_tier: 'custom', daily_budget: tokens }
+      }
+    }
+  }
+  return merged
 }

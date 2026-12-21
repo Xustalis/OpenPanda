@@ -21,6 +21,11 @@ type WorkObservation struct {
 	Kind    string
 	Origin  OriginClass
 	Session SessionKind
+	// Explicit marks a durable statement the owner made in a clean turn
+	// (preference, correction, milestone, belief, taste). Such a candidate
+	// does not wait for three sightings across three days to reach the
+	// consolidation model; the structural gates still apply.
+	Explicit bool
 }
 
 // provenanceTierFor maps an origin class onto the legacy provenance_tier
@@ -62,6 +67,10 @@ func (s *LongTermStore) AppendWorkObservation(ctx context.Context, obs WorkObser
 	if session == "" {
 		session = SessionInteractive
 	}
+	payload := map[string]any{"text": text}
+	if obs.Explicit {
+		payload["explicit"] = true
+	}
 	return s.AppendEventWithOrigin(ctx, EventInput{
 		Kind:           kind,
 		Scope:          scope,
@@ -69,7 +78,7 @@ func (s *LongTermStore) AppendWorkObservation(ctx context.Context, obs WorkObser
 		ProvenanceTier: provenanceTierFor(origin),
 		Origin:         origin,
 		Session:        session,
-		Payload:        map[string]any{"text": text},
+		Payload:        payload,
 	})
 }
 
