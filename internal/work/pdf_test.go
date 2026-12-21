@@ -117,6 +117,31 @@ func TestWritePDFDeliverableDegradesWithoutBrowser(t *testing.T) {
 	}
 }
 
+// TestBuildDeliverablePackSkipPDFWritesNoPDF pins the speculative-work
+// contract: a caller that opts out gets no PDF even when a browser is present,
+// and the manifest says why rather than looking like a failed render.
+func TestBuildDeliverablePackSkipPDFWritesNoPDF(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "pack")
+	manifest, err := BuildDeliverablePack(outDir, DeliverableSpec{
+		Title:    "后台预制不渲染 PDF",
+		Subtitle: "OpenPanda speculative pack",
+		Sections: []DeliverableSection{{Heading: "结论", Body: "后台预制不得拉起浏览器。"}},
+		SkipPDF:  true,
+	})
+	if err != nil {
+		t.Fatalf("BuildDeliverablePack with SkipPDF: %v", err)
+	}
+	if manifest.PDF.Produced {
+		t.Fatalf("SkipPDF must not produce a PDF, got %+v", manifest.PDF)
+	}
+	if strings.TrimSpace(manifest.PDF.Reason) == "" {
+		t.Fatalf("manifest must record why the PDF is missing, got %+v", manifest.PDF)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "REPORT.pdf")); !os.IsNotExist(err) {
+		t.Fatalf("SkipPDF must leave no REPORT.pdf on disk, stat err = %v", err)
+	}
+}
+
 func TestBuildDeliverablePackWithoutBrowserWritesNoPDF(t *testing.T) {
 	withNoPDFBrowser(t)
 

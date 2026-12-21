@@ -574,6 +574,9 @@ func (r *SensoryRunner) processMatchedSignals(
 					Title:    "主动预制准备材料：" + top.Title,
 					Subtitle: fmt.Sprintf("触发信源: %s | 战役: %s/%s | 生成时间: %s", sig.Source, top.Kind, top.Horizon, now.Format("2006-01-02 15:04")),
 					Sections: sections,
+					// Speculative work must not launch a browser: the rendered PDF
+					// is not in manifest.Files, so the card would never show it.
+					SkipPDF: true,
 				}); derr == nil {
 					deliverableFiles = manifest.Files
 				}
@@ -851,6 +854,9 @@ func (r *SensoryRunner) paveStagnantCampaigns(
 					Sections: []work.DeliverableSection{
 						{Heading: "最小破冰一步", Body: draftBody},
 					},
+					// Same reason as the other speculative pack: no browser for a
+					// file the prefab card does not list.
+					SkipPDF: true,
 				}); derr == nil {
 					deliverableFiles = manifest.Files
 				}

@@ -34,6 +34,10 @@ type DeliverableSpec struct {
 	Subtitle string               `json:"subtitle,omitempty"`
 	Sections []DeliverableSection `json:"sections"`
 	Tables   []DeliverableTable   `json:"tables,omitempty"`
+	// SkipPDF suppresses the browser-rendered PDF. Speculative background work
+	// sets it: rendering launches a browser for a file the prefab card does not
+	// even list, so the path would pay the cost and show nothing.
+	SkipPDF bool `json:"skip_pdf,omitempty"`
 }
 
 // DeliverableManifest records every generated file inside the isolated output directory.
@@ -120,7 +124,10 @@ func BuildDeliverablePack(outDir string, spec DeliverableSpec) (DeliverableManif
 	// 4. Real PDF printed from PRINTABLE.html by a headless browser. A node
 	// without one still gets a complete pack: the reason is recorded and no
 	// file is written.
-	pdf := writePDFDeliverable(htmlPath, filepath.Join(outDir, "REPORT.pdf"))
+	pdf := DeliverablePDF{Reason: "skipped by caller"}
+	if !spec.SkipPDF {
+		pdf = writePDFDeliverable(htmlPath, filepath.Join(outDir, "REPORT.pdf"))
+	}
 
 	manifest := DeliverableManifest{
 		Title:       title,
