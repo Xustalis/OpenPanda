@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,8 +15,49 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/storage"
+	"github.com/charmbracelet/x/term"
 )
+
+// memoryPassphrase reads the export passphrase. The environment wins so a
+// scripted backup never has to drive a prompt, and the value is never echoed or
+// logged — a passphrase that reaches a log file protects nothing.
+func memoryPassphrase(confirm bool) (string, error) {
+	if v := strings.TrimSpace(os.Getenv("OPENPANDA_MEMORY_PASSPHRASE")); v != "" {
+		return v, nil
+	}
+	if !stdinIsTTY() {
+		return "", errors.New("no passphrase: set OPENPANDA_MEMORY_PASSPHRASE or run on a terminal")
+	}
+	read := func(prompt string) (string, error) {
+		fmt.Fprint(os.Stderr, prompt)
+		pw, err := term.ReadPassword(os.Stdin.Fd())
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(pw)), nil
+	}
+	first, err := read("Memory export passphrase (input hidden): ")
+	if err != nil {
+		return "", err
+	}
+	if first == "" {
+		return "", errors.New("empty passphrase")
+	}
+	if !confirm {
+		return first, nil
+	}
+	again, err := read("Confirm passphrase: ")
+	if err != nil {
+		return "", err
+	}
+	if again != first {
+		return "", errors.New("passphrases do not match")
+	}
+	return first, nil
+}
 
 func openLongTermMemoryStore(configPath string) (*memory.LongTermStore, func()) {
 	cfg, err := config.Load(configPath)
@@ -48,6 +90,7 @@ func runMemoryExport(args []string) {
 	fs := flag.NewFlagSet("memory export", flag.ExitOnError)
 	configPath := fs.String("config", cliConfigPath, "path to config.yaml")
 	outPath := fs.String("out", "", "output JSON path (defaults to stdout)")
+	encrypt := fs.Bool("encrypt", false, "seal the export with a passphrase-derived key")
 	fs.Parse(reorderFlags(fs, args))
 
 	st, closeDB := openLongTermMemoryStore(*configPath)
@@ -61,6 +104,25 @@ func runMemoryExport(args []string) {
 		}
 		defer f.Close()
 		w = f
+	}
+	if *encrypt {
+		pass, err := memoryPassphrase(true)
+		if err != nil {
+			fatal("read passphrase", err)
+		}
+		sealer, err := security.NewSealer(w, pass)
+		if err != nil {
+			fatal("seal export", err)
+		}
+		if err := st.ExportJSON(context.Background(), sealer); err != nil {
+			fatal("export memory", err)
+		}
+		// Close writes the end marker; skipping it would leave an archive that
+		// looks complete and fails only when someone tries to restore it.
+		if err := sealer.Close(); err != nil {
+			fatal("seal export", err)
+		}
+		return
 	}
 	if err := st.ExportJSON(context.Background(), w); err != nil {
 		fatal("export memory", err)
@@ -99,6 +161,21 @@ func runMemoryImport(args []string) {
 			}
 			defer f.Close()
 			r = f
+		}
+		// A sealed archive is detected, not assumed: an export written before
+		// encryption existed must still import, and one written after it must
+		// never be read as a plain JSON stream.
+		r, encrypted := security.PeekEncrypted(r)
+		if encrypted {
+			pass, perr := memoryPassphrase(false)
+			if perr != nil {
+				fatal("read passphrase", perr)
+			}
+			dec, derr := security.NewOpener(r, pass)
+			if derr != nil {
+				fatal("decrypt export", derr)
+			}
+			r = dec
 		}
 		vault := memory.NewVault(filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault"))
 		rep, err := st.ImportJSON(ctx, r, vault)
