@@ -1,0 +1,169 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# panda-eventkit — OpenPanda read-only macOS EventKit calendar bridge.
+#
+# Usage:
+#   panda-eventkit [--from ISO8601] [--to ISO8601]
+#
+# Prints one RFC 5545 iCalendar document for the window on stdout. OpenPanda
+# links no EventKit code (the main module stays zero-CGO), so this external
+# process is what talks to the framework; the Go side feeds its stdout to the
+# shared ICS parser.
+#
+# Strictly read-only: it never creates, edits or deletes an event, and it
+# never requests calendar access implicitly. When macOS TCC denies access the
+# script says so and exits 3, so a denied bridge can never be mistaken for an
+# empty calendar.
+#
+# Exit codes: 0 ok · 2 bad arguments · 3 calendar access denied ·
+#             4 no EventKit backend · 1 other error.
+
+set -eu
+
+from=""
+to=""
+DENIED="PANDA_EVENTKIT_PERMISSION_DENIED"
+
+usage() {
+    cat >&2 <<'EOF'
+panda-eventkit [--from ISO8601] [--to ISO8601]
+  --from ISO8601   window start in UTC, e.g. 2026-01-01T00:00:00Z (default now)
+  --to   ISO8601   window end in UTC (default now + 7 days)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --from) from="$2"; shift 2 ;;
+        --to)   to="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage; exit 2 ;;
+    esac
+done
+
+os=$(uname -s 2>/dev/null || echo unknown)
+if [ "$os" != "Darwin" ]; then
+    echo "panda-eventkit: EventKit only exists on macOS (this host is $os)" >&2
+    exit 4
+fi
+if ! command -v osascript >/dev/null 2>&1; then
+    echo "panda-eventkit: osascript not found" >&2
+    exit 4
+fi
+
+if [ -z "$from" ]; then
+    from=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+fi
+if [ -z "$to" ]; then
+    # BSD date: this script only runs on macOS.
+    to=$(date -u -v+7d +%Y-%m-%dT%H:%M:%SZ)
+fi
+
+script=$(mktemp "${TMPDIR:-/tmp}/panda-eventkit.XXXXXX")
+errfile=$(mktemp "${TMPDIR:-/tmp}/panda-eventkit-err.XXXXXX")
+trap 'rm -f "$script" "$errfile"' EXIT
+
+cat >"$script" <<'JXA'
+ObjC.import('EventKit');
+ObjC.import('Foundation');
+
+var DENIED = 'PANDA_EVENTKIT_PERMISSION_DENIED';
+
+function isoFormatter(format) {
+    var fmt = $.NSDateFormatter.alloc.init;
+    fmt.dateFormat = format;
+    fmt.timeZone = $.NSTimeZone.timeZoneWithName('UTC');
+    fmt.locale = $.NSLocale.localeWithLocaleIdentifier('en_US_POSIX');
+    return fmt;
+}
+
+function parseISO(iso) {
+    var date = isoFormatter("yyyy-MM-dd'T'HH:mm:ss'Z'").dateFromString(iso);
+    if (!date) {
+        throw new Error('panda-eventkit: cannot parse date ' + iso);
+    }
+    return date;
+}
+
+function stamp(date) {
+    return ObjC.unwrap(isoFormatter("yyyyMMdd'T'HHmmss'Z'").stringFromDate(date));
+}
+
+function esc(text) {
+    return String(text)
+        .replace(/\\/g, '\\\\')
+        .replace(/\r\n/g, '\\n')
+        .replace(/\n/g, '\\n')
+        .replace(/,/g, '\\,')
+        .replace(/;/g, '\\;');
+}
+
+function run(argv) {
+    if (argv.length < 2) {
+        throw new Error('panda-eventkit: expected a from and a to argument');
+    }
+    var from = parseISO(argv[argv.length - 2]);
+    var to = parseISO(argv[argv.length - 1]);
+
+    // EKAuthorizationStatus: 0 not determined, 1 restricted, 2 denied,
+    // 3 full access, 4 write only (macOS 14 and later).
+    var status = $.EKEventStore.authorizationStatusForEntityType($.EKEntityTypeEvent);
+    if (status !== 3) {
+        throw new Error(DENIED + ': authorization status ' + status);
+    }
+
+    var store = $.EKEventStore.alloc.init;
+    var predicate = store.predicateForEventsWithStartDateEndDateCalendars(from, to, null);
+    var matches = store.eventsMatchingPredicate(predicate);
+    var count = matches.count;
+
+    var lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//OpenPanda//EventKit read-only bridge//EN',
+        'CALSCALE:GREGORIAN'
+    ];
+    var now = stamp($.NSDate.date);
+    for (var i = 0; i < count; i++) {
+        var ev = matches.objectAtIndex(i);
+        var uid = ev.eventIdentifier ? ObjC.unwrap(ev.eventIdentifier) : ('eventkit-' + i);
+        var title = ev.title ? ObjC.unwrap(ev.title) : '';
+        var location = ev.location ? ObjC.unwrap(ev.location) : '';
+        var notes = ev.notes ? ObjC.unwrap(ev.notes) : '';
+        var start = ev.startDate;
+        var end = ev.endDate ? ev.endDate : start;
+        lines.push('BEGIN:VEVENT');
+        lines.push('UID:' + esc(uid));
+        lines.push('DTSTAMP:' + now);
+        lines.push('DTSTART:' + stamp(start));
+        lines.push('DTEND:' + stamp(end));
+        lines.push('SUMMARY:' + esc(title));
+        if (location !== '') {
+            lines.push('LOCATION:' + esc(location));
+        }
+        if (notes !== '') {
+            lines.push('DESCRIPTION:' + esc(notes));
+        }
+        lines.push('END:VEVENT');
+    }
+    lines.push('END:VCALENDAR');
+    return lines.join('\r\n') + '\r\n';
+}
+JXA
+
+status=0
+out=$(osascript -l JavaScript "$script" "$from" "$to" 2>"$errfile") || status=$?
+
+if [ "$status" -ne 0 ]; then
+    if grep -q "$DENIED" "$errfile" 2>/dev/null; then
+        echo "panda-eventkit: macOS denied calendar access; grant it in System Settings > Privacy & Security > Calendars" >&2
+        exit 3
+    fi
+    cat "$errfile" >&2
+    exit 1
+fi
+
+case "$out" in
+    BEGIN:VCALENDAR*) printf '%s\n' "$out" ;;
+    *) echo "panda-eventkit: osascript did not return an iCalendar document" >&2; exit 1 ;;
+esac

@@ -10,6 +10,20 @@ import (
 	"time"
 )
 
+// Source kinds for the read-only calendar bridges. Both the CalDAV client and
+// the macOS EventKit bridge emit SourceCalendarICS today, because the
+// sanitized-summary gate in sanitized_summary.go only admits the kinds in its
+// validSourceKinds set and downgrades anything else to workspace_watch.
+//
+// SourceCalDAV and SourceEventKit are the intended dedicated kinds: using them
+// requires adding a row to that set first, which is a registration change
+// outside this package's read-only bridges.
+const (
+	SourceCalendarICS = "calendar_ics"
+	SourceCalDAV      = "caldav"
+	SourceEventKit    = "eventkit"
+)
+
 // SensorySignal is one normalized passive observation from an external or local
 // sensory source. External signals are ALWAYS marked Tainted=true so they enter
 // the Sensing domain strictly read-only.
