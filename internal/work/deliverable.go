@@ -42,6 +42,11 @@ type DeliverableManifest struct {
 	GeneratedAt string   `json:"generated_at"`
 	OutputDir   string   `json:"output_dir"`
 	Files       []string `json:"files"`
+	// PDF is the outcome of the browser-rendered REPORT.pdf. It is kept out of
+	// Files on purpose: Files lists what every node writes without a browser,
+	// and a pack must be able to say "no PDF, and here is why" instead of
+	// silently shipping a print-ready HTML only.
+	PDF DeliverablePDF `json:"pdf"`
 }
 
 // BuildDeliverablePack writes a complete, immediately usable zero-CGO deliverable
@@ -112,11 +117,17 @@ func BuildDeliverablePack(outDir string, spec DeliverableSpec) (DeliverableManif
 		files = append(files, xlsxName)
 	}
 
+	// 4. Real PDF printed from PRINTABLE.html by a headless browser. A node
+	// without one still gets a complete pack: the reason is recorded and no
+	// file is written.
+	pdf := writePDFDeliverable(htmlPath, filepath.Join(outDir, "REPORT.pdf"))
+
 	manifest := DeliverableManifest{
 		Title:       title,
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		OutputDir:   outDir,
 		Files:       files,
+		PDF:         pdf,
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
 	if err := os.WriteFile(filepath.Join(outDir, "MANIFEST.json"), append(raw, '\n'), 0o644); err != nil {
