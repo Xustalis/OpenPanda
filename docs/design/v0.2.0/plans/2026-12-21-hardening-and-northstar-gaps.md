@@ -1,0 +1,174 @@
+# v0.2.0 加固批次与北极星欠账 Implementation Plan（计划 6）
+
+> **For agentic workers:** 本计划分两部分。Part 1 是**已发生改动的定性记录**（不再重做，只补记录与提交）；Part 2 是**本轮新增任务**，按 TDD 逐项落地，步骤用 checkbox（`- [ ]`）跟踪。
+
+**Goal:** 把 2026-12-21 工作树里那批未提交的 v0.2.0 加固改动定性并提交；同时把设计文档 Phase 1–4 明确列出、但代码里确实没有的北极星能力排成可执行任务。
+
+**Architecture:** 不改既有架构。每一项都在既有子系统上扩展：信源接 `internal/intake`，交付接 `internal/work`，鉴权接 `webui/panel` 与 `internal/security`，加密接 `internal/memory` 与 `internal/storage`，桌面热键按设计放进**独立 module** `desktop/`，主模块保持零 CGO。
+
+**Spec:** [`docs/design/v0.2.0/security-brain-and-clients.md`](../security-brain-and-clients.md) §1.4 / §2 / §5、[`memory-and-innerlife.md`](../memory-and-innerlife.md) §1.3、[`sensory-work-and-proactive.md`](../sensory-work-and-proactive.md) §2 / §3.4、[`roadmap-and-eval.md`](../roadmap-and-eval.md) Phase 1–4 与 §2。
+
+---
+
+## Global Constraints
+
+沿用 [`2026-12-12-README.md`](2026-12-12-README.md) 的全局约束，本计划额外固定：
+
+- **迁移编号**：V100 已被占用。本计划预留 **V101**（出域暂停与隐私档位）、**V102**（设备会话令牌）、**V103**（记忆加密元数据）、**V104**（盲评与采纳率统计扩展）。新增迁移必须先读 `internal/storage/migrations.go` 取下一个空闲号，不得撞号。
+- **零 CGO**：主 `go.mod` 不得引入 CGO 依赖。PDF 生成与 EventKit 桥接都必须走纯 Go 或外部进程路线；全局热键守护进程只能出现在独立 module `desktop/`。
+- **i18n**：新增用户可见文本五语同步（`internal/i18n` 与 `webui/app/src/i18n`，parity 测试必须绿）。
+- **CLI 目录**：新增子命令同步登记 `cmd/panda/dispatch.go` 与 `internal/nodecli`（缺一行会让目录测试失败）。
+- **轨迹事件**：新增事件类型同步登记 `webui/panel/panel.go` 的 `visibleTraceTypes`、`webui/panel/events.go` 的 `traceEventTypes`、`webui/app/src/components/event-parser.ts`。
+- **诊断同源**：每个新增的拒跑/降级分支都要在 `internal/doctor` 或日志里有可操作说明。
+- **提交**：英文祈使句、无 AI 署名、作者 `Xustalis <fing2024@outlook.com>`；本轮只提交到 `feat/v0.2.0-phase3-4`，**不合并 main、不打 tag**。
+- 本机跑 Go 测试统一加 `LC_ALL=C LANG=C`。
+
+---
+
+## Part 1 · 未提交改动的定性（2026-12-21 工作树，47 项）
+
+这批改动不是新功能，而是对已交付能力的**正确性与预算口径加固**，此前没有计划文档覆盖。分组如下：
+
+| 组 | 涉及文件 | 内容 |
+|---|---|---|
+| 深度回忆车道 | `internal/askengine/deeprecall.go`、`askengine.go`、`internal/entry/recall_intent.go`（新） | 分类器只在 JSON 指令上打 `recall_intent` 标记，纯文本回答永远不带标记，导致车道二在单模型装机上等于关闭。新增确定性时间指代兜底 `wantsDeepRecall`；车道二改用 `deepRecallCompleter`（light 槽位 → 主力模型），查询扩展与轮内碰撞仍在没有专用 light 模型时保持关闭，避免每轮多一次前台调用。会话转录检索改用与 FTS 同源的 Han 二元组打分并全局排序后截断，不再按遍历顺序取前 N。 |
+| 记忆检索修复 | `internal/memory/search.go`、`consolidate.go`、`episodic.go`、`search_fixes_test.go`（新） | 停用词处理、查询 token 覆盖率、降级 embedder 识别、项目作用域命中过滤；整合器对显式标记的单条候选放行、其余仍要求复现。 |
+| 自主预算与策略反馈 | `internal/config/autonomy_smart.go`、`internal/proactive/*`、`policy_feedback_test.go`（新） | `allocateAutonomyBudget` 让各用途上限之和**精确等于**用户配置的总预算（原实现按权重取整后与配置值对不上，且 `0` 在 BudgetManager 里表示"不设上限"）；`NewBudgetManagerForAutonomy` 从槽位上限推导共享桶；新增 `PolicySuppressed` / `SourceAllowed` / `DraftAlignmentHint` 策略反馈读口。 |
+| 决策与意图 | `internal/decision/calibration.go`、`internal/intent/retrieval.go`、`review_due_test.go`（新） | 保护关系列表与人工确认、`review_due` 覆盖。 |
+| 控制台 | `webui/panel/assistant.go`、`proactive_diag.go`、`proposals.go`、`webui/app/src/views/autonomy-settings.*` | 自主策略解释返回空数组而非 nil、策略预算往返精确、关系端点、Grant scope JSON 校验、诊断心跳。 |
+
+- [x] **Step 1: 逐组审阅 diff 并确认无越界改动**（2026-12-21，只读审阅 `git diff`，未改动工作树内容）
+- [x] **Step 2: 补齐本记录**（本文件）
+- [ ] **Step 3: 提交到 `feat/v0.2.0-phase3-4`**，提交信息覆盖上表五组
+
+---
+
+## Part 2 · 本轮新增任务
+
+### Task 1: 文档版本漂移（V99 → V100）
+
+**Files:** `CHANGELOG.md`、`CHANGELOG.zh-CN.md`、`CHANGELOG.ja.md`、`CHANGELOG.es.md`、`CHANGELOG.de.md`
+
+五语 CHANGELOG 的 schema 行仍写 V99，而 `internal/storage/migrations.go` 已到 V100、`docs/status.md` 与 `CLAUDE.md` 已写 V100。
+
+- [x] **Step 1:** 五语同步改为 V100，并补上 V100 的索引清单
+- [ ] **Step 2:** `scripts/check-docs.sh` 与 `make site-check` 通过
+
+### Task 2: 定位 `make gate` 的 race 偶发失败
+
+**Files:** 无（只读复现）
+
+前一轮 `make gate` 的 race-focused 腿在 `internal/core` 与 `webui/panel` 失败一次，单独复跑与整腿 `-count=1` 复跑均通过，原因未定位。
+
+- [ ] **Step 1:** `go test -race -count=8 ./internal/core ./webui/panel`，完整日志留档
+- [ ] **Step 2:** 若复现，定位到具体用例与共享状态并修复；若 8 轮不复现，记录"未复现"与已跑轮数，**不写"已修复"**
+
+### Task 3: PDF 交付产物
+
+**Files:** `internal/work/deliverable.go`、`internal/work/pdf.go`（新）、`internal/work/pdf_test.go`（新）
+
+现状只有 print-ready HTML（`WritePrintableHTMLDeliverable`）。设计要求 `.md/.docx/.xlsx/.pdf` 成品。约束是零 CGO，因此**不引入 wkhtmltopdf 之类 CGO 依赖**：走纯 Go PDF 写出，标题/小节/表格与既有 HTML 交付同构。
+
+- [ ] **Step 1:** 写失败测试：`BuildDeliverablePack` 请求 `pdf` 格式时产出可被解析的 PDF（魔数 `%PDF-`、页数 ≥ 1、含标题与表格文本）
+- [ ] **Step 2:** 实现纯 Go PDF 写出；无法排版的富文本按既有 HTML 交付的同一套结构降级
+- [ ] **Step 3:** `make gate` 相关包测试通过；`go mod tidy` 后依赖树无 CGO
+
+### Task 4: CalDAV 只读桥接
+
+**Files:** `internal/intake/caldav.go`（新）、`caldav_test.go`（新）、`sensory.go`
+
+现状只有本地 `*.ics`（`calendar_ics.go`）。新增只读 CalDAV：PROPFIND 发现日历集合、`calendar-query` REPORT 拉时间窗内 VEVENT，复用既有 ICS 解析与 `sanitized_summary` 脱敏。凭证走既有 `internal/security/key_vault.go`，支持一键吊销。
+
+- [ ] **Step 1:** 用 `httptest` 起一个假 CalDAV 服务写失败测试（发现、日历查询、鉴权失败、超时）
+- [ ] **Step 2:** 实现客户端；网络出口沿用既有信源白名单与出域账本
+- [ ] **Step 3:** 接入 `sensory` 信源注册表，`panda doctor` 给出凭证失效诊断
+
+### Task 5: macOS EventKit 桥接
+
+**Files:** `drivers/panda-eventkit`（新）、`internal/intake/eventkit_darwin.go`（新）、非 darwin 的空实现
+
+零 CGO 约束下不能链接 EventKit。走外部进程：`osascript -l JavaScript` + `ObjC.import('EventKit')` 读取本机日历，输出 ICS 片段交给既有解析器。TCC 日历权限只能由用户在 GUI 会话里授出，脚本要如实报错而不是静默返回空。
+
+- [ ] **Step 1:** 非 darwin 构建标签下编译为空实现并有测试
+- [ ] **Step 2:** darwin 实现；未授权时返回可操作错误（指向系统设置）
+- [ ] **Step 3:** 本机实测一次（需要用户在系统设置里授权日历访问）
+
+### Task 6: 逐源/逐供应商出域暂停与全局 `local_only`
+
+**Files:** `internal/security/egress*.go`、`internal/config`、`webui/panel`、迁移 **V101**
+
+现状 `local_only` 只作用于后台自主模型选择（`internal/config/autonomy_smart.go`）。设计要求：近 30 天按供应商/信源的 token 与脱敏汇总、**一键按信源或供应商暂停**、隐私档位 `standard | strict | local_only`，且 `local_only` 对用户点名的来源生效并在 UI 如实说明能力降级。
+
+- [ ] **Step 1:** 失败测试：暂停某供应商后，发往它的出域调用被拒并记审计；`local_only` 来源只走本地模型
+- [ ] **Step 2:** V101 迁移加暂停表；出域调用点统一过闸门
+- [ ] **Step 3:** 面板 30 天汇总 + 暂停开关；五语文案
+
+### Task 7: 逐设备 LAN 会话令牌与单设备吊销
+
+**Files:** `webui/panel`（认证层）、`internal/storage`（迁移 **V102**）、`cmd/panda`、`internal/nodecli`
+
+设计 §1.4：非回环连接必须经短码配对签发的设备会话令牌，拒绝匿名局域网访问；主脑可随时吊销单个已配对终端。当前 `exposure_mode` 默认 `lan` 且只有共享 `panel_token`。
+
+- [ ] **Step 1:** 失败测试：非回环请求无令牌被拒；令牌被吊销后立即失效；回环行为不变
+- [ ] **Step 2:** V102 迁移 + 令牌签发/校验/吊销；短码配对复用既有配对通道
+- [ ] **Step 3:** `panda` 子命令登记进 `dispatch.go` 与 `nodecli`；面板设备列表与吊销按钮
+
+### Task 8: 记忆静态加密（encryption at rest）
+
+**Files:** `internal/memory`、`internal/storage`（迁移 **V103**）、`cmd/panda/memory*.go`
+
+设计 `memory-and-innerlife.md` §1.3：口令派生密钥的静态加密 + 定期哈希链完整性校验。当前全仓无加密层。
+
+- [ ] **Step 1:** 失败测试：加密开启后事件原文与 Vault 文件在磁盘上不可读；错误口令拒绝打开；`VerifyChain` 仍通过
+- [ ] **Step 2:** 口令派生（Argon2id）+ AES-256-GCM；密钥只驻留内存，不落盘
+- [ ] **Step 3:** 存量库迁移路径（加密开关、备份后原地加密、可回退）；`memory export/import` 兼容
+- [ ] **Step 4:** `panda doctor` 诊断"已加密但未提供口令"
+
+### Task 9: 敏感操作二次确认与空闲自动锁
+
+**Files:** `webui/panel`、`internal/security`、`webui/app`
+
+设计 §1.4：导出/真删除 10 年记忆、创建或放宽 `Grant`、开启 L3 自修改、查看完整 `egress_ledger` 详情，均需本机口令或系统生物认证二次确认；共享设备支持空闲自动锁屏。
+
+- [ ] **Step 1:** 失败测试：上述端点在未二次确认时被拒；确认后放行并记审计
+- [ ] **Step 2:** 口令确认复用 Task 8 的口令体系；Touch ID 走 `osascript`/LocalAuthentication 外部进程，零 CGO
+- [ ] **Step 3:** 空闲自动锁（可配超时），锁定后敏感端点一律拒绝
+
+### Task 10: 全局热键守护进程（独立 module）
+
+**Files:** `desktop/`（新 module）、`cmd/panda/tray.go`
+
+设计 Phase 4 与 `phase0-report.md`：0.5 秒唤起。现状 `cmd/panda/tray.go:193` 只是让用户自己去系统设置绑热键。主模块保持零 CGO，热键实现放独立 module。
+
+- [ ] **Step 1:** `desktop/` 独立 `go.mod`，不进主模块依赖树
+- [ ] **Step 2:** macOS 实现全局热键与唤起；无权限时如实报错
+- [ ] **Step 3:** 实测唤起耗时并记录（门禁要求 0.5 s）
+
+### Task 11: BYOS 一键连接向导
+
+**Files:** `cmd/panda`、`internal/nodecli`、`webui/app`
+
+设计 §5.3 第 2 档：引导拥有 VPS / 香橙派 / Tailscale / Cloudflare Tunnel 的用户填入凭证，一键打通 7×24 私有远程访问。第 3 档（公网盲中继端点）设计明确**只预留接口、暂缓运营**，本轮不实现托管中继。
+
+- [ ] **Step 1:** 向导状态机 + 凭证校验（每种接入方式一个可验证的连通性探测）
+- [ ] **Step 2:** 面板与 CLI 两处入口；失败时给出可操作诊断
+- [ ] **Step 3:** 文档同步
+
+### Task 12: 盲评与采纳率采集/统计工具
+
+**Files:** `internal/eval/blind_eval.go`、迁移 **V104**、`webui/app/src/components/eval-diagnostics.tsx`、`cmd/panda`
+
+现状 `blind_eval_runs` 表与写入/统计函数都在（`internal/eval/blind_eval.go`），但本机 0 行数据，门禁指标（盲评、采纳率 ≥ 40%）无任何记录。
+
+- [ ] **Step 1:** 补采纳率口径：从 `proactive` 的采纳/编辑/撤销记录算采纳率，与盲评分开统计
+- [ ] **Step 2:** `panda` 子命令输出汇总（盲评胜负比、采纳率、样本量、时间窗）
+- [ ] **Step 3:** 本机自测跑通采集链路，**输出必须标注为本机合成/自测数据，不得冒充门禁达标**
+
+---
+
+## 验收与边界
+
+- 每完成一个 Task：相关包 `go test`（`LC_ALL=C LANG=C`）+ `gofmt -l` + `go vet`；涉及前端时跑 `make web-gate`；涉及文档时跑 `scripts/check-docs.sh` 与 `make site-check`。
+- 全部完成后跑一次完整 `make gate`，并把完整日志留档。
+- **不合并 main、不打 v0.2.0 tag**；发布阻塞项（签名/公证 dmg、Windows 安装器实跑、公开站点）不在本计划范围。
+- 真实使用门禁（连续自用 2 周、盲评 ≥ 60%、采纳率 ≥ 40%、主脑切换与合盖排队实测）**无法由本计划产出**，只能在工具就绪后由真实使用累积；文档必须如实标注为未验证。
