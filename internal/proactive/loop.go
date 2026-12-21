@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/eval"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
@@ -205,6 +206,11 @@ func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) erro
 		if err := s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", delta); err != nil {
 			slog.Default().Warn("proactive: record card implicit feedback", "card_id", cardID, "err", err)
 		}
+		action := eval.ActionDismissed
+		if status == "accepted" {
+			action = eval.ActionAdopted
+		}
+		s.appendFeedbackEvent(ctx, cardID, eval.SourceCardResolve, action, 0)
 	}
 	// The episodic write is best-effort, like the implicit feedback above: the
 	// card is already resolved, and a title that carries a secret must not make
@@ -365,6 +371,22 @@ func (s *LoopStore) IsGlobalPaused(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return p != 0, err
+}
+
+// appendFeedbackEvent records one proactive_feedback_events row beside the
+// implicit feedback the loop already writes. It is best-effort, like the
+// implicit feedback itself: the policy weight is the behaviour this path
+// exists for, and a per-event write must never make a resolved card look
+// failed. proactive_policy keeps aggregated weights only, so without this row
+// no adoption rate over a time window can be derived. The row carries an
+// opaque card id and numbers only — never draft or user text.
+func (s *LoopStore) appendFeedbackEvent(ctx context.Context, cardID, source, action string, editDistance float64) {
+	if s == nil || s.db == nil {
+		return
+	}
+	if _, err := eval.NewAdoptionStore(s.db).Record(ctx, cardID, source, action, editDistance); err != nil {
+		slog.Default().Warn("proactive: append feedback event", "card_id", cardID, "action", action, "err", err)
+	}
 }
 
 // RecordImplicitFeedback updates a bounded presentation/frequency weight in [0.1, 0.9].
@@ -571,6 +593,14 @@ func (s *LoopStore) RecordDraftEditFeedback(ctx context.Context, cardID, origina
 		}
 	}
 
+	// The policy weights above stay exactly as they were; this row is the
+	// per-event record that makes an adoption rate over a window derivable.
+	action := eval.ActionAdopted
+	if out.Classification != "adopted_verbatim" {
+		action = eval.ActionEdited
+	}
+	s.appendFeedbackEvent(ctx, out.CardID, eval.SourceDraftEdit, action, ratio)
+
 	// Record an L1 calibration episode when the user made meaningful edits,
 	// strictly dropping S0 secrets in either title or edited text.
 	if ratio >= 0.15 &&
@@ -614,6 +644,10 @@ func (s *LoopStore) RecordMissedOpportunity(ctx context.Context, topic, kind str
 	if err := s.RecordImplicitFeedback(ctx, "perception:"+kind, "perception", 0.06); err != nil {
 		return err
 	}
+	// A missed opportunity is a perception failure, not a decision about a
+	// card: it is recorded, and the adoption rate leaves it out of its
+	// denominator.
+	s.appendFeedbackEvent(ctx, "", eval.SourceMissedOpportunity, eval.ActionMissed, 0)
 	if security.ClassifySensitivity(topic) != security.SensitivityS0 {
 		lt := memory.NewLongTermStore(s.db)
 		if _, err := lt.RecordEpisode(ctx, memory.Episode{

@@ -116,6 +116,7 @@ var helpPage = []HelpSection{
 		{"status", "cli.help.d.status"},
 		{"metrics [--csv|--runtime]", "cli.help.d.metrics"},
 		{"heatmap [--weeks N]", "cli.help.d.heatmap"},
+		{"eval [summary|selftest] [--days N]", "cli.help.d.eval"},
 		{"audit verify [--task id]", "cli.help.d.audit_verify"},
 		{"audit entries [--task id]", "cli.help.d.audit_entries"},
 	}},
@@ -153,6 +154,7 @@ func GroupHeadingKey(g Group) string { return groupHelpKey[g] }
 var completionVerbs = map[string][]string{
 	"work":       {"inbox", "list", "show", "add", "edit", "run", "history", "policy", "runs", "result", "export", "research", "approve", "reject", "accept", "return", "pause"},
 	"connection": {"connect", "list", "status", "sync", "disconnect"},
+	"eval":       {"summary", "selftest"},
 	"nodes":      {"add", "disconnect", "invite", "remove", "prune", "verify", "admit", "drain", "trust"},
 	"task":       {"add", "priority", "move", "approve", "reject", "cancel", "delete", "revert", "followup", "continue", "send", "board", "artifact", "logs", "show"},
 	"plan":       {"run", "show", "example"},

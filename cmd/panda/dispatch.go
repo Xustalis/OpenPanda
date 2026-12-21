@@ -97,6 +97,8 @@ func dispatchSub(sub string, args []string) {
 		runInit(args)
 	case "metrics":
 		runMetrics(args)
+	case "eval":
+		runEval(args)
 	case "heatmap":
 		runHeatmap(args)
 	case "audit":
