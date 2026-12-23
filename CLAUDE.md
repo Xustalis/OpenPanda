@@ -90,7 +90,8 @@ existing authorization kernel (design:
 `docs/design/v0.2.0/memory-and-autonomy-redesign.md`). `DiscoveryRunner`
 (`internal/proactive/discovery.go`) feeds that schedule from due commitments,
 collider insights, and pending proactive cards behind `TempoGate` (default
-`tempo: off`), `PolicyWeight` feedback, and the single-brain lease.
+`tempo: light`; explicit `off` keeps zero background work), `PolicyWeight`
+feedback, and the single-brain lease.
 
 Requires Go 1.26.12+ (the security floor in go.mod includes the
 GO-2026-6809 crypto/x509 fix, the GO-2026-6859 HTTP fix and the five
@@ -313,7 +314,10 @@ packages by subsystem.
   partner push queue, and delivery receipts; V99 adds hot-path indexes on
   `tasks`, `task_events`, `memory_vectors`, and `memory_entries`; V100 adds
   hot-path indexes on `peer_consents`, `partner_push`, `partner_jobs`,
-  `delivery_ledger`, `peer_notes`, and `curiosity_threads`), `ctxstore`,
+  `delivery_ledger`, `peer_notes`, and `curiosity_threads`; V101 adds egress
+  pauses and per-source privacy tiers; V102 adds device sessions; V103 adds
+  adoption events and blind-eval columns; V104 adds direction, provenance,
+  waiting and follow-up columns to the commitment ledger), `ctxstore`,
   `sessions`, `projects`, `config` (plus `execution.go` for per-agent
   model and concurrency defaults), `configsync` (polls the shared config
   and database so a model change in one process reaches the others —

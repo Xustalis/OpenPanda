@@ -840,11 +840,13 @@ channels:
 #   # allowed_actions falls back to draft. model is a name from `models:` (empty = primary).
 #   autonomy:
 #     # off      = foreground replies and explicit reminders only; zero background model calls
-#     # light    = key schedule preparation + ephemeral state rechecks
+#     # light    = key schedule preparation + ephemeral state rechecks (default)
 #     # balanced = adds daily care, journal, moderate roaming and consolidation
 #     # abundant = every autonomous purpose, including code_fix and active P2P sharing
-#     # A node with at most one registered model is forced to off (simple mode).
-#     tempo: off
+#     # The default when tempo is omitted is light. A node with no registered model
+#     # is forced to off, and one with a single model is capped at light (simple mode).
+#     # Set tempo: off explicitly for zero background model calls.
+#     tempo: light
 #     # Optional pools use names from models. Background work stops at the daily limit.
 #     # Slots include primary, fast, background, consolidator, embedding and multimodal.
 #     model_pools:

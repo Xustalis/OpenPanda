@@ -14,7 +14,7 @@
 
 沿用 [`2026-12-12-README.md`](2026-12-12-README.md) 的全局约束，本计划额外固定：
 
-- **迁移编号**：V100 已被占用。编号按**实现顺序**分配，避免数据库版本号跳跃（旧二进制跳过未登记的中间版本会留下静默缺口）：**V101** 出域暂停与逐源隐私档位、**V102** 设备会话令牌、**V103** 采纳率事件与盲评扩展、**V104** 记忆加密元数据（最后一个实现）。新增迁移必须先读 `internal/storage/migrations.go` 取下一个空闲号，不得撞号。
+- **迁移编号**：V100 已被占用。编号按**实现顺序**分配，避免数据库版本号跳跃（旧二进制跳过未登记的中间版本会留下静默缺口）：**V101** 出域暂停与逐源隐私档位、**V102** 设备会话令牌、**V103** 采纳率事件与盲评扩展、**V104** 承诺账本状态（direction/source/等待/逾期，已实现）、**V105** 记忆加密元数据（最后一个实现）。新增迁移必须先读 `internal/storage/migrations.go` 取下一个空闲号，不得撞号。
 - **零 CGO**：主 `go.mod` 不得引入 CGO 依赖。PDF 生成与 EventKit 桥接都必须走纯 Go 或外部进程路线；全局热键守护进程只能出现在独立 module `desktop/`。
 - **i18n**：新增用户可见文本五语同步（`internal/i18n` 与 `webui/app/src/i18n`，parity 测试必须绿）。
 - **CLI 目录**：新增子命令同步登记 `cmd/panda/dispatch.go` 与 `internal/nodecli`（缺一行会让目录测试失败）。
@@ -79,6 +79,42 @@
 - **Task 10（全局热键守护）未实现**。本轮写过一个独立 module 的实现，但本机 SDK 的 Carbon 头文件里 `RunApplicationEventLoop` 只有注释没有声明、`HotKeyRef` 已更名为 `EventHotKeyRef`，无法编译；且全局热键必须在真实桌面会话里实测。**不交付编译不过的模块**，需要先定方案（例如改用 `NSEvent` 全局监视器或独立的小型 Objective-C/Swift helper）。注意 `desktop/` 目录已存在且含被跟踪的 `desktop/macos/Info.plist`，新增文件时不要整目录替换。
 
 
+
+### 本轮实际进展（2026-12-22，第三轮 · 全面审查 + personal agent 形态补强）
+
+**审查基线**：`go build ./...`、`go vet`、`go test ./internal/... ./cmd/... ./webui/...` 全绿（含 `internal/core` 与 `webui/panel`）。上一表里「Task 6/7 未接线」已过时：`entry.checkEgress` 已在 `Complete/Stream/CompleteBounded` 生效，`SetDefaultEgressPolicy` 在 `cmd/panda/main.go`、`cmd/panda/web.go`、`webui/cmd/panel/main.go` 安装，设备闸门在 `webui/panel/panel.go` 挂载。
+
+本轮修掉的真实缺口（均带测试，未改架构）：
+
+| 缺口 | 修复 | 测试 |
+|---|---|---|
+| 出域账本把一切调用记为 `conversation`/`autonomous`，按信源汇总永远缺席 | `recordEgressCall(ctx, …)`：有 ctx 信源时优先记 `Kind`/`ID` | `TestClientEgressLedgerRecordsContextSource` |
+| `strict` 隐私档只在文案里存在，判定不生效 | `EgressCall.Sensitivity` + `Decide` 的 strict 分支（S1 未脱敏拒绝、S0 恒拒绝）+ `entry.checkEgress(ctx, sensitivity)` 从负载扫描敏感度；已启用 `RedactS1` 的客户端线上负载视为 S2 | `TestEgressPolicyStrictTierRequiresRedaction`、`TestClientStrictTierRefusesUnredactedS1` |
+| `conversation`（hook 记账名）与 `chat`（策略词汇）互不识别，暂停一个不拦另一个 | `security.SourceAliases` / `CanonicalSource`；`SetPause/SetTier/Decide/TierOf/PausedForSource` 都按归一后的 key 读写 | `TestEgressPolicyChatAliasCoversConversation` |
+| `CompleteBounded` 不调用 `sanitizeOutboundRequest`，却因 `RedactS1` 被当成已脱敏而放行 S1 | `checkEgress(ctx, sensitivity, redacted)`：只有真正会净化的路径才传 true，`CompleteBounded` 恒传 false，strict 下拒绝 S1 | `TestCompleteBoundedStrictRefusesUnredactedS1` |
+| 语义蒸馏（L1 学习）无信源标签，绕过按信源暂停 | 调用 ctx 附加 `EgressSource{Kind:"chat"}` | 既有 distill 测试 + 代码路径 |
+| 出域暂停/隐私档在 `panda doctor` 无解释（违反诊断同源） | `egressChecks` + 五语文案 | `TestDoctorReportsEgressPausesAndPrivacyTiers` |
+| 采纳率只有 CLI 可见，控制台无反馈信号 | `GET /api/assistant/eval/adoption` + `eval-diagnostics` 展示（分母与门禁必现） | `TestAssistantPersonalityAndSensoryEndpoints` |
+| 隐私/暂停没有任何控制台入口（个人 agent 不可控） | `PrivacyEgressCard`（系统页）+ 五语文案 + API 客户端 | web `parity`、`tsc --noEmit`、`npm test`（627）、`npm run build` |
+
+（第四轮已补齐）`IdeaQualityGate.EvaluateAndAdjustThreshold` 已有生产调用（`quality_gate_runner.go`），CALDAV/EventKit 已分别标记 `caldav`/`eventkit`。
+
+**2026-12-22 用户决定**：`assistant.autonomy.tempo` 默认从 `off` 改为 `light`（`EffectiveTempo`/`Normalize` 的空值回退、`config.example.yaml` 与状态/产品文档同步；显式 `off` 仍为 0 后台 Token；无模型仍强制 `off`、单模型上限 `light`；配置加载失败路径显式回退 `TempoOff` 保持 fail-closed）。
+
+### 本轮实际进展（2026-12-23，第四轮 · 收口提交 + 个人助理形态补强）
+
+2026-12-22 工作树按主题提交为三个提交（均在 `feat/v0.2.0-phase3-4`，不合并 main、不打 tag）：
+
+1. `8a798851` `feat(commitments): add ledger V104, extraction and cross-node replication` —— `internal/commitments`（提取、去重、期限解析、跟进草稿）、`CommitmentLedger` 独立文件、V104 迁移与节点间复制、`PausedForSource`、CalDAV/EventKit 独立信源标记。
+2. `df98ff62` `feat(proactive): attribute egress sources, explain autonomy and audit idea quality` —— 出域信源归因与 strict 档、设备闸门与隐私路由接线、采纳率端点、质量门禁生产调用与收件箱评分、`discovery_explain`（`planEligibility`/`ExplainAutonomy` + `todo_due` + 等待/逾期承诺跟进）、IMAP/TaskSync 信源与承诺串联、自主任务动作上限与污点只读约束、tempo 默认 `light`。
+3. `f17e28f3` `feat(console): add commitment ledger, privacy and device-pair controls` —— 承诺账本页、隐私出域卡、设备配对卡、采纳率诊断与收件箱评分。
+
+随后两项增量（见本文件末尾与对应提交）：
+
+- **更聪明的期限解析**（`internal/commitments`）：`parseDue` 支持中文/英文星期（`周五前`、`本周五`、`下周三`、`下下周一`、`by Friday`、`next Monday`）、周末、`本周/下周`、`N天内`、`月底`、`今晚/明晚/明早`，以及中文时段时钟（`下午三点`、`三点四十五分`、`明晚八点半`、`下午2:30`），并显式排除“有一点忙”这类非时钟的“一点”，见 `duetime_test.go`。
+- **静默收件箱显示自主发现阻塞原因**（`webui/app`）：`inboxSilenceReasons` 把 `autonomy.blockers` 与既有 silence reasons 合并去重，复用五语 `autonomy.reason.*` 文案。
+
+验证：`go build ./...`、`go vet ./...`、`go test ./...` 全绿；`webui/app` `tsc --noEmit` 与 630 项单测通过。未复跑：完整 `make gate-all`（含 race）、`make site-check`、`scripts/check-docs.sh`、TUI PTY 检查。
 
 ### Task 1: 文档版本漂移（V99 → V100）
 
@@ -170,7 +206,7 @@
 
 在这四点定下来之前不动线上库。
 
-**Files:** `internal/memory/`、`internal/storage/`（迁移 **V104**，最后一个实现）、`cmd/panda/memory*.go`
+**Files:** `internal/memory/`、`internal/storage/`（迁移 **V105**，最后一个实现）、`cmd/panda/memory*.go`
 
 设计 `memory-and-innerlife.md` §1.3：口令派生密钥的静态加密 + 定期哈希链完整性校验。当前全仓无加密层。
 
