@@ -109,7 +109,7 @@
 2. `df98ff62` `feat(proactive): attribute egress sources, explain autonomy and audit idea quality` —— 出域信源归因与 strict 档、设备闸门与隐私路由接线、采纳率端点、质量门禁生产调用与收件箱评分、`discovery_explain`（`planEligibility`/`ExplainAutonomy` + `todo_due` + 等待/逾期承诺跟进）、IMAP/TaskSync 信源与承诺串联、自主任务动作上限与污点只读约束、tempo 默认 `light`。
 3. `f17e28f3` `feat(console): add commitment ledger, privacy and device-pair controls` —— 承诺账本页、隐私出域卡、设备配对卡、采纳率诊断与收件箱评分。
 
-随后两项增量（见本文件末尾与对应提交）：
+随后两项增量（`dace9fc9`、`c294ed6f`）：
 
 - **更聪明的期限解析**（`internal/commitments`）：`parseDue` 支持中文/英文星期（`周五前`、`本周五`、`下周三`、`下下周一`、`by Friday`、`next Monday`）、周末、`本周/下周`、`N天内`、`月底`、`今晚/明晚/明早`，以及中文时段时钟（`下午三点`、`三点四十五分`、`明晚八点半`、`下午2:30`），并显式排除“有一点忙”这类非时钟的“一点”，见 `duetime_test.go`。
 - **静默收件箱显示自主发现阻塞原因**（`webui/app`）：`inboxSilenceReasons` 把 `autonomy.blockers` 与既有 silence reasons 合并去重，复用五语 `autonomy.reason.*` 文案。
