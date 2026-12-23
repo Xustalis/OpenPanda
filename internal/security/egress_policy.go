@@ -39,6 +39,9 @@ var (
 	// ErrEgressLocalOnly is the sentinel behind a local_only source reaching
 	// for a model that is not local.
 	ErrEgressLocalOnly = errors.New("security: source is local_only and the target model is not local")
+	// ErrStrictRequiresRedaction is the sentinel behind a strict-tier source
+	// whose S1 payload reached egress without redaction being applied.
+	ErrStrictRequiresRedaction = errors.New("security: strict source requires redaction before egress")
 	// ErrNoEgressDB is returned when the policy has no database to read.
 	ErrNoEgressDB = errors.New("security: egress policy has no database")
 )
@@ -95,11 +98,12 @@ type EgressSummary struct {
 
 // EgressCall describes one outbound model call the caller is about to make.
 type EgressCall struct {
-	Source     string
-	Provider   string
-	ModelSlot  string
-	Purpose    string
-	LocalModel bool
+	Source      string
+	Provider    string
+	ModelSlot   string
+	Purpose     string
+	LocalModel  bool
+	Sensitivity Sensitivity // S0/S1/S2 of the outbound payload; strict refuses S1+
 }
 
 // EgressDecision is the verdict. A refusal always carries the scope that
@@ -145,6 +149,11 @@ func (p *EgressPolicy) SetPause(ctx context.Context, kind, value string, paused 
 	}
 	if kind == ScopeGlobal {
 		value = ScopeGlobalValue
+	}
+	if kind == ScopeSource {
+		// Fold the source name so a pause written as "conversation" and a
+		// lookup for "chat" (or the reverse) meet on one row.
+		value = CanonicalSource(value)
 	}
 	if value == "" {
 		return errors.New("security: pause scope value is required")
@@ -219,7 +228,7 @@ func (p *EgressPolicy) SetTier(ctx context.Context, source, tier string) error {
 	if p == nil || p.db == nil {
 		return ErrNoEgressDB
 	}
-	source = strings.TrimSpace(source)
+	source = CanonicalSource(source)
 	if source == "" {
 		return errors.New("security: source is required")
 	}
@@ -240,8 +249,9 @@ func (p *EgressPolicy) TierOf(ctx context.Context, source string) string {
 		return TierStandard
 	}
 	var tier string
+	key := CanonicalSource(source)
 	err := p.db.QueryRowContext(ctx,
-		`SELECT tier FROM source_privacy_tiers WHERE source = ?`, strings.TrimSpace(source)).Scan(&tier)
+		`SELECT tier FROM source_privacy_tiers WHERE source = ?`, key).Scan(&tier)
 	if err != nil || !validTier(tier) {
 		return TierStandard
 	}
@@ -290,7 +300,7 @@ func (p *EgressPolicy) Decide(ctx context.Context, call EgressCall) (EgressDecis
 	provider := strings.TrimSpace(call.Provider)
 	for _, check := range []struct{ kind, value string }{
 		{ScopeGlobal, ScopeGlobalValue},
-		{ScopeSource, source},
+		{ScopeSource, CanonicalSource(source)},
 		{ScopeProvider, provider},
 	} {
 		if reason, ok := pauses[pauseKey(check.kind, check.value)]; ok {
@@ -304,7 +314,45 @@ func (p *EgressPolicy) Decide(ctx context.Context, call EgressCall) (EgressDecis
 			fmt.Sprintf("source %q is local_only and the target model is not local", source),
 			ErrEgressLocalOnly)
 	}
+	// strict means "leaves the machine with redaction applied". An S0
+	// payload is refused even to a local model (secrets never go on the wire),
+	// and an S1 payload whose PII was not replaced must not be sent to a
+	// non-local model.
+	if tier == TierStrict {
+		if call.Sensitivity == SensitivityS0 {
+			return p.refuse(ctx, call, dec, "tier",
+				fmt.Sprintf("source %q is strict and the payload contains S0 secrets", source),
+				ErrS0Blocked)
+		}
+		if call.Sensitivity == SensitivityS1 {
+			return p.refuse(ctx, call, dec, "tier",
+				fmt.Sprintf("source %q is strict and the payload was not redacted before egress", source),
+				ErrStrictRequiresRedaction)
+		}
+	}
 	return dec, nil
+}
+
+// PausedForSource reports whether source (or the global switch) is currently
+// paused, so sensory loops can stop reading a source before any model call is
+// attempted. An unreadable pause list fails closed.
+func (p *EgressPolicy) PausedForSource(ctx context.Context, source string) bool {
+	if p == nil || p.db == nil {
+		return false
+	}
+	pauses, err := p.activePauses(ctx)
+	if err != nil {
+		return true
+	}
+	if _, ok := pauses[pauseKey(ScopeGlobal, ScopeGlobalValue)]; ok {
+		return true
+	}
+	if strings.TrimSpace(source) != "" {
+		if _, ok := pauses[pauseKey(ScopeSource, CanonicalSource(source))]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func pauseReasonSuffix(reason string) string {

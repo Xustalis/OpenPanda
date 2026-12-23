@@ -90,7 +90,11 @@ func PollEventKitSignals(ctx context.Context, opts EventKitOptions, now time.Tim
 	if err != nil {
 		return nil, err
 	}
-	return redactCalendarSignals(CalendarEventsToSignals(events, now)), nil
+	sigs := redactCalendarSignals(CalendarEventsToSignals(events, now))
+	for i := range sigs {
+		sigs[i].Source = SourceEventKit
+	}
+	return sigs, nil
 }
 
 // PollEventKitSummaries maps the window through the deterministic

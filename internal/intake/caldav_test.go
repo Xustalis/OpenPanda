@@ -405,7 +405,7 @@ func TestCalDAVSignalsAreRedactedAndSummarized(t *testing.T) {
 	if len(sigs) != 1 {
 		t.Fatalf("expected the S0 event dropped and one signal kept, got %+v", sigs)
 	}
-	if !sigs[0].Tainted || sigs[0].Source != SourceCalendarICS {
+	if !sigs[0].Tainted || sigs[0].Source != SourceCalDAV {
 		t.Fatalf("calendar signals must stay tainted calendar_ics signals: %+v", sigs[0])
 	}
 	if strings.Contains(sigs[0].Snippet, "hunter2") || strings.Contains(sigs[0].Title, "hunter2") {

@@ -310,7 +310,11 @@ func (c *CalDAVClient) PollSignals(ctx context.Context, calendarHref string, fro
 	if err != nil {
 		return nil, err
 	}
-	return redactCalendarSignals(CalendarEventsToSignals(events, now)), nil
+	sigs := redactCalendarSignals(CalendarEventsToSignals(events, now))
+	for i := range sigs {
+		sigs[i].Source = SourceCalDAV
+	}
+	return sigs, nil
 }
 
 // PollSummaries is the memory-safe entry point: every event is mapped through

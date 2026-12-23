@@ -118,7 +118,7 @@ func TestEventKitRunnerParsesICSAndWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PollEventKitSignals: %v", err)
 	}
-	if len(sigs) != 1 || !sigs[0].Tainted || sigs[0].Source != SourceCalendarICS {
+	if len(sigs) != 1 || !sigs[0].Tainted || sigs[0].Source != SourceEventKit {
 		t.Fatalf("unexpected signals: %+v", sigs)
 	}
 }

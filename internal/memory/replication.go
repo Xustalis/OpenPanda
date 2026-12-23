@@ -199,6 +199,17 @@ type SyncCommitmentRow struct {
 	Epoch        int64  `json:"epoch"`
 	CreatedAt    int64  `json:"created_at"`
 	UpdatedAt    int64  `json:"updated_at"`
+	// V104 state carried across nodes so a replicated commitment keeps its
+	// direction, provenance and waiting/follow-up tracking instead of falling
+	// back to defaults.
+	Direction      string  `json:"direction,omitempty"`
+	SourceKind     string  `json:"source_kind,omitempty"`
+	SourceRef      string  `json:"source_ref,omitempty"`
+	EvidenceRef    string  `json:"evidence_ref,omitempty"`
+	Confidence     float64 `json:"confidence,omitempty"`
+	DedupeHash     string  `json:"dedupe_hash,omitempty"`
+	WaitingSince   int64   `json:"waiting_since,omitempty"`
+	LastFollowupAt int64   `json:"last_followup_at,omitempty"`
 }
 
 // SyncPushBundle is one paged incremental replication payload returned by the primary Brain.
@@ -1062,14 +1073,16 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 	_ = rows.Close()
 
 	rows, err = r.db.QueryContext(ctx,
-		`SELECT commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at
+		`SELECT commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at,
+		        direction, source_kind, source_ref, evidence_ref, confidence, dedupe_hash, waiting_since, last_followup_at
 		 FROM commitment_ledger WHERE updated_at >= ? ORDER BY updated_at ASC, commitment_id ASC LIMIT 201`, since)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var row SyncCommitmentRow
-		if scanErr := rows.Scan(&row.CommitmentID, &row.Counterparty, &row.Summary, &row.ActionClass, &row.GrantID, &row.Status, &row.DueAt, &row.Epoch, &row.CreatedAt, &row.UpdatedAt); scanErr != nil {
+		if scanErr := rows.Scan(&row.CommitmentID, &row.Counterparty, &row.Summary, &row.ActionClass, &row.GrantID, &row.Status, &row.DueAt, &row.Epoch, &row.CreatedAt, &row.UpdatedAt,
+			&row.Direction, &row.SourceKind, &row.SourceRef, &row.EvidenceRef, &row.Confidence, &row.DedupeHash, &row.WaitingSince, &row.LastFollowupAt); scanErr != nil {
 			_ = rows.Close()
 			return scanErr
 		}
@@ -1818,11 +1831,15 @@ func (r *Replicator) applyCognitiveState(ctx context.Context, b SyncPushBundle, 
 			continue
 		}
 		if _, err := r.db.ExecContext(ctx,
-			`INSERT INTO commitment_ledger(commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(commitment_id) DO UPDATE SET status=excluded.status, due_at=excluded.due_at, epoch=MAX(commitment_ledger.epoch, excluded.epoch), updated_at=excluded.updated_at
+			`INSERT INTO commitment_ledger(commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at,
+			        direction, source_kind, source_ref, evidence_ref, confidence, dedupe_hash, waiting_since, last_followup_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(commitment_id) DO UPDATE SET status=excluded.status, due_at=excluded.due_at, epoch=MAX(commitment_ledger.epoch, excluded.epoch), updated_at=excluded.updated_at,
+			        direction=excluded.direction, source_kind=excluded.source_kind, source_ref=excluded.source_ref, evidence_ref=excluded.evidence_ref,
+			        confidence=excluded.confidence, dedupe_hash=excluded.dedupe_hash, waiting_since=excluded.waiting_since, last_followup_at=excluded.last_followup_at
 			 WHERE excluded.updated_at >= commitment_ledger.updated_at`,
 			row.CommitmentID, row.Counterparty, row.Summary, row.ActionClass, row.GrantID, row.Status, row.DueAt, row.Epoch, row.CreatedAt, row.UpdatedAt,
+			row.Direction, row.SourceKind, row.SourceRef, row.EvidenceRef, row.Confidence, row.DedupeHash, row.WaitingSince, row.LastFollowupAt,
 		); err == nil {
 			applied++
 			bump(row.UpdatedAt)

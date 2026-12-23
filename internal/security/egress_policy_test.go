@@ -145,6 +145,97 @@ func TestEgressPolicyLocalOnlyTier(t *testing.T) {
 	}
 }
 
+// TestEgressPolicyChatAliasCoversConversation locks the source-name fold:
+// the entry hook books foreground calls as "conversation" while the policy
+// vocabulary (and the console) calls the same origin "chat". Pausing either
+// name must stop both.
+func TestEgressPolicyChatAliasCoversConversation(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	p := NewEgressPolicy(db, nil)
+	if err := p.SetPause(ctx, ScopeSource, "chat", true, "private"); err != nil {
+		t.Fatalf("pause chat: %v", err)
+	}
+	dec, err := p.Decide(ctx, EgressCall{Source: "conversation", Provider: "deepseek"})
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	if dec.Allowed || dec.Err() != ErrEgressPaused {
+		t.Fatalf("pausing chat left conversation egress allowed: %+v", dec)
+	}
+	if !p.PausedForSource(ctx, "conversation") {
+		t.Fatal("PausedForSource(conversation) = false while chat is paused")
+	}
+	// A tier set for either name is read by the other.
+	if err := p.SetTier(ctx, "chat", TierStrict); err != nil {
+		t.Fatalf("set tier chat: %v", err)
+	}
+	if got := p.TierOf(ctx, "conversation"); got != TierStrict {
+		t.Fatalf("TierOf(conversation) = %q, want strict", got)
+	}
+	// Writing the pause under the legacy name must reach the canonical one.
+	if err := p.SetPause(ctx, ScopeSource, "conversation", true, "legacy"); err != nil {
+		t.Fatalf("pause conversation: %v", err)
+	}
+	if dec, _ := p.Decide(ctx, EgressCall{Source: "chat", Provider: "deepseek"}); dec.Allowed {
+		t.Fatalf("SetPause(conversation) left chat egress allowed: %+v", dec)
+	}
+}
+
+// TestEgressPolicyStrictTierRequiresRedaction locks what `strict` means:
+// the source may still use the cloud, but only when the payload left the host
+// already redacted. An S1 payload that was not redacted is refused with the
+// strict sentinel (and audited), an S2 payload passes, a local model is not
+// restricted, and an S0 payload is refused even to a local model.
+func TestEgressPolicyStrictTierRequiresRedaction(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	audit := NewAudit(db)
+	p := NewEgressPolicy(db, audit)
+	if err := p.SetTier(ctx, "imap_readonly", TierStrict); err != nil {
+		t.Fatalf("set tier: %v", err)
+	}
+
+	unredacted, err := p.Decide(ctx, EgressCall{
+		Source: "imap_readonly", Provider: "openai", Sensitivity: SensitivityS1,
+	})
+	if err != nil {
+		t.Fatalf("decide unredacted: %v", err)
+	}
+	if unredacted.Allowed || unredacted.Tier != TierStrict || unredacted.Err() != ErrStrictRequiresRedaction {
+		t.Fatalf("strict unredacted S1 = %+v, want refused with ErrStrictRequiresRedaction", unredacted)
+	}
+
+	clean, err := p.Decide(ctx, EgressCall{
+		Source: "imap_readonly", Provider: "openai", Sensitivity: SensitivityS2,
+	})
+	if err != nil || !clean.Allowed {
+		t.Fatalf("strict S2 refused: %+v err=%v", clean, err)
+	}
+
+	// An unredacted S1 payload is refused regardless of the target: strict
+	// means "leaves the machine with redaction applied", and the gate cannot
+	// tell a loopback endpoint from a cloud one to relax that.
+	local, err := p.Decide(ctx, EgressCall{
+		Source: "imap_readonly", Provider: "ollama", Sensitivity: SensitivityS1, LocalModel: true,
+	})
+	if err != nil || local.Allowed || local.Err() != ErrStrictRequiresRedaction {
+		t.Fatalf("strict S1 local = %+v err=%v, want ErrStrictRequiresRedaction", local, err)
+	}
+
+	secret, err := p.Decide(ctx, EgressCall{
+		Source: "imap_readonly", Provider: "ollama", Sensitivity: SensitivityS0, LocalModel: true,
+	})
+	if err != nil || secret.Allowed || secret.Err() != ErrS0Blocked {
+		t.Fatalf("strict S0 local = %+v err=%v, want ErrS0Blocked", secret, err)
+	}
+
+	entries, _ := audit.Entries(ctx)
+	if len(entries) != 3 {
+		t.Fatalf("audit rows = %d, want 3 (strict S1 cloud + strict S1 local + strict S0 refusals)", len(entries))
+	}
+}
+
 // TestEgressPolicySummaryAggregatesLedger locks the 30-day read path over
 // egress_ledger: row counts, tokens and whether redaction was applied, per
 // provider and per source, with rows outside the window excluded.
