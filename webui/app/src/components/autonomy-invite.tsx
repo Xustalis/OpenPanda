@@ -10,11 +10,12 @@ const INVITE_KEY = 'openpanda.autonomy.invite.v1'
 
 /** The single explicit invitation to let Panda reach out on its own.
  *
- *  Default autonomy stays off (0 background tokens). Once a model is
- *  configured, the console asks exactly once: on "enable" it turns on the
- *  light cadence (key-schedule prep + ephemeral check-ins, capped at 50k
- *  tokens/day, 2 contacts/day, pausable at any time); "not now" never asks
- *  again in this browser. */
+ *  Autonomy defaults to the light cadence, so this card only appears for a
+ *  configuration that explicitly set tempo to off after a model is
+ *  configured. It asks exactly once: "enable" turns the light cadence on
+ *  (key-schedule prep + ephemeral check-ins, capped at 50k tokens/day,
+ *  2 contacts/day, pausable at any time); "not now" never asks again in this
+ *  browser. */
 export function AutonomyInvite({ visible }: { visible: boolean }) {
   useLocaleRerender()
   const [show, setShow] = useState(false)

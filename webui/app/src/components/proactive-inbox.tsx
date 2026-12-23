@@ -8,7 +8,7 @@ import { navigate } from '../nav'
 import { toast, toastError } from './toast'
 import { openNotifications } from './notifications'
 import { silenceReasonText } from './proactive-reasons'
-import { createInboxActions, groupCards, parseWhy, type InboxCard } from './proactive-inbox'
+import { createInboxActions, groupCards, inboxSilenceReasons, parseWhy, type InboxCard } from './proactive-inbox'
 
 /** 静默收件箱 — the fallback channel for cards the assistant produced while
  *  nobody was looking (a draft in the isolated area, or a queued task).
@@ -114,7 +114,7 @@ export function ProactiveInbox() {
     }
   }
 
-  const blocking = (diag?.diagnostics.reasons ?? []).filter((r) => r.blocking)
+  const blocking = inboxSilenceReasons(diag)
 
   return (
     <section class="memory-page">

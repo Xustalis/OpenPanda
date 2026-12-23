@@ -2,7 +2,7 @@
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createInboxActions, groupCards, parseWhy, type InboxApi, type InboxCard } from './proactive-inbox.ts'
+import { createInboxActions, groupCards, inboxSilenceReasons, parseWhy, type InboxApi, type InboxCard } from './proactive-inbox.ts'
 
 function card(patch: Partial<InboxCard> = {}): InboxCard {
   return { card_id: 'card-1', kind: 'speculative_draft', title: '草稿', summary: '', status: 'pending', ...patch }
@@ -24,6 +24,34 @@ function fakeApi() {
 
 describe('proactive inbox', () => {
   const now = 1_800_000_000
+
+  it('lists blocking silence reasons plus uncovered autonomy blockers once', () => {
+    const diag = {
+      ok: true,
+      diagnostics: {
+        paused: false,
+        tempo: 'light',
+        can_speak: false,
+        reasons: [
+          { code: 'tempo_off', blocking: true },
+          { code: 'quiet_hours', blocking: false, params: { start: 22, end: 8 } },
+        ],
+        material: {},
+      },
+      autonomy: {
+        blockers: [
+          { code: 'tempo_off', detail: 'off' },
+          { code: 'no_candidates', detail: 'nothing to do' },
+          { code: 'not_primary', detail: 'replica' },
+        ],
+      },
+    } as unknown as Parameters<typeof inboxSilenceReasons>[0]
+    const reasons = inboxSilenceReasons(diag)
+    assert.deepEqual(reasons.map((r) => r.code), ['tempo_off', 'no_candidates', 'not_primary'])
+    assert.equal(reasons[0]?.blocking, true)
+    assert.equal(reasons[1]?.blocking, true)
+    assert.deepEqual(inboxSilenceReasons(null), [])
+  })
 
   it('groups cards by status and leaves out the expired ones', () => {
     const cards = [

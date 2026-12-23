@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type { ProactiveDiagnosticsResponse, ProactiveSilenceReason } from '../api/client'
+
 /** Pure logic of the quiet inbox.
  *
  *  The inbox is a fallback channel for low-priority cards the assistant
@@ -17,6 +19,31 @@ export interface InboxCard {
   expires_at?: number
   why_json?: string
   artifact_path?: string
+}
+
+
+/** The blocking reasons the inbox should show: the partner-silence reasons
+ *  first, then autonomy discovery blockers not already covered by their code.
+ *  The same cause is never listed twice. */
+export function inboxSilenceReasons(
+  diag: ProactiveDiagnosticsResponse | null | undefined,
+): ProactiveSilenceReason[] {
+  if (!diag) return []
+  const out: ProactiveSilenceReason[] = []
+  const seen = new Set<string>()
+  for (const reason of diag.diagnostics?.reasons ?? []) {
+    if (!reason || !reason.blocking) continue
+    out.push(reason)
+    seen.add(reason.code)
+  }
+  for (const blocker of diag.autonomy?.blockers ?? []) {
+    if (!blocker?.code || seen.has(blocker.code)) continue
+    seen.add(blocker.code)
+    const params: Record<string, string | number> = {}
+    if (blocker.purpose) params.purpose = blocker.purpose
+    out.push({ code: blocker.code, blocking: true, params })
+  }
+  return out
 }
 
 export interface CardGroups {
