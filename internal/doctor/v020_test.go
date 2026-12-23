@@ -99,9 +99,13 @@ func TestCheckV020AssistantAutonomy(t *testing.T) {
 		return Check{}, false
 	}
 
+	// Default() now arrives at tempo=light; an explicit off is the disabled
+	// note the doctor reports.
+	cfg.Assistant.Autonomy = config.AutonomyConfig{Tempo: config.TempoOff}
 	if c, ok := find(checkV020Assistant(cfg), "doctor.autonomy.disabled"); !ok || !c.OK {
 		t.Fatalf("disabled autonomy must be reported as a note, got %+v", checkV020Assistant(cfg))
 	}
+	cfg.Assistant.Autonomy = config.AutonomyConfig{}
 
 	cfg.Assistant.Autonomy = config.AutonomyConfig{
 		Enabled: true,
@@ -145,4 +149,41 @@ func TestCheckV020AssistantAutonomy(t *testing.T) {
 	if _, ok := find(checkV020Assistant(cfg), "doctor.autonomy.unknown_model"); ok {
 		t.Fatal("a registry row named light was reported as an unknown model")
 	}
+}
+
+// TestDoctorReportsEgressPausesAndPrivacyTiers keeps the diagnostic surface
+// in step with the gate: a user who paused a source (or pinned it to strict /
+// local_only) must find the reason in `panda doctor`, not only in the refusal.
+func TestDoctorReportsEgressPausesAndPrivacyTiers(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "panda.db")
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	if err := storage.Migrate(db); err != nil {
+		t.Fatalf("storage.Migrate: %v", err)
+	}
+	if got := egressChecks(db); len(got) != 0 {
+		t.Fatalf("empty policy already reported checks: %+v", got)
+	}
+	if _, err := db.Exec(`INSERT INTO egress_pauses(scope_kind, scope_value, paused, reason, created_at, updated_at)
+		VALUES('source','imap_readonly',1,'noisy',1,1)`); err != nil {
+		t.Fatalf("insert pause: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO source_privacy_tiers(source, tier, updated_at)
+		VALUES('imap_readonly','local_only',1)`); err != nil {
+		t.Fatalf("insert tier: %v", err)
+	}
+	got := egressChecks(db)
+	byKey := make(map[string]Check, len(got))
+	for _, c := range got {
+		byKey[c.Key] = c
+	}
+	if c, ok := byKey["doctor.egress.paused"]; !ok || !c.OK {
+		t.Fatalf("active pause not reported: %+v", got)
+	}
+	if c, ok := byKey["doctor.egress.tiers"]; !ok || !c.OK {
+		t.Fatalf("privacy tier restriction not reported: %+v", got)
+	}
+	_ = db.Close()
 }

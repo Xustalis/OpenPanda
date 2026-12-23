@@ -270,6 +270,14 @@ func TestAssistantPersonalityAndSensoryEndpoints(t *testing.T) {
 	if recRel.Code != http.StatusOK || !strings.Contains(recRel.Body.String(), `"relationships"`) {
 		t.Fatalf("GET relationships failed: %d body=%s", recRel.Code, recRel.Body.String())
 	}
+	// The adoption summary always carries its denominator and a gate verdict;
+	// a rate is never printed without the counts it was computed from.
+	recAdopt := httptest.NewRecorder()
+	h.ServeHTTP(recAdopt, auth(httptest.NewRequest(http.MethodGet, "/api/assistant/eval/adoption", nil)))
+	adoptBody := recAdopt.Body.String()
+	if recAdopt.Code != http.StatusOK || !strings.Contains(adoptBody, `"denominator"`) || !strings.Contains(adoptBody, `"gate"`) || !strings.Contains(adoptBody, `"threshold"`) {
+		t.Fatalf("GET eval/adoption failed: %d body=%s", recAdopt.Code, adoptBody)
+	}
 }
 
 func TestAssistantBrainCrossSubnetEndpointsAndScopedHMACAuth(t *testing.T) {

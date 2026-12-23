@@ -108,6 +108,7 @@ func (e *Engine) maybeDeepRecall(ctx context.Context, c memory.PromptCompleter, 
 
 	rctx, cancel := context.WithTimeout(ctx, deepRecallTimeout)
 	defer cancel()
+	rctx = security.WithEgressSourceIfAbsent(rctx, security.EgressSource{Kind: "chat", ID: "deep_recall"})
 
 	reg := e.currentRegistry()
 	var transcript strings.Builder

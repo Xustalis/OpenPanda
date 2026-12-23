@@ -1113,6 +1113,9 @@ func (c *Client) CompleteTurns(ctx context.Context, system string, turns []Turn)
 // Anthropic endpoint rejects the string "auto" (it wants the internally-tagged
 // object form). Omitting it is simpler and correct.
 func (c *Client) CompleteTurnsWithTools(ctx context.Context, system string, turns []Turn, tools []ToolSpec) (Response, error) {
+	if err := c.checkEgress(ctx, classifyPayload(system, turns), c.willRedact()); err != nil {
+		return Response{}, err
+	}
 	if c.noCredential() {
 		// Same guard as the streaming and OpenAI paths: an empty key would
 		// otherwise hit the provider and come back as a misleading 401
@@ -1140,7 +1143,7 @@ func (c *Client) CompleteTurnsWithTools(ctx context.Context, system string, turn
 		resp, err = c.completeWithRetry(ctx, req)
 	}
 	if err == nil {
-		c.recordEgressCall(c.Usage().Sub(beforeUsage), meta)
+		c.recordEgressCall(ctx, c.Usage().Sub(beforeUsage), meta)
 		restoreResponsePlaceholders(&resp, mapping)
 	}
 	return resp, err

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // PromptCompleter abstracts a single system+user LLM completion call (satisfied
@@ -102,6 +104,7 @@ func (m *LLMColliderModel) Collide(ctx context.Context, unresolved []UnresolvedI
 		fmt.Fprintf(&b, "- %s\n", f)
 	}
 
+	ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "dream", ID: "collider"})
 	raw, err := client.Complete(ctx, colliderSystemPrompt, b.String())
 	if err != nil {
 		return CollisionResult{Silent: true}, err

@@ -13,11 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/commitments"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
+	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/security"
@@ -82,7 +85,16 @@ type InnerMindRunnerConfig struct {
 	JournalRetention string
 	// OnProactiveTurn is invoked after a Panda-initiated turn is persisted
 	// (for example, to trigger Web Push or log telemetry).
-	OnProactiveTurn    func(ctx context.Context, sess *sessions.Session, turn sessions.Turn)
+	OnProactiveTurn func(ctx context.Context, sess *sessions.Session, turn sessions.Turn)
+	// CommitmentSources optionally supplies extra text sources (for example
+	// mail summaries already fetched by the sensory runner) to the periodic
+	// commitment extraction sweep. Returning nil is valid.
+	CommitmentSources func(ctx context.Context, now time.Time) []commitments.Source
+	// LatestIMAPSignals, when set, returns the last IMAP sensory summary round
+	// collected by SensoryRunner. Commitment extraction consumes only
+	// imap_readonly signals from this snapshot so mail promises enter the
+	// ledger without re-polling the mailbox.
+	LatestIMAPSignals  func() []intake.SensorySignal
 	DailyContactBudget int
 	QuietStartHour     int
 	QuietEndHour       int
@@ -99,6 +111,10 @@ type InnerMindRunner struct {
 	cfg  InnerMindRunnerConfig
 	gate *TempoGate
 	now  func() time.Time
+
+	commitmentMu         sync.Mutex
+	lastCommitmentSweep  time.Time
+	lastQualityGateAudit time.Time
 }
 
 // NewInnerMindRunner constructs an InnerMindRunner backed by db and cfg.
@@ -252,6 +268,7 @@ type outreachCandidate struct {
 	initiativeKind string
 	ref            string
 	sourceName     string
+	sourceKind     string
 	promptContext  string
 	fallbackText   string
 	prepFn         func(context.Context) error
@@ -286,8 +303,22 @@ func (r *InnerMindRunner) RunOnce(ctx context.Context) (bool, error) {
 	defer release()
 	isPrimary := r.cfg.Primary == nil || r.cfg.Primary()
 	if isPrimary {
-		r.maybeMaintainJournal(ctx, gate, now)
-		r.maybeRoamCuriosity(ctx, gate, now)
+		if r.sourceAllowed(ctx, "journal") {
+			r.maybeMaintainJournal(ctx, gate, now)
+		}
+		if r.sourceAllowed(ctx, "curiosity") {
+			r.maybeRoamCuriosity(ctx, gate, now)
+		}
+		if r.sourceAllowed(ctx, "commitment") {
+			if r.dueCommitmentSweep(now) {
+				r.sweepCommitments(ctx, now)
+				r.markCommitmentSweep(now)
+			}
+		}
+		if r.dueQualityGateAudit(now) {
+			r.auditIdeaQuality(ctx, now)
+			r.markQualityGateAudit(now)
+		}
 	}
 
 	partnerTitle := r.resolvePartnerTitle(ctx)
@@ -309,18 +340,21 @@ func (r *InnerMindRunner) RunOnce(ctx context.Context) (bool, error) {
 	}
 
 	if isPrimary && r.cfg.DraftExecutor != nil && (gate.Allow("research") || gate.Allow("speculative_prep")) && r.cfg.ResolveRouter != nil {
-		for _, ev := range sit.Upcoming {
-			if ev.Kind != CalendarKindAgentBlock || ev.NodeKind != NodeKindEvent || ev.StartAt.After(now) || !ev.EndAt.After(now) || ev.PrepState != "pending" || (ev.OwnerPeerID != "" && ev.OwnerPeerID != r.cfg.NodeID) {
-				continue
+		if r.sourceAllowed(ctx, "calendar_ics") {
+			for _, ev := range sit.Upcoming {
+				if ev.Kind != CalendarKindAgentBlock || ev.NodeKind != NodeKindEvent || ev.StartAt.After(now) || !ev.EndAt.After(now) || ev.PrepState != "pending" || (ev.OwnerPeerID != "" && ev.OwnerPeerID != r.cfg.NodeID) {
+					continue
+				}
+				draftCtx := security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "calendar_ics", ID: ev.EventID})
+				if err := r.cfg.DraftExecutor.calendarDraft(draftCtx, ev, r.cfg.ResolveRouter(), r.activeTempoGate, string(r.locale())); err != nil {
+					// One failing agent block must not starve later blocks or outreach.
+					continue
+				}
+				// Deliver a brief completion note into primary_partner so the user
+				// sees the result of their scheduled agent_block in chat.
+				r.deliverAgentBlockDone(ctx, sess.ID, ev, now)
+				break
 			}
-			if err := r.cfg.DraftExecutor.calendarDraft(ctx, ev, r.cfg.ResolveRouter(), r.activeTempoGate, string(r.locale())); err != nil {
-				// One failing agent block must not starve later blocks or outreach.
-				continue
-			}
-			// Deliver a brief completion note into primary_partner so the user
-			// sees the result of their scheduled agent_block in chat.
-			r.deliverAgentBlockDone(ctx, sess.ID, ev, now)
-			break
 		}
 	}
 	rel := innerlife.StageStranger
@@ -333,6 +367,9 @@ func (r *InnerMindRunner) RunOnce(ctx context.Context) (bool, error) {
 
 	cand := r.pickCandidate(ctx, gate, rel, sit, notes, seen, sess, now)
 	if cand == nil {
+		return false, nil
+	}
+	if cand.sourceKind != "" && !r.sourceAllowed(ctx, cand.sourceKind) {
 		return false, nil
 	}
 
@@ -351,6 +388,11 @@ func (r *InnerMindRunner) RunOnce(ctx context.Context) (bool, error) {
 		cand.initiativeKind,
 		cand.prepFn,
 		func(sctx context.Context) error {
+			if cand.sourceKind != "" {
+				sctx = security.WithEgressSourceIfAbsent(sctx, security.EgressSource{Kind: cand.sourceKind, ID: cand.purpose})
+			} else {
+				sctx = security.WithEgressSourceIfAbsent(sctx, security.EgressSource{Kind: "proactive", ID: cand.purpose})
+			}
 			text := r.composeMessage(sctx, partnerTitle, cand)
 			if strings.TrimSpace(text) == "" {
 				return nil
@@ -640,6 +682,7 @@ func (r *InnerMindRunner) pickCandidate(
 					idempotencyKey: key,
 					purpose:        "speculative_prep",
 					initiativeKind: innerlife.InitiativeScheduleBreakdown,
+					sourceKind:     "calendar_ics",
 					promptContext:  fmt.Sprintf("接下来 24 小时安排较满（共 %d 项：%s），请用轻松的一句话帮用户拆一下先后优先级或缓冲建议。", len(dense), strings.Join(titles, " / ")),
 					fallbackText:   fmt.Sprintf("接下来 24 小时共有 %d 项日程（%s），需要我帮你拆一下缓冲和准备顺序吗？", len(dense), strings.Join(titles, "、")),
 				}
@@ -663,6 +706,7 @@ func (r *InnerMindRunner) pickCandidate(
 			idempotencyKey: key,
 			purpose:        "ephemeral_recheck",
 			initiativeKind: innerlife.InitiativeReminderHighConfidence,
+			sourceKind:     "commitment",
 			promptContext:  fmt.Sprintf("用户之前确认过一个承诺：对象是「%s」，内容是「%s」，时间点是 %s。请用自然的一句话提醒用户这件事，不要编造。", counterparty, summary, when),
 			fallbackText:   i18n.Tf(r.locale(), "partner.commitment", "time", when, "counterparty", counterparty, "summary", summary),
 		}
@@ -687,6 +731,7 @@ func (r *InnerMindRunner) pickCandidate(
 			purpose:        "ephemeral_recheck",
 			initiativeKind: innerlife.InitiativeReminderHighConfidence,
 			sourceName:     from,
+			sourceKind:     "peer_note",
 			promptContext:  fmt.Sprintf("刚收到来自同行设备「%s」同步来的近况：%s。请用朋友口吻自然转达，并问一句需要怎么配合。", from, summary),
 			fallbackText:   i18n.Tf(r.locale(), "partner.peer", "name", from, "summary", summary),
 		}
@@ -716,6 +761,7 @@ func (r *InnerMindRunner) pickCandidate(
 			purpose:        "ephemeral_recheck",
 			initiativeKind: innerlife.InitiativeReminderHighConfidence,
 			ref:            e.BundleID, entryID: e.EntryID,
+			sourceKind:    "ephemeral",
 			promptContext: fmt.Sprintf("用户之前的临时近况到了关心回访时间：%s。请用轻松不打扰的口吻关心一下近况，1-2 句话即可。", content),
 			fallbackText:  i18n.Tf(r.locale(), "partner.recheck", "state", content),
 		}
@@ -734,6 +780,7 @@ func (r *InnerMindRunner) pickCandidate(
 			purpose:        "speculative_prep",
 			initiativeKind: innerlife.InitiativeReminderHighConfidence,
 			ref:            card.CardID,
+			sourceKind:     "proactive_card",
 			promptContext:  fmt.Sprintf("你在后台完成了一项自主准备工作，卡片标题：%s。摘要：%s。请用自然的口语告诉用户你准备好了什么，并问一句要不要现在看看；不要编造卡片之外的细节。", title, summary),
 			fallbackText:   i18n.Tf(r.locale(), "partner.card", "title", title, "summary", summary),
 		}
@@ -752,6 +799,13 @@ func (r *InnerMindRunner) pickCandidate(
 	}
 
 	return nil
+}
+
+func (r *InnerMindRunner) sourceAllowed(ctx context.Context, source string) bool {
+	if r == nil || strings.TrimSpace(source) == "" {
+		return true
+	}
+	return NewLoopStore(r.db).SourceAllowed(ctx, source)
 }
 
 func (r *InnerMindRunner) composeMessage(ctx context.Context, partnerTitle string, cand *outreachCandidate) string {
@@ -794,14 +848,23 @@ func (r *InnerMindRunner) composeMessage(ctx context.Context, partnerTitle strin
 			bm := r.budgetManager()
 			if bm.CanSpend(ctx, BucketWork, 400) == nil {
 				cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				if cand.sourceKind != "" {
+					cctx = security.WithEgressSourceIfAbsent(cctx, security.EgressSource{Kind: cand.sourceKind, ID: cand.purpose})
+				} else {
+					cctx = security.WithEgressSourceIfAbsent(cctx, security.EgressSource{Kind: "proactive", ID: cand.purpose})
+				}
 				out, err := client.Complete(cctx, cleanSys, cleanUser)
 				cancel()
 				if err == nil && strings.TrimSpace(out) != "" {
 					tokens := int64(len([]rune(cleanUser+out))/2 + 80)
 					_ = bm.Consume(ctx, BucketWork, tokens)
 					if r.db != nil {
+						source := strings.TrimSpace(security.EgressSourceFrom(cctx).Kind)
+						if source == "" {
+							source = egressSourceKind(ctx)
+						}
 						_ = security.NewEgressLedger(r.db).Record(ctx, security.EgressEntry{
-							Source:           "autonomous",
+							Source:           source,
 							Sensitivity:      sensitivity,
 							ModelSlot:        "completer",
 							Provider:         "completer",
@@ -923,6 +986,9 @@ func hasCalendarOverlap(ev CalendarEvent, list []CalendarEvent) bool {
 
 func (r *InnerMindRunner) maybeRoamCuriosity(ctx context.Context, gate *TempoGate, now time.Time) {
 	if r.db == nil || r.cfg.CuriosityFetcher == nil {
+		return
+	}
+	if !r.sourceAllowed(ctx, "curiosity") {
 		return
 	}
 	if gate != nil && !gate.Allow("curiosity") {
@@ -1115,6 +1181,7 @@ func (r *InnerMindRunner) pickCuriosityCollision(ctx context.Context, seen map[s
 				idempotencyKey: key,
 				purpose:        "curiosity",
 				initiativeKind: innerlife.InitiativeCuriosityShare,
+				sourceKind:     "curiosity",
 				promptContext:  fmt.Sprintf("你最近在自主浏览「%s」时记下了一条笔记：%s。它恰好和用户之前关心的「%s」撞出了火花。请用轻松的一句话顺口分享这条线索。", th.Topic, latestNote, e.Content),
 				fallbackText:   fallback,
 			}
@@ -1129,6 +1196,9 @@ func (r *InnerMindRunner) pickCuriosityCollision(ctx context.Context, seen map[s
 func (r *InnerMindRunner) maybeMaintainJournal(ctx context.Context, gate *TempoGate, now time.Time) {
 	root := strings.TrimSpace(r.cfg.JournalRoot)
 	if root == "" || r.db == nil {
+		return
+	}
+	if !r.sourceAllowed(ctx, "journal") {
 		return
 	}
 	if gate != nil && !gate.Allow("journal") {

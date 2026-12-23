@@ -17,6 +17,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/eval"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/google/uuid"
 )
 
@@ -31,6 +32,7 @@ const (
 	TriggerCommitmentDue    TriggerKind = "commitment_due"
 	TriggerRecurringFailure TriggerKind = "recurring_failure"
 	TriggerUserWish         TriggerKind = "user_wish"
+	TriggerTodoDue          TriggerKind = "todo_due"
 )
 
 // triggerPurposes maps a trigger onto the slot of the schedule that plans for
@@ -42,6 +44,7 @@ var triggerPurposes = map[TriggerKind]string{
 	TriggerCommitmentDue:    "research",
 	TriggerRecurringFailure: "code_fix",
 	TriggerUserWish:         "research",
+	TriggerTodoDue:          "speculative_prep",
 }
 
 // Trigger is one reason to consider autonomous work. Tainted says the text
@@ -118,10 +121,7 @@ func (p *Planner) Propose(ctx context.Context, t Trigger) (WorkProposal, bool, e
 	if p.router == nil {
 		return WorkProposal{}, false, errors.New("proactive: planner needs a model router")
 	}
-	slot, configured := p.router.cfg.Slot(purpose)
-	if !configured {
-		return WorkProposal{}, false, nil
-	}
+	slot := p.router.SlotFor(purpose)
 	if _, _, ok := p.router.For(purpose); !ok {
 		return WorkProposal{}, false, nil
 	}
@@ -218,7 +218,34 @@ func (p *Planner) Propose(ctx context.Context, t Trigger) (WorkProposal, bool, e
 		}
 	}
 	prop.Level = slot.EffectiveLevel(granted, t.Tainted)
+	redactProposalFields(&prop)
 	return prop, true, nil
+}
+
+// redactProposalFields scrubs S0 secrets and replaces S1 PII with local
+// placeholders before a proposal is persisted, shown in a card, or written
+// into why_json. Model output can echo PII back after placeholder restoration;
+// this second pass keeps the stored copy clean and is a no-op for S2 text.
+func redactProposalFields(prop *WorkProposal) {
+	if prop == nil {
+		return
+	}
+	sess := security.NewRedactionSession()
+	san := func(s string) string { return sess.SanitizeOutbound(s) }
+	prop.Goal = san(prop.Goal)
+	prop.Rationale = san(prop.Rationale)
+	for i := range prop.Steps {
+		prop.Steps[i] = san(prop.Steps[i])
+	}
+	for i := range prop.Risks {
+		prop.Risks[i] = san(prop.Risks[i])
+	}
+	for i := range prop.NeedsUserDecision {
+		prop.NeedsUserDecision[i] = san(prop.NeedsUserDecision[i])
+	}
+	for i := range prop.Evidence {
+		prop.Evidence[i] = san(prop.Evidence[i])
+	}
 }
 
 // availableActions is the action classes a slot may plan for: the ones it

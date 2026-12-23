@@ -228,6 +228,9 @@ func (h *handler) deviceSessionGate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Mark device-gate refusals so the console can tell "pair this device"
+		// apart from "the panel Bearer token was rejected", which logs out.
+		w.Header().Set("X-OpenPanda-Device-Auth", "required")
 		token := strings.TrimSpace(r.Header.Get(deviceTokenHeader))
 		if token == "" {
 			writeErr(w, http.StatusUnauthorized, errDeviceTokenMissing)

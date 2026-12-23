@@ -15,6 +15,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
@@ -192,6 +193,49 @@ func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 				break
 			}
 		}
+	}
+	if auto.IsEnabled() && db != nil {
+		expl := proactive.ExplainAutonomy(ctx, db, auto, time.Now())
+		candidates := 0
+		for _, st := range expl.Kinds {
+			candidates += st.Candidates
+		}
+		if candidates == 0 {
+			out = append(out, fail("doctor.autonomy.no_candidates"))
+		} else {
+			out = append(out, pass("doctor.autonomy.no_candidates", "candidates", strconv.Itoa(candidates)))
+		}
+		draftOnly := len(auto.Slots) > 0
+		for _, slot := range auto.Slots {
+			if strings.ToLower(strings.TrimSpace(slot.Level)) != config.AutonomyLevelDraft {
+				draftOnly = false
+				break
+			}
+		}
+		if draftOnly {
+			out = append(out, pass("doctor.autonomy.draft_only"))
+		}
+	}
+	out = append(out, egressChecks(db)...)
+	return out
+}
+
+// egressChecks surfaces the active egress pause list and per-source privacy
+// tiers. A pause or a local_only source is a rule the user set on purpose, so
+// it is not a failure — but it explains a refusal that would otherwise look
+// like a broken model. The doctor and the gate read the same two tables.
+func egressChecks(db *sql.DB) []Check {
+	var out []Check
+	if db == nil {
+		return out
+	}
+	var paused int
+	if err := db.QueryRow("SELECT COUNT(*) FROM egress_pauses WHERE paused = 1").Scan(&paused); err == nil && paused > 0 {
+		out = append(out, pass("doctor.egress.paused", "count", strconv.Itoa(paused)))
+	}
+	var restricted int
+	if err := db.QueryRow("SELECT COUNT(*) FROM source_privacy_tiers WHERE tier IN ('strict','local_only')").Scan(&restricted); err == nil && restricted > 0 {
+		out = append(out, pass("doctor.egress.tiers", "count", strconv.Itoa(restricted)))
 	}
 	return out
 }

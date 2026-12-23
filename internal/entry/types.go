@@ -232,6 +232,16 @@ type TaskSpecDetail struct {
 	// this task (defense.ModeManual, ModePlan, …). Empty means auto: the
 	// thread never picked one, and the executor's ordinary tier gate applies.
 	PermissionMode string `json:"permission_mode,omitempty"`
+	// AllowedActions is the closed ActionClass list a task may perform. It is
+	// persisted in spec_json so autonomous work keeps its action ceiling after
+	// it crosses the queue or a node boundary; empty means unrestricted.
+	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Autonomous marks a task produced by the assistant's own schedule rather
+	// than by a direct user request; it tightens the runtime guard.
+	Autonomous bool `json:"autonomous,omitempty"`
+	// Tainted marks autonomous work whose trigger came from untrusted external
+	// content; such work must stay inside the isolated sandbox.
+	Tainted bool `json:"tainted,omitempty"`
 	// ActionSpec is the hardware/software actuator dispatch (docs/design/execution-and-defense.md): when the
 	// request drives a declared actuator (a hardware:* ability on a device),
 	// the model names the target actuator, the action verb and the scalar

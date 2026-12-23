@@ -159,6 +159,31 @@ func (r *ModelRouter) availableModelNames() []string {
 	return out
 }
 
+// SlotFor returns the configured slot for purpose, or a zero slot carrying
+// only the purpose when the schedule relies on a model pool alone. Callers use
+// it to read level/actions/bucket without requiring an explicit slot row.
+func (r *ModelRouter) SlotFor(purpose string) config.AutonomySlot {
+	if r != nil {
+		if slot, ok := r.cfg.Slot(purpose); ok {
+			return slot
+		}
+	}
+	return config.AutonomySlot{Purpose: purpose}
+}
+
+// HasPurpose reports whether purpose is scheduled, either by an explicit slot
+// or by a model pool bound to its semantic slot name.
+func (r *ModelRouter) HasPurpose(purpose string) bool {
+	if r == nil {
+		return false
+	}
+	if _, ok := r.cfg.Slot(purpose); ok {
+		return true
+	}
+	_, pool := r.poolFor(purpose, config.AutonomySlot{Purpose: purpose})
+	return pool != nil && len(pool.Members) > 0
+}
+
 // For resolves a purpose to the completer it runs on, its slot, and whether
 // the slot may run right now. The completer is returned even when the slot is
 // not available, so a caller can report what it would have used.
@@ -333,8 +358,12 @@ func (r *ModelRouter) RecordMultimodalUsage(ctx context.Context, model, purpose 
 		_ = r.slotBudgets.Consume(ctx, poolBucket("multimodal"), tokens)
 	}
 	if r.ledger != nil {
+		source := strings.TrimSpace(security.EgressSourceFrom(ctx).Kind)
+		if source == "" {
+			source = "multimodal"
+		}
 		_ = r.ledger.Record(ctx, security.EgressEntry{
-			Source:           "multimodal",
+			Source:           source,
 			Sensitivity:      sensitivity,
 			ModelSlot:        "multimodal",
 			Provider:         model,
@@ -343,6 +372,13 @@ func (r *ModelRouter) RecordMultimodalUsage(ctx context.Context, model, purpose 
 			Purpose:          purpose,
 		})
 	}
+}
+
+func egressSourceKind(ctx context.Context) string {
+	if kind := strings.TrimSpace(security.EgressSourceFrom(ctx).Kind); kind != "" {
+		return kind
+	}
+	return "autonomous"
 }
 
 func (r *ModelRouter) resolveModel(slot config.AutonomySlot) memory.PromptCompleter {
@@ -389,6 +425,12 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 	if err != nil {
 		return "", slot, err
 	}
+	// Background model calls carry a source identity so the unified egress
+	// gate can enforce provider/global pauses and source privacy tiers even
+	// when the completer is a plain entry.Client. The router owns overrides
+	// only when the caller has not attached a more specific source (e.g. a
+	// calendar/IMAP signal or a discovery trigger).
+	callCtx := security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "proactive", ID: purpose})
 	slotName, pool := r.poolFor(purpose, slot)
 	var charges []charge
 	if !strings.EqualFold(strings.TrimSpace(purpose), "primary") {
@@ -418,7 +460,7 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 	}
 	// Reserve prompt budget once before the retry loop so 429/5xx retries across
 	// pool members never double-charge the same prompt tokens.
-	if err := debitBudgets(ctx, charges, prompt, false); err != nil {
+	if err := debitBudgets(callCtx, charges, prompt, false); err != nil {
 		return "", slot, err
 	}
 	tried := map[string]bool{}
@@ -441,12 +483,12 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 			cancel()
 			return "", slot, ErrTempoOff
 		}
-		raw, callErr := completer.Complete(ctx, cleanSys, cleanUser)
+		raw, callErr := completer.Complete(callCtx, cleanSys, cleanUser)
 		if callErr == nil {
 			tokens := estimateTokens(cleanSys, cleanUser, raw)
 			settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			err = debitBudgets(settle, charges, tokens-prompt, true)
-			_ = r.ledger.Record(settle, security.EgressEntry{Source: "autonomous", Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: tokens, RedactionApplied: redacted, Purpose: purpose})
+			_ = r.ledger.Record(settle, security.EgressEntry{Source: egressSourceKind(callCtx), Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: tokens, RedactionApplied: redacted, Purpose: purpose})
 			cancel()
 			if err != nil {
 				return "", slot, err
@@ -460,7 +502,7 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 		canRetryInPool := inPool && ctx.Err() == nil && errors.As(callErr, &status) && (status.HTTPStatusCode() == 429 || status.HTTPStatusCode() >= 500)
 		if !canRetryInPool {
 			settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			_ = r.ledger.Record(settle, security.EgressEntry{Source: "autonomous", Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: prompt, RedactionApplied: redacted, Purpose: purpose})
+			_ = r.ledger.Record(settle, security.EgressEntry{Source: egressSourceKind(callCtx), Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: prompt, RedactionApplied: redacted, Purpose: purpose})
 			cancel()
 			return "", slot, callErr
 		}
@@ -485,7 +527,7 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 		}
 		if completer == nil {
 			settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			_ = r.ledger.Record(settle, security.EgressEntry{Source: "autonomous", Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: prompt, RedactionApplied: redacted, Purpose: purpose})
+			_ = r.ledger.Record(settle, security.EgressEntry{Source: egressSourceKind(callCtx), Sensitivity: sensitivity, ModelSlot: model, Provider: model, Tokens: prompt, RedactionApplied: redacted, Purpose: purpose})
 			cancel()
 			return "", slot, callErr
 		}

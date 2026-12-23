@@ -56,6 +56,10 @@ func (h *handler) assistantProactiveDiagnostics(w http.ResponseWriter, r *http.R
 		diag.Reasons = append([]proactive.SilenceReason{{Code: "no_model", Blocking: true}}, diag.Reasons...)
 		diag.CanSpeak = false
 	}
+	autonomy := proactive.ExplainAutonomy(r.Context(), h.db, auto, time.Now())
+	if modelCount == 0 {
+		autonomy.Blockers = append([]proactive.DiscoveryBlocker{{Code: "no_model", Detail: "no model is registered"}}, autonomy.Blockers...)
+	}
 	var subscriptions int
 	if err := h.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM push_subscriptions`).Scan(&subscriptions); err != nil {
 		subscriptions = 0
@@ -68,6 +72,7 @@ func (h *handler) assistantProactiveDiagnostics(w http.ResponseWriter, r *http.R
 	writeJSON(w, map[string]any{
 		"ok":          true,
 		"diagnostics": diag,
+		"autonomy":    autonomy,
 		"delivery": map[string]any{
 			"os_notify":          notify.Supported(),
 			"push_enabled":       pushEnabled && h.push != nil,

@@ -6,14 +6,20 @@ import (
 	"testing"
 )
 
-func TestTempoDefaultsOff(t *testing.T) {
+func TestTempoDefaultsLight(t *testing.T) {
 	var a AutonomyConfig
 	a.Normalize()
-	if a.Tempo != TempoOff {
-		t.Fatalf("want TempoOff, got %q", a.Tempo)
+	if a.Tempo != TempoLight {
+		t.Fatalf("want TempoLight, got %q", a.Tempo)
 	}
-	if a.Enabled || a.IsEnabled() {
-		t.Fatalf("empty AutonomyConfig must default to disabled/off")
+	if !a.Enabled || !a.IsEnabled() {
+		t.Fatalf("empty AutonomyConfig must default to enabled/light")
+	}
+	// An explicit off still means zero background work.
+	off := AutonomyConfig{Tempo: TempoOff}
+	off.Normalize()
+	if off.IsEnabled() || off.Tempo != TempoOff {
+		t.Fatalf("explicit off must stay off, got %q enabled=%v", off.Tempo, off.IsEnabled())
 	}
 }
 

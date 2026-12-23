@@ -223,6 +223,7 @@ func runWeb(args []string) {
 		fatal("open store", err)
 	}
 	defer db.Close()
+	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, security.NewAudit(db)))
 
 	// Redirect logger to file to prevent console spam — owner-only like the
 	// daemon path above: this log catches everything slog emits.
@@ -490,9 +491,10 @@ func runWeb(args []string) {
 				}
 				return 0, nil
 			},
-			CardPath: *cardPath,
-			Token:    token,
-			Updater:  updateMgr,
+			CardPath:          *cardPath,
+			Token:             token,
+			Updater:           updateMgr,
+			RequireDeviceAuth: !panel.IsLoopbackAddr(addr),
 		}),
 		ErrorLog: stdlog.New(logWriter, "", 0),
 	}
@@ -575,6 +577,7 @@ func runWeb(args []string) {
 		return router
 	}
 	webSensoryCfg := sensoryRunnerConfigFor(cfg, nil, webBrowser)
+	webSensoryCfg.ExtraSource = tsyncSignalSource(db)
 	webSensoryCfg.ResolveRouter = resolveWebRouter
 	webSensoryCfg.Primary = webPrimary.Load
 	webSensoryCfg.MinSweepInterval = 90 * time.Second
@@ -621,10 +624,11 @@ func runWeb(args []string) {
 	webJournalRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "journal")
 	webInnerMind := proactive.NewInnerMindRunner(db, proactive.InnerMindRunnerConfig{
 		DraftExecutor: webExecutor, CuriosityFetcher: webSensory.CuriosityNote,
-		Sessions: sessionStore,
-		NodeID:   selfID,
-		Primary:  webPrimary.Load,
-		Embedder: webInnerEmbedder,
+		Sessions:          sessionStore,
+		NodeID:            selfID,
+		Primary:           webPrimary.Load,
+		LatestIMAPSignals: webSensory.LatestIMAPSignals,
+		Embedder:          webInnerEmbedder,
 		ExternalSignals: func(sctx context.Context, _ time.Time) []proactive.ExternalSignal {
 			if sig, ok := proactive.FetchLocalWeather(sctx, nil, ""); ok {
 				return []proactive.ExternalSignal{sig}

@@ -520,6 +520,7 @@ func (f *FractalCompactor) synthesize(ctx context.Context, granularity, periodKe
 		joined = joined[:6000] + "\n..."
 	}
 	if f.completer != nil && security.ClassifySensitivity(joined) != security.SensitivityS0 {
+		ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "dream", ID: granularity})
 		redacted := security.Redact(joined)
 		sys := fmt.Sprintf(
 			"You are OpenPanda's 10-year fractal memory chronicler. Compress the following %s records for %s into a faithful, concise Chinese chronicle preserving key decisions, milestones, preference shifts, unfinished threads, and emotional highlights. Never invent facts not present in the source records.",

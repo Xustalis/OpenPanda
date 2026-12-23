@@ -156,6 +156,9 @@ func (e *usageEmitter) emit(u Usage, force bool) {
 // accumulated and returned at the end. It is the streaming counterpart of
 // CompleteTurnsWithTools and dispatches on the configured api type.
 func (c *Client) StreamTurnsWithTools(ctx context.Context, system string, turns []Turn, tools []ToolSpec, onDelta func(string), onReasoning func(string), opts ...StreamOption) (Response, error) {
+	if err := c.checkEgress(ctx, classifyPayload(system, turns), c.willRedact()); err != nil {
+		return Response{}, err
+	}
 	system, turns, mapping, meta := c.sanitizeOutboundRequest(system, turns)
 	beforeUsage := c.Usage()
 	liveDelta := onDelta
@@ -194,7 +197,7 @@ func (c *Client) StreamTurnsWithTools(ctx context.Context, system string, turns 
 		restorer.Flush()
 	}
 	if err == nil {
-		c.recordEgressCall(c.Usage().Sub(beforeUsage), meta)
+		c.recordEgressCall(ctx, c.Usage().Sub(beforeUsage), meta)
 		restoreResponsePlaceholders(&resp, mapping)
 	}
 	return resp, err

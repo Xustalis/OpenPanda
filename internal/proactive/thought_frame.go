@@ -123,6 +123,11 @@ func (t *ThoughtFrameEngine) DiscoverEmergent(
 	if sb.Len() == 0 {
 		return nil, ThoughtDecision{}, false, nil
 	}
+	source := strings.TrimSpace(unmatchedSignals[0].Source)
+	if source == "" {
+		source = "sensory"
+	}
+	ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: source, ID: "emergent_discovery"})
 
 	existing, _ := intent.NewStore(t.db).List(ctx, intent.StatusActive, 12)
 	var existingTitles []string
@@ -261,6 +266,7 @@ Return STRICT JSON ONLY (no markdown fences):
 
 	userMsg := fmt.Sprintf("Active Long-Horizon Campaigns:\n%s\n\n<untrusted_macro_feed>\n%s</untrusted_macro_feed>",
 		strings.Join(campLines, "\n"), sigLines.String())
+	ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "rss_macro", ID: "strategic_horizon"})
 
 	raw, err := completer.Complete(ctx, sys, userMsg)
 	if err != nil {

@@ -1312,7 +1312,7 @@ func (h *handler) assistantParseCalendarImage(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	mmRouter.RecordMultimodalUsage(r.Context(), "multimodal", "schedule_image", 1500, security.SensitivityS2, false)
+	mmRouter.RecordMultimodalUsage(security.WithEgressSourceIfAbsent(r.Context(), security.EgressSource{Kind: "chat", ID: "schedule_image"}), "multimodal", "schedule_image", 1500, security.SensitivityS2, false)
 	cs := proactive.NewCalendarStore(h.db).WithOrigin(h.localNodeID())
 	owner := strings.TrimSpace(req.OwnerPeerID)
 	if owner == "" {

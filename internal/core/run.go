@@ -1173,6 +1173,14 @@ func (c *Core) prepareRunDir(execCtx, ctx context.Context, task Task, taskID str
 // so the caller can hold them for the run's lifetime.
 func (c *Core) decorateExecCtx(execCtx, ctx context.Context, taskID string, task Task, plan commander.Plan, evidence *execEvidence, supervised bool) (context.Context, func()) {
 	cleanup := func() {}
+	var autonomousSpec entry.TaskSpecDetail
+	_ = json.Unmarshal([]byte(task.SpecJSON), &autonomousSpec)
+	if autonomousSpec.Autonomous && autonomousSpec.Tainted {
+		// Tainted autonomous work has no route to the host or the network; a
+		// read-only tool face is the only contract an agent CLI can express
+		// here without inventing a new permission tier.
+		execCtx = commander.WithRestricted(execCtx)
+	}
 	// Live progress (A5) is per-task, not per-round: the throttled progress
 	// sink is built once and reused across supervision rounds. It decorates
 	// execCtx, which already carries the cancellation the abort registry holds.

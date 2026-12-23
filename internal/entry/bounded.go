@@ -29,12 +29,23 @@ func (c *Client) CompleteBounded(ctx context.Context, system, user string, outpu
 	if output < 1 || output > 8192 || len(system)+len(user) > 7500 {
 		return "", errors.New("auxiliary completion exceeds its budget")
 	}
+	// CompleteBounded builds its own single-use client, so it must run the same
+	// outbound policy gate as Complete/Stream: provider/global pause and
+	// local_only sources apply here too (the TSync preparation and research
+	// briefs are tainted content and were previously exempt).
+	// CompleteBounded does not sanitize: it builds its own client and calls the
+	// once-providers directly, so it cannot claim redaction. A strict source is
+	// refused for an S1 payload here rather than leaked.
+	if err := c.checkEgress(ctx, classifyPayload(system, []Turn{{Role: "user", Content: user}}), false); err != nil {
+		return "", err
+	}
 	cfg := c.sourceModel
 	cfg.MaxTokens, cfg.Thinking, cfg.ThinkingBudget = output, "off", 0
 	b, err := NewClient(cfg)
 	if err != nil {
 		return "", err
 	}
+	b.egress.Store(c.egress.Load())
 	b.hc, b.hcStream, b.keyFn, b.tokenFn = c.hc, c.hcStream, c.keyFn, c.tokenFn
 	b.oauth, b.sessionID = c.oauth, c.sessionID
 	b.maxTokens, b.maxTokensCap = output, output

@@ -57,6 +57,7 @@ func (e *Engine) maybeCollide(ctx context.Context, c memory.PromptCompleter, mes
 
 	cctx, cancel := context.WithTimeout(ctx, collisionTimeout)
 	defer cancel()
+	cctx = security.WithEgressSourceIfAbsent(cctx, security.EgressSource{Kind: "chat", ID: "collision"})
 	raw, err := c.Complete(cctx, collisionSystemPrompt, collisionUserPrompt(safeMsg, fragments))
 	if err != nil {
 		return CollisionNote{}, false

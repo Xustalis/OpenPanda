@@ -254,3 +254,29 @@ func mustSessionID(t *testing.T, db *sql.DB, token string) string {
 	}
 	return id
 }
+
+func TestPanelNewWiresPrivacyRoutesAndDeviceGate(t *testing.T) {
+	db := newTestDB(t)
+	h := New(Deps{Store: newTestStore(t), DB: db, Token: "panel-token", RequireDeviceAuth: true})
+
+	// A non-loopback request with only the Bearer token is refused: the panel is
+	// LAN-exposed, so a live device token is required.
+	r1 := httptest.NewRequest(http.MethodGet, "/api/privacy/egress", nil)
+	r1.RemoteAddr = "192.168.1.90:5000"
+	r1.Header.Set("Authorization", "Bearer panel-token")
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, r1)
+	if rr1.Code != http.StatusUnauthorized {
+		t.Fatalf("non-loopback without device token: status=%d body=%s", rr1.Code, rr1.Body.String())
+	}
+
+	// Loopback still works with just the panel token.
+	r2 := httptest.NewRequest(http.MethodGet, "/api/privacy/egress", nil)
+	r2.RemoteAddr = "127.0.0.1:5000"
+	r2.Header.Set("Authorization", "Bearer panel-token")
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, r2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("loopback privacy summary: status=%d body=%s", rr2.Code, rr2.Body.String())
+	}
+}

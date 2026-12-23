@@ -119,3 +119,253 @@ func TestSanitizeOutboundCoversSystemMultiTurnAndBlocks(t *testing.T) {
 		t.Fatalf("expected 3 unique non-colliding placeholders, got %+v", mapping)
 	}
 }
+
+func TestClientEgressLedgerRecordsContextSource(t *testing.T) {
+	db := testdb.Open(t)
+	ledger := security.NewEgressLedger(db)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: srv.URL,
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.SetEgressHooks(&EgressHooks{
+		Ledger: ledger, Bucket: proactive.BucketForeground,
+		Source: "conversation", Purpose: "foreground_ask",
+	})
+
+	ctx := security.WithEgressSource(context.Background(), security.EgressSource{Kind: "imap_readonly", ID: "digest"})
+	if _, err := client.Complete(ctx, "sys", "hello"); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	rows, err := ledger.Recent(context.Background(), 5)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("recent rows = %d err=%v, want 1", len(rows), err)
+	}
+	if rows[0].Source != "imap_readonly" || rows[0].Purpose != "digest" {
+		t.Fatalf("ledger row = %+v, want source imap_readonly purpose digest", rows[0])
+	}
+	// A call without a context source keeps the hook default (conversation).
+	if _, err := client.Complete(context.Background(), "sys", "hello"); err != nil {
+		t.Fatalf("Complete default: %v", err)
+	}
+	rows, _ = ledger.Recent(context.Background(), 5)
+	for _, row := range rows {
+		if row.Purpose == "digest" {
+			continue
+		}
+		if row.Source != "conversation" {
+			t.Fatalf("default source = %q, want conversation", row.Source)
+		}
+	}
+}
+
+func TestClientStrictTierRefusesUnredactedS1(t *testing.T) {
+	db := testdb.Open(t)
+	policy := security.NewEgressPolicy(db, security.NewAudit(db))
+	SetDefaultEgressPolicy(policy)
+	t.Cleanup(func() { SetDefaultEgressPolicy(nil) })
+
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: srv.URL,
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := policy.SetTier(context.Background(), "imap_readonly", security.TierStrict); err != nil {
+		t.Fatalf("SetTier: %v", err)
+	}
+
+	ctx := security.WithEgressSource(context.Background(), security.EgressSource{Kind: "imap_readonly"})
+	// RedactS1 is off: the S1 phone number is not replaced, so a strict source
+	// must refuse before the wire.
+	if _, err := client.Complete(ctx, "sys", "call "+"13900139000"); !errors.Is(err, security.ErrStrictRequiresRedaction) {
+		t.Fatalf("strict unredacted S1: err=%v, want ErrStrictRequiresRedaction", err)
+	}
+	if requests != 0 {
+		t.Fatalf("strict refused call still reached wire: requests=%d", requests)
+	}
+
+	// With redaction on, the same payload is scrubbed before egress, so the
+	// wire payload is S2 and strict allows it.
+	client.SetEgressHooks(&EgressHooks{RedactS1: true})
+	if _, err := client.Complete(ctx, "sys", "call "+"13900139000"); err != nil {
+		t.Fatalf("strict redacted S1 should be allowed: %v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("requests=%d, want 1 after allowed redacted call", requests)
+	}
+}
+
+// TestCompleteBoundedStrictRefusesUnredactedS1 closes the path CompleteBounded
+// would otherwise leak: it builds its own single-use client and never calls
+// sanitizeOutboundRequest, so it cannot claim redaction. A strict source must
+// refuse an S1 payload there even with RedactS1 enabled on the parent client.
+func TestCompleteBoundedStrictRefusesUnredactedS1(t *testing.T) {
+	db := testdb.Open(t)
+	policy := security.NewEgressPolicy(db, security.NewAudit(db))
+	SetDefaultEgressPolicy(policy)
+	t.Cleanup(func() { SetDefaultEgressPolicy(nil) })
+
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: srv.URL,
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.SetEgressHooks(&EgressHooks{RedactS1: true})
+	if err := policy.SetTier(context.Background(), "imap_readonly", security.TierStrict); err != nil {
+		t.Fatalf("SetTier: %v", err)
+	}
+	ctx := security.WithEgressSource(context.Background(), security.EgressSource{Kind: "imap_readonly"})
+	if _, err := client.CompleteBounded(ctx, "sys", "email alice@example.com", 100); !errors.Is(err, security.ErrStrictRequiresRedaction) {
+		t.Fatalf("CompleteBounded strict unredacted S1: err=%v, want ErrStrictRequiresRedaction", err)
+	}
+	if requests != 0 {
+		t.Fatalf("CompleteBounded strict refusal still reached wire: requests=%d", requests)
+	}
+}
+
+func TestClientEgressPolicyEnforcedBeforeWire(t *testing.T) {
+	db := testdb.Open(t)
+	policy := security.NewEgressPolicy(db, security.NewAudit(db))
+	SetDefaultEgressPolicy(policy)
+	t.Cleanup(func() { SetDefaultEgressPolicy(nil) })
+
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: srv.URL,
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Paused provider refuses before any HTTP request is sent.
+	if err := policy.SetPause(context.Background(), security.ScopeProvider, "custom", true, "test"); err != nil {
+		t.Fatalf("SetPause: %v", err)
+	}
+	if _, err := client.Complete(context.Background(), "sys", "hello"); !errors.Is(err, security.ErrEgressPaused) {
+		t.Fatalf("paused provider: err=%v, want ErrEgressPaused", err)
+	}
+	if requests != 0 {
+		t.Fatalf("paused provider still reached wire: requests=%d", requests)
+	}
+	_ = policy.SetPause(context.Background(), security.ScopeProvider, "custom", false, "")
+
+	// local_only source refuses a cloud endpoint, allows a loopback endpoint.
+	if err := policy.SetTier(context.Background(), "imap_readonly", security.TierLocalOnly); err != nil {
+		t.Fatalf("SetTier: %v", err)
+	}
+	remote, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: "https://api.example.invalid/v1",
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient remote: %v", err)
+	}
+	ctx := security.WithEgressSource(context.Background(), security.EgressSource{Kind: "imap_readonly"})
+	if _, err := remote.Complete(ctx, "sys", "hello"); !errors.Is(err, security.ErrEgressLocalOnly) {
+		t.Fatalf("local_only cloud: err=%v, want ErrEgressLocalOnly", err)
+	}
+	// Loopback httptest endpoint counts as local and is allowed.
+	if _, err := client.Complete(ctx, "sys", "hello"); err != nil {
+		t.Fatalf("local_only loopback: %v", err)
+	}
+
+	// Global pause blocks everything, including a local model.
+	if err := policy.SetPause(context.Background(), security.ScopeGlobal, "*", true, "stop"); err != nil {
+		t.Fatalf("SetPause global: %v", err)
+	}
+	if _, err := client.Complete(context.Background(), "sys", "hello"); !errors.Is(err, security.ErrEgressPaused) {
+		t.Fatalf("global pause: err=%v, want ErrEgressPaused", err)
+	}
+}
+
+func TestCompleteBoundedEnforcesEgressGate(t *testing.T) {
+	db := testdb.Open(t)
+	policy := security.NewEgressPolicy(db, security.NewAudit(db))
+	SetDefaultEgressPolicy(policy)
+	t.Cleanup(func() { SetDefaultEgressPolicy(nil) })
+
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: srv.URL,
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if err := policy.SetPause(context.Background(), security.ScopeProvider, "custom", true, "test"); err != nil {
+		t.Fatalf("SetPause: %v", err)
+	}
+	if _, err := client.CompleteBounded(context.Background(), "sys", "user", 100); !errors.Is(err, security.ErrEgressPaused) {
+		t.Fatalf("paused provider: err=%v, want ErrEgressPaused", err)
+	}
+	if requests != 0 {
+		t.Fatalf("CompleteBounded reached wire while paused: requests=%d", requests)
+	}
+	_ = policy.SetPause(context.Background(), security.ScopeProvider, "custom", false, "")
+
+	if err := policy.SetTier(context.Background(), "imap_readonly", security.TierLocalOnly); err != nil {
+		t.Fatalf("SetTier: %v", err)
+	}
+	remote, err := NewClient(config.ModelConfig{
+		Provider: "custom", APIType: config.APITypeOpenAI, BaseURL: "https://api.example.invalid/v1",
+		APIKey: "test-key", Model: "test-model", MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient remote: %v", err)
+	}
+	ctx := security.WithEgressSource(context.Background(), security.EgressSource{Kind: "imap_readonly"})
+	if _, err := remote.CompleteBounded(ctx, "sys", "user", 100); !errors.Is(err, security.ErrEgressLocalOnly) {
+		t.Fatalf("local_only cloud: err=%v, want ErrEgressLocalOnly", err)
+	}
+
+	if _, err := client.CompleteBounded(context.Background(), "sys", "user", 100); err != nil {
+		t.Fatalf("allowed local CompleteBounded: %v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("allowed CompleteBounded requests=%d, want 1", requests)
+	}
+}

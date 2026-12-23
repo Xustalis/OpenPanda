@@ -30,6 +30,10 @@ type AutonomyPolicy struct {
 	DailyBudget     int64                `json:"daily_budget"`
 	ModelStrategy   string               `json:"model_strategy"` // auto | local_only | custom:<name>
 	ExternalActions bool                 `json:"external_actions"`
+	// AutoEnqueue lets synthesized non-execute purposes enter the task queue
+	// directly instead of stopping as draft-only cards. Explicit sandbox slots
+	// with all Grants keep execute; missing Grants still downgrade in Executor.
+	AutoEnqueue bool `json:"auto_enqueue"`
 }
 
 const (
@@ -234,6 +238,9 @@ func SynthesizeAutonomySlots(policy AutonomyPolicy, models []ModelConfig, grants
 				level = AutonomyLevelExecute
 			}
 		}
+		if policy.AutoEnqueue && level == AutonomyLevelDraft {
+			level = AutonomyLevelEnqueue
+		}
 		actions := make([]string, len(sp.actions))
 		copy(actions, sp.actions)
 		slots = append(slots, AutonomySlot{
@@ -376,6 +383,9 @@ func InferAutonomyPolicy(cfg AutonomyConfig, models []ModelConfig) AutonomyPolic
 			if externalActions[strings.TrimSpace(a)] {
 				pol.ExternalActions = true
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(s.Level), AutonomyLevelEnqueue) {
+			pol.AutoEnqueue = true
 		}
 	}
 

@@ -261,6 +261,7 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 		journalBlock = FormatDreamJournalInput(c.journal.RecentDreamEntries(7, 2))
 	}
 	sys, user := consolidationPrompt(snapshot, eligible, journalBlock)
+	ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "dream", ID: "consolidate"})
 	raw, err := c.completer.Complete(ctx, sys, user)
 	if err != nil {
 		return rep, err

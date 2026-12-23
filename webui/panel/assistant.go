@@ -2386,6 +2386,23 @@ func (h *handler) assistantBlindEvalSummary(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, map[string]any{"ok": true, "summary": sum})
 }
 
+// assistantAdoptionSummary serves GET /api/assistant/eval/adoption — the
+// 14-day adoption rate over proactive_feedback_events. Rate is never shown
+// without its denominator; an unmeasured gate says so instead of claiming a
+// pass, which is the same contract the CLI's `panda eval` prints.
+func (h *handler) assistantAdoptionSummary(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	sum, err := eval.NewAdoptionStore(h.db).Summary(r.Context(), eval.DefaultAdoptionWindow)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "summary": sum})
+}
+
 // assistantRecordBlindEval serves POST /api/assistant/eval/blind.
 func (h *handler) assistantRecordBlindEval(w http.ResponseWriter, r *http.Request) {
 	if h.db == nil {

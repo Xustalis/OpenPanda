@@ -103,7 +103,14 @@ type Deps struct {
 	CardPath        string // where the card API reads/edits capabilities.yaml ("" = engine's card)
 	StaticDir       string
 	Token           string
-	Updater         *updater.Manager // nil disables the self-update endpoints
+	// RequireDeviceAuth, when true, enforces the per-device session gate on
+	// non-loopback /api/* requests after the Bearer check. The web entry points
+	// set it when the panel listens on a non-loopback address; loopback-only
+	// binds keep the historical behaviour (loopback requests need no device
+	// token). Tests that exercise httptest's non-loopback default RemoteAddr
+	// leave it false unless they are testing the gate itself.
+	RequireDeviceAuth bool
+	Updater           *updater.Manager // nil disables the self-update endpoints
 	// Sidecar marks the standalone panda-webui process. A self-merge
 	// approval swaps os.Executable(), and the sidecar's executable is the
 	// console binary — not the panda install target. The daemon and
@@ -155,6 +162,7 @@ func New(d Deps) http.Handler {
 		cardFilePath:       d.CardPath,
 		updater:            d.Updater,
 		sidecar:            d.Sidecar,
+		requireDeviceAuth:  d.RequireDeviceAuth,
 		preview:            d.Preview,
 		dev:                d.Dev,
 		onMeshSync:         d.OnMeshSync,
@@ -481,6 +489,8 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/collider/proposals/{id}/accept", h.resolveColliderProposal(memory.ColliderStatusAccepted))
 	mux.HandleFunc("POST /api/collider/proposals/{id}/dismiss", h.resolveColliderProposal(memory.ColliderStatusDismissed))
 	mux.HandleFunc("GET /api/assistant/pulse", h.assistantPulse)
+	mux.HandleFunc("GET /api/assistant/commitments", h.assistantListCommitments)
+	mux.HandleFunc("POST /api/assistant/commitments/{id}/action", h.assistantCommitmentAction)
 	mux.HandleFunc("POST /api/assistant/capture", h.assistantCapture)
 	mux.HandleFunc("POST /api/assistant/intents", h.assistantCreateIntent)
 	mux.HandleFunc("POST /api/assistant/intents/{id}", h.assistantUpdateIntent)
@@ -549,6 +559,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/ideas/rate", h.assistantRateIdea)
 	mux.HandleFunc("GET /api/assistant/eval/blind", h.assistantBlindEvalSummary)
 	mux.HandleFunc("POST /api/assistant/eval/blind", h.assistantRecordBlindEval)
+	mux.HandleFunc("GET /api/assistant/eval/adoption", h.assistantAdoptionSummary)
 	mux.HandleFunc("GET /api/assistant/relationships", h.assistantProtectedRelationships)
 	mux.HandleFunc("POST /api/assistant/relationships/{id}/confirm", h.assistantConfirmProtectedRelationship)
 	mux.HandleFunc("POST /api/assistant/innerlife/toggle", h.assistantToggleInnerLife)
@@ -560,7 +571,12 @@ func New(d Deps) http.Handler {
 		d.OnChannelReviewReady(h.pushChannelApproval)
 	}
 	mux.Handle("/", staticHandler(d.StaticDir))
-	return h.securityHeaders(authMiddlewareWithBrain(d.Token, h.sharedSecret, h.brainAuth, maxRequestBody(mux)))
+	h.registerPrivacyRoutes(mux)
+	var api http.Handler = maxRequestBody(mux)
+	if h.requireDeviceAuth {
+		api = h.deviceAuthHandler(api)
+	}
+	return h.securityHeaders(authMiddlewareWithBrain(d.Token, h.sharedSecret, h.brainAuth, api))
 }
 
 // maxAPIBodyBytes bounds any mutating API request body. Every JSON decoder
@@ -934,7 +950,8 @@ type handler struct {
 	updater      *updater.Manager
 	// sidecar is true in the standalone panda-webui process; a self-merge
 	// approval there would overwrite the console binary.
-	sidecar bool
+	sidecar           bool
+	requireDeviceAuth bool
 	// preview is the artifact preview origin; nil leaves the preview endpoints
 	// answering 503.
 	preview *Preview

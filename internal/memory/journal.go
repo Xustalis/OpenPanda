@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
@@ -347,6 +348,7 @@ func (j *JournalStore) distillEntries(ctx context.Context, kind, periodKey strin
 		fmt.Fprintf(&raw, "- %s: %s\n", e.PeriodKey, distillEntryLine(e.Content))
 	}
 	if j.completer != nil {
+		ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "dream", ID: "journal_rollup"})
 		if out, err := j.completer.Complete(ctx, "Distill these first-person journal entries concisely.", raw.String()); err == nil && strings.TrimSpace(out) != "" {
 			return strings.TrimSpace(out) + "\n"
 		}
@@ -556,6 +558,7 @@ func (j *JournalStore) ComposeDaily(ctx context.Context, day string, events []Jo
 		for _, ic := range interceptions {
 			fmt.Fprintf(&prompt, "- 安全拦截：%s\n", ic)
 		}
+		ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "journal", ID: day})
 		if out, err := j.completer.Complete(ctx, "Write a concise first-person daily journal (200-400 characters).", prompt.String()); err == nil && strings.TrimSpace(out) != "" {
 			body = strings.TrimSpace(out)
 		}

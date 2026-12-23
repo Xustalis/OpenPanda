@@ -13,8 +13,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Tempo governs the global autonomous background cadence. Default is TempoOff
-// (zero background LLM calls).
+// Tempo governs the global autonomous background cadence. Default is
+// TempoLight (light initiative: speculative prep, sense summarization and
+// ephemeral state rechecks only); an explicit "off" still means zero
+// background LLM calls.
 type Tempo string
 
 const (
@@ -253,7 +255,8 @@ var autonomyBuckets = map[string]bool{"organize": true, "work": true}
 var activeHoursRe = regexp.MustCompile(`^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$`)
 
 // AutonomyConfig is the model schedule of autonomous work: global tempo tier
-// (default off = 0 tokens), optional 6-slot model pools, and per-purpose slots.
+// (default light = light initiative; explicit off = 0 tokens), optional 6-slot
+// model pools, and per-purpose slots.
 // Enabled is retained as a read-only derived field for backwards compatibility;
 // legacy configs with enabled: true and no tempo map to TempoBalanced.
 type AutonomyConfig struct {
@@ -265,14 +268,14 @@ type AutonomyConfig struct {
 }
 
 // EffectiveTempo resolves the active Tempo tier, mapping legacy enabled:true
-// (with empty tempo) to TempoBalanced and empty default to TempoOff.
+// (with empty tempo) to TempoBalanced and an empty default to TempoLight.
 func (a AutonomyConfig) EffectiveTempo() Tempo {
 	t := Tempo(strings.ToLower(strings.TrimSpace(string(a.Tempo))))
 	if t == "" {
 		if a.Enabled {
 			return TempoBalanced
 		}
-		return TempoOff
+		return TempoLight
 	}
 	return t
 }
@@ -292,7 +295,7 @@ func (a *AutonomyConfig) Normalize() {
 		a.Tempo = TempoBalanced
 		a.LegacyEnabled = true
 	} else if raw == "" {
-		a.Tempo = TempoOff
+		a.Tempo = TempoLight
 	} else {
 		a.Tempo = raw
 	}

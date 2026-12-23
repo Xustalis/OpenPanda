@@ -467,18 +467,8 @@ func (h *handler) createProject(w http.ResponseWriter, r *http.Request) {
 }
 
 // registerPrivacyRoutes adds the egress-privacy and device-session routes to a
-// panel mux.
-//
-// NOT WIRED: New() does not call this yet, and deviceAuthHandler is not in the
-// auth chain, so neither the routes nor the device gate are served. Enabling
-// them is a deliberate decision, not an oversight: the gate keys on the
-// request's RemoteAddr, and 128 existing panel tests build requests through
-// httptest.NewRequest, whose default RemoteAddr is a non-loopback address, so
-// wiring it as-is refuses all of them. Until that contract is settled —
-// per-request enforcement with a test migration, or enforcement tied to the
-// panel's bind address — nothing here changes production behaviour.
-//
-//lint:ignore U1000 deliberately not wired; see the note below and the gate decision in plan 6
+// panel mux. New() calls this for every panel; the device-session gate itself
+// is only installed when Deps.RequireDeviceAuth is set (non-loopback binds).
 func (h *handler) registerPrivacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/privacy/egress", h.privacySummary)
 	mux.HandleFunc("POST /api/privacy/pause", h.privacySetPause)
@@ -489,12 +479,9 @@ func (h *handler) registerPrivacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devices/{id}/revoke", h.revokeDevice)
 }
 
-// deviceAuthHandler is the auth middleware hook: it wraps the panel's existing
-// auth chain with the per-device session gate, so a non-loopback console
-// connection must carry a live device token before the panel token is even
-// consulted. Loopback requests pass through unchanged.
-//
-//lint:ignore U1000 deliberately not wired; see the note above
+// deviceAuthHandler wraps the panel's protected handler with the per-device
+// session gate. It runs after the Bearer check: a non-loopback request must
+// also carry a live X-Device-Token; loopback requests pass unchanged.
 func (h *handler) deviceAuthHandler(next http.Handler) http.Handler {
 	return h.deviceSessionGate(next)
 }

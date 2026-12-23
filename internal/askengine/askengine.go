@@ -2721,7 +2721,8 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			// One sentence at the end of the answer, when a light model finds
 			// a connection worth making. It changes nothing else.
 			if c := e.associationCompleter(); c != nil {
-				if note, ok := e.maybeCollide(bgCtx, c, prompt, time.Now()); ok {
+				collideCtx := security.WithEgressSourceIfAbsent(bgCtx, security.EgressSource{Kind: "chat", ID: "collision"})
+				if note, ok := e.maybeCollide(collideCtx, c, prompt, time.Now()); ok {
 					suffix := "\n\n" + i18n.Tf(effectiveLocale, "ask.collision.note", "text", note.Text)
 					res.Answer += suffix
 					if cb.OnDelta != nil {

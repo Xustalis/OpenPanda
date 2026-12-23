@@ -668,3 +668,55 @@ func TestAgentCalendarDraftPublishedOnlyOnce(t *testing.T) {
 		t.Fatalf("draft: %q %v", data, err)
 	}
 }
+
+func TestInnerMindRunnerSweepsCommitmentsFromSessions(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	store := sessions.NewStore(t.TempDir())
+	sess, err := store.Create("对话")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendTurn(sess.ID, sessions.Turn{Role: "user", Text: "我答应明天下午三点前把周报发给张教授", TS: now.Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewInnerMindRunner(db, InnerMindRunnerConfig{
+		Sessions:          store,
+		JournalRoot:       filepath.Join(t.TempDir(), "journal"),
+		DisableQuietHours: true,
+	}).WithTempoGate(NewTempoGate(config.AutonomyConfig{Tempo: config.TempoLight}))
+	runner.now = func() time.Time { return now }
+	if _, err := runner.RunOnce(ctx); err != nil && !errors.Is(err, ErrTempoOff) {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM commitment_ledger WHERE status='proposed'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("proposed commitments = %d err=%v", n, err)
+	}
+	// Second sweep within 5 minutes must be throttled and not duplicate the row.
+	if _, err := runner.RunOnce(ctx); err != nil && !errors.Is(err, ErrTempoOff) {
+		t.Fatalf("second RunOnce: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM commitment_ledger`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("commitments after throttle = %d err=%v", n, err)
+	}
+}
+
+func TestInnerMindRunnerCommitmentSweepSkippedWhenNotPrimary(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	store := sessions.NewStore(t.TempDir())
+	sess, _ := store.Create("对话")
+	_, _ = store.AppendTurn(sess.ID, sessions.Turn{Role: "user", Text: "我答应明天把周报发给张教授", TS: time.Now().Unix()})
+	runner := NewInnerMindRunner(db, InnerMindRunnerConfig{
+		Sessions:          store,
+		Primary:           func() bool { return false },
+		DisableQuietHours: true,
+	}).WithTempoGate(NewTempoGate(config.AutonomyConfig{Tempo: config.TempoLight}))
+	_, _ = runner.RunOnce(ctx)
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM commitment_ledger`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("non-primary wrote commitments = %d err=%v", n, err)
+	}
+}

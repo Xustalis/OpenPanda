@@ -9,6 +9,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/innerlife"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // SilenceReason is one condition that currently keeps Panda from reaching out.
@@ -70,6 +71,20 @@ func (r *InnerMindRunner) dailyContactBudget() int {
 // Diagnose explains the current outreach state without writing anything. It
 // mirrors RunOnce's decisions: the tempo gate, the pause switch, the
 // InitiativeGate conditions, and whether pickCandidate would return anything.
+func (r *InnerMindRunner) pausedSourcesFor(ctx context.Context) []string {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	policy := security.NewEgressPolicy(r.db, nil)
+	var out []string
+	for _, source := range []string{"calendar_ics", "commitment", "proactive_card", "curiosity", "imap_readonly", "journal"} {
+		if policy.PausedForSource(ctx, source) {
+			out = append(out, source)
+		}
+	}
+	return out
+}
+
 func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 	out := ProactiveDiagnostics{
 		Tempo:          string(config.TempoOff),
@@ -133,6 +148,10 @@ func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 	if rhythm.QuietHours {
 		add("quiet_hours", map[string]any{"start": r.cfg.QuietStartHour, "end": r.cfg.QuietEndHour})
 	}
+	if pausedSources := r.pausedSourcesFor(ctx); len(pausedSources) > 0 {
+		add("source_paused", map[string]any{"sources": strings.Join(pausedSources, ", ")})
+		out.Material.CalendarUpcoming = 0
+	}
 	bm := r.budgetManager()
 	for _, b := range []string{BucketOrganize, BucketWork} {
 		st, berr := bm.Status(ctx, b)
@@ -163,14 +182,16 @@ func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 	notes := r.listRecentPeerNotes(ctx, now)
 	seen := collectTurnKeys(sess)
 
-	for _, ev := range sit.Upcoming {
-		if ev.Status != "active" || !ev.StartAt.After(now) || ev.StartAt.Sub(now) > calendarUpcomingLeadWindow {
-			continue
+	if r.sourceAllowed(ctx, "calendar_ics") {
+		for _, ev := range sit.Upcoming {
+			if ev.Status != "active" || !ev.StartAt.After(now) || ev.StartAt.Sub(now) > calendarUpcomingLeadWindow {
+				continue
+			}
+			if ev.Kind == CalendarKindAgentBlock || (ev.NodeKind != NodeKindEvent && ev.NodeKind != NodeKindReminder) {
+				continue
+			}
+			out.Material.CalendarUpcoming++
 		}
-		if ev.Kind == CalendarKindAgentBlock || (ev.NodeKind != NodeKindEvent && ev.NodeKind != NodeKindReminder) {
-			continue
-		}
-		out.Material.CalendarUpcoming++
 	}
 	for _, e := range sit.Ephemeral {
 		if strings.TrimSpace(e.Content) == "" {
@@ -192,18 +213,26 @@ func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 		}
 		out.Material.PeerNotes++
 	}
-	out.Material.CommitmentsDue = len(r.listDueCommitments(ctx, now))
-	out.Material.PendingCards = len(r.listAnnounceableCards(ctx, seen, now))
+	if r.sourceAllowed(ctx, "commitment") {
+		out.Material.CommitmentsDue = len(r.listDueCommitments(ctx, now))
+	}
+	if r.sourceAllowed(ctx, "proactive_card") {
+		out.Material.PendingCards = len(r.listAnnounceableCards(ctx, seen, now))
+	}
 
 	if threads, terr := NewCuriosityStore(r.db).ListActive(ctx); terr == nil && len(threads) > 0 {
 		out.HasCuriosityTopic = true
 	}
 	out.CuriosityAllowed = gate.Allow("curiosity") &&
 		innerlife.StageAllows(rel, innerlife.InitiativeCuriosityShare) &&
-		loop.KindAllowed(ctx, "curiosity")
+		loop.KindAllowed(ctx, "curiosity") &&
+		r.sourceAllowed(ctx, "curiosity")
 	out.Material.CuriosityReady = out.CuriosityAllowed && out.HasCuriosityTopic
 
 	cand := r.pickCandidate(ctx, gate, rel, sit, notes, seen, sess, now)
+	if cand != nil && cand.sourceKind != "" && !r.sourceAllowed(ctx, cand.sourceKind) {
+		cand = nil
+	}
 	out.Material.CandidateReady = cand != nil
 
 	if cand == nil {

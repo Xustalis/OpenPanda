@@ -58,10 +58,14 @@ func TestAssistantAutonomyEndpoints(t *testing.T) {
 	}
 
 	// A node that never configured autonomy still answers, with the vocabulary
-	// the form needs to build a first slot.
+	// the form needs to build a first slot. The default is now tempo=light, so
+	// the initial state is enabled; an explicit off is what disables it.
 	initial := get("/api/assistant/autonomy")
-	if initial["enabled"] != false {
-		t.Fatalf("initial enabled = %v, want false", initial["enabled"])
+	if initial["enabled"] != true {
+		t.Fatalf("initial enabled = %v, want true (default tempo light)", initial["enabled"])
+	}
+	if initial["tempo"] != "light" {
+		t.Errorf("initial tempo = %v, want light", initial["tempo"])
 	}
 	for _, key := range []string{"purposes", "levels", "buckets", "action_classes", "models", "grants", "slots"} {
 		if _, ok := initial[key]; !ok {

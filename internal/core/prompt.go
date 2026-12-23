@@ -187,6 +187,9 @@ func taskSpecEnvelope(specJSON string) string {
 	var spec struct {
 		Kind              entry.TaskKind     `json:"task_kind"`
 		Scope             string             `json:"scope"`
+		AllowedActions    []string           `json:"allowed_actions"`
+		Autonomous        bool               `json:"autonomous"`
+		Tainted           bool               `json:"tainted"`
 		SuccessDefinition string             `json:"success_definition"`
 		Constraints       []string           `json:"constraints"`
 		Acceptance        []contract.Check   `json:"acceptance"`
@@ -208,6 +211,12 @@ func taskSpecEnvelope(specJSON string) string {
 		if strings.TrimSpace(cst) != "" {
 			b.WriteString("\nconstraint: " + cst)
 		}
+	}
+	if len(spec.AllowedActions) > 0 {
+		b.WriteString("\nallowed autonomous actions: " + strings.Join(spec.AllowedActions, ", "))
+	}
+	if spec.Autonomous && spec.Tainted {
+		b.WriteString("\nautonomous tainted work must stay inside the isolated sandbox; it may not touch the shared tree, the network, or any external system.")
 	}
 	if scope := strings.TrimSpace(spec.Scope); scope != "" {
 		b.WriteString("\nallowed scope: " + scope + " — modify only files under these paths")

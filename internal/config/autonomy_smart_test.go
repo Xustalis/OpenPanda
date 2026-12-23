@@ -268,3 +268,25 @@ func TestInterpretAutonomyNLAutoEnablesFromCapabilityRequestWhenOff(t *testing.T
 		t.Fatalf("single-model tempo = %q, want light", next.Tempo)
 	}
 }
+
+func TestSynthesizeAutoEnqueuePolicy(t *testing.T) {
+	pol := AutonomyPolicy{
+		Tempo:           TempoBalanced,
+		Capabilities:    AutonomyCapabilities{Sensing: true, Thinking: true, Research: true},
+		DailyBudgetTier: BudgetTierStandard,
+		ModelStrategy:   ModelStrategyAuto,
+		AutoEnqueue:     true,
+	}
+	models := []ModelConfig{{Name: "work", Model: "m", Provider: "custom"}}
+	slots := SynthesizeAutonomySlots(pol, models, nil)
+	if len(slots) == 0 {
+		t.Fatal("expected synthesized slots")
+	}
+	for _, s := range slots {
+		if s.Purpose == "research" || s.Purpose == "speculative_prep" {
+			if s.Level != AutonomyLevelEnqueue {
+				t.Fatalf("%s level=%q, want enqueue when AutoEnqueue is set", s.Purpose, s.Level)
+			}
+		}
+	}
+}

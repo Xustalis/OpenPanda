@@ -439,6 +439,12 @@ func (s *LoopStore) SourceAllowed(ctx context.Context, source string) bool {
 	if source == "" {
 		return true
 	}
+	// The privacy page's per-source/global egress pause is the same switch the
+	// sensory loop must honour; without this check pausing IMAP in the UI only
+	// stopped future model calls, not the polling itself.
+	if s.db != nil && security.NewEgressPolicy(s.db, nil).PausedForSource(ctx, source) {
+		return false
+	}
 	return !s.PolicySuppressed(ctx, "source:"+source)
 }
 

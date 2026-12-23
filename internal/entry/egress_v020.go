@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/proactive"
@@ -18,6 +20,7 @@ import (
 type EgressHooks struct {
 	Ledger    *security.EgressLedger
 	Budgets   *proactive.BudgetManager
+	Policy    *security.EgressPolicy
 	Bucket    string // defaults to proactive.BucketForeground
 	ModelSlot string // defaults to "primary"
 	Source    string // defaults to "conversation"
@@ -25,9 +28,144 @@ type EgressHooks struct {
 	RedactS1  bool   // enable local reversible S1 PII redaction + S0 scrubbing
 }
 
+// defaultEgressPolicy is the process-wide gate installed by the daemon/web
+// entry points. Per-client hooks (EgressHooks.Policy) win when set.
+var defaultEgressPolicy atomic.Pointer[security.EgressPolicy]
+
+// SetDefaultEgressPolicy installs the process-wide egress gate every
+// entry.Client consults before an outbound model request. Passing nil clears
+// it (tests).
+func SetDefaultEgressPolicy(p *security.EgressPolicy) {
+	if p == nil {
+		defaultEgressPolicy.Store(nil)
+		return
+	}
+	defaultEgressPolicy.Store(p)
+}
+
+// checkEgress runs the egress gate for one outbound model call. A refusal is
+// returned before any bytes leave the process.
+//
+// sensitivity is the classification of the payload about to leave, computed
+// by the caller from the request text. redacted says whether this path will
+// scrub the payload before it is built (the Complete/Stream paths call
+// sanitizeOutboundRequest when RedactS1 is on; CompleteBounded does not).
+// A strict source is allowed only when the payload is already S2 or this path
+// will redact it; S0 is always refused.
+func (c *Client) checkEgress(ctx context.Context, sensitivity security.Sensitivity, redacted bool) error {
+	var policy *security.EgressPolicy
+	var h *EgressHooks
+	if c != nil {
+		h = c.egress.Load()
+		if h != nil {
+			policy = h.Policy
+		}
+	}
+	if policy == nil {
+		policy = defaultEgressPolicy.Load()
+	}
+	if policy == nil {
+		return nil
+	}
+	src := security.EgressSourceFrom(ctx)
+	source := strings.TrimSpace(src.Kind)
+	purpose := ""
+	if h != nil {
+		if source == "" {
+			source = strings.TrimSpace(h.Source)
+		}
+		purpose = strings.TrimSpace(h.Purpose)
+	}
+	if source == "" {
+		source = "chat"
+	}
+	if purpose == "" {
+		purpose = "llm_call"
+	}
+	provider := strings.TrimSpace(c.provider)
+	if provider == "" {
+		provider = strings.TrimSpace(c.model)
+	}
+	if source == "proactive" {
+		if id := strings.TrimSpace(src.ID); id != "" {
+			purpose = id
+		}
+	}
+	effSens := sensitivity
+	if effSens == "" {
+		effSens = src.Sensitivity
+	}
+	// Wire sensitivity: when this path will scrub the payload before it is
+	// built, the bytes that leave are S2 and a strict source may proceed. A
+	// path that does not redact keeps the raw classification and is refused.
+	if effSens != "" && redacted {
+		effSens = security.SensitivityS2
+	}
+	dec, err := policy.Decide(ctx, security.EgressCall{
+		Source:      source,
+		Provider:    provider,
+		Purpose:     purpose,
+		LocalModel:  security.IsLocalModelURL(c.baseURL),
+		Sensitivity: effSens,
+	})
+	if err != nil {
+		return err
+	}
+	if derr := dec.Err(); derr != nil {
+		return derr
+	}
+	return nil
+}
+
+// willRedact reports whether this client's active hooks scrub the outbound
+// payload (S0 secrets and S1 PII placeholders) before the request is built.
+// Only the paths that actually call sanitizeOutboundRequest may claim it.
+func (c *Client) willRedact() bool {
+	if c == nil {
+		return false
+	}
+	h := c.egress.Load()
+	return h != nil && h.RedactS1
+}
+
 type egressMeta struct {
 	sensitivity security.Sensitivity
 	redacted    bool
+}
+
+// classifyPayload returns the highest deterministic sensitivity found in the
+// system prompt and turns — the value the strict tier needs to know whether
+// the unredacted payload contains S1/S0 material. It is a pure scan of the
+// outbound text (no mutation); sanitizeOutboundRequest does the real scrubbing.
+func classifyPayload(system string, turns []Turn) security.Sensitivity {
+	highest := security.SensitivityS2
+	bump := func(text string) {
+		if text == "" {
+			return
+		}
+		switch security.ClassifySensitivity(text) {
+		case security.SensitivityS0:
+			highest = security.SensitivityS0
+		case security.SensitivityS1:
+			if highest != security.SensitivityS0 {
+				highest = security.SensitivityS1
+			}
+		}
+	}
+	bump(system)
+	for _, t := range turns {
+		bump(t.Content)
+		for _, b := range t.Blocks {
+			bump(b.Text)
+			bump(b.Content)
+			for _, v := range b.Input {
+				if s, ok := v.(string); ok {
+					bump(s)
+				}
+			}
+		}
+	}
+	return highest
 }
 
 // SetEgressHooks installs v0.2.0 privacy, egress-ledger, and budget hooks on c.
@@ -151,7 +289,7 @@ func restoreAnyPlaceholders(v any, mapping map[string]string) any {
 	}
 }
 
-func (c *Client) recordEgressCall(delta Usage, meta egressMeta) {
+func (c *Client) recordEgressCall(ctx context.Context, delta Usage, meta egressMeta) {
 	h := c.egress.Load()
 	if h == nil {
 		return
@@ -160,7 +298,10 @@ func (c *Client) recordEgressCall(delta Usage, meta egressMeta) {
 	if total <= 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 
 	if h.Ledger != nil {
@@ -168,11 +309,21 @@ func (c *Client) recordEgressCall(delta Usage, meta egressMeta) {
 		if slot == "" {
 			slot = "primary"
 		}
-		src := h.Source
+		// The call's own ctx carries the source identity the gate already
+		// enforced; without it a call made on behalf of a specific source
+		// (mail, calendar, a project) would be booked as generic conversation
+		// and the per-source summary could never show it.
+		src := strings.TrimSpace(security.EgressSourceFrom(ctx).Kind)
+		if src == "" {
+			src = h.Source
+		}
 		if src == "" {
 			src = "conversation"
 		}
-		purpose := h.Purpose
+		purpose := strings.TrimSpace(security.EgressSourceFrom(ctx).ID)
+		if purpose == "" {
+			purpose = h.Purpose
+		}
 		if purpose == "" {
 			purpose = "llm_call"
 		}
@@ -180,7 +331,7 @@ func (c *Client) recordEgressCall(delta Usage, meta egressMeta) {
 		if prov == "" {
 			prov = c.model
 		}
-		_ = h.Ledger.Record(ctx, security.EgressEntry{
+		_ = h.Ledger.Record(writeCtx, security.EgressEntry{
 			Source:           src,
 			Sensitivity:      meta.sensitivity,
 			ModelSlot:        slot,
@@ -195,9 +346,9 @@ func (c *Client) recordEgressCall(delta Usage, meta egressMeta) {
 		if bucket == "" {
 			bucket = proactive.BucketForeground
 		}
-		_ = h.Budgets.Consume(ctx, bucket, total)
+		_ = h.Budgets.Consume(writeCtx, bucket, total)
 		if bucket == proactive.BucketForeground {
-			_ = h.Budgets.RecordProbeSuccess(ctx)
+			_ = h.Budgets.RecordProbeSuccess(writeCtx)
 		}
 	}
 }

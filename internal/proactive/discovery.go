@@ -45,6 +45,12 @@ type DiscoveryRunner struct {
 const discoverySQL = `WITH sources(kind,id,body,stamp,priority) AS (
  SELECT 'commitment_due',commitment_id,summary,updated_at,0 FROM commitment_ledger
   WHERE status='confirmed' AND due_at>?1 AND due_at<=?2
+ UNION ALL SELECT 'commitment_due',commitment_id,summary,MAX(updated_at,last_followup_at),0 FROM commitment_ledger
+  WHERE status='waiting_other' AND waiting_since>0 AND waiting_since<=?1 - 259200
+    AND (last_followup_at=0 OR last_followup_at<=?1 - 86400)
+ UNION ALL SELECT 'commitment_due',commitment_id,summary,MAX(updated_at,last_followup_at),0 FROM commitment_ledger
+  WHERE status='overdue'
+    AND (last_followup_at=0 OR last_followup_at<=?1 - 86400)
  UNION ALL SELECT 'collision',proposal_id,insight_md,created_at,1 FROM collider_proposals
   WHERE status IN ('pending','pushed') AND created_at>=?3
  UNION ALL SELECT CASE WHEN kind='campaign_pave' THEN 'stagnant_campaign' ELSE 'signal' END,
@@ -55,7 +61,11 @@ const discoverySQL = `WITH sources(kind,id,body,stamp,priority) AS (
   updated_at,1 FROM intents
   WHERE kind IN ('concern','campaign') AND owner IN ('user','joint')
    AND status IN ('active','advancing','dormant','review_due')
-   AND (status='review_due' OR next_review_at=0 OR next_review_at<=?2)
+   AND (status='review_due' OR next_review_at=0 OR next_review_at<=?2 OR updated_at>=?1 - 86400)
+ UNION ALL SELECT 'todo_due','todo:'||id,
+  title||char(10)||COALESCE(description,''),updated_at,1 FROM todos
+  WHERE status IN ('pending','paused') AND due_at>0
+   AND due_at>=?1 - 86400 AND due_at<=?1 + 172800
  UNION ALL SELECT 'recurring_failure','fail:'||COALESCE(NULLIF(project,''),'default'),
   'Recurring task failures ('||COUNT(*)||') in project '||COALESCE(NULLIF(project,''),'default')||': '||GROUP_CONCAT(title, '; '),
   MAX(updated_at),1 FROM tasks
@@ -99,28 +109,30 @@ func (r DiscoveryRunner) RunOnce(ctx context.Context) (bool, error) {
 	now := router.now()
 	loop := NewLoopStore(r.DB)
 	loop.now = router.now
+	// Lightweight liveness marker so diagnostics can distinguish "the loop is
+	// not running" from "the loop ran and nothing was eligible". Stored in the
+	// existing partner_jobs table; holder carries the tick's Unix time.
+	_, _ = r.DB.ExecContext(ctx,
+		`INSERT INTO partner_jobs(job_key,holder,expires_at) VALUES(?,?,?) ON CONFLICT(job_key) DO UPDATE SET holder=excluded.holder, expires_at=excluded.expires_at`,
+		"discovery:tick", strconv.FormatInt(now.Unix(), 10), now.Add(10*time.Minute).Unix())
 	if paused, err := loop.IsGlobalPaused(ctx); err != nil || paused {
 		return false, err
 	}
 
 	// Push eligible trigger kinds down into SQL so unconfigured, tempo-blocked,
 	// or user-suppressed kinds never occupy the LIMIT window and starve valid
-	// candidates.
+	// candidates. planEligibility is the same helper Explain() uses, so the
+	// diagnostic can never disagree with what the loop actually admits.
+	statuses := planEligibility(ctx, r.DB, router.cfg, r.Gate, now)
 	var eligibleKinds []TriggerKind
-	for kind, purpose := range triggerPurposes {
-		if !r.Gate.Allow(purpose) {
+	for _, st := range statuses {
+		if !st.TempoOK || !st.Scheduled || !st.PolicyOK {
 			continue
 		}
-		if _, ok := router.cfg.Slot(purpose); !ok && len(router.cfg.ModelPools) == 0 {
+		if _, _, ok := router.For(st.Purpose); !ok {
 			continue
 		}
-		if !loop.KindAllowed(ctx, discoveryPolicyKind(kind)) {
-			continue
-		}
-		if _, _, ok := router.For(purpose); !ok {
-			continue
-		}
-		eligibleKinds = append(eligibleKinds, kind)
+		eligibleKinds = append(eligibleKinds, st.Kind)
 	}
 	if len(eligibleKinds) == 0 {
 		return false, nil
@@ -162,12 +174,13 @@ func (r DiscoveryRunner) RunOnce(ctx context.Context) (bool, error) {
 	for _, d := range candidates {
 		purpose := triggerPurposes[d.kind]
 		key := fmt.Sprintf("plan:%s:%s:%d", d.kind, d.id, d.stamp)
-		if security.ClassifySensitivity(d.body) != security.SensitivityS2 {
-			// Record a skip marker so non-S2 rows do not stay pinned at the
-			// head of the queue forever.
+		if security.ClassifySensitivity(d.body) == security.SensitivityS0 {
+			// Secrets never enter a proposal or a model request. S1 (PII such
+			// as email/phone) stays eligible and is redacted before egress and
+			// before the proposal is stored (redactProposalFields).
 			_, _ = r.DB.ExecContext(ctx,
 				`INSERT INTO partner_jobs(job_key,holder,expires_at) VALUES(?,?,?) ON CONFLICT(job_key) DO UPDATE SET holder=excluded.holder,expires_at=excluded.expires_at WHERE expires_at<=?`,
-				key, "skip:sensitivity", now.Add(2*DefaultSpeculativeTTL).Unix(), now.Unix())
+				key, "skip:sensitivity_s0", now.Add(2*DefaultSpeculativeTTL).Unix(), now.Unix())
 			continue
 		}
 		holder := uuid.NewString()
@@ -206,6 +219,9 @@ func (r DiscoveryRunner) RunOnce(ctx context.Context) (bool, error) {
 		}
 		planner := NewPlanner(r.DB, lt, r.Unresolved, router, router.now).WithTempoGate(r.Gate)
 		workCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		// Attach the trigger source so provider/global pauses and per-source
+		// tiers apply to the planning call, not only to the polling loop.
+		workCtx = security.WithEgressSourceIfAbsent(workCtx, security.EgressSource{Kind: string(d.kind), ID: d.id})
 		prop, ok, err := planner.Propose(workCtx, trigger)
 		if err != nil {
 			cancel()
@@ -332,6 +348,16 @@ func (r DiscoveryRunner) inferProjectKey(ctx context.Context, d discovery) strin
 	if d.kind == TriggerRecurringFailure {
 		if key := strings.TrimSpace(strings.TrimPrefix(d.id, "fail:")); key != "" && key != "default" {
 			return key
+		}
+	}
+	if d.kind == TriggerTodoDue {
+		if idStr := strings.TrimPrefix(d.id, "todo:"); idStr != "" {
+			if id, perr := strconv.ParseInt(idStr, 10, 64); perr == nil {
+				var project string
+				if err := r.DB.QueryRowContext(ctx, `SELECT COALESCE(project,'') FROM todos WHERE id=?`, id).Scan(&project); err == nil {
+					return strings.TrimSpace(project)
+				}
+			}
 		}
 	}
 	if d.kind == TriggerSignal || d.kind == TriggerStagnantCampaign {

@@ -26,6 +26,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/log"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -116,6 +117,7 @@ func main() {
 	if err := storage.Migrate(db); err != nil {
 		fatal("migrate database", err)
 	}
+	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, security.NewAudit(db)))
 
 	store := core.NewSigningTaskStore(db, logger)
 
@@ -227,10 +229,11 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		Handler: panel.New(panel.Deps{
-			Store:        store,
-			Artifacts:    artifact.NewStore(cfg.Storage.ArtifactPath, cfg.Storage.ArtifactExtraPaths...),
-			EngineHolder: engines,
-			DB:           db,
+			RequireDeviceAuth: !panel.IsLoopbackAddr(cfg.Network.PanelAddr),
+			Store:             store,
+			Artifacts:         artifact.NewStore(cfg.Storage.ArtifactPath, cfg.Storage.ArtifactExtraPaths...),
+			EngineHolder:      engines,
+			DB:                db,
 			Projects: memory.NewProjectsWithLimits(cfg.Storage.ProjectsPath, memory.Limits{
 				User:    cfg.Memory.Limits.User,
 				Memory:  cfg.Memory.Limits.Memory,

@@ -59,7 +59,7 @@ func (r *InnerMindRunner) calendarCandidate(ev CalendarEvent, key string, sit Si
 			break
 		}
 	}
-	return &outreachCandidate{event: &ev, idempotencyKey: key, purpose: "speculative_prep", initiativeKind: innerlife.InitiativeReminderHighConfidence, ref: ev.BundleID, promptContext: summary, fallbackText: summary,
+	return &outreachCandidate{event: &ev, idempotencyKey: key, purpose: "speculative_prep", initiativeKind: innerlife.InitiativeReminderHighConfidence, ref: ev.BundleID, sourceKind: "calendar_ics", promptContext: summary, fallbackText: summary,
 		prepFn: func(ctx context.Context) error {
 			// Record reminder pre-check without mutating updated_at or revision
 			// so the user's 24h Soft-Undo window on rescheduled human blocks

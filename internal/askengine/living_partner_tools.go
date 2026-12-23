@@ -289,7 +289,7 @@ func (e *Engine) runScheduleDecomposeTool(ctx context.Context, args map[string]a
 		if e.cfg != nil {
 			mr := proactive.NewModelRouter(e.db, e.cfg.Assistant.Autonomy, nil, nil, time.Now)
 			// Unredacted screenshots are treated conservatively as S1.
-			mr.RecordMultimodalUsage(ctx, "multimodal", "schedule_image", 1500, security.SensitivityS1, false)
+			mr.RecordMultimodalUsage(security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "chat", ID: "schedule_image"}), "multimodal", "schedule_image", 1500, security.SensitivityS1, false)
 		}
 		if err != nil {
 			return "", err

@@ -133,7 +133,7 @@ func (e *Engine) attachEgressHooks(client *entry.Client) {
 		Budgets:   proactive.NewBudgetManager(e.db),
 		Bucket:    proactive.BucketForeground,
 		ModelSlot: "primary",
-		Source:    "conversation",
+		Source:    "chat",
 		Purpose:   "foreground_ask",
 		RedactS1:  true,
 	})
@@ -203,6 +203,7 @@ func (e *Engine) queryAngles(ctx context.Context, prompt string) []string {
 	}
 	actx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	actx = security.WithEgressSourceIfAbsent(actx, security.EgressSource{Kind: "chat", ID: "query_expansion"})
 	angles, err := memory.ExpandQuery(actx, completer, prompt, 5)
 	if err != nil {
 		return nil
@@ -984,6 +985,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			if dilemma, _ := args["dilemma"].(string); strings.TrimSpace(dilemma) != "" && args["candidates"] == nil {
 				var primary decision.PromptCompleter
 				primaryProvider := ""
+				ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "chat", ID: "decision_dilemma"})
 				if e.semanticDistiller != nil {
 					primary = e.semanticDistiller
 				} else if c := e.client.Load(); c != nil {
@@ -1111,15 +1113,16 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 
 	reg.Register(entry.Tool{
 		Name:        "commitment_manage",
-		Description: "Manage the v0.2.0 CommitmentLedger (list open promises, record a draft promise, confirm via ActionClass commitment.accept Grant, fulfill, or cancel).",
+		Description: "Manage the v0.2.0 CommitmentLedger (list open promises, record a draft promise, confirm via ActionClass commitment.accept Grant, mark waiting/overdue, fulfill, cancel or dismiss).",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action":        map[string]any{"type": "string", "enum": []string{"list", "add", "confirm", "fulfill", "cancel"}},
+				"action":        map[string]any{"type": "string", "enum": []string{"list", "add", "confirm", "waiting", "overdue", "fulfill", "cancel", "dismiss"}},
 				"commitment_id": map[string]any{"type": "string"},
 				"counterparty":  map[string]any{"type": "string"},
 				"summary":       map[string]any{"type": "string"},
+				"direction":     map[string]any{"type": "string", "enum": []string{"i_owe", "they_owe"}},
 				"action_class":  map[string]any{"type": "string"},
 				"due_at":        map[string]any{"type": "integer"},
 			},
@@ -1133,7 +1136,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 			action, _ := args["action"].(string)
 			switch strings.ToLower(strings.TrimSpace(action)) {
 			case "list":
-				items, err := ledger.ListOpen(ctx, 25)
+				items, err := ledger.ListOpenAll(ctx, 25)
 				if err != nil {
 					return "", err
 				}
@@ -1204,12 +1207,31 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 					return "", err
 				}
 				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"fulfilled"}`, id), nil
+			case "waiting":
+				id, _ := args["commitment_id"].(string)
+				if err := ledger.MarkWaiting(ctx, id); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"waiting_other"}`, id), nil
+			case "overdue":
+				rows, err := ledger.MarkOverdue(ctx, 0)
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(rows)
+				return string(b), nil
 			case "cancel":
 				id, _ := args["commitment_id"].(string)
 				if err := ledger.UpdateStatus(ctx, id, "cancelled"); err != nil {
 					return "", err
 				}
 				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"cancelled"}`, id), nil
+			case "dismiss":
+				id, _ := args["commitment_id"].(string)
+				if err := ledger.UpdateStatus(ctx, id, "dismissed"); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf(`{"ok":true,"commitment_id":%q,"status":"dismissed"}`, id), nil
 			default:
 				return "", fmt.Errorf("unknown commitment_manage action %q", action)
 			}
@@ -1243,6 +1265,7 @@ func registerCognitiveTools(reg *entry.Registry, e *Engine) {
 					}
 				}
 			}
+			ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "chat", ID: "cognitive_proxy"})
 			var comp proxy.PromptCompleter
 			if e.semanticDistiller != nil {
 				comp = e.semanticDistiller
@@ -1932,6 +1955,11 @@ func (e *Engine) maybeDistillOwnerTurnSemanticAsync(ctx context.Context, client 
 	e.goBG("semantic_distill", func() {
 		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
+		// The distilled text is the owner's own conversation. Tag it with the
+		// conversation source so a source-scoped pause or tier on the chat
+		// source governs this knowledge-extraction call too instead of being
+		// booked as unattributed background traffic.
+		dctx = security.WithEgressSourceIfAbsent(dctx, security.EgressSource{Kind: "chat", ID: "semantic_distill"})
 		if err := e.distillOwnerTurnSemantic(dctx, completer, prompt, reply); err != nil {
 			e.logWarn("semantic_distill failed", "err", err)
 		}
@@ -2467,7 +2495,7 @@ func (e *Engine) inspectScreenshotWithVision(ctx context.Context, img []byte, pr
 	recordUsage := func() {
 		if e.db != nil {
 			mr := proactive.NewModelRouter(e.db, e.cfg.Assistant.Autonomy, nil, nil, time.Now)
-			mr.RecordMultimodalUsage(ctx, mc.Model, "computer_use_inspect", 1500, sensitivity, false)
+			mr.RecordMultimodalUsage(security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "chat", ID: "computer_use_inspect"}), mc.Model, "computer_use_inspect", 1500, sensitivity, false)
 		}
 	}
 	resp, err := cl.Do(req)

@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/configsync"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/executil"
 	"github.com/Xustalis/OpenPanda/internal/guard"
@@ -680,6 +682,7 @@ func runDaemon(args []string) {
 		logger.Info("autonomous work schedule loaded", "slots", len(cfg.Assistant.Autonomy.Slots))
 	}
 	audit := security.NewAudit(db)
+	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, audit))
 	// P2-9: the consolidation audit records carry the same attestation as the
 	// kernel's. Install the signer before the scheduler goroutine starts —
 	// an unsigned row written between goroutine launch and signing would
@@ -735,6 +738,7 @@ func runDaemon(args []string) {
 	// repair stay ungated — neither calls a model.
 	dreamSched.WithTempoAllow(tempoGate.Allow)
 	sensoryCfg := sensoryRunnerConfigFor(cfg, nil, sensoryBrowser)
+	sensoryCfg.ExtraSource = tsyncSignalSource(db)
 	sensoryCfg.ResolveRouter = autonomy.router
 	sensoryCfg.Primary = primary.Load
 	sensoryCfg.MinSweepInterval = 90 * time.Second
@@ -774,10 +778,11 @@ func runDaemon(args []string) {
 		IsMeshPeer: func(sctx context.Context, peerID string) bool {
 			return core.ResolvePeerTrust(sctx, db, peerID, cfg.Network.PeerTrustHints()) == trust.Mesh
 		},
-		JournalRoot:      journalRoot,
-		JournalRetention: cfg.Journal.Retention,
-		ResolveAutonomy:  autonomy.current,
-		ResolveRouter:    autonomy.router,
+		JournalRoot:       journalRoot,
+		JournalRetention:  cfg.Journal.Retention,
+		ResolveAutonomy:   autonomy.current,
+		ResolveRouter:     autonomy.router,
+		LatestIMAPSignals: sensory.LatestIMAPSignals,
 		OnProactiveTurn: func(_ context.Context, sess *sessions.Session, turn sessions.Turn) {
 			logger.Info("daemon: proactive partner message sent", "key", turn.IdempotencyKey, "source", turn.SourceName)
 			notifyProactiveTurn(sess, turn)
@@ -1144,8 +1149,11 @@ func newAutonomyRuntime(cfg *config.Config, db *sql.DB, coreNode *core.Core, pat
 		}
 		fresh, err := config.Load(path)
 		if err != nil {
+			// Fail closed: an unreadable config must not inherit the new light
+			// default and keep spending. An explicit TempoOff keeps the gate
+			// shut until the file is fixed.
 			cachedOK = false
-			return &config.Config{}
+			return &config.Config{Assistant: config.AssistantConfig{Autonomy: config.AutonomyConfig{Tempo: config.TempoOff}}}
 		}
 		cached = fresh
 		if serr == nil {
@@ -1219,7 +1227,20 @@ func (s autonomySubmitter) EnforcesIsolation() bool {
 }
 
 func (s autonomySubmitter) SubmitAutonomous(ctx context.Context, spec proactive.TaskSpec) (string, error) {
-	in := core.TaskInput{Title: spec.Title, Intent: spec.Prompt}
+	policy := map[string]any{
+		"autonomous":      true,
+		"tainted":         spec.Tainted,
+		"allowed_actions": append([]string(nil), spec.AllowedActions...),
+	}
+	if spec.Tainted {
+		// Tainted autonomous work is read-only with respect to the host: its
+		// agent may only touch the private work directory, never the shared
+		// tree or an external system. The action list is kept for the record;
+		// the runtime guard still enforces it.
+		policy["permission_mode"] = defense.ModePlan
+	}
+	policyJSON, _ := json.Marshal(policy)
+	in := core.TaskInput{Title: spec.Title, Intent: spec.Prompt, SpecJSON: string(policyJSON)}
 	if spec.Tainted || strings.TrimSpace(spec.Project) == "" {
 		dir := filepath.Join(s.scratch, "autonomy", spec.ProposalID)
 		if err := os.MkdirAll(dir, 0o700); err != nil {

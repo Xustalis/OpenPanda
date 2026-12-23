@@ -338,6 +338,9 @@ func (x *Executor) calendarDraft(ctx context.Context, ev CalendarEvent, router *
 	if security.ClassifySensitivity(ev.Title) != security.SensitivityS2 {
 		return nil
 	}
+	if !x.loop.SourceAllowed(ctx, "calendar_ics") {
+		return nil
+	}
 	if _, _, available := router.For(purpose); !available {
 		return nil
 	}
@@ -347,6 +350,7 @@ func (x *Executor) calendarDraft(ctx context.Context, ev CalendarEvent, router *
 	}
 	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	cctx = security.WithEgressSourceIfAbsent(cctx, security.EgressSource{Kind: "calendar_ics", ID: ev.EventID})
 	draft, _, err := router.Complete(cctx, purpose, "Draft a standalone document for review in "+locale+". Use only the supplied calendar description. Mark missing facts. Never claim to have performed actions or accessed external sources.", memory.FenceData(ev.Title))
 	if err != nil {
 		return err
