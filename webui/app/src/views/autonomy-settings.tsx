@@ -180,7 +180,10 @@ export function AutonomySettingsView() {
   const customHoursValid = customHours.trim() === '' || /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.test(customHours.trim())
   const diagData = diag?.diagnostics
   const diagDelivery = diag?.delivery
-  const blockingReasons: ProactiveSilenceReason[] = (diagData?.reasons ?? []).filter((r) => r?.blocking)
+  const blockingReasons: ProactiveSilenceReason[] = [
+    ...(diagData?.reasons ?? []).filter((r) => r?.blocking),
+    ...((diag?.autonomy?.blockers ?? []).map((b) => ({ code: b.code, blocking: true, params: {} }))),
+  ].filter((r, i, all) => all.findIndex((x) => x.code === r.code) === i)
   const activePools = Object.entries(meta.model_pools ?? {}).filter(([k, p]) => k !== 'embedding' && (p?.members?.length ?? 0) > 0)
   const activeGrants = meta.grants_detail ?? []
   const paused = meta.paused ?? diagData?.paused ?? false
@@ -708,6 +711,29 @@ export function AutonomySettingsView() {
             <span class="memory-card-name">{t('autonomy.guardrailsTitle')}</span>
           </div>
           <div class="autonomy-guardrails-body">
+            {/* Execution mode: draft-only inbox vs queue directly */}
+            <div class="autonomy-guardrail-row">
+              <span class="autonomy-field-label">{t('autonomy.autoEnqueue')}</span>
+              <div class="autonomy-pill-group">
+                <button
+                  type="button"
+                  class={`autonomy-seg-btn${!policy.auto_enqueue ? ' active' : ''}`}
+                  disabled={saving}
+                  onClick={() => void applyPolicy({ ...policy, auto_enqueue: false })}
+                >
+                  {t('autonomy.autoEnqueueDraft')}
+                </button>
+                <button
+                  type="button"
+                  class={`autonomy-seg-btn${policy.auto_enqueue ? ' active' : ''}`}
+                  disabled={saving}
+                  onClick={() => void applyPolicy({ ...policy, auto_enqueue: true })}
+                >
+                  {t('autonomy.autoEnqueueQueue')}
+                </button>
+              </div>
+              <span class="autonomy-cap-desc">{t('autonomy.autoEnqueueDesc')}</span>
+            </div>
             {/* Active Hours */}
             <div class="autonomy-guardrail-row">
               <span class="autonomy-field-label">{t('autonomy.activeHours')}</span>

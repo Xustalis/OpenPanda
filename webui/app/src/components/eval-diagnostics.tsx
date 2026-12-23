@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, type AssistantBlindEvalSummary } from '../api/client'
+import { api, type AssistantAdoptionSummary, type AssistantBlindEvalSummary } from '../api/client'
 import { t } from '../i18n'
 import { toast, toastError } from './toast'
 
@@ -10,6 +10,7 @@ import { toast, toastError } from './toast'
  *  collapsed under Settings → System, and never appear in the main flow. */
 export function EvalDiagnostics() {
   const [blind, setBlind] = useState<AssistantBlindEvalSummary | null>(null)
+  const [adoption, setAdoption] = useState<AssistantAdoptionSummary | null>(null)
   const [blindTask, setBlindTask] = useState('')
   const [blindWinner, setBlindWinner] = useState<'engine' | 'direct' | 'tie'>('engine')
   const [blindNotes, setBlindNotes] = useState('')
@@ -23,6 +24,12 @@ export function EvalDiagnostics() {
     try {
       const res = await api.assistantBlindEvalSummary()
       if (aliveRef.current) setBlind(res.summary)
+    } catch {
+      /* optional diagnostic summary */
+    }
+    try {
+      const res = await api.assistantAdoptionSummary()
+      if (aliveRef.current) setAdoption(res.summary)
     } catch {
       /* optional diagnostic summary */
     }
@@ -84,6 +91,27 @@ export function EvalDiagnostics() {
 
   return (
     <div class="eval-diagnostics">
+      {adoption && (
+        <>
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('inbox.adoptionTitle')}</span>
+            <span class="memory-card-count mono">
+              {adoption.measured
+                ? t('inbox.adoptionSummary', {
+                    rate: Math.round(adoption.rate * 100),
+                    n: adoption.denominator,
+                    gate: adoption.gate,
+                  })
+                : t('inbox.adoptionUnmeasured')}
+            </span>
+          </div>
+          {adoption.measured && <p class="dim">{t('inbox.adoptionCounts', {
+            adopted: adoption.adopted,
+            edited: adoption.edited,
+            dismissed: adoption.dismissed,
+          })}</p>}
+        </>
+      )}
       <div class="memory-card-head">
         <span class="memory-card-name">{t('inbox.blindTitle')}</span>
         {blind && (

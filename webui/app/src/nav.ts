@@ -22,6 +22,7 @@ export type Route =
   | { view: 'memory' }
   | { view: 'inbox' }
   | { view: 'autonomy' }
+  | { view: 'commitments' }
   | { view: 'circle' }
   | { view: 'workspace' }
   | { view: 'profile' }
@@ -66,6 +67,7 @@ export const navViews: Array<[view: string, key: string]> = [
   ['control:projects', 'nav.projects'],
   ['profile', 'nav.profile'],
   ['autonomy', 'nav.autonomy'],
+  ['commitments', 'nav.commitments'],
   ['settings', 'nav.settings'],
 ]
 
@@ -142,6 +144,11 @@ export function parseHash(): Route {
   // `#/settings?tab=memory` bookmark is answered by the redirect below.
   if (path === 'memory' || path.startsWith('memory/')) return { view: 'memory' }
   if (path === 'inbox') return { view: 'inbox' }
+  // 承诺账本 is a destination of its own (⌘K and the rail jump to it by bare
+  // view name, and app.tsx renders `view === 'commitments'`), so its hash has
+  // to parse back to itself. Without this branch `#/commitments` fell through
+  // to the thread list and the ledger was reachable only as a 设置 tab.
+  if (path === 'commitments') return { view: 'commitments' }
   if (path === 'autonomy') return { view: 'settings', tab: 'autonomy' }
   if (path === 'circle') return { view: 'circle' }
   if (path === 'skills') return { view: 'settings', tab: 'skills' }

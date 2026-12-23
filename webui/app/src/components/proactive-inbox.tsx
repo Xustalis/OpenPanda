@@ -27,6 +27,7 @@ export function ProactiveInbox() {
   const [paused, setPaused] = useState(false)
   const [pauseBusy, setPauseBusy] = useState(false)
   const [actionBusy, setActionBusy] = useState('')
+  const [ratingBusy, setRatingBusy] = useState('')
   const [captureBusy, setCaptureBusy] = useState(false)
   const [correctBusy, setCorrectBusy] = useState(false)
   const [editBusy, setEditBusy] = useState(false)
@@ -222,6 +223,34 @@ export function ProactiveInbox() {
                     )}
                     <button type="button" class="btn small" onClick={() => setWhy(why === card.card_id ? null : card.card_id)}>
                       {t('inbox.why')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small ghost"
+                      disabled={ratingBusy !== ''}
+                      onClick={() => {
+                        setRatingBusy(card.card_id)
+                        void run(() => actions.rateIdea(card.card_id, true), () => {
+                          toast(t('inbox.rated'), 'success')
+                        }).finally(() => { if (aliveRef.current) setRatingBusy('') })
+                      }}
+                      title={t('inbox.rateValuable')}
+                    >
+                      {t('inbox.rateValuable')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small ghost"
+                      disabled={ratingBusy !== ''}
+                      onClick={() => {
+                        setRatingBusy(card.card_id)
+                        void run(() => actions.rateIdea(card.card_id, false), () => {
+                          toast(t('inbox.rated'), 'success')
+                        }).finally(() => { if (aliveRef.current) setRatingBusy('') })
+                      }}
+                      title={t('inbox.rateNotValuable')}
+                    >
+                      {t('inbox.rateNotValuable')}
                     </button>
                     <button
                       type="button"

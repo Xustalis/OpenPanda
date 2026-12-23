@@ -10,6 +10,11 @@ import { locale } from '../i18n/index.ts'
 
 const TOKEN_KEY = 'openpanda.token'
 
+// Per-device session token minted by POST /api/devices/pair/claim on a
+// LAN-exposed panel (RequireDeviceAuth). Separate from the shared panel
+// Bearer token: both travel on every request; a loopback console ignores it.
+const DEVICE_TOKEN_KEY = 'openpanda.device_token'
+
 /** A provider's fetched catalogue: the ids it returned, plus the vendor each
  *  one is attributed to when the endpoint reports an `owned_by`. Kept as one
  *  value so a picker never shows an id list from one fetch next to a vendor
@@ -154,9 +159,12 @@ export class ApiError extends Error {
   readonly status: number
   /** Machine-readable refusal code (X-OpenPanda-Error), when the server sent one. */
   readonly code?: string
-  constructor(status: number, message: string, code?: string) {
+  /** True when a 401 came from the per-device LAN gate rather than a bad panel token. */
+  readonly deviceAuthRequired: boolean
+  constructor(status: number, message: string, code?: string, deviceAuthRequired = false) {
     super(message)
     this.status = status
+    this.deviceAuthRequired = deviceAuthRequired
     this.code = code
   }
 }
@@ -206,6 +214,45 @@ export function clearToken(): void {
   }
 }
 
+export function getDeviceToken(): string {
+  try {
+    return localStorage.getItem(DEVICE_TOKEN_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function setDeviceToken(token: string): void {
+  if (!isHeaderSafeToken(token)) return
+  try {
+    localStorage.setItem(DEVICE_TOKEN_KEY, token)
+  } catch {
+    // storage unavailable — the token lasts only for this page session
+  }
+  sessionDeviceToken = token
+}
+
+export function clearDeviceToken(): void {
+  sessionDeviceToken = ''
+  try {
+    localStorage.removeItem(DEVICE_TOKEN_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+let sessionDeviceToken = ''
+
+/** Device session token for a LAN-exposed panel, sent as X-Device-Token. */
+export function currentDeviceToken(): string {
+  const token = getDeviceToken() || sessionDeviceToken
+  if (token && !isHeaderSafeToken(token)) {
+    clearDeviceToken()
+    return ''
+  }
+  return token
+}
+
 // Session fallback when localStorage is unavailable (private mode).
 let sessionToken = ''
 
@@ -241,6 +288,17 @@ if (typeof location !== 'undefined') {
   }
 }
 
+/** A 401 from the per-device LAN gate carries X-OpenPanda-Device-Auth:
+ *  required and must NOT evict the panel token: the console keeps the panel
+ *  credential and asks for a device pairing instead. */
+function unauthorizedFailure(res: Response, text: string): { clear: boolean; err: ApiError } {
+  const deviceAuth = res.status === 401 && res.headers.get('X-OpenPanda-Device-Auth') === 'required'
+  return {
+    clear: res.status === 401 && !deviceAuth,
+    err: new ApiError(res.status, text || res.statusText, res.headers.get('X-OpenPanda-Error') || undefined, deviceAuth),
+  }
+}
+
 const unauthorizedListeners = new Set<() => void>()
 
 function isAbortOrTimeout(err: unknown): boolean {
@@ -268,6 +326,8 @@ async function upload<T>(
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
 
   const res = await fetch(path, {
     method,
@@ -276,12 +336,12 @@ async function upload<T>(
     signal: combineSignals(opts?.timeoutMs ?? 120_000, opts?.signal),
   })
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   return (await res.json()) as T
 }
@@ -314,6 +374,8 @@ async function request<T>(
   const headers: Record<string, string> = { ...opts?.headers }
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   if (body !== undefined) headers['Content-Type'] = 'application/json'
 
   const isGet = method.toUpperCase() === 'GET'
@@ -332,12 +394,12 @@ async function request<T>(
         signal: combineSignals(timeoutMs, opts?.signal),
       })
       if (!res.ok) {
-        if (res.status === 401) {
+        const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+        if (failure.clear) {
           clearToken()
           unauthorizedListeners.forEach((fn) => fn())
         }
-        const text = await res.text().catch(() => '')
-        throw new ApiError(res.status, text || res.statusText, res.headers.get('X-OpenPanda-Error') || undefined)
+        throw failure.err
       }
       return (await res.json()) as T
     } catch (err) {
@@ -361,14 +423,16 @@ async function requestText(method: string, path: string): Promise<string> {
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   const res = await fetch(path, { method, headers, signal: AbortSignal.timeout(60_000) })
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   return res.text()
 }
@@ -1212,6 +1276,19 @@ export interface OutgoingPair {
 }
 
 /** POST /api/pair/initiate — the session + code to show while waiting. */
+export interface DeviceSession {
+  session_id: string
+  label: string
+  peer_addr: string
+  user_agent: string
+  created_at: number
+  last_seen_at: number
+  expires_at: number
+  revoked_at: number
+  revoked_reason: string
+  revoked: boolean
+}
+
 export interface PairInitiated {
   session: string
   code: string
@@ -1517,6 +1594,13 @@ export const api = {
   assistantSaveModelPools(body: { tempo?: string; model_pools?: Record<string, AssistantModelPool> }): Promise<AssistantModelPoolsResponse> {
     return request('PUT', '/api/assistant/model-pools', body)
   },
+  assistantCommitments(status?: string): Promise<AssistantCommitmentsResponse> {
+    const q = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : ''
+    return request('GET', `/api/assistant/commitments${q}`)
+  },
+  assistantCommitmentAction(id: string, action: string): Promise<{ ok: boolean; commitment: AssistantCommitment }> {
+    return request('POST', `/api/assistant/commitments/${encodeURIComponent(id)}/action`, { action })
+  },
   assistantProactiveDiagnostics(): Promise<ProactiveDiagnosticsResponse> {
     return request('GET', '/api/assistant/proactive/diagnostics')
   },
@@ -1636,6 +1720,9 @@ export const api = {
   },
   assistantRecordBlindEval(body: { task_summary: string; winner: 'engine' | 'direct' | 'tie'; notes?: string }): Promise<{ ok: boolean }> {
     return request('POST', '/api/assistant/eval/blind', body)
+  },
+  assistantAdoptionSummary(): Promise<{ ok: boolean; summary: AssistantAdoptionSummary }> {
+    return request('GET', '/api/assistant/eval/adoption')
   },
 
   tasks(params?: {
@@ -2007,6 +2094,30 @@ export const api = {
    *  hands over the mesh secret; reject ends the session. */
   pairAnswer(id: string, confirm: boolean): Promise<{ state: string }> {
     return request('POST', '/api/pair/answer', { id, confirm })
+  },
+
+  /** POST /api/devices/pair — loopback-only mint of a 6-digit console device
+   *  pairing code. The local browser shows the code; a LAN terminal redeems it
+   *  through the claim endpoint without being paired before. */
+  createDevicePair(): Promise<{ code: string; platform_hint: string; expires_at: number }> {
+    return request('POST', '/api/devices/pair', {})
+  },
+
+  /** POST /api/devices/pair/claim — exchange a one-time pairing code for a
+   *  live X-Device-Token. Sent without a device token (the gate exempts it);
+   *  the panel Bearer token still authenticates the request. */
+  claimDevicePair(code: string, label?: string): Promise<{ session_id: string; token: string; label: string; expires_at: number }> {
+    return request('POST', '/api/devices/pair/claim', { code, label })
+  },
+
+  /** GET /api/devices — every paired console terminal, revoked included. */
+  listDevices(): Promise<{ devices: DeviceSession[] }> {
+    return request('GET', '/api/devices')
+  },
+
+  /** POST /api/devices/{id}/revoke — retire one paired terminal immediately. */
+  revokeDevice(id: string, reason?: string): Promise<{ session_id: string; revoked: boolean }> {
+    return request('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, { reason })
   },
 
   /** Sweep the node's own IPv4 /24 for a listening mesh port. This is what
@@ -2798,6 +2909,47 @@ export const api = {
     body.append('audio', clip, `dictation.${ext}`)
     return upload('POST', '/api/voice/transcribe', body)
   },
+  /** 30-day egress summary plus live pauses and per-source privacy tiers. */
+  privacyEgress(): Promise<PrivacyEgressView> {
+    return request('GET', '/api/privacy/egress')
+  },
+  /** One-click pause/resume by source, provider, or the global switch. */
+  privacySetPause(body: { scope_kind: string; scope_value?: string; paused: boolean; reason?: string }): Promise<{ scope_kind: string; scope_value: string; paused: boolean; reason: string }> {
+    return request('POST', '/api/privacy/pause', body)
+  },
+  /** Raise or lower one source's privacy tier (standard | strict | local_only). */
+  privacySetTier(source: string, tier: string): Promise<{ source: string; tier: string; note: { key: string; text: string } }> {
+    return request('POST', '/api/privacy/tier', { source, tier })
+  },
+}
+
+/** GET /api/privacy/egress — a source- or provider-keyed 30-day egress view. */
+export interface EgressScopeRow {
+  name: string
+  rows: number
+  tokens: number
+  redacted_rows: number
+  redaction_applied: boolean
+}
+
+export interface PrivacyPause {
+  scope_kind: string
+  scope_value: string
+  paused: boolean
+  reason: string
+  created_at: number
+  updated_at: number
+}
+
+export interface PrivacyEgressView {
+  days: number
+  since: number
+  providers: EgressScopeRow[]
+  sources: EgressScopeRow[]
+  pauses: PrivacyPause[]
+  tiers: Record<string, string>
+  tier_values: string[]
+  global_paused: boolean
 }
 
 // ---- Multi-model registry wire types ----
@@ -3061,14 +3213,16 @@ export async function fetchBlob(path: string): Promise<Blob> {
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   const res = await fetch(path, { headers, signal: AbortSignal.timeout(120_000) })
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   return res.blob()
 }
@@ -3633,6 +3787,8 @@ export async function openSSE(url: string, opts: OpenSSEOptions): Promise<void> 
   const headers: Record<string, string> = { Accept: 'text/event-stream' }
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
 
   let res: Response
@@ -3650,12 +3806,12 @@ export async function openSSE(url: string, opts: OpenSSEOptions): Promise<void> 
     throw err
   }
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   if (!res.body) throw new ApiError(0, 'no response body')
   const reader = res.body.getReader()
@@ -4245,6 +4401,7 @@ export interface AutonomyPolicy {
   daily_budget: number
   model_strategy: string
   external_actions: boolean
+  auto_enqueue?: boolean
 }
 
 export interface AutonomyInterpretResponse {
@@ -4406,6 +4563,22 @@ export interface AssistantBlindEvalSummary {
   threshold: number
 }
 
+/** The 14-day adoption rate over user decisions on proactive cards. */
+export interface AssistantAdoptionSummary {
+  adopted: number
+  edited: number
+  dismissed: number
+  undone: number
+  missed: number
+  synthetic_rows: number
+  denominator: number
+  rate: number
+  measured: boolean
+  meets_gate: boolean
+  threshold: number
+  gate: string
+}
+
 export interface AssistantBrainSyncSummary {
   local_seq: number
   local_chain_hash: string
@@ -4454,6 +4627,27 @@ export interface AssistantCommitment {
   action_class: string
   status: string
   due_at?: number
+  direction?: string
+  direction_label?: string
+  source_kind?: string
+  source_ref?: string
+  confidence?: number
+  waiting_since?: number
+  last_followup_at?: number
+  waiting?: boolean
+  waiting_days?: number
+  overdue?: boolean
+  created_at?: number
+  updated_at?: number
+}
+
+export interface AssistantCommitmentsResponse {
+  ok: boolean
+  commitments: AssistantCommitment[]
+  counts?: Record<string, number>
+  statuses?: string[]
+  actions?: string[]
+  server_time?: number
 }
 
 export type AssistantMemoryCategory = 'about' | 'preferences' | 'projects' | 'events'
@@ -4590,9 +4784,41 @@ export interface ProactiveDiagnostics {
   curiosity_allowed: boolean
 }
 
+export interface AutonomyDiscoveryBlocker {
+  code: string
+  kind?: string
+  purpose?: string
+  detail?: string
+  fix?: string
+}
+
+export interface AutonomyDiscoveryKindStatus {
+  kind: string
+  purpose: string
+  tempo_ok: boolean
+  scheduled: boolean
+  policy_ok: boolean
+  router_ok: boolean
+  candidates: number
+  blockers?: AutonomyDiscoveryBlocker[]
+}
+
+export interface AutonomyDiscoveryExplanation {
+  tempo: string
+  effective_tempo: string
+  enabled: boolean
+  paused: boolean
+  primary: boolean
+  kinds: AutonomyDiscoveryKindStatus[]
+  blockers?: AutonomyDiscoveryBlocker[]
+  last_tick_at: number
+  last_proposal_at: number
+}
+
 export interface ProactiveDiagnosticsResponse {
   ok: boolean
   diagnostics: ProactiveDiagnostics
+  autonomy?: AutonomyDiscoveryExplanation
   delivery: {
     os_notify: boolean
     push_enabled: boolean

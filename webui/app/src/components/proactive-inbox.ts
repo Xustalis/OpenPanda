@@ -32,6 +32,7 @@ export interface InboxApi {
   assistantCorrect(text: string): Promise<unknown>
   assistantPreviewCard(cardId: string): Promise<unknown>
   assistantEditCardDraft(cardId: string, filename: string, content: string): Promise<unknown>
+  assistantRateIdea(body: { card_id: string; valuable: boolean; novelty_rating?: number }): Promise<unknown>
 }
 
 /** Cards by state, as the inbox shows them: what is waiting, and what was
@@ -59,6 +60,7 @@ export interface InboxActions {
   correct(text: string): Promise<void>
   preview(cardId: string): Promise<unknown>
   editDraft(cardId: string, filename: string, content: string): Promise<void>
+  rateIdea(cardId: string, valuable: boolean): Promise<void>
 }
 
 /** One cause→evidence row from a card's why_json. */
@@ -122,6 +124,11 @@ export function createInboxActions(api: InboxApi): InboxActions {
     },
     async editDraft(cardId, filename, content) {
       await api.assistantEditCardDraft(cardId, filename, content)
+    },
+    async rateIdea(cardId, valuable) {
+      // The card id is the quality gate's sample id; week_key is left to the
+      // server so the rating lands in the server's ISO week, not the browser's.
+      await api.assistantRateIdea({ card_id: required(cardId, 'card'), valuable, novelty_rating: valuable ? 4 : 2 })
     },
   }
 }

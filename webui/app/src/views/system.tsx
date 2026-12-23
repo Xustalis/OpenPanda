@@ -17,6 +17,8 @@ import { t } from '../i18n'
 import { EvalDiagnostics } from '../components/eval-diagnostics'
 import { Icon } from '../components/icons'
 import { EgressLedgerTab } from './memory'
+import { DevicePairCard } from './device-pair'
+import { PrivacyEgressCard } from './privacy-egress'
 
 /** The system view: version, delegation metrics (`panda metrics`), and the
  *  tamper-evident audit log with chain verification (`panda audit verify`) —
@@ -72,10 +74,15 @@ export function SystemView() {
       <DoctorCard />
       <CostCard />
       <ContextCard />
+      <DevicePairCard />
 
       <div class="detail-block">
         <h2 class="block-title">{t('system.egressTitle')}</h2>
         <EgressLedgerTab refreshKey={change} />
+      </div>
+
+      <div class="detail-block">
+        <PrivacyEgressCard />
       </div>
 
       <div class="detail-block">

@@ -17,6 +17,7 @@ function fakeApi() {
     assistantCorrect: async (text: string) => { calls.push(`correct:${text}`) },
     assistantPreviewCard: async (id: string) => { calls.push(`preview:${id}`); return { ok: true, card: card(), files: [] } },
     assistantEditCardDraft: async (id: string, filename: string, content: string) => { calls.push(`edit:${id}:${filename}:${content}`) },
+    assistantRateIdea: async (body: { card_id: string; valuable: boolean; novelty_rating?: number }) => { calls.push(`rate:${body.card_id}:${body.valuable}:${body.novelty_rating}`); return { ok: true, expression_bar: 0.85 } },
   }
   return { api: api as unknown as InboxApi, calls }
 }
@@ -63,6 +64,15 @@ describe('proactive inbox', () => {
     await assert.rejects(() => actions.capture('   '))
     await assert.rejects(() => actions.correct(''))
     assert.deepEqual(calls, ['capture:周五前回复报价', 'correct:先给结论'])
+  })
+
+  it('rates a card through the weekly idea quality gate with the card as sample', async () => {
+    const { api, calls } = fakeApi()
+    const actions = createInboxActions(api)
+    await actions.rateIdea('col-1', true)
+    await actions.rateIdea('col-2', false)
+    await assert.rejects(() => actions.rateIdea('   ', true))
+    assert.deepEqual(calls, ['rate:col-1:true:4', 'rate:col-2:false:2'])
   })
 
   it('flattens a card why_json into readable facts', () => {

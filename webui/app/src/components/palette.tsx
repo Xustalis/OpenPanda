@@ -309,6 +309,7 @@ export function buildCommands(onLogout: () => void): Command[] {
     { tab: 'team', key: 'nav.team', icon: 'users', alias: 'experimental team tasks collaboration enable disable' },
     { tab: 'policy', key: 'settings.policy', icon: 'shield', alias: 'policy security rules permissions' },
     { tab: 'autonomy', key: 'nav.autonomy', icon: 'sparkles', alias: 'autonomy proactive tempo grants budget guardrails' },
+    { tab: 'commitments', key: 'nav.commitments', icon: 'check', alias: 'commitments promises waiting reply overdue ledger' },
     { tab: 'agents', key: 'settings.group.agents', icon: 'bot', alias: 'agents subagents roles execution limits' },
     { tab: 'channels', key: 'settings.channels', icon: 'plug', alias: 'channels mobile weixin wechat feishu telegram qq dingtalk' },
     { tab: 'mcp', key: 'settings.mcp', icon: 'plug', alias: 'mcp tools servers integrations' },

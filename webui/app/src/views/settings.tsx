@@ -40,6 +40,7 @@ import { shortcuts, shortcutKeys, chordOf, eventChord, saveBindings, useBindings
 import { ModelsSection } from './models'
 import { ModelPoolsCard } from './settings/model-pool-card'
 import { AutonomySettingsView } from './autonomy-settings.tsx'
+import { CommitmentLedgerView } from './commitments.tsx'
 import { ChannelsSection } from './channels'
 import { loadAgentRoster } from '../utils/agent-roster'
 
@@ -55,6 +56,7 @@ export type Section =
   | 'team'
   | 'policy'
   | 'autonomy'
+  | 'commitments'
   | 'agents'
   | 'mcp'
   | 'channels'
@@ -91,6 +93,7 @@ const GROUPS: Array<{ label: string; items: Array<{ id: Section; label: string; 
     items: [
       { id: 'policy', label: 'settings.policy', icon: 'shield' },
       { id: 'autonomy', label: 'nav.autonomy', icon: 'sparkles' },
+      { id: 'commitments', label: 'nav.commitments', icon: 'check' },
       { id: 'agents', label: 'settings.group.agents', icon: 'bot' },
       { id: 'channels', label: 'settings.channels', icon: 'plug' },
       { id: 'mcp', label: 'settings.mcp', icon: 'plug' },
@@ -269,6 +272,7 @@ export function SettingsView(props: {
             {section === 'team' && <TeamSection />}
             {section === 'policy' && <PolicySection actions={actions} />}
             {section === 'autonomy' && <AutonomySettingsView />}
+            {section === 'commitments' && <CommitmentLedgerView />}
             {section === 'agents' && <AgentsTab actions={actions} />}
             {section === 'channels' && <ChannelsSection />}
             {section === 'mcp' && <MCPSection actions={actions} settings={mcp} />}

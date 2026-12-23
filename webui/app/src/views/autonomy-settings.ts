@@ -191,6 +191,7 @@ export function normalizeAutonomyPolicy(meta: AssistantAutonomy): AutonomyPolicy
     daily_budget: 200_000,
     model_strategy: 'auto',
     external_actions: false,
+    auto_enqueue: false,
   }
   const p = meta?.policy
   if (!p) return base
@@ -210,6 +211,7 @@ export function normalizeAutonomyPolicy(meta: AssistantAutonomy): AutonomyPolicy
       ? p.model_strategy
       : base.model_strategy,
     external_actions: typeof p.external_actions === 'boolean' ? p.external_actions : base.external_actions,
+    auto_enqueue: typeof p.auto_enqueue === 'boolean' ? p.auto_enqueue : base.auto_enqueue,
   }
 }
 
@@ -232,8 +234,21 @@ export function normalizeProactiveDiagnostics(res: ProactiveDiagnosticsResponse)
   const material = diag?.material
   const rhythm = diag?.rhythm
   const delivery = res?.delivery
+  const autonomyRaw = res?.autonomy
+  const autonomy = autonomyRaw ? {
+    tempo: autonomyRaw.tempo ?? 'off',
+    effective_tempo: autonomyRaw.effective_tempo ?? autonomyRaw.tempo ?? 'off',
+    enabled: autonomyRaw.enabled === true,
+    paused: autonomyRaw.paused === true,
+    primary: autonomyRaw.primary !== false,
+    kinds: Array.isArray(autonomyRaw.kinds) ? autonomyRaw.kinds : [],
+    blockers: Array.isArray(autonomyRaw.blockers) ? autonomyRaw.blockers : [],
+    last_tick_at: typeof autonomyRaw.last_tick_at === 'number' ? autonomyRaw.last_tick_at : 0,
+    last_proposal_at: typeof autonomyRaw.last_proposal_at === 'number' ? autonomyRaw.last_proposal_at : 0,
+  } : undefined
   return {
     ok: res?.ok ?? true,
+    ...(autonomy ? { autonomy } : {}),
     diagnostics: {
       paused: diag?.paused === true,
       tempo: diag?.tempo ?? 'off',
