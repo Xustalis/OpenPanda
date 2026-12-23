@@ -124,6 +124,13 @@
 
 验证：`go build ./...`、`go vet ./...`、`go test ./...` 全绿（含 `internal/commitments`、`internal/proactive`、`internal/doctor` 新测试与 `internal/i18n` 键一致性）；`webui/app` `tsc --noEmit`、630 项单测、`npm run build` 通过；`bash scripts/check-docs.sh` 与 `make site-check`（52/52）通过。未复跑：完整 `make gate-all`（含 race 腿）与四项 TUI PTY 检查。
 
+### 第六轮（2026-12-23 · 发布门禁与打包干跑）
+
+- `make -k gate-all` exit 0：fmt-check、vet、staticcheck（2026.2.2，无发现）、govulncheck（0 可达漏洞）、build、build-variants、eval-assistant（红队 20 项 0 越权、SOUL 20/20、偏好对抗 8/8；未设置 `OPENPANDA_EVAL_EMBED_ENDPOINT`，真实嵌入器项跳过）、适配器契约 137 项（1 跳过）、安装回归 6 项、执行诊断 2 项、实时 DAG 指标 11 项、`go test ./...`、`race-focused`（core 336.5s、askengine 184.1s、webui/panel 359.2s、commander 35.8s 等实测通过）、`web-gate`（typecheck、630 项单测 0 失败、vite build）与四项 TUI PTY 契约全部通过。
+- 静态检查与站点：`go mod tidy -diff` 无输出、`scripts/check-actions-pinned.sh` OK、`scripts/check-docs.sh` OK、`make site-check` 52/52。
+- 打包与安装器干跑：`make package VERSION=0.0.0-test`（9 个归档 + `OpenPanda.app` + `checksums.txt`），`scripts/verify-release.sh 0.0.0-test` 全 OK，`scripts/check-macos-app.sh dist/OpenPanda.app --allow-unsigned` 全部检查通过（ad-hoc 签名），本地 HTTP `scripts/install.sh --no-service` 隔离 HOME 安装完成 SHA-256 校验与 `panda v0.0.0-test Constellation` 自检（测试包未签名，如实提示无 `checksums.txt.sig`）。
+- 未验证：真实发布密钥签名/公证、Windows 安装器（ISCC/signtool）、Windows/Linux 实机、真实多机与真实模型调用。
+
 ### Task 1: 文档版本漂移（V99 → V100）
 
 **Files:** `CHANGELOG.md`、`CHANGELOG.zh-CN.md`、`CHANGELOG.ja.md`、`CHANGELOG.es.md`、`CHANGELOG.de.md`
@@ -131,7 +138,7 @@
 五语 CHANGELOG 的 schema 行仍写 V99，而 `internal/storage/migrations.go` 已到 V100、`docs/status.md` 与 `CLAUDE.md` 已写 V100。
 
 - [x] **Step 1:** 五语同步改为 V100，并补上 V100 的索引清单
-- [ ] **Step 2:** `scripts/check-docs.sh` 与 `make site-check` 通过
+- [x] **Step 2:** `scripts/check-docs.sh` 与 `make site-check` 通过（2026-12-23 复核：`check-docs: OK`、`52/52 checks passed`）
 
 ### Task 2: 定位 `make gate` 的 race 偶发失败
 
