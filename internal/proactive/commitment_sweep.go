@@ -16,7 +16,10 @@ const commitmentSweepInterval = 5 * time.Minute
 
 // sweepCommitments extracts commitment candidates from recent conversation
 // turns, marks overdue items, and writes local follow-up drafts under the
-// journal root. It performs no outbound model or mail calls, and it is a no-op
+// journal root. Deterministic extraction always runs; when a routed model is
+// available and the tempo allows ephemeral_recheck, modelExtractCommitments
+// adds implicit promises the regexes miss for conversations whose text
+// changed since the last scan. It makes no outbound mail calls and is a no-op
 // when sessions are nil; callers still honour tempo/primary guards upstream.
 func (r *InnerMindRunner) sweepCommitments(ctx context.Context, now time.Time) {
 	if r == nil || r.db == nil || r.cfg.Sessions == nil {
@@ -47,6 +50,7 @@ func (r *InnerMindRunner) sweepCommitments(ctx context.Context, now time.Time) {
 	}
 	if len(sources) > 0 {
 		_, _ = commitments.ExtractAndStore(ctx, r.db, ledger, sources, now)
+		r.modelExtractCommitments(ctx, ledger, sources, now)
 	}
 	loc := r.locale()
 	tr := commitments.DraftTranslator(func(key string, pairs ...string) string { return i18n.Tf(loc, key, pairs...) })
