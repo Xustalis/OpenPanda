@@ -116,6 +116,13 @@
 
 验证：`go build ./...`、`go vet ./...`、`go test ./...` 全绿；`webui/app` `tsc --noEmit` 与 630 项单测通过。未复跑：完整 `make gate-all`（含 race）、`make site-check`、`scripts/check-docs.sh`、TUI PTY 检查。
 
+### 第五轮增量（2026-12-23 · 隐式承诺提取 + 承诺诊断）
+
+- `b1b20783` `feat(commitments): extract implicit commitments with a routed model` —— 模型辅助承诺提取：`internal/commitments/model_extract.go`（`BuildModelExtractPrompt`/`ParseModelExtractions`/`ExtractAndStoreWithModel`，`settings` 的 `commitments.model_scan` 内容哈希缓存）与 `internal/proactive/commitment_model.go`。确定性提取之后，当 `ResolveRouter` 可用且 tempo 允许 `ephemeral_recheck` 时，对内容哈希变化且最新的信源（每次最多 3 个）调用路由模型；提示词用 `memory.FenceData` 做数据围栏并先 `security.Redact`，系统提示要求严格 JSON 数组，解析器校验方向、清洗摘要（去邮箱/电话、拒 S0）、限幅置信度 0.35–0.78、解析 ISO/本地/自然语言期限，并对照确定性结果与账本已有摘要去重；候选一律经 `RecordExtracted` 记为 proposed。遵守信源暂停、`local_only`（非本地回退模型时跳过）、槽位时段与预算；被拒/失败的调用不写哈希，下次扫描重试；回复 `[]` 也写缓存避免重复计费。
+- `a7011120` `feat(doctor): report commitment ledger state` —— `internal/doctor/v020.go` 的 `commitmentChecks`：逾期（带未完成总数）、待确认候选、已跟踪未完成分别以说明性 `pass` 行输出；`internal/i18n/v020.go` 五语与 `webui/app/src/i18n` 五语同步 `doctor.commitments.*` 标签。
+
+验证：`go build ./...`、`go vet ./...`、`go test ./...` 全绿（含 `internal/commitments`、`internal/proactive`、`internal/doctor` 新测试与 `internal/i18n` 键一致性）；`webui/app` `tsc --noEmit`、630 项单测、`npm run build` 通过；`bash scripts/check-docs.sh` 与 `make site-check`（52/52）通过。未复跑：完整 `make gate-all`（含 race 腿）与四项 TUI PTY 检查。
+
 ### Task 1: 文档版本漂移（V99 → V100）
 
 **Files:** `CHANGELOG.md`、`CHANGELOG.zh-CN.md`、`CHANGELOG.ja.md`、`CHANGELOG.es.md`、`CHANGELOG.de.md`
