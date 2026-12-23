@@ -3282,6 +3282,7 @@ const ja: Messages = {
   "doctor.commitments.overdue": "期限超過の約束",
   "doctor.commitments.proposed": "確認待ちの約束候補",
   "doctor.commitments.open": "未完了の約束",
+  "doctor.commitments.deterministic_only": "モデル抽出は無効",
   "doctor.brain.ok": "ブレインリース有効",
   "doctor.brain.uninit": "ブレインリース未初期化",
   "doctor.budget.ok": "自律予算稼働中",

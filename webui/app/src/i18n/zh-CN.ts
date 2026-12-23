@@ -3282,6 +3282,7 @@ const zhCN: Messages = {
   "doctor.commitments.overdue": "承诺已逾期",
   "doctor.commitments.proposed": "承诺候选待确认",
   "doctor.commitments.open": "未完成承诺",
+  "doctor.commitments.deterministic_only": "模型提取未启用",
   "doctor.brain.ok": "主脑租约正常",
   "doctor.brain.uninit": "主脑租约尚未初始化",
   "doctor.budget.ok": "主动预算桶正常",

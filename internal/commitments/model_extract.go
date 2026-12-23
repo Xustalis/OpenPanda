@@ -103,8 +103,14 @@ func ExtractAndStoreWithModel(ctx context.Context, db *sql.DB, ledger *defense.C
 		if len([]rune(text)) < 8 {
 			continue
 		}
-		key := src.Kind + "|" + strings.TrimSpace(src.Ref)
 		hash := sha256Hex(text)
+		key := src.Kind + "|" + strings.TrimSpace(src.Ref)
+		if strings.TrimSpace(src.Ref) == "" {
+			// Sources without a stable reference (for example an ad-hoc
+			// CommitmentSources hook) must not share one cache entry: key them
+			// by their own content so a change in one is rescanned alone.
+			key = src.Kind + "|#" + hash[:16]
+		}
 		if prev, ok := state[key]; ok && prev.Hash == hash {
 			continue
 		}
@@ -248,14 +254,17 @@ func ParseModelExtractions(raw string, src Source, now time.Time, existing []str
 			counterparty = "对方"
 		}
 		conf := it.Confidence
-		if conf <= 0 || conf > 1 {
+		if conf == 0 {
+			// Omitted confidence: use a conservative default.
 			conf = 0.55
+		}
+		if conf < 0.35 || conf > 1 {
+			// The model itself is unsure (or the value is malformed): a guessed
+			// obligation is not recorded.
+			continue
 		}
 		if conf > 0.78 {
 			conf = 0.78
-		}
-		if conf < 0.35 {
-			conf = 0.35
 		}
 		seen[key] = true
 		out = append(out, Extracted{
@@ -364,6 +373,8 @@ func existingSummaries(ctx context.Context, db *sql.DB, src Source, text string,
 		add(c.Summary)
 	}
 	if db != nil && strings.TrimSpace(src.Ref) != "" {
+		// Ledger rows are keyed by source reference; a source without one
+		// only suppresses what the deterministic pass found in its own text.
 		rows, err := db.QueryContext(ctx,
 			`SELECT summary FROM commitment_ledger WHERE source_kind = ? AND source_ref = ? ORDER BY created_at DESC LIMIT ?`,
 			src.Kind, src.Ref, maxModelExisting)

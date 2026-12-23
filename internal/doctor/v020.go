@@ -78,7 +78,7 @@ func checkV020Assistant(cfg *config.Config) []Check {
 	defer db.Close()
 
 	out = append(out, autonomyChecks(cfg, db)...)
-	out = append(out, commitmentChecks(db)...)
+	out = append(out, commitmentChecks(cfg, db)...)
 
 	// Proactive budget / 429 silence check.
 	nowUnix := time.Now().Unix()
@@ -225,8 +225,10 @@ func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 // and the console see it: overdue items first (their local follow-up drafts
 // are already under the journal root), then proposals awaiting confirmation,
 // then the open total. An overdue promise is the user's business, not a
-// broken installation, so every line is a note (OK=true).
-func commitmentChecks(db *sql.DB) []Check {
+// broken installation, so every line is a note (OK=true). When commitments are
+// tracked but the schedule routes no model for the pass, one more note says the
+// extractor is deterministic-only.
+func commitmentChecks(cfg *config.Config, db *sql.DB) []Check {
 	if db == nil {
 		return nil
 	}
@@ -252,7 +254,28 @@ func commitmentChecks(db *sql.DB) []Check {
 	if len(out) == 0 && open > 0 {
 		out = append(out, pass("doctor.commitments.open", "count", strconv.Itoa(open)))
 	}
+	if cfg != nil && open > 0 {
+		auto := cfg.Assistant.Autonomy
+		auto.Normalize()
+		if auto.IsEnabled() && !commitmentModelRoutable(auto) {
+			out = append(out, pass("doctor.commitments.deterministic_only"))
+		}
+	}
 	return out
+}
+
+// commitmentModelRoutable reports whether the autonomy schedule can route the
+// model-assisted commitment pass at all: a slot for ephemeral_recheck, or a
+// fast model pool the purpose resolves to. Budgets, active hours and pauses
+// are checked live by the router and are not part of this static answer.
+func commitmentModelRoutable(auto config.AutonomyConfig) bool {
+	if _, ok := auto.Slot("ephemeral_recheck"); ok {
+		return true
+	}
+	if pool, ok := auto.ModelPools["fast"]; ok && len(pool.Members) > 0 {
+		return true
+	}
+	return false
 }
 
 // egressChecks surfaces the active egress pause list and per-source privacy

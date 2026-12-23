@@ -19,6 +19,7 @@ type fakeCompleter struct {
 	replies []string
 	errs    []error
 	prompts []string
+	replyFn func(user string) string
 }
 
 func (f *fakeCompleter) Complete(_ context.Context, _, user string) (string, error) {
@@ -27,6 +28,9 @@ func (f *fakeCompleter) Complete(_ context.Context, _, user string) (string, err
 	f.calls++
 	if i < len(f.errs) && f.errs[i] != nil {
 		return "", f.errs[i]
+	}
+	if f.replyFn != nil {
+		return f.replyFn(user), nil
 	}
 	if len(f.replies) == 0 {
 		return "[]", nil
@@ -77,6 +81,11 @@ func TestParseModelExtractionsValidatesAndSanitizes(t *testing.T) {
 	if len(dup) != 0 {
 		t.Fatalf("duplicate survived: %+v", dup)
 	}
+	// A reply wrapped in an object still contributes its array.
+	wrapped := ParseModelExtractions(`{"items":[{"counterparty":"老李","summary":"把合同寄给财务","direction":"i_owe","confidence":0.6}]}`, src, now, nil)
+	if len(wrapped) != 1 || wrapped[0].Summary != "把合同寄给财务" {
+		t.Fatalf("wrapped array = %+v", wrapped)
+	}
 }
 
 func TestParseModelExtractionsRejectsProseAndBadItems(t *testing.T) {
@@ -86,6 +95,8 @@ func TestParseModelExtractionsRejectsProseAndBadItems(t *testing.T) {
 		"no commitments here",
 		`[{"summary": "把报告交给财务", "direction": "unknown"}]`,
 		`[{"summary": "好的", "direction": "i_owe"}]`,
+		`[{"summary": "把报价单发给老李", "direction": "i_owe", "confidence": 0.1}]`,
+		`[{"summary": "把报价单发给老李", "direction": "i_owe", "confidence": 1.4}]`,
 		"[not json]",
 		"[]",
 		"",
@@ -286,5 +297,33 @@ func TestExtractAndStoreWithModelBoundsSourcesPerSweep(t *testing.T) {
 	_ = db.QueryRowContext(ctx, `SELECT group_concat(source_ref, ',') FROM (SELECT source_ref FROM commitment_ledger ORDER BY source_ref)`).Scan(&refs)
 	if refs != "sALPHA,sBETA" {
 		t.Fatalf("recorded refs = %q", refs)
+	}
+}
+
+func TestExtractAndStoreWithModelEmptyRefCachesIndependently(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	ledger := defense.NewCommitmentLedger(db)
+	a := Source{Kind: "chat", Ref: "", Counterparty: "甲", Text: "ALPHA 回头记得把报价单发给老李", Timestamp: now}
+	b := Source{Kind: "chat", Ref: "", Counterparty: "乙", Text: "BETA 回头记得把合同寄给财务", Timestamp: now.Add(time.Minute)}
+	fake := &fakeCompleter{replyFn: func(user string) string {
+		if strings.Contains(user, "ALPHA") {
+			return `[{"counterparty":"老李","summary":"把报价单发给老李","direction":"i_owe"}]`
+		}
+		return `[{"counterparty":"财务","summary":"把合同寄给财务","direction":"i_owe"}]`
+	}}
+	if out, err := ExtractAndStoreWithModel(ctx, db, ledger, []Source{a, b}, now, fake, ModelExtractionOptions{}); err != nil || len(out) != 2 || fake.calls != 2 {
+		t.Fatalf("first pass out=%d calls=%d err=%v", len(out), fake.calls, err)
+	}
+	assertCount(t, db, "commitment_ledger", 2)
+	// Unchanged content under empty refs is cached per source, not shared.
+	if _, err := ExtractAndStoreWithModel(ctx, db, ledger, []Source{a, b}, now.Add(time.Minute), fake, ModelExtractionOptions{}); err != nil || fake.calls != 2 {
+		t.Fatalf("unchanged empty-ref sources rescanned: calls=%d err=%v", fake.calls, err)
+	}
+	// Changing one source rescans only that one.
+	a.Text = "ALPHA 回头记得把报价单发给老李并跟进"
+	if _, err := ExtractAndStoreWithModel(ctx, db, ledger, []Source{a, b}, now.Add(2*time.Minute), fake, ModelExtractionOptions{}); err != nil || fake.calls != 3 {
+		t.Fatalf("changed empty-ref source calls=%d err=%v", fake.calls, err)
 	}
 }

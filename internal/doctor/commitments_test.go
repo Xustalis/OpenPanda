@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -26,14 +27,14 @@ func TestCommitmentChecksReportProposedOverdueAndOpen(t *testing.T) {
 	now := time.Now()
 	ledger := defense.NewCommitmentLedger(db).WithNow(func() time.Time { return now })
 	find := func(key string) (Check, bool) {
-		for _, c := range commitmentChecks(db) {
+		for _, c := range commitmentChecks(nil, db) {
 			if c.Key == key {
 				return c, true
 			}
 		}
 		return Check{}, false
 	}
-	if got := commitmentChecks(db); len(got) != 0 {
+	if got := commitmentChecks(nil, db); len(got) != 0 {
 		t.Fatalf("empty ledger should add no line: %+v", got)
 	}
 	if _, err := ledger.RecordExtracted(ctx, defense.Commitment{
@@ -76,12 +77,45 @@ func TestCommitmentChecksReportProposedOverdueAndOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := false
-	for _, c := range commitmentChecks(db2) {
+	for _, c := range commitmentChecks(nil, db2) {
 		if c.Key == "doctor.commitments.open" && c.OK && doctorCheckPairs(c, "count", "1") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("open line missing: %+v", commitmentChecks(db2))
+		t.Fatalf("open line missing: %+v", commitmentChecks(nil, db2))
+	}
+}
+
+func TestCommitmentChecksExplainDeterministicOnly(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	ledger := defense.NewCommitmentLedger(db)
+	if _, err := ledger.RecordExtracted(ctx, defense.Commitment{
+		Counterparty: "老李", Summary: "把报价单发给老李", Direction: defense.DirectionIOwe, SourceKind: "chat", SourceRef: "s1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Assistant.Autonomy = config.AutonomyConfig{Tempo: config.TempoLight}
+	has := func(checks []Check, key string) bool {
+		for _, c := range checks {
+			if c.Key == key && c.OK {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(commitmentChecks(cfg, db), "doctor.commitments.deterministic_only") {
+		t.Fatal("missing deterministic-only note without a slot")
+	}
+	cfg.Assistant.Autonomy.Slots = []config.AutonomySlot{{Purpose: "ephemeral_recheck", Model: "primary", Bucket: "work"}}
+	if has(commitmentChecks(cfg, db), "doctor.commitments.deterministic_only") {
+		t.Fatal("deterministic-only note shown with a configured slot")
+	}
+	cfg.Assistant.Autonomy.Slots = nil
+	cfg.Assistant.Autonomy.ModelPools = map[string]config.ModelPool{"fast": {Members: []config.PoolMember{{Model: "primary"}}}}
+	if has(commitmentChecks(cfg, db), "doctor.commitments.deterministic_only") {
+		t.Fatal("deterministic-only note shown with a fast model pool")
 	}
 }

@@ -3301,6 +3301,7 @@ const de: Messages = {
   "doctor.commitments.overdue": "Überfällige Zusagen",
   "doctor.commitments.proposed": "Zusagen warten auf Bestätigung",
   "doctor.commitments.open": "Offene Zusagen",
+  "doctor.commitments.deterministic_only": "Modellgestützte Extraktion aus",
   "doctor.brain.ok": "Brain-Lease aktiv",
   "doctor.brain.uninit": "Brain-Lease noch nicht initialisiert",
   "doctor.budget.ok": "Proaktiv-Budgets aktiv",

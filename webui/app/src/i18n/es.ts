@@ -3299,6 +3299,7 @@ const es: Messages = {
   "doctor.commitments.overdue": "Compromisos vencidos",
   "doctor.commitments.proposed": "Compromisos pendientes de confirmar",
   "doctor.commitments.open": "Compromisos abiertos",
+  "doctor.commitments.deterministic_only": "Extracción con modelo desactivada",
   "doctor.brain.ok": "Brain lease activo",
   "doctor.brain.uninit": "Brain lease aún sin inicializar",
   "doctor.budget.ok": "Presupuestos proactivos activos",
