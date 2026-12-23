@@ -13,6 +13,7 @@ import (
 	"errors"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,17 @@ var (
 	dueDateRe = regexp.MustCompile(`(\d{4})[-/](\d{1,2})[-/](\d{1,2})`)
 	dueCNRe   = regexp.MustCompile(`(\d{1,2})\s*月\s*(\d{1,2})\s*(?:日|号)`)
 	clockRe   = regexp.MustCompile(`(\d{1,2})[:：](\d{2})`)
+	// Relative deadlines: weekdays, weekend, whole-week and day phrases.
+	cnWeekdayRe  = regexp.MustCompile(`(下下|下个?|本|这个?|上)?(?:周|星期|礼拜)([一二三四五六日天1-7])`)
+	enWeekdayRe  = regexp.MustCompile(`(?i)\b(?:(next|this|last)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b`)
+	cnWeekendRe  = regexp.MustCompile(`(下下|下|本|这)?(?:个)?周末`)
+	enWeekendRe  = regexp.MustCompile(`(?i)\b(?:(next|this)\s+)?weekend\b`)
+	daysWithinRe = regexp.MustCompile(`(\d+|[一二两三四五六七八九十])\s*天内`)
+	endMonthRe   = regexp.MustCompile(`(?i)月(?:底|末)|end of (?:the )?month`)
+	// cnClockRe reads "下午三点", "明晚八点半" or "三点四十五分" without a
+	// colon. Period and minute are optional; a bare ambiguous "一点" (as in
+	// "有一点忙") is rejected in parseClock.
+	cnClockRe = regexp.MustCompile(`(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?\s*([0-9]{1,2}|[一二两三四五六七八九十]{1,3})\s*[点时](半|一刻|三刻|整|[0-5]?[0-9]|[一二两三四五六七八九十]{1,3})?分?`)
 	emailRe   = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	phoneRe   = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
 )
@@ -249,53 +261,353 @@ func counterpartyFor(s string) string {
 	return "对方"
 }
 
-// parseDue finds a date and optional clock in the sentence. Missing year or
-// month rolls forward from now. It returns 0 when no due date is present.
+// parseDue finds a date and optional clock in the sentence. It understands
+// absolute dates, Chinese month/day, weekday references ("周五前", "下周三",
+// "by Friday"), "本周/下周", "两天内", "月底", day words and Chinese or colon
+// clocks ("下午三点", "14:30", "明晚八点半"). Missing year or month rolls
+// forward from now. It returns 0 when no due date is present.
 func parseDue(s string, now time.Time) int64 {
+	loc := now.Location()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	t := time.Time{}
 	if m := dueDateRe.FindStringSubmatch(s); len(m) == 4 {
 		y, mo, d := atoi(m[1]), atoi(m[2]), atoi(m[3])
 		if y >= 2000 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 {
-			t = time.Date(y, time.Month(mo), d, 0, 0, 0, 0, now.Location())
+			t = time.Date(y, time.Month(mo), d, 0, 0, 0, 0, loc)
 		}
 	}
 	if t.IsZero() {
 		if m := dueCNRe.FindStringSubmatch(s); len(m) == 3 {
 			mo, d := atoi(m[1]), atoi(m[2])
 			if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 {
-				t = time.Date(now.Year(), time.Month(mo), d, 0, 0, 0, 0, now.Location())
+				t = time.Date(now.Year(), time.Month(mo), d, 0, 0, 0, 0, loc)
 				if t.Before(now.AddDate(0, 0, -1)) {
 					t = t.AddDate(1, 0, 0)
 				}
 			}
 		}
 	}
-	if !t.IsZero() {
-		if m := clockRe.FindStringSubmatch(s); len(m) == 3 {
-			hh, mm := atoi(m[1]), atoi(m[2])
-			if hh >= 0 && hh < 24 && mm >= 0 && mm < 60 {
-				t = t.Add(time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute)
+	if t.IsZero() {
+		if d, ok := relativeDay(s, now, dayStart, loc); ok {
+			t = d
+		}
+	}
+	if t.IsZero() {
+		return 0
+	}
+	if hh, mm, ok := parseClock(s); ok {
+		t = t.Add(time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute)
+	} else if hh, mm, ok := defaultClockFor(s); ok {
+		t = t.Add(time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute)
+	}
+	return t.Unix()
+}
+
+// weekdayIndex maps a time.Weekday to a Monday-based index (Mon=0 … Sun=6).
+func weekdayIndex(wd time.Weekday) int {
+	return (int(wd) + 6) % 7
+}
+
+// cnWeekdayIndex maps 一..六/日/天 and ISO digits 1..7 (7 = Sunday) to the
+// Monday-based index.
+func cnWeekdayIndex(ch string) (int, bool) {
+	switch ch {
+	case "一", "1":
+		return 0, true
+	case "二", "2":
+		return 1, true
+	case "三", "3":
+		return 2, true
+	case "四", "4":
+		return 3, true
+	case "五", "5":
+		return 4, true
+	case "六", "6":
+		return 5, true
+	case "日", "天", "7":
+		return 6, true
+	}
+	return 0, false
+}
+
+func enWeekdayIndex(name string) (int, bool) {
+	switch name {
+	case "monday":
+		return 0, true
+	case "tuesday":
+		return 1, true
+	case "wednesday":
+		return 2, true
+	case "thursday":
+		return 3, true
+	case "friday":
+		return 4, true
+	case "saturday":
+		return 5, true
+	case "sunday":
+		return 6, true
+	}
+	return 0, false
+}
+
+// relativeDay resolves a week or day phrase against now, anchored at local
+// midnight. A bare weekday means the next occurrence including today; 本/这
+// stays in this week, 下 in the next and 下下 in the one after.
+func relativeDay(s string, now, dayStart time.Time, loc *time.Location) (time.Time, bool) {
+	monday := dayStart.AddDate(0, 0, -weekdayIndex(now.Weekday()))
+	if m := cnWeekdayRe.FindStringSubmatch(s); len(m) == 3 {
+		if wd, ok := cnWeekdayIndex(m[2]); ok {
+			switch m[1] {
+			case "下下":
+				return monday.AddDate(0, 0, 14+wd), true
+			case "下", "下个":
+				return monday.AddDate(0, 0, 7+wd), true
+			case "本", "这", "这个":
+				return monday.AddDate(0, 0, wd), true
+			case "上":
+				return monday.AddDate(0, 0, -7+wd), true
+			default:
+				delta := wd - weekdayIndex(now.Weekday())
+				if delta < 0 {
+					delta += 7
+				}
+				return dayStart.AddDate(0, 0, delta), true
 			}
 		}
-		return t.Unix()
 	}
-	// Relative deadlines in the same sentence.
-	low := strings.ToLower(s)
-	for _, rel := range []struct {
-		re  string
-		dur time.Duration
-	}{
-		{"今天", 0}, {"今日", 0}, {"today", 0},
-		{"明天", 24 * time.Hour}, {"明日", 24 * time.Hour}, {"tomorrow", 24 * time.Hour},
-		{"后天", 48 * time.Hour}, {"两天内", 48 * time.Hour},
-		{"本周", 5 * 24 * time.Hour}, {"this week", 5 * 24 * time.Hour},
-		{"下周", 7 * 24 * time.Hour}, {"next week", 7 * 24 * time.Hour},
-	} {
-		if strings.Contains(low, rel.re) {
-			return now.Add(rel.dur).Unix()
+	if m := enWeekdayRe.FindStringSubmatch(s); len(m) == 3 {
+		if wd, ok := enWeekdayIndex(strings.ToLower(m[2])); ok {
+			switch strings.ToLower(m[1]) {
+			case "next":
+				return monday.AddDate(0, 0, 7+wd), true
+			case "this":
+				return monday.AddDate(0, 0, wd), true
+			case "last":
+				return monday.AddDate(0, 0, -7+wd), true
+			default:
+				delta := wd - weekdayIndex(now.Weekday())
+				if delta < 0 {
+					delta += 7
+				}
+				return dayStart.AddDate(0, 0, delta), true
+			}
 		}
 	}
-	return 0
+	thisSaturday := func(base time.Time, prefix string) (time.Time, bool) {
+		switch prefix {
+		case "下下":
+			return base.AddDate(0, 0, 14+5), true
+		case "下", "next":
+			return base.AddDate(0, 0, 7+5), true
+		case "本", "这", "this":
+			return base.AddDate(0, 0, 5), true
+		default:
+			delta := 5 - weekdayIndex(now.Weekday())
+			if delta < 0 {
+				delta += 7
+			}
+			return dayStart.AddDate(0, 0, delta), true
+		}
+	}
+	if m := cnWeekendRe.FindStringSubmatch(s); len(m) == 2 {
+		return thisSaturday(monday, m[1])
+	}
+	if m := enWeekendRe.FindStringSubmatch(s); len(m) == 2 {
+		return thisSaturday(monday, strings.ToLower(m[1]))
+	}
+	low := strings.ToLower(s)
+	// Whole-week phrases without a weekday resolve to that week's Friday.
+	for _, w := range []struct {
+		key    string
+		offset int
+	}{
+		{"下下周", 14}, {"next next week", 14},
+		{"下周", 7}, {"下星期", 7}, {"next week", 7},
+		{"本周", 0}, {"这周", 0}, {"本星期", 0}, {"this week", 0},
+	} {
+		if strings.Contains(low, w.key) {
+			return monday.AddDate(0, 0, w.offset+4), true
+		}
+	}
+	if m := daysWithinRe.FindStringSubmatch(s); len(m) == 2 {
+		if n, ok := cnNumber(m[1]); ok && n > 0 && n <= 365 {
+			return dayStart.AddDate(0, 0, n), true
+		}
+	}
+	if endMonthRe.MatchString(low) {
+		return time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, loc), true
+	}
+	for _, w := range []struct {
+		keys []string
+		days int
+	}{
+		{[]string{"今早", "今晚", "今天", "今日", "today"}, 0},
+		{[]string{"明早", "明晚", "明天", "明日", "tomorrow"}, 1},
+		{[]string{"大后天"}, 3},
+		{[]string{"后天"}, 2},
+		{[]string{"昨天"}, -1},
+	} {
+		for _, k := range w.keys {
+			if strings.Contains(low, k) {
+				return dayStart.AddDate(0, 0, w.days), true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// periodBefore returns a Chinese time-of-day word immediately before idx.
+func periodBefore(s string, idx int) string {
+	prefix := strings.TrimRight(s[:idx], " \t")
+	for _, p := range []struct{ suffix, norm string }{
+		{"凌晨", "凌晨"}, {"早上", "早上"}, {"早晨", "早上"}, {"上午", "上午"},
+		{"中午", "中午"}, {"下午", "下午"}, {"傍晚", "傍晚"},
+		{"晚上", "晚上"}, {"夜里", "晚上"},
+		// 今晚/明晚 and 今早/明早 already carry the day and the time of day.
+		{"今晚", "晚上"}, {"明晚", "晚上"}, {"今早", "早上"}, {"明早", "早上"},
+	} {
+		if strings.HasSuffix(prefix, p.suffix) {
+			return p.norm
+		}
+	}
+	return ""
+}
+
+func applyPeriod(period string, hh int) int {
+	switch period {
+	case "凌晨", "早上", "早晨", "上午":
+		if hh == 12 {
+			return 0
+		}
+	case "中午":
+		if hh >= 1 && hh <= 5 {
+			return hh + 12
+		}
+	case "下午", "傍晚", "晚上", "夜里":
+		if hh >= 1 && hh < 12 {
+			return hh + 12
+		}
+	}
+	return hh
+}
+
+// parseClock extracts a 24h clock time from either HH:MM or a Chinese
+// "下午三点半" style expression.
+func parseClock(s string) (int, int, bool) {
+	if loc := clockRe.FindStringSubmatchIndex(s); loc != nil {
+		hh := atoi(s[loc[2]:loc[3]])
+		mm := atoi(s[loc[4]:loc[5]])
+		hh = applyPeriod(periodBefore(s, loc[0]), hh)
+		if hh >= 0 && hh < 24 && mm >= 0 && mm < 60 {
+			return hh, mm, true
+		}
+	}
+	loc := cnClockRe.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return 0, 0, false
+	}
+	period := ""
+	if loc[2] >= 0 {
+		period = strings.TrimSpace(s[loc[2]:loc[3]])
+	}
+	if period == "" {
+		period = periodBefore(s, loc[0])
+	}
+	hourStr := strings.TrimSpace(s[loc[4]:loc[5]])
+	minStr := ""
+	if loc[6] >= 0 {
+		minStr = strings.TrimSpace(s[loc[6]:loc[7]])
+	}
+	// "有一点忙" must not become 01:00: a Chinese bare "一点" with no period
+	// and no minute cue is not treated as a clock.
+	if period == "" && minStr == "" && hourStr == "一" {
+		return 0, 0, false
+	}
+	hh, ok := cnNumber(hourStr)
+	if !ok {
+		return 0, 0, false
+	}
+	mm := 0
+	switch minStr {
+	case "", "整":
+	case "半":
+		mm = 30
+	case "一刻":
+		mm = 15
+	case "三刻":
+		mm = 45
+	default:
+		v, ok := cnNumber(minStr)
+		if !ok {
+			return 0, 0, false
+		}
+		mm = v
+	}
+	hh = applyPeriod(period, hh)
+	if hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, 0, false
+	}
+	return hh, mm, true
+}
+
+// defaultClockFor supplies the conventional time for evening/morning phrases
+// that carry a day word but no explicit hour.
+func defaultClockFor(s string) (int, int, bool) {
+	low := strings.ToLower(s)
+	switch {
+	case strings.Contains(low, "今晚") || strings.Contains(low, "明晚"):
+		return 20, 0, true
+	case strings.Contains(low, "今早") || strings.Contains(low, "明早") ||
+		strings.Contains(low, "明天早上") || strings.Contains(low, "明天上午"):
+		return 9, 0, true
+	}
+	return 0, 0, false
+}
+
+// cnNumber parses 0–99 in ASCII digits or Chinese numerals ("三", "十",
+// "十五", "二十", "四十五").
+func cnNumber(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		return n, true
+	}
+	digits := map[rune]int{'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	if before, after, found := strings.Cut(s, "十"); found {
+		tens := 1
+		if before != "" {
+			r := []rune(before)
+			if len(r) != 1 {
+				return 0, false
+			}
+			d, ok := digits[r[0]]
+			if !ok {
+				return 0, false
+			}
+			tens = d
+		}
+		ones := 0
+		if after != "" {
+			r := []rune(after)
+			if len(r) != 1 {
+				return 0, false
+			}
+			d, ok := digits[r[0]]
+			if !ok {
+				return 0, false
+			}
+			ones = d
+		}
+		return tens*10 + ones, true
+	}
+	if runes := []rune(s); len(runes) == 1 {
+		if d, ok := digits[runes[0]]; ok {
+			return d, true
+		}
+	}
+	return 0, false
 }
 
 func atoi(s string) int {
