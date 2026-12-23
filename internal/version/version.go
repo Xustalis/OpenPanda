@@ -14,18 +14,15 @@ package version
 // carrying this version does not establish that the tag has been published.
 var Version = "0.2.0"
 
-// Codename is the release line's thematic name — "Constellation": the fleet
-// drawn as one sky. The workspace page renders every device as a plate on a
-// live topology map keyed by hop count, same-project tasks fly in parallel
-// through path-scoped lanes and isolated worktrees, and the console
-// consolidates into the single place that constellation is commanded from.
-// v0.1.0 opened this line and the patches keep it: the same shape, with the
-// entry dialects, the terminal roster, the atomic store, the work-dir breadth
-// rule, the conversation permission modes, the acceptance contracts, a console
-// that stays live and cheap, and now the workspace map, the evidence-based
-// completion judge, the clarification cards and the thread dock, added on top.
+// Codename is the release line's thematic name — "Cynosure": the classical
+// name for the North Star, and for the person or centre others steer by.
+// v0.1.x (Constellation) drew the fleet as one sky; v0.2.0 puts a personal
+// cognitive and action engine at its centre — ten-year memory tiers in a
+// readable Vault, hybrid recall, tempo-gated autonomous work, a causal
+// calendar and commitment ledger, and a living partner that keeps the course
+// on the devices you already own.
 // Surfaced by `panda version` and /api/version; not part of the semver itself.
-var Codename = "Constellation"
+var Codename = "Cynosure"
 
 // ReleaseDate is the day this release line shipped, "2006-01-02". It is the
 // one field of the release identity the build cannot derive — a binary knows
@@ -91,7 +88,7 @@ func ProvenanceClass() string {
 var ReleasePubKey = "a84a556bd45ee7743437d7b9b0c4f6e0df34c496f639b5a045d5de484f128560"
 
 // Display returns the human-facing release identity — "v0.2.0
-// Constellation" —
+// Cynosure" —
 // for anywhere the build introduces itself to a user. Version alone stays
 // the semver used for comparisons, archive names, and wire fields.
 func Display() string {

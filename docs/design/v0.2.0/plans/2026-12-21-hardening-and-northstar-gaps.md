@@ -130,6 +130,7 @@
 - 静态检查与站点：`go mod tidy -diff` 无输出、`scripts/check-actions-pinned.sh` OK、`scripts/check-docs.sh` OK、`make site-check` 52/52。
 - 打包与安装器干跑：`make package VERSION=0.0.0-test`（9 个归档 + `OpenPanda.app` + `checksums.txt`），`scripts/verify-release.sh 0.0.0-test` 全 OK，`scripts/check-macos-app.sh dist/OpenPanda.app --allow-unsigned` 全部检查通过（ad-hoc 签名），本地 HTTP `scripts/install.sh --no-service` 隔离 HOME 安装完成 SHA-256 校验与 `panda v0.0.0-test Constellation` 自检（测试包未签名，如实提示无 `checksums.txt.sig`）。
 - 未验证：真实发布密钥签名/公证、Windows 安装器（ISCC/signtool）、Windows/Linux 实机、真实多机与真实模型调用。
+- **版本代号**：2026-12-23 决定把 v0.2.0 的代号从沿用 0.1.x 的 **Constellation** 改为 **Cynosure**（现成英文词：北极星的古典称呼，也指引路人与被仰望的中心）；同步 `internal/version/version.go`、五语 README、状态与产品文档，历史 0.1.x 记录保持 Constellation。
 
 ### Task 1: 文档版本漂移（V99 → V100）
 

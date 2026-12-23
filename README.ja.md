@@ -185,7 +185,7 @@ panda pair <peer-address>   # 相手側で `panda pair confirm` を実行して�
 
 | バージョン | テーマ |
 |---|---|
-| **v0.2.0**（開発中）— "Constellation" | キュレーション記憶階層と由来ゲート、自律スケジュールと静かな受信箱、Living Partner、ピアサークル／グループ、コンソール UI 刷新（スキーマ 100）。 |
+| **v0.2.0**（開発中）— "Cynosure" | キュレーション記憶階層と由来ゲート、自律スケジュールと静かな受信箱、Living Partner、ピアサークル／グループ、コンソール UI 刷新（スキーマ 100）。 |
 | **v0.1.7** — "Constellation" | 会話目標のラウンド横断再開、プランの事前確認、TaskSync の端末認可と署名付き配信（スキーマ 77）。 |
 | **v0.1.6** — "Constellation" | 完了と復旧の整合性、ステージ受入契約、クリティカルパス優先、Claude Code リレー検出、ハードピン分離、統合コンソール、Go 1.26.11 下限。 |
 | **v0.1.5** — "Constellation" | 単一 `network.exposure_mode` スイッチ（既定 loopback）、`verification: unverified` 明示、ローカル高速経路、エージェント実行設定ホットリロード、9 ページ公式サイト。 |

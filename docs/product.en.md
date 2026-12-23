@@ -20,7 +20,7 @@ Panda's choice is to **bring back cross-device work as one job, using agents you
 
 Desktop and mesh improvements are prioritized by how much they help that path. In the long run, we believe distributed intelligence emerges from collaboration across the nodes people actually own rather than a single cloud data center; satellites and larger intermittent-link networks represent the engineering limit of that same problem and remain long-term directions, not v0.1.x deployment commitments.
 
-## v0.2.0: memory, autonomous work and a living partner (unreleased)
+## v0.2.0 "Cynosure": memory, autonomous work and a living partner (unreleased)
 
 The v0.1.x line is define → execute → verify. v0.2.0 adds four groups of capability on top of it.
 
