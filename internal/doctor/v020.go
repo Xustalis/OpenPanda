@@ -78,6 +78,7 @@ func checkV020Assistant(cfg *config.Config) []Check {
 	defer db.Close()
 
 	out = append(out, autonomyChecks(cfg, db)...)
+	out = append(out, commitmentChecks(db)...)
 
 	// Proactive budget / 429 silence check.
 	nowUnix := time.Now().Unix()
@@ -217,6 +218,40 @@ func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 		}
 	}
 	out = append(out, egressChecks(db)...)
+	return out
+}
+
+// commitmentChecks reports the extracted commitment ledger the way the sweep
+// and the console see it: overdue items first (their local follow-up drafts
+// are already under the journal root), then proposals awaiting confirmation,
+// then the open total. An overdue promise is the user's business, not a
+// broken installation, so every line is a note (OK=true).
+func commitmentChecks(db *sql.DB) []Check {
+	if db == nil {
+		return nil
+	}
+	var table string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='commitment_ledger'`).Scan(&table); err != nil || table != "commitment_ledger" {
+		return nil
+	}
+	var open, proposed, overdue int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM commitment_ledger WHERE status IN ('proposed','draft','confirmed','waiting_other','overdue')`).Scan(&open); err != nil {
+		return nil
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM commitment_ledger WHERE status='proposed'`).Scan(&proposed)
+	_ = db.QueryRow(
+		`SELECT COUNT(*) FROM commitment_ledger WHERE status='overdue' OR (due_at > 0 AND due_at < ? AND status IN ('confirmed','waiting_other'))`,
+		time.Now().Unix()).Scan(&overdue)
+	var out []Check
+	if overdue > 0 {
+		out = append(out, pass("doctor.commitments.overdue", "count", strconv.Itoa(overdue), "open", strconv.Itoa(open)))
+	}
+	if proposed > 0 {
+		out = append(out, pass("doctor.commitments.proposed", "count", strconv.Itoa(proposed)))
+	}
+	if len(out) == 0 && open > 0 {
+		out = append(out, pass("doctor.commitments.open", "count", strconv.Itoa(open)))
+	}
 	return out
 }
 
