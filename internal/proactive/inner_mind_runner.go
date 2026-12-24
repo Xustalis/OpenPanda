@@ -167,8 +167,10 @@ type peerNoteRow struct {
 
 type dueCommitmentRow struct {
 	ID           string
+	Status       string
 	Counterparty string
 	Summary      string
+	SourceKind   string
 	DueAt        int64
 }
 
@@ -180,17 +182,26 @@ type pendingCardRow struct {
 	WhyJSON string
 }
 
-// listDueCommitments returns confirmed commitments whose due time falls in the
-// next 24 hours. They are first-party, explicit and time-bound, so they are a
-// grounded high-confidence reminder source that light tempo may deliver.
+// listDueCommitments returns confirmed commitments due within 24 hours,
+// overdue commitments, waiting_other commitments stalled >3 days, and the
+// newest proposed commitments needing confirmation.
 func (r *InnerMindRunner) listDueCommitments(ctx context.Context, now time.Time) []dueCommitmentRow {
 	if r.db == nil {
 		return nil
 	}
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT commitment_id, counterparty, summary, due_at FROM commitment_ledger
-		 WHERE status='confirmed' AND due_at>? AND due_at<=? ORDER BY due_at ASC LIMIT 10`,
-		now.Unix(), now.Add(commitmentUpcomingWindow).Unix())
+		`SELECT commitment_id, status, counterparty, summary, source_kind, due_at FROM commitment_ledger
+		 WHERE (status='confirmed' AND due_at>? AND due_at<=?)
+		    OR (status='overdue')
+		    OR (status='waiting_other' AND waiting_since>0 AND waiting_since<=?)
+		    OR (status='proposed' AND created_at<=?)
+		 ORDER BY
+		   CASE status WHEN 'overdue' THEN 0 WHEN 'confirmed' THEN 1 WHEN 'waiting_other' THEN 2 ELSE 3 END,
+		   CASE WHEN due_at>0 THEN due_at ELSE 9999999999 END ASC
+		 LIMIT 12`,
+		now.Unix(), now.Add(commitmentUpcomingWindow).Unix(),
+		now.Add(-72*time.Hour).Unix(),
+		now.Add(-2*time.Hour).Unix())
 	if err != nil {
 		return nil
 	}
@@ -198,7 +209,7 @@ func (r *InnerMindRunner) listDueCommitments(ctx context.Context, now time.Time)
 	var out []dueCommitmentRow
 	for rows.Next() {
 		var c dueCommitmentRow
-		if rows.Scan(&c.ID, &c.Counterparty, &c.Summary, &c.DueAt) == nil && strings.TrimSpace(c.ID) != "" {
+		if rows.Scan(&c.ID, &c.Status, &c.Counterparty, &c.Summary, &c.SourceKind, &c.DueAt) == nil && strings.TrimSpace(c.ID) != "" {
 			out = append(out, c)
 		}
 	}
@@ -228,7 +239,7 @@ func (r *InnerMindRunner) listAnnounceableCards(ctx context.Context, seen map[st
 	}
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT card_id, kind, title, summary, why_json FROM proactive_cards
-		 WHERE status='pending' AND expires_at>? ORDER BY created_at ASC LIMIT 16`, now.Unix())
+		 WHERE status='pending' AND expires_at>? AND (snoozed_until=0 OR snoozed_until<=?) ORDER BY created_at ASC LIMIT 16`, now.Unix(), now.Unix())
 	if err != nil {
 		return nil
 	}
@@ -690,25 +701,68 @@ func (r *InnerMindRunner) pickCandidate(
 		}
 	}
 
-	// Priority 1.8: Confirmed commitments coming due within 24 hours.
+	// Priority 1.8: Confirmed/overdue/waiting commitments and unconfirmed proposed candidates.
 	for _, c := range r.listDueCommitments(ctx, now) {
+		if c.SourceKind == "imap_readonly" && !r.sourceAllowed(ctx, "imap_readonly") {
+			continue
+		}
 		key := fmt.Sprintf("proactive:commit:%s:%d", c.ID, c.DueAt)
+		if c.Status != "" && c.Status != "confirmed" {
+			key = fmt.Sprintf("proactive:commit:%s:%s:%d", c.Status, c.ID, c.DueAt)
+		}
 		if seen[key] {
 			continue
 		}
-		when := time.Unix(c.DueAt, 0).In(now.Location()).Format("2006-01-02 15:04")
 		counterparty := strings.TrimSpace(c.Counterparty)
 		if counterparty == "" {
 			counterparty = "对方"
 		}
 		summary := strings.TrimSpace(c.Summary)
+		when := ""
+		if c.DueAt > 0 {
+			when = time.Unix(c.DueAt, 0).In(now.Location()).Format("2006-01-02 15:04")
+		}
+		var promptCtx, fallback string
+		switch c.Status {
+		case "proposed":
+			// Never present an unconfirmed/extracted candidate as a confirmed promise.
+			if when != "" {
+				promptCtx = fmt.Sprintf("系统提取到一条待用户确认的候选承诺（尚未确认）：对象「%s」，内容「%s」，参考时间 %s。请轻声询问用户是否要记入承诺账本，明确说明这是待确认候选，不要当成已承诺。", counterparty, summary, when)
+				fallback = fmt.Sprintf("我提取到一条待确认的承诺候选（尚未生效）：与「%s」相关的「%s」（参考时间 %s），需要帮你确认记录吗？", counterparty, summary, when)
+			} else {
+				promptCtx = fmt.Sprintf("系统提取到一条待用户确认的候选承诺（尚未确认）：对象「%s」，内容「%s」。请轻声询问用户是否要记入承诺账本，明确说明这是待确认候选，不要当成已承诺。", counterparty, summary)
+				fallback = fmt.Sprintf("我提取到一条待确认的承诺候选（尚未生效）：与「%s」相关的「%s」，需要帮你确认记录吗？", counterparty, summary)
+			}
+		case "waiting_other":
+			if when != "" {
+				promptCtx = fmt.Sprintf("有一条已确认的等待对方回复的承诺已超过 3 天未动静：对象「%s」，内容「%s」，原定时间 %s。请用自然的一句话提醒用户是否需要跟进。", counterparty, summary, when)
+				fallback = fmt.Sprintf("等待「%s」回复的承诺「%s」（%s）已超过 3 天没有进展，要我帮你拟一条跟进吗？", counterparty, summary, when)
+			} else {
+				promptCtx = fmt.Sprintf("有一条已确认的等待对方回复的承诺已超过 3 天未动静：对象「%s」，内容「%s」。请用自然的一句话提醒用户是否需要跟进。", counterparty, summary)
+				fallback = fmt.Sprintf("等待「%s」回复的承诺「%s」已超过 3 天没有进展，要我帮你拟一条跟进吗？", counterparty, summary)
+			}
+		case "overdue":
+			if when != "" {
+				promptCtx = fmt.Sprintf("用户之前确认过一个已逾期的承诺：对象「%s」，内容「%s」，原定时间 %s。请用自然的一句话温柔提醒用户处理或更新状态，不要责备。", counterparty, summary, when)
+				fallback = fmt.Sprintf("此前确认的承诺「%s」（对象：%s，原定 %s）已逾期，需要现在处理或调整状态吗？", summary, counterparty, when)
+			} else {
+				promptCtx = fmt.Sprintf("用户之前确认过一个已逾期的承诺：对象「%s」，内容「%s」。请用自然的一句话温柔提醒用户处理或更新状态，不要责备。", counterparty, summary)
+				fallback = fmt.Sprintf("此前确认的承诺「%s」（对象：%s）已逾期，需要现在处理或调整状态吗？", summary, counterparty)
+			}
+		default:
+			if when == "" {
+				when = "近期"
+			}
+			promptCtx = fmt.Sprintf("用户之前确认过一个承诺：对象是「%s」，内容是「%s」，时间点是 %s。请用自然的一句话提醒用户这件事，不要编造。", counterparty, summary, when)
+			fallback = i18n.Tf(r.locale(), "partner.commitment", "time", when, "counterparty", counterparty, "summary", summary)
+		}
 		return &outreachCandidate{
 			idempotencyKey: key,
 			purpose:        "ephemeral_recheck",
 			initiativeKind: innerlife.InitiativeReminderHighConfidence,
 			sourceKind:     "commitment",
-			promptContext:  fmt.Sprintf("用户之前确认过一个承诺：对象是「%s」，内容是「%s」，时间点是 %s。请用自然的一句话提醒用户这件事，不要编造。", counterparty, summary, when),
-			fallbackText:   i18n.Tf(r.locale(), "partner.commitment", "time", when, "counterparty", counterparty, "summary", summary),
+			promptContext:  promptCtx,
+			fallbackText:   fallback,
 		}
 	}
 

@@ -657,7 +657,7 @@ func (m tuiModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		if m.mode == modeAsking {
-			return m.interrupt()
+			return m.interrupt(false)
 		}
 		m.quitting = true
 		return m, tea.Quit
@@ -715,9 +715,9 @@ func (m tuiModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.ta.SetHeight(1)
 				return m, nil
 			}
-			// interrupt() drains the pending queue, so Esc on an empty box is
+			// interrupt(false) drains the pending queue, so Esc on an empty box is
 			// the harness-standard "stop, and run what I already queued".
-			return m.interrupt()
+			return m.interrupt(false)
 		}
 		if msg.Type == tea.KeyEnter {
 			if text := strings.TrimSpace(m.ta.Value()); text != "" {
@@ -829,19 +829,23 @@ func (m tuiModel) startFromSplash() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// interrupt answers Esc/Ctrl-C during a turn. It releases this front end from
-// the ask and signals cancellation.
+// interrupt answers Esc/Ctrl-C (preempt=false) or Ctrl+X preemption
+// (preempt=true) during a turn. It releases this front end from the ask and
+// signals cancellation.
 //
-// Pressing twice inside interruptWindow quits. That is the escape hatch for the
-// case where nothing can be released at all, and it is what keeps a wedged
-// turn from trapping the user in the program.
-func (m tuiModel) interrupt() (tea.Model, tea.Cmd) {
-	now := time.Now()
-	if !m.lastInterrupt.IsZero() && now.Sub(m.lastInterrupt) < interruptWindow {
-		m.quitting = true
-		return m, tea.Quit
+// Pressing Esc/Ctrl-C twice inside interruptWindow quits. That is the escape
+// hatch for the case where nothing can be released at all, and it is what
+// keeps a wedged turn from trapping the user in the program. Preemption never
+// triggers or arms the double-tap quit window.
+func (m tuiModel) interrupt(preempt bool) (tea.Model, tea.Cmd) {
+	if !preempt {
+		now := time.Now()
+		if !m.lastInterrupt.IsZero() && now.Sub(m.lastInterrupt) < interruptWindow {
+			m.quitting = true
+			return m, tea.Quit
+		}
+		m.lastInterrupt = now
 	}
-	m.lastInterrupt = now
 
 	if m.stream == nil {
 		note := block{kind: blockNote, body: i18n.T(m.loc, "tui.turn.busy")}
@@ -1013,7 +1017,7 @@ func (m tuiModel) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if hit := m.askingButtonHit(msg.X, msg.Y); hit >= 0 {
 			switch hit {
 			case 0: // Stop
-				return m.interrupt()
+				return m.interrupt(false)
 			case 1: // Steer / Inject
 				text := strings.TrimSpace(m.ta.Value())
 				if text != "" {
@@ -1260,8 +1264,9 @@ func (m tuiModel) sendTurnInput(text string) (tea.Model, tea.Cmd) {
 
 // injectQueued is the Ctrl+X gesture: lead with this line. It splices to the
 // head of the same queue rather than opening a side channel, so anything typed
-// after it keeps its place behind it, and then interrupts — interrupt() drains
-// the queue, so the line just spliced becomes the very next turn.
+// after it keeps its place behind it, and then interrupts — interrupt(true)
+// drains the queue without arming or firing double-tap quit, so the line just
+// spliced becomes the very next turn.
 //
 // With no turn in flight there is nothing to preempt: the line is simply
 // submitted, which is what the user meant.
@@ -1275,12 +1280,17 @@ func (m tuiModel) injectQueued(text string) (tea.Model, tea.Cmd) {
 	if m.stream == nil {
 		return m.submit(text)
 	}
+	if len(m.pendingInputs) >= pendingMax {
+		m.ta.SetValue(text)
+		blk := block{kind: blockError, body: i18n.Tf(m.loc, "tui.queue.full", "n", strconv.Itoa(pendingMax))}
+		return m, m.printBlock(blk)
+	}
 	m.pendingInputs = append([]string{text}, m.pendingInputs...)
 	blk := block{
 		kind: blockNote,
 		body: m.th.accent.Render("⚡ ") + i18n.Tf(m.loc, "tui.queue.injecting", "text", text),
 	}
-	nm, interruptCmd := m.interrupt()
+	nm, interruptCmd := m.interrupt(true)
 	return nm, tea.Batch(interruptCmd, m.printBlock(blk))
 }
 

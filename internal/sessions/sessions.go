@@ -144,6 +144,61 @@ type Turn struct {
 	// CreatedAt/UpdatedAt cannot express. Zero on transcripts written before
 	// the field existed — readers fall back to the session stamps there.
 	TS int64 `json:"ts,omitempty"`
+	// Intelligence holds compact, privacy-safe, display-only attribution for
+	// an assistant reply (recalled memories, active personal context counts,
+	// routing rationale, loaded skills, and optional collision note). Excluded
+	// from model replay and capped before persisting.
+	Intelligence *TurnIntelligence `json:"intelligence,omitempty"`
+}
+
+// TurnIntelligence captures why the assistant answered the way it did on one
+// turn without leaking S0 material or replaying metadata back to the model.
+type TurnIntelligence struct {
+	RecalledMemories []RecalledRef `json:"recalled_memories,omitempty"`
+	ActiveContext    ContextCounts `json:"active_context,omitempty"`
+	RouteRationale   RouteSummary  `json:"route_rationale,omitempty"`
+	SkillsLoaded     []string      `json:"skills_loaded,omitempty"`
+	DeepRecallUsed   bool          `json:"deep_recall_used,omitempty"`
+	MemoryTokens     int           `json:"memory_tokens,omitempty"`
+	CollisionNote    *CollisionRef `json:"collision_note,omitempty"`
+}
+
+// RecalledRef identifies one memory entry that influenced a reply.
+type RecalledRef struct {
+	ID      string  `json:"id"`
+	Title   string  `json:"title"`
+	Subject string  `json:"subject,omitempty"`
+	Kind    string  `json:"kind,omitempty"`
+	Score   float64 `json:"score,omitempty"`
+	Source  string  `json:"source,omitempty"` // fts | vec | trigger | journal | deep | unresolved
+	Private bool    `json:"private,omitempty"`
+}
+
+// ContextCounts summarizes non-message personal context injected into a turn.
+type ContextCounts struct {
+	Commitments  int `json:"commitments,omitempty"`
+	Intents      int `json:"intents,omitempty"`
+	Calendar     int `json:"calendar,omitempty"`
+	PendingCards int `json:"pending_cards,omitempty"`
+	Todos        int `json:"todos,omitempty"`
+	Reminders    int `json:"reminders,omitempty"`
+}
+
+// RouteSummary records which model path answered a turn and why.
+type RouteSummary struct {
+	Model        string `json:"model,omitempty"`
+	Pool         string `json:"pool,omitempty"`
+	FastPath     bool   `json:"fast_path,omitempty"`
+	FallbackFrom string `json:"fallback_from,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// CollisionRef captures an optional cross-domain insight paired with a turn.
+type CollisionRef struct {
+	Trigger    string  `json:"trigger,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
+	Text       string  `json:"text,omitempty"`
+	ProposalID string  `json:"proposal_id,omitempty"`
 }
 
 const (

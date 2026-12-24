@@ -130,6 +130,66 @@ func TestBriefAuditRecordsTaskID(t *testing.T) {
 	if rows != 1 {
 		t.Fatalf("audit rows = %d, want 1", rows)
 	}
+	// Repeating CompileWithAudit for the same task_id (e.g. supervision round 2)
+	// must not insert duplicate audit rows.
+	if _, _, err := bc.CompileWithAudit(ctx, "task-1", "demo", "build"); err != nil {
+		t.Fatalf("second CompileWithAudit: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM brief_applied_prefs WHERE task_id = 'task-1'`).Scan(&rows); err != nil {
+		t.Fatalf("recount audit rows: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("audit rows after repeat = %d, want 1", rows)
+	}
+}
+
+func TestBriefAuditMergesNewPrefsOnRepeatRound(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := memory.NewLongTermStore(db)
+	bc := NewBriefCompiler(st).WithAuditDB(db)
+	e1 := seedEntry(t, st, "project:demo", "demo.build", "Demo build uses go build ./...", true)
+	e2 := seedEntry(t, st, "project:demo", "demo.lint", "Demo lint uses staticcheck ./...", true)
+
+	if _, _, err := bc.CompileWithAudit(ctx, "task-merge", "demo", "build"); err != nil {
+		t.Fatalf("round 1 CompileWithAudit: %v", err)
+	}
+	if _, _, err := bc.CompileWithAudit(ctx, "task-merge", "demo", "lint"); err != nil {
+		t.Fatalf("round 2 CompileWithAudit: %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM brief_applied_prefs WHERE task_id = 'task-merge'`).Scan(&count); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("audit rows = %d, want 1", count)
+	}
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT fact_ids_json FROM brief_applied_prefs WHERE task_id = 'task-merge'`).Scan(&raw); err != nil {
+		t.Fatalf("read fact_ids_json: %v", err)
+	}
+	if !strings.Contains(raw, e1.EntryID) || !strings.Contains(raw, e2.EntryID) {
+		t.Fatalf("merged fact_ids_json = %s, want both %s and %s", raw, e1.EntryID, e2.EntryID)
+	}
+}
+
+func TestFocusedBriefQueryPreservesIntentFromExecutionFrame(t *testing.T) {
+	longHeader := "[execution context]\n" +
+		"task: Fix gateway timeout\n" +
+		"project: demo\n" +
+		"workspace: /Users/dev/very/long/path/" + strings.Repeat("nested/", 40) + "\n\n" +
+		"[attempt environment baseline — not current verification]\n" +
+		strings.Repeat("go version go1.26 darwin/arm64\n", 15) + "\n\n" +
+		"[workspace map — orient yourself before acting]\n" +
+		strings.Repeat("internal/foo/bar.go\n", 20) + "\n\n" +
+		"Fix the 504 gateway timeout in upstream connection pool retries."
+	q := focusedBriefQuery(longHeader)
+	if !strings.Contains(q, "Fix gateway timeout") && !strings.Contains(q, "504 gateway timeout") {
+		t.Fatalf("focusedBriefQuery dropped task intent:\n%s", q)
+	}
+	if strings.Contains(q, "attempt environment baseline") {
+		t.Fatalf("focusedBriefQuery kept environment baseline noise:\n%s", q)
+	}
 }
 
 func TestBriefCompilerKeepsIsolationWall(t *testing.T) {

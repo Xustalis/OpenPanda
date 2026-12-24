@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -62,13 +63,14 @@ func StartWeixinQR(ctx context.Context, baseURL string) (WeixinQRStart, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
 		return WeixinQRStart{}, fmt.Errorf("weixin get_bot_qrcode HTTP %d", resp.StatusCode)
 	}
 	var res struct {
 		QRCode           string `json:"qrcode"`
 		QRCodeImgContent string `json:"qrcode_img_content"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return WeixinQRStart{}, err
 	}
 	if res.QRCode == "" || res.QRCodeImgContent == "" {
@@ -107,10 +109,11 @@ func PollWeixinQR(ctx context.Context, baseURL, qrcode string) (WeixinQRStatus, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
 		return WeixinQRStatus{}, fmt.Errorf("weixin get_qrcode_status HTTP %d", resp.StatusCode)
 	}
 	var st WeixinQRStatus
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&st); err != nil {
 		return WeixinQRStatus{}, err
 	}
 	if st.Status == "" {
@@ -166,6 +169,9 @@ func (d *WeixinDriver) setAuthHeaders(req *http.Request) {
 // Start runs the official /ilink/bot/getupdates long-polling loop until ctx ends.
 func (d *WeixinDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func(ApprovalCallback)) error {
 	cursor := ""
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+	msgSem := make(chan struct{}, channelMaxMsgWorkers)
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -187,6 +193,15 @@ func (d *WeixinDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ 
 			}
 			return fmt.Errorf("weixin getupdates: %w", err)
 		}
+		if resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+			resp.Body.Close()
+			if !sleepBackoff(ctx, backoff) {
+				return nil
+			}
+			backoff = nextBackoff(backoff, maxBackoff)
+			continue
+		}
 		var res struct {
 			Ret           int    `json:"ret"`
 			ErrMsg        string `json:"errmsg"`
@@ -207,14 +222,26 @@ func (d *WeixinDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ 
 				} `json:"item_list"`
 			} `json:"msgs"`
 		}
-		err = json.NewDecoder(resp.Body).Decode(&res)
+		err = json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res)
 		resp.Body.Close()
 		if err != nil {
-			return fmt.Errorf("weixin decode getupdates: %w", err)
+			if !sleepBackoff(ctx, backoff) {
+				return nil
+			}
+			backoff = nextBackoff(backoff, maxBackoff)
+			continue
 		}
 		if res.Ret == -14 {
 			return fmt.Errorf("weixin iLink session expired (ret=-14); please re-scan QR code")
 		}
+		if res.Ret != 0 {
+			if !sleepBackoff(ctx, backoff) {
+				return nil
+			}
+			backoff = nextBackoff(backoff, maxBackoff)
+			continue
+		}
+		backoff = time.Second
 		if res.GetUpdatesBuf != "" {
 			cursor = res.GetUpdatesBuf
 		}
@@ -242,18 +269,19 @@ func (d *WeixinDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ 
 			if text == "" || onMsg == nil {
 				continue
 			}
-			msgID := m.ClientMsgID
-			if msgID == "" {
-				msgID = uuid.NewString()
-			}
-			onMsg(InboundMessage{
+			// Leave MessageID empty when absent so ClaimDelivery treats it as
+			// non-dedupable rather than polluting dedup with synthetic UUIDs.
+			msg := InboundMessage{
 				Platform:  PlatformWeixin,
-				MessageID: msgID,
+				MessageID: m.ClientMsgID,
 				ChatID:    m.FromUserID,
 				UserID:    m.FromUserID,
 				Text:      text,
 				Timestamp: time.Now(),
-			})
+			}
+			if !dispatchBounded(ctx, msgSem, func() { onMsg(msg) }) {
+				return nil
+			}
 		}
 	}
 }
@@ -293,13 +321,14 @@ func (d *WeixinDriver) SendText(ctx context.Context, chatID, text string) (strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
 		return "", fmt.Errorf("weixin sendmessage HTTP %d", resp.StatusCode)
 	}
 	var res struct {
 		Ret    int    `json:"ret"`
 		ErrMsg string `json:"errmsg"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&res)
+	_ = json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res)
 	if res.Ret != 0 {
 		return "", fmt.Errorf("weixin sendmessage failed (ret=%d): %s", res.Ret, res.ErrMsg)
 	}

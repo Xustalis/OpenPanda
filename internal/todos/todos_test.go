@@ -5,8 +5,10 @@ package todos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -194,5 +196,129 @@ func TestFingerprintTracksEdits(t *testing.T) {
 	after, _ := s.Fingerprint(ctx)
 	if after == created {
 		t.Fatal("a status change must change the fingerprint")
+	}
+}
+
+func TestCleanTagsTruncatesByRunes(t *testing.T) {
+	// 30 CJK runes = 90 bytes; truncating by bytes would break UTF-8 at byte 24.
+	longTag := "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"
+	got := CleanTags([]string{longTag})
+	if len(got) != 1 {
+		t.Fatalf("got %d tags, want 1", len(got))
+	}
+	if !utf8.ValidString(got[0]) {
+		t.Fatalf("truncated tag is invalid UTF-8: %q", got[0])
+	}
+	if n := utf8.RuneCountInString(got[0]); n != 24 {
+		t.Fatalf("truncated tag rune count = %d, want 24", n)
+	}
+}
+
+func TestListOrdersBeforeLimit(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO todos (title, description, status, priority, due_at, started_at, done_at, tags, project, task_id, seq, created_at, updated_at)
+		VALUES (?, '', 'pending', 'normal', 0, 0, 0, '[]', '', '', 0, 100, 100)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2005 {
+		if _, err := stmt.ExecContext(ctx, fmt.Sprintf("bulk-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	top, err := s.Create(ctx, CreateInput{Title: "urgent-last", Priority: PriorityHigh})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.List(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2000 {
+		t.Fatalf("len(list) = %d, want 2000", len(list))
+	}
+	if list[0].ID != top.ID {
+		t.Fatalf("first item = %d (%q), want high-priority %d created after row 2005", list[0].ID, list[0].Title, top.ID)
+	}
+}
+
+func TestFingerprintTracksSameSecondFieldEdits(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	todo, err := s.Create(ctx, CreateInput{Title: "v1", Description: "d1", Priority: PriorityNormal, DueAt: 100, Tags: []string{"t1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinTime := func() {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `UPDATE todos SET updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fp := func() string {
+		t.Helper()
+		v, err := s.Fingerprint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	pinTime()
+	prev := fp()
+
+	cases := []struct {
+		name string
+		edit func()
+	}{
+		{"title", func() {
+			if _, err := s.db.ExecContext(ctx, `UPDATE todos SET title = 'v2', updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"description", func() {
+			if _, err := s.db.ExecContext(ctx, `UPDATE todos SET description = 'd2', updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"priority", func() {
+			if _, err := s.db.ExecContext(ctx, `UPDATE todos SET priority = 'high', updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"due_at", func() {
+			if _, err := s.db.ExecContext(ctx, `UPDATE todos SET due_at = 200, updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"tags", func() {
+			if _, err := s.db.ExecContext(ctx, `UPDATE todos SET tags = '["t2"]', updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"seq", func() {
+			if _, err := s.db.ExecContext(ctx, `UPDATE todos SET seq = 3, updated_at = 1700000000 WHERE id = ?`, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		tc.edit()
+		next := fp()
+		if next == prev {
+			t.Fatalf("same-second edit to %s did not change fingerprint", tc.name)
+		}
+		prev = next
 	}
 }

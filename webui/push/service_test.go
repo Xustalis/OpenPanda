@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -258,5 +260,96 @@ func TestSubscribeAcceptsPublicEndpoint(t *testing.T) {
 	_, sub := testSubscription(t, "https://fcm.googleapis.com/fcm/send/abc123")
 	if err := svc.Subscribe(context.Background(), sub); err != nil {
 		t.Fatalf("public endpoint refused: %v", err)
+	}
+}
+
+type pushRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f pushRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNotifyRefusesRedirect(t *testing.T) {
+	var targetHit atomic.Bool
+	var logs bytes.Buffer
+	_, store := newTestService(t)
+	keys, err := GenerateVAPIDKeys("mailto:test@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(keys, store, slog.New(slog.NewTextHandler(&logs, nil)))
+	tr, ok := svc.client.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatal("metadataGuardTransport must wire security.ProxyForRequest")
+	}
+	// Keep NewService's real CheckRedirect while stubbing transport to avoid loopback sockets.
+	svc.client.Transport = pushRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/stolen" {
+			targetHit.Store(true)
+			return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Status:     "307 Temporary Redirect",
+			Header:     http.Header{"Location": []string{"https://evil.example.com/stolen"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    r,
+		}, nil
+	})
+
+	_, sub := testSubscription(t, "https://push.example.com/push/1")
+	if err := svc.Subscribe(context.Background(), sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Notify(context.Background(), Notification{Title: "t", Body: "b", ID: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if targetHit.Load() {
+		t.Fatal("push client followed redirect to target server")
+	}
+	if !strings.Contains(logs.String(), "push service 307") {
+		t.Fatalf("expected 307 failure log, got %q", logs.String())
+	}
+}
+
+func TestNotifyConcurrentAvoidsHeadOfLineStarvation(t *testing.T) {
+	releaseSlow := make(chan struct{})
+	var fastDone atomic.Int32
+	allFastDone := make(chan struct{})
+
+	svc, _ := newTestService(t)
+	svc.client.Transport = pushRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/slow" {
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+			return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+		}
+		if fastDone.Add(1) == 3 {
+			close(allFastDone)
+		}
+		return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+
+	for _, p := range []string{"/slow", "/fast1", "/fast2", "/fast3"} {
+		_, sub := testSubscription(t, "https://push.example.com"+p)
+		if err := svc.Subscribe(context.Background(), sub); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.Notify(context.Background(), Notification{Title: "t", Body: "b", ID: "1"})
+	}()
+
+	select {
+	case <-allFastDone:
+		close(releaseSlow)
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatal("fast subscriptions were starved behind slow endpoint")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -202,6 +203,9 @@ func UpdateChannelsSection(path string, ch ChannelsConfig) error {
 		doc.Channels = ch
 		out, err := yaml.Marshal(doc)
 		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
 		return writeConfigFile(path, out)

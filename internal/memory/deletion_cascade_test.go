@@ -143,7 +143,7 @@ func TestForgetEventCascadesToConsolidatorAnchoredEntry(t *testing.T) {
 	}
 	rewritten := userFileWith(FormatEntryLine(Entry{
 		Subject: "user", AttrKey: "user.style.structure", Content: "Always give the conclusion first.",
-		Status: EntryStatusActive, SourceIDs: anchors,
+		Status: EntryStatusActive, OriginClass: string(OriginOwner), SourceIDs: anchors,
 	}))
 	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
 		return planJSON("profile/USER.md", rewritten), nil

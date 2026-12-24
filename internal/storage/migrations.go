@@ -139,6 +139,7 @@ var migrations = []Migration{
 	{Version: 102, Name: "device_sessions", Apply: migrateV102},
 	{Version: 103, Name: "proactive_adoption_events", Apply: migrateV103},
 	{Version: 104, Name: "commitment_state_tracking", Apply: migrateV104},
+	{Version: 105, Name: "intelligence_upgrade", Apply: migrateV105},
 }
 
 // migrateV100 adds missing hot-path indexes for living-partner, peer-note,

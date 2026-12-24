@@ -92,7 +92,7 @@ export function PrivacyEgressCard() {
       <h2 class="block-title">{t('privacy.title')}</h2>
       <p class="hint">{t('privacy.hint', { days: String(view.days) })}</p>
 
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <div class="privacy-row">
         <strong>{t('privacy.globalPause')}</strong>
         <button
           type="button"
@@ -220,12 +220,25 @@ export function PrivacyEgressCard() {
 
       <div>
         <h3 class="block-title">{t('privacy.setTierTitle')}</h3>
-        <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap">
-          <label style="display:grid;gap:4px">
+        <div class="privacy-tier-row">
+          <label>
             <span class="dim">{t('privacy.sourceLabel')}</span>
-            <input class="input" value={sourceInput} onInput={(e) => setSourceInput((e.target as HTMLInputElement).value)} />
+            <select
+              class="input"
+              value={sourceInput}
+              onChange={(e) => setSourceInput((e.target as HTMLSelectElement).value)}
+            >
+              <option value="">{t('privacy.sourcePick')}</option>
+              {Array.from(new Set([
+                'chat', 'imap_readonly', 'calendar_ics', 'caldav', 'eventkit',
+                'rss_macro', 'web_watch', 'obsidian_vault', 'tsync',
+                ...view.sources.map((s) => s.name),
+              ])).map((src) => (
+                <option key={src} value={src}>{src}</option>
+              ))}
+            </select>
           </label>
-          <label style="display:grid;gap:4px">
+          <label>
             <span class="dim">{t('privacy.colTier')}</span>
             <select class="input" value={tierPick} onChange={(e) => setTierPick((e.target as HTMLSelectElement).value)}>
               {view.tier_values.map((tier) => (

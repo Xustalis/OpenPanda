@@ -11,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,8 +50,193 @@ type WebPageExtract struct {
 	Tainted     bool                 `json:"tainted"`
 }
 
+var (
+	cgnatPrefix  = netip.MustParsePrefix("100.64.0.0/10")
+	nat64Prefix  = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local   = netip.MustParsePrefix("64:ff9b:1::/48")
+	webAWSIMDSv4 = netip.MustParseAddr("169.254.169.254")
+	webAWSIMDSv6 = netip.MustParseAddr("fd00:ec2::254")
+	webAliIMDSv4 = netip.MustParseAddr("100.100.100.200")
+)
+
+func cleanWebHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.TrimRight(host, ".")
+}
+
+func isLocalWebHostname(host string) bool {
+	return host == "" ||
+		host == "localhost" ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".localhost")
+}
+
+// parseFlexibleWebAddr parses canonical IPv4/IPv6 literals (stripping zone IDs
+// and unmapping IPv4-mapped IPv6 addresses) and POSIX inet_aton non-canonical
+// IPv4 literals (decimal, octal, hex, 1-3 part shorthand). The boolean legacy
+// indicates a non-canonical IPv4 literal.
+func parseFlexibleWebAddr(host string) (addr netip.Addr, legacy bool, ok bool) {
+	h := cleanWebHost(host)
+	if h == "" {
+		return netip.Addr{}, false, false
+	}
+	h = strings.Replace(h, "%25", "%", 1)
+	if parsed, err := netip.ParseAddr(h); err == nil {
+		return parsed.Unmap().WithZone(""), false, true
+	}
+	if parsed, lok := parseLegacyIPv4Web(h); lok {
+		return parsed, true, true
+	}
+	return netip.Addr{}, false, false
+}
+
+func parseLegacyIPv4Web(host string) (netip.Addr, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" || !isLegacyIPv4WebPart(part) {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
+}
+
+func isLegacyIPv4WebPart(part string) bool {
+	s := part
+	isHex := false
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s = s[2:]
+		isHex = true
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		if isHex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isPublicWebAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if !addr.IsValid() {
+		return false
+	}
+	if addr == webAWSIMDSv4 || addr == webAWSIMDSv6 || addr == webAliIMDSv4 {
+		return false
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+		return false
+	}
+	if addr.Is4() && cgnatPrefix.Contains(addr) {
+		return false
+	}
+	if addr.Is6() && (nat64Prefix.Contains(addr) || nat64Local.Contains(addr)) {
+		return false
+	}
+	return addr.IsGlobalUnicast()
+}
+
+func guardedWebDialContext(baseDial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		host = cleanWebHost(host)
+		if isLocalWebHostname(host) || security.MetadataHost(host) {
+			return nil, fmt.Errorf("%w: non-public host %q", ErrUnsafeWebURL, host)
+		}
+		if addr, legacy, ok := parseFlexibleWebAddr(host); ok {
+			if legacy || !isPublicWebAddr(addr) {
+				return nil, fmt.Errorf("%w: non-public IP %s", ErrUnsafeWebURL, host)
+			}
+			return baseDial(ctx, network, net.JoinHostPort(addr.String(), port))
+		}
+		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("work/web: resolve %s: %w", host, err)
+		}
+		var firstErr error
+		dialed := false
+		for _, raw := range addrs {
+			addr := raw.Unmap().WithZone("")
+			if !isPublicWebAddr(addr) {
+				continue
+			}
+			dialed = true
+			conn, derr := baseDial(ctx, network, net.JoinHostPort(addr.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			if firstErr == nil {
+				firstErr = derr
+			}
+		}
+		if !dialed {
+			return nil, fmt.Errorf("%w: host %q resolved only to non-public addresses", ErrUnsafeWebURL, host)
+		}
+		return nil, firstErr
+	}
+}
+
+func guardedWebTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 security.ProxyForRequest,
+		DialContext:           guardedWebDialContext(nil),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
 // ValidatePublicWebURL enforces strict SSRF hygiene: http/https only, no empty
-// host, no localhost/.local/.internal, no loopback/private/link-local IP literals.
+// host, no localhost/.local/.internal, no metadata hosts, no non-canonical IPv4
+// literals, and no loopback/private/link-local/CGNAT/unspecified/multicast IPs.
 func ValidatePublicWebURL(rawURL string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -59,12 +246,18 @@ func ValidatePublicWebURL(rawURL string) (*url.URL, error) {
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("%w: disallowed scheme %q", ErrUnsafeWebURL, u.Scheme)
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".localhost") {
+	host := cleanWebHost(u.Hostname())
+	if isLocalWebHostname(host) {
 		return nil, fmt.Errorf("%w: local host %q", ErrUnsafeWebURL, host)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+	if security.MetadataHost(host) {
+		return nil, fmt.Errorf("%w: metadata host %q", ErrUnsafeWebURL, host)
+	}
+	if addr, legacy, ok := parseFlexibleWebAddr(host); ok {
+		if legacy {
+			return nil, fmt.Errorf("%w: non-canonical IP %s", ErrUnsafeWebURL, host)
+		}
+		if !isPublicWebAddr(addr) {
 			return nil, fmt.Errorf("%w: non-public IP %s", ErrUnsafeWebURL, host)
 		}
 	}
@@ -83,10 +276,19 @@ func FetchReadableWebPage(ctx context.Context, client *http.Client, rawURL strin
 		return WebPageExtract{}, err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{Timeout: 15 * time.Second, Transport: guardedWebTransport()}
 	}
-	// Clone client with redirect SSRF validation without mutating caller's client.
+	// Clone client with redirect and dial-time SSRF validation without mutating caller's client.
 	safeClient := *client
+	if safeClient.Transport == nil {
+		safeClient.Transport = guardedWebTransport()
+	} else if tr, ok := safeClient.Transport.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.Proxy = security.ProxyForRequest
+		clone.DialTLSContext = nil
+		clone.DialContext = guardedWebDialContext(clone.DialContext)
+		safeClient.Transport = clone
+	}
 	prevCheck := safeClient.CheckRedirect
 	safeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 6 {
@@ -160,6 +362,37 @@ func FetchReadableWebPage(ctx context.Context, client *http.Client, rawURL strin
 			return WebPageExtract{}, security.ErrS0Blocked
 		}
 	}
+	if titleSens := security.ClassifySensitivity(out.Title); titleSens == security.SensitivityS0 {
+		out.Title = security.Redact(out.Title)
+		if security.ClassifySensitivity(out.Title) == security.SensitivityS0 {
+			return WebPageExtract{}, security.ErrS0Blocked
+		}
+		out.Sensitivity = security.SensitivityS0
+	} else if titleSens == security.SensitivityS1 && out.Sensitivity == security.SensitivityS2 {
+		out.Sensitivity = security.SensitivityS1
+	}
+	if len(out.Links) > 0 {
+		cleanLinks := make([]WebLink, 0, len(out.Links))
+		for _, lk := range out.Links {
+			if !isSafeExtractedLinkURL(lk.URL) {
+				continue
+			}
+			tSens := security.ClassifySensitivity(lk.Text)
+			uSens := security.ClassifySensitivity(lk.URL)
+			if tSens == security.SensitivityS0 || uSens == security.SensitivityS0 {
+				out.Sensitivity = security.SensitivityS0
+				lk.Text = security.Redact(lk.Text)
+				lk.URL = security.Redact(lk.URL)
+				if security.ClassifySensitivity(lk.Text) == security.SensitivityS0 || security.ClassifySensitivity(lk.URL) == security.SensitivityS0 {
+					continue
+				}
+			} else if (tSens == security.SensitivityS1 || uSens == security.SensitivityS1) && out.Sensitivity == security.SensitivityS2 {
+				out.Sensitivity = security.SensitivityS1
+			}
+			cleanLinks = append(cleanLinks, lk)
+		}
+		out.Links = cleanLinks
+	}
 
 	runes := []rune(out.Text)
 	if len(runes) > maxChars {
@@ -170,6 +403,15 @@ func FetchReadableWebPage(ctx context.Context, client *http.Client, rawURL strin
 }
 
 var anchorHrefRe = regexp.MustCompile(`(?is)<a\s+[^>]*href\s*=\s*["']([^"'#]+)["'][^>]*>(.*?)</a>`)
+
+func isSafeExtractedLinkURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return scheme == "http" || scheme == "https"
+}
 
 func extractHTMLLinks(rawHTML, baseURL string, limit int) []WebLink {
 	base, err := url.Parse(baseURL)
@@ -184,14 +426,24 @@ func extractHTMLLinks(rawHTML, baseURL string, limit int) []WebLink {
 			break
 		}
 		href := strings.TrimSpace(html.UnescapeString(m[1]))
-		if href == "" || strings.HasPrefix(strings.ToLower(href), "javascript:") || strings.HasPrefix(strings.ToLower(href), "mailto:") {
+		lowHref := strings.ToLower(href)
+		if href == "" ||
+			strings.HasPrefix(lowHref, "javascript:") ||
+			strings.HasPrefix(lowHref, "mailto:") ||
+			strings.HasPrefix(lowHref, "data:") ||
+			strings.HasPrefix(lowHref, "file:") ||
+			strings.HasPrefix(lowHref, "vbscript:") {
 			continue
 		}
 		rel, err := url.Parse(href)
 		if err != nil {
 			continue
 		}
-		resolved := base.ResolveReference(rel).String()
+		resolvedURL := base.ResolveReference(rel)
+		if resolvedScheme := strings.ToLower(resolvedURL.Scheme); resolvedScheme != "http" && resolvedScheme != "https" {
+			continue
+		}
+		resolved := resolvedURL.String()
 		if _, dup := seen[resolved]; dup {
 			continue
 		}

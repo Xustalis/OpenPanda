@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // compactTimeout bounds the summarization call: it runs on the conversation
@@ -50,7 +51,7 @@ func (e *Engine) SummarizeTurns(ctx context.Context, evicted []entry.Turn) (stri
 	var transcript strings.Builder
 	for _, t := range evicted {
 		text := strings.TrimSpace(t.Content)
-		if text == "" {
+		if text == "" || security.ClassifySensitivity(text) == security.SensitivityS0 {
 			continue
 		}
 		role := t.Role
@@ -60,7 +61,7 @@ func (e *Engine) SummarizeTurns(ctx context.Context, evicted []entry.Turn) (stri
 		transcript.WriteString("<turn role=\"")
 		transcript.WriteString(role)
 		transcript.WriteString("\">\n")
-		transcript.WriteString(text)
+		transcript.WriteString(security.Redact(text))
 		transcript.WriteString("\n</turn>\n")
 	}
 	if transcript.Len() == 0 {

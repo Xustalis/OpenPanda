@@ -4,8 +4,6 @@
  *  normalize into these; anything unrecognised is `unknown`. */
 export type Form = 'laptop' | 'desktop' | 'mini' | 'server' | 'vm' | 'unknown'
 
-export const FORMS: Form[] = ['laptop', 'desktop', 'mini', 'server', 'vm', 'unknown']
-
 /** A laptop, a tower for a desktop, a low wide box for a mini, a rack for a
  *  server, a dashed outline for a guest. Stroke only, so the theme's ink
  *  color carries through (the plates are monochrome by design: hue is

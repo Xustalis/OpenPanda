@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -201,5 +203,43 @@ func TestMCPWorkListPagesVisibleTasks(t *testing.T) {
 	}
 	if _, err := d.toolWorkList(ctx, map[string]any{"offset": 0.5}); err == nil {
 		t.Fatal("fractional offset accepted")
+	}
+	if _, err := d.toolWorkList(ctx, map[string]any{"offset": "1"}); err == nil {
+		t.Fatal("string offset accepted")
+	}
+}
+
+func TestMCPWorkResultScrubsBeforeHashAndPaging(t *testing.T) {
+	d := selfDeps(t)
+	ctx := context.Background()
+	t.Setenv("PANDA_TASK_ID", "")
+	mcpRemoteWork(t, d)
+	if _, err := d.db.Exec("UPDATE task_flow_runs SET prepared_json='token sk-1234567890abcdefghijklmnop end'"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.toolWorkResult(ctx, map[string]any{"request_id": "request"})
+	if err != nil {
+		t.Fatalf("toolWorkResult: %v", err)
+	}
+	var page struct {
+		Content    string `json:"content"`
+		TotalBytes int    `json:"totalBytes"`
+		SHA256     string `json:"sha256"`
+	}
+	if err := json.Unmarshal([]byte(out), &page); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, out)
+	}
+	if strings.Contains(page.Content, "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("toolWorkResult leaked secret: %s", page.Content)
+	}
+	sum := sha256.Sum256([]byte(page.Content))
+	if gotHash := hex.EncodeToString(sum[:]); gotHash != page.SHA256 {
+		t.Fatalf("sha256 = %q, want hash of scrubbed bytes %q", page.SHA256, gotHash)
+	}
+	if page.TotalBytes != len(page.Content) {
+		t.Fatalf("totalBytes = %d, want len(scrubbed content) = %d", page.TotalBytes, len(page.Content))
+	}
+	if _, err := d.toolWorkResult(ctx, map[string]any{"request_id": "request", "offset": "0"}); err == nil {
+		t.Fatal("string result offset accepted")
 	}
 }

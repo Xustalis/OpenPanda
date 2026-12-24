@@ -37,12 +37,24 @@ func (c *promoteAllCompleter) Complete(_ context.Context, _, user string) (strin
 			continue
 		}
 		text := line[2:]
+		var sources []string
 		if end := strings.LastIndex(text, " [source: "); end >= 0 {
+			srcPart := strings.TrimSuffix(text[end+len(" [source: "):], "]")
+			for _, id := range strings.Split(srcPart, ",") {
+				if id = strings.TrimSpace(id); id != "" {
+					sources = append(sources, id)
+				}
+			}
 			text = text[:end]
 		}
 		c.seen = append(c.seen, text)
 		b.WriteString(memory.FormatEntryLine(memory.Entry{
-			Subject: "world", AttrKey: fmt.Sprintf("cand.%02d", n), Content: text, Status: memory.EntryStatusActive,
+			Subject:     "world",
+			AttrKey:     fmt.Sprintf("cand.%02d", n),
+			Content:     text,
+			Status:      memory.EntryStatusActive,
+			OriginClass: string(memory.OriginOwner),
+			SourceIDs:   sources,
 		}) + "\n")
 		n++
 	}

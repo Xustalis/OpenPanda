@@ -54,6 +54,7 @@ export interface CardGroups {
 /** The slice of the API client the inbox uses. */
 export interface InboxApi {
   assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<unknown>
+  assistantSnoozeCard?(cardId: string, seconds: number): Promise<unknown>
   assistantSetPaused(paused: boolean): Promise<unknown>
   assistantCapture(text: string): Promise<unknown>
   assistantCorrect(text: string): Promise<unknown>
@@ -82,6 +83,7 @@ export function groupCards(cards: InboxCard[], nowSeconds: number): CardGroups {
 export interface InboxActions {
   accept(cardId: string): Promise<void>
   dismiss(cardId: string): Promise<void>
+  snooze(cardId: string, seconds: number): Promise<void>
   setPaused(paused: boolean): Promise<void>
   capture(text: string): Promise<void>
   correct(text: string): Promise<void>
@@ -136,6 +138,10 @@ export function createInboxActions(api: InboxApi): InboxActions {
     },
     async dismiss(cardId) {
       await api.assistantResolveCard(cardId, 'dismiss')
+    },
+    async snooze(cardId, seconds) {
+      if (!api.assistantSnoozeCard) throw new Error('snooze unavailable')
+      await api.assistantSnoozeCard(cardId, seconds)
     },
     async setPaused(paused) {
       await api.assistantSetPaused(paused)

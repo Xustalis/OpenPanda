@@ -445,6 +445,64 @@ func TestValidateWorkDirSymlinkToRoot(t *testing.T) {
 	}
 }
 
+func TestValidateWorkDirNonExistentUnderSymlinkToSystem(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /etc symlink test")
+	}
+	tmp := t.TempDir()
+	etcLink := filepath.Join(tmp, "etclink")
+	if err := os.Symlink("/etc", etcLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	nonExistent := filepath.Join(etcLink, "does-not-exist", "nested")
+	if err := ValidateWorkDir(nonExistent); !errors.Is(err, ErrWorkDirTooBroad) {
+		t.Fatalf("ValidateWorkDir(%q) = %v, want ErrWorkDirTooBroad", nonExistent, err)
+	}
+
+	// A dangling symlink must fail closed rather than walking past it.
+	broken := filepath.Join(tmp, "broken")
+	if err := os.Symlink("/etc/no-such-panda-target", broken); err != nil {
+		t.Fatalf("symlink broken: %v", err)
+	}
+	if err := ValidateWorkDir(filepath.Join(broken, "child")); err == nil {
+		t.Fatal("ValidateWorkDir accepted path under dangling symlink")
+	}
+
+	// evalSymlinksDeepestAncestor handles a missing root gracefully.
+	if _, err := evalSymlinksDeepestAncestor(""); err == nil {
+		t.Fatal("evalSymlinksDeepestAncestor(\"\") succeeded, want error")
+	}
+}
+
+func TestRenameCaseCollisionAndTrim(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.Create("Alpha", "", ""); err != nil {
+		t.Fatalf("create Alpha: %v", err)
+	}
+	if _, err := s.Create("beta", "", ""); err != nil {
+		t.Fatalf("create beta: %v", err)
+	}
+	if _, err := s.Rename("beta", "  ALPHA  "); !errors.Is(err, ErrExists) {
+		t.Fatalf("case-colliding trimmed rename err = %v, want ErrExists", err)
+	}
+	// Renaming onto a trimmed distinct name succeeds.
+	got, err := s.Rename("beta", "  Gamma  ")
+	if err != nil {
+		t.Fatalf("trimmed rename: %v", err)
+	}
+	if got.Name != "Gamma" {
+		t.Fatalf("renamed name = %q, want Gamma", got.Name)
+	}
+	// Case-only self-rename is permitted (excludes itself).
+	got, err = s.Rename("Alpha", "  alpha ")
+	if err != nil {
+		t.Fatalf("self case rename: %v", err)
+	}
+	if got.Name != "alpha" {
+		t.Fatalf("self case renamed name = %q, want alpha", got.Name)
+	}
+}
+
 // TestCreateRefusesTooBroadWorkDir pins the enforcement point: the store is the
 // writer every caller (CLI, panel, bus) goes through, so the rule has to hold
 // here, not only in the web handler that happened to be reported.

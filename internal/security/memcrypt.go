@@ -266,6 +266,10 @@ func (o *Opener) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	size := binary.BigEndian.Uint32(lenBuf[:])
+	overhead := uint32(o.aead.Overhead())
+	if size < overhead || size > uint32(memcryptChunkSize)+overhead {
+		return 0, fmt.Errorf("security: invalid encrypted export chunk size %d", size)
+	}
 	sealed := make([]byte, size)
 	if _, err := io.ReadFull(o.r, sealed); err != nil {
 		return 0, errors.New("security: encrypted export is truncated")

@@ -1191,8 +1191,15 @@ def main():
         except subprocess.TimeoutExpired:
             harness.emit(False, "opencode timed out", 124)
             return
+        except harness.UnsafeShimCommand as ex:
+            harness.emit(False, str(ex), 126)
+            return
         except FileNotFoundError:
             harness.emit(False, "opencode binary not found", 127)
+            return
+        except (PermissionError, ValueError, OSError) as ex:
+            diag, code = harness.spawn_error(ex, "opencode")
+            harness.emit(False, diag, code)
             return
         if not native_model and not injected and not out["ok"] and not out.get("session_id") and not out.get("tokens") and not out.get("cost"):
             retry = ""
@@ -1278,8 +1285,15 @@ def _run_plain(prompt, cwd, timeout, resume, model, auto,
     except subprocess.TimeoutExpired:
         harness.emit(False, "opencode timed out", 124)
         return
+    except harness.UnsafeShimCommand as ex:
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit(False, "opencode binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, "opencode", plain)
+        harness.emit(False, diag, code)
         return
     if not native_model and not injected and returncode != 0:
         detail = "%s\n%s" % (err, text)
@@ -1367,6 +1381,14 @@ def _event_session(ev):
                        info.get("id") or props.get("id"))
 
 
+_STDERR_PROVIDER_FAIL_RE = re.compile(
+    r"(?:^\s*(?:error|fatal)(?::|\s)|\blevel=error\b|\[error\])"
+    r".*\b(?:rate limit exceeded|ai_retryerror|ai_apicallerror|stream error)\b"
+    r"|^\s*(?:ai_retryerror|ai_apicallerror)\b",
+    re.IGNORECASE,
+)
+
+
 def _run_events(cmd, cwd, timeout):
     """Event mode: reduce opencode's raw JSON event stream to the result."""
     state = {
@@ -1417,8 +1439,9 @@ def _run_events(cmd, cwd, timeout):
             state["completed"] = True
 
     def on_stderr(chunk):
-        low = chunk.lower()
-        if "rate limit exceeded" in low or "ai_retryerror" in low or "ai_apicallerror" in low or "stream error" in low:
+        # Match only structured CLI error lines so logged tool output that
+        # merely mentions "rate limit" or "stream error" cannot kill healthy runs.
+        if _STDERR_PROVIDER_FAIL_RE.search(chunk):
             exc = ProviderFailure(chunk.strip())
             exc.state = state
             raise exc

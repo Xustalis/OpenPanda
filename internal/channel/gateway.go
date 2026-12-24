@@ -18,6 +18,11 @@ import (
 
 var driverReadyDelay = 250 * time.Millisecond
 
+const (
+	deliveryDedupTTL           = 7 * 24 * time.Hour
+	deliveryDedupPruneInterval = time.Hour
+)
+
 func validApprovalScope(scope string) bool {
 	switch scope {
 	case "once", "session", "project":
@@ -105,6 +110,23 @@ func (g *Gateway) Start(ctx context.Context) error {
 	g.mu.RUnlock()
 
 	var wg sync.WaitGroup
+	if g.store != nil {
+		_ = g.store.PruneDeliveryDedup(ctx, deliveryDedupTTL)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t := time.NewTicker(deliveryDedupPruneInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					_ = g.store.PruneDeliveryDedup(ctx, deliveryDedupTTL)
+				}
+			}
+		}()
+	}
 	for _, drv := range drivers {
 		wg.Add(1)
 		go func(d Driver) {
@@ -138,10 +160,18 @@ func (g *Gateway) runDriverLoop(ctx context.Context, d Driver) {
 			readyMu.Unlock()
 			g.setStatus(d.Name(), true, nil)
 		})
-		err := d.Start(ctx,
-			func(msg InboundMessage) { g.HandleMessage(ctx, msg) },
-			func(cb ApprovalCallback) { g.HandleApprovalCallback(ctx, cb) },
-		)
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("channel driver %s panicked: %v", d.Name(), r)
+				}
+			}()
+			err = d.Start(ctx,
+				func(msg InboundMessage) { g.HandleMessage(ctx, msg) },
+				func(cb ApprovalCallback) { g.HandleApprovalCallback(ctx, cb) },
+			)
+		}()
 		readyTimer.Stop()
 		readyMu.Lock()
 		finished = true
@@ -267,6 +297,7 @@ func (g *Gateway) HandleMessage(ctx context.Context, msg InboundMessage) {
 		if note == "" {
 			note = p.Phase
 		}
+		note = security.NewRedactionSession().SanitizeOutbound(note)
 		_ = drv.UpdateCard(ctx, msg.ChatID, progressMsgID, OutboundCard{
 			Title:    "OpenPanda · 执行中",
 			BodyMD:   note,
@@ -290,9 +321,10 @@ func (g *Gateway) HandleMessage(ctx context.Context, msg InboundMessage) {
 		return
 	}
 
+	safeReply := security.NewRedactionSession().SanitizeOutbound(reply)
 	finalCard := OutboundCard{
 		Title:    "OpenPanda",
-		BodyMD:   reply,
+		BodyMD:   safeReply,
 		Severity: SeverityInfo,
 	}
 	if progressMsgID != "" {
@@ -351,6 +383,8 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		summary, err := g.sink.StatusSummary(ctx)
 		if err != nil {
 			summary = fmt.Sprintf("获取状态失败：%s", security.Redact(err.Error()))
+		} else {
+			summary = security.NewRedactionSession().SanitizeOutbound(summary)
 		}
 		_, _ = drv.SendCard(ctx, msg.ChatID, OutboundCard{Title: "OpenPanda · 状态", BodyMD: summary, Severity: SeverityInfo})
 		return true
@@ -362,6 +396,8 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		summary, err := g.sink.NodesSummary(ctx)
 		if err != nil {
 			summary = fmt.Sprintf("获取节点列表失败：%s", security.Redact(err.Error()))
+		} else {
+			summary = security.NewRedactionSession().SanitizeOutbound(summary)
 		}
 		_, _ = drv.SendCard(ctx, msg.ChatID, OutboundCard{Title: "OpenPanda · 节点网格", BodyMD: summary, Severity: SeverityInfo})
 		return true
@@ -377,6 +413,8 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, drv Driver, msg Inboun
 		note, err := g.sink.CancelSession(ctx, sid)
 		if err != nil {
 			note = fmt.Sprintf("取消失败：%s", security.Redact(err.Error()))
+		} else {
+			note = security.NewRedactionSession().SanitizeOutbound(note)
 		}
 		_, _ = drv.SendText(ctx, msg.ChatID, note)
 		return true
@@ -438,9 +476,22 @@ func (g *Gateway) HandleApprovalCallback(ctx context.Context, cb ApprovalCallbac
 		_, _ = drv.SendText(ctx, cb.ChatID, "无效的审批范围；仅支持 once、session 或 project。")
 		return
 	}
+	if cb.MessageID != "" {
+		dedupID := fmt.Sprintf("cb:%s:%s:%s:%s", cb.MessageID, cb.TaskID, cb.Action, scope)
+		first, derr := g.store.ClaimDelivery(ctx, cb.Platform, dedupID)
+		if derr != nil {
+			g.logger.Warn("channel approval callback dedup error", "platform", cb.Platform, "err", derr)
+			return
+		}
+		if !first {
+			return
+		}
+	}
 	resText, err := g.sink.ResolveApproval(ctx, cb.TaskID, cb.Action, scope)
 	if err != nil {
 		resText = fmt.Sprintf("审批处理失败：%s", security.Redact(err.Error()))
+	} else {
+		resText = security.NewRedactionSession().SanitizeOutbound(resText)
 	}
 	updated := OutboundCard{
 		Title:    fmt.Sprintf("OpenPanda · 审批已处理 (%s)", cb.Action),

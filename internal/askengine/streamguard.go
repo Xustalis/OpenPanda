@@ -33,11 +33,12 @@ const directiveStreamMaxBytes = 16 * 1024
 // directive from prose, and then either releases them or drops them for the
 // rest of the call.
 type directiveStreamGuard struct {
-	emit       func(string)
-	held       strings.Builder
-	released   bool
-	suppressed bool
-	probeAfter int
+	emit              func(string)
+	held              strings.Builder
+	released          bool
+	suppressed        bool
+	deferredOversized bool
+	probeAfter        int
 }
 
 // newDirectiveStreamGuard wraps a delta callback. A nil callback yields a guard
@@ -68,6 +69,12 @@ func guardedStreamClassification(delta func(string), classify func(func(string))
 	out, err := classify(g.Write)
 	g.Flush()
 	if err == nil && out.Kind == entry.KindAnswer && g.suppressed {
+		if g.deferredOversized && out.Answer != "" {
+			if pending, directive := protocolStreamPrefix(out.Answer); !pending && !directive {
+				g.emit(out.Answer)
+				return out, nil
+			}
+		}
 		return entry.Output{}, entry.ErrDirectiveProse
 	}
 	return out, err
@@ -75,7 +82,10 @@ func guardedStreamClassification(delta func(string), classify func(func(string))
 
 // Write is the OnDelta callback handed to the classifier.
 func (g *directiveStreamGuard) Write(delta string) {
-	if g == nil || g.emit == nil || delta == "" || g.suppressed {
+	if g == nil || g.emit == nil || delta == "" {
+		return
+	}
+	if g.suppressed {
 		return
 	}
 	if g.released {
@@ -92,13 +102,17 @@ func (g *directiveStreamGuard) Write(delta string) {
 	if strings.TrimSpace(text) == "" {
 		g.probeAfter = len(text) + directiveStreamProbeRunes
 		if len(text) >= directiveStreamMaxBytes {
+			// Stop buffering oversized leading whitespace, but defer final
+			// validation to guardedStreamClassification so legitimate
+			// whitespace-prefixed KindAnswer responses are still delivered.
 			g.suppressed = true
+			g.deferredOversized = true
 			g.held.Reset()
 		}
 		return
 	}
 	pending, directive := protocolStreamPrefix(text)
-	if directive || (pending && len(text) >= directiveStreamMaxBytes) {
+	if directive {
 		// The turn is a dispatch written as text. Drop what was held and stay
 		// silent for the rest of the call: the parsed output drives the surface
 		// (a task card, or a readable retry), and the envelope never appears.
@@ -107,6 +121,17 @@ func (g *directiveStreamGuard) Write(delta string) {
 		return
 	}
 	if pending {
+		if len(text) >= directiveStreamMaxBytes {
+			// Stop buffering at the cap so memory stays bounded, and defer
+			// final rejection to guardedStreamClassification: re-validating
+			// the completed answer with protocolStreamPrefix lets >16 KiB
+			// JSON/prose answers discussing `"kind"` through while keeping real
+			// or truncated directives suppressed with ErrDirectiveProse.
+			g.suppressed = true
+			g.deferredOversized = true
+			g.held.Reset()
+			return
+		}
 		g.probeAfter = len(text) + directiveStreamProbeRunes
 		return
 	}

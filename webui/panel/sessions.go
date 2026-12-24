@@ -2271,8 +2271,9 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		// The model that answered, filed with the turn: the console prints it
 		// beside the reply's copy button, and `out` only exists for the live
 		// stream — a reloaded thread reads this instead.
-		Model:  out.EntryModel,
-		Tokens: out.Tokens(),
+		Model:        out.EntryModel,
+		Tokens:       out.Tokens(),
+		Intelligence: out.Intelligence,
 		// An interrupted tool loop tells the user the real model error is in
 		// the warning. Persist it so a reloaded thread still has the promise's
 		// other half; replay ignores this field (sessionTurnEntries).

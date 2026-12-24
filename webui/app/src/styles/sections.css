@@ -23,7 +23,7 @@
 }
 .ws-title, .control-title { margin: 0; font-size: var(--text-xl); letter-spacing: -.025em; }
 .control-head { border-bottom: 1px solid var(--border-soft); }
-:is(.control-tabs, .memory-tabs).segmented, .work-tabs {
+:is(.control-tabs, .memory-tabs, .inbox-tabs).segmented, .work-tabs {
   padding: 3px;
   gap: 2px;
   background: var(--bg-chrome);
@@ -41,9 +41,9 @@
   border-bottom: 0;
   border-color: transparent;
 }
-:is(.control-tabs, .memory-tabs) .seg.on, .work-tabs button[aria-current] {
+:is(.control-tabs, .memory-tabs, .inbox-tabs) .seg.on, .work-tabs button[aria-current] {
   color: var(--text);
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--border-soft), var(--shadow-xs);
 }
-:is(.control-tabs, .memory-tabs) .seg.on svg, .work-tabs button[aria-current] svg { color: var(--text); }
+:is(.control-tabs, .memory-tabs, .inbox-tabs) .seg.on svg, .work-tabs button[aria-current] svg { color: var(--text); }

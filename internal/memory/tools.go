@@ -381,8 +381,27 @@ func (t *Tool) remove(ctx context.Context, args map[string]any) (string, error) 
 			return nil
 		})
 	}
-	if t.longTerm != nil {
-		removedLT, _ := t.longTerm.ForgetFactsMatching(ctx, old)
+	var subjects []string
+	scopeOK := true
+	switch target {
+	case targetUser:
+		subjects = []string{"user"}
+	case targetMemory:
+		subjects = []string{"world"}
+	case targetProject:
+		if proj, perr := t.projectFor(ctx, args); perr == nil && proj != "" {
+			subjects = []string{"project:" + proj}
+		} else {
+			scopeOK = false
+		}
+	default:
+		scopeOK = false
+	}
+	if t.longTerm != nil && scopeOK {
+		removedLT, ltErr := t.longTerm.ForgetFactsMatchingScoped(ctx, old, t.vault, subjects, false)
+		if errors.Is(ltErr, ErrNotPrimaryBrain) {
+			return "", ltErr
+		}
 		if removeErr != nil && removedLT > 0 {
 			return fmt.Sprintf("已删除（%s）：%s", target, old), nil
 		}

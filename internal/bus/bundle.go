@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // bundle.go implements the far-track DTN Bundle (docs/protocol.md): a
@@ -138,13 +139,16 @@ func (b *Bundle) seal(plaintext, secret []byte) ([]byte, error) {
 	return aead.Seal(out, nonce, plaintext, b.signAAD()), nil
 }
 
-// Open returns the bundle's plaintext payload. Version-1 bundles carry it
-// directly; version-2 unseals with the header AAD, so a bundle that fails
-// Open is tampered — never delivered. Call after Verify: Open authenticates
-// the payload but says nothing about the signature or TTL.
+// Open returns the bundle's plaintext payload. Unencrypted version-1 bundles
+// are rejected by default; version-2+ unseals with the header AAD, so a bundle
+// that fails Open is tampered — never delivered. Call after Verify: Open
+// authenticates the payload but says nothing about the signature or TTL.
 func (b *Bundle) Open(secret []byte) ([]byte, error) {
+	if len(secret) == 0 {
+		return nil, errors.New("bundle: empty secret")
+	}
 	if b.Version == 1 {
-		return b.Payload, nil
+		return nil, errors.New("bundle: unencrypted v1 bundles are not accepted")
 	}
 	aead, err := bundleAEAD(secret)
 	if err != nil {
@@ -186,14 +190,25 @@ func (b *Bundle) sign(secret []byte) []byte {
 // UnmarshalBundle has already normalized legacy absolute deadlines into
 // LifetimeSec); Open is what differs.
 func (b *Bundle) Verify(secret []byte, now int64) error {
+	if len(secret) == 0 {
+		return errors.New("bundle: empty secret")
+	}
 	if b.Version < 1 || b.Version > bundleVersion {
 		return fmt.Errorf("bundle: unsupported version %d", b.Version)
+	}
+	if b.CreatedUnix < 0 || b.LifetimeSec < 0 {
+		return errors.New("bundle: negative timestamp or lifetime")
 	}
 	if !hmac.Equal(b.Signature, b.sign(secret)) {
 		return errors.New("bundle: bad signature")
 	}
-	if b.LifetimeSec > 0 && now > b.CreatedUnix+b.LifetimeSec {
-		return errors.New("bundle: lifetime expired")
+	if b.LifetimeSec > 0 {
+		if b.CreatedUnix > math.MaxInt64-b.LifetimeSec {
+			return errors.New("bundle: lifetime overflow")
+		}
+		if now > b.CreatedUnix+b.LifetimeSec {
+			return errors.New("bundle: lifetime expired")
+		}
 	}
 	return nil
 }
@@ -205,8 +220,11 @@ func (b *Bundle) Verify(secret []byte, now int64) error {
 // clamped to [1, LifetimeSec]: a skewed origin clock can neither kill a
 // fresh bundle nor stretch local custody past one full lifetime.
 func (b *Bundle) LocalExpiry(now int64) int64 {
-	if b.LifetimeSec <= 0 {
+	if b.CreatedUnix < 0 || b.LifetimeSec <= 0 {
 		return 0
+	}
+	if b.CreatedUnix > math.MaxInt64-b.LifetimeSec {
+		return now + 1
 	}
 	rem := b.CreatedUnix + b.LifetimeSec - now
 	if rem < 1 {
@@ -248,6 +266,8 @@ func UnmarshalBundle(data []byte) (*Bundle, error) {
 	}
 	if v, err := r.uint(); err != nil {
 		return nil, err
+	} else if v > math.MaxInt64 {
+		return nil, errors.New("bundle: version overflow")
 	} else {
 		b.Version = int(v)
 	}
@@ -259,11 +279,15 @@ func UnmarshalBundle(data []byte) (*Bundle, error) {
 	}
 	if v, err := r.uint(); err != nil {
 		return nil, err
+	} else if v > math.MaxInt64 {
+		return nil, errors.New("bundle: created timestamp overflow")
 	} else {
 		b.CreatedUnix = int64(v)
 	}
 	if v, err := r.uint(); err != nil {
 		return nil, err
+	} else if v > math.MaxInt64 {
+		return nil, errors.New("bundle: lifetime overflow")
 	} else {
 		b.rawSlot = int64(v)
 	}

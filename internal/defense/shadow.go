@@ -146,7 +146,11 @@ func MergeShadow(workDir, taskID string) (restored, conflicts []string, err erro
 		return nil, nil, errors.New("defense: unsafe task id for shadow merge")
 	}
 	src := ShadowRoot(workDir, taskID)
-	defer os.RemoveAll(src)
+	defer func() {
+		if err == nil && len(conflicts) == 0 {
+			_ = os.RemoveAll(src)
+		}
+	}()
 	info, err := os.Stat(src)
 	if err != nil || !info.IsDir() {
 		return nil, nil, nil

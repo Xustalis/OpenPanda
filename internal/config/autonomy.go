@@ -551,16 +551,7 @@ func atoiMinutes(hour, minute string) int {
 // "primary" is the primary model; anything else must be a row of the models
 // registry, by alias or by model id.
 func (s AutonomySlot) ModelKnown(models []ModelConfig) bool {
-	name := strings.TrimSpace(s.Model)
-	if name == "" || name == "primary" {
-		return true
-	}
-	for _, m := range models {
-		if m.Name == name || m.Model == name {
-			return true
-		}
-	}
-	return false
+	return ModelNameKnown(models, s.Model)
 }
 
 // MarshalYAML accepts legacy enabled on input but persists only the canonical tempo.
@@ -612,14 +603,17 @@ func IsLocalModel(m ModelConfig) bool {
 }
 
 // ModelNameKnown reports whether name names a registered model (by alias or
-// model id) or the primary fallback.
+// model id) or the primary fallback. Matching is case-insensitive so config
+// validation and doctor diagnostics agree.
 func ModelNameKnown(models []ModelConfig, name string) bool {
 	name = strings.TrimSpace(name)
-	if name == "" || name == "primary" {
+	if name == "" || strings.EqualFold(name, "primary") {
 		return true
 	}
 	for _, m := range models {
-		if strings.TrimSpace(m.Name) == name || strings.TrimSpace(m.Model) == name || m.Alias() == name {
+		if strings.EqualFold(strings.TrimSpace(m.Name), name) ||
+			strings.EqualFold(strings.TrimSpace(m.Model), name) ||
+			strings.EqualFold(strings.TrimSpace(m.Alias()), name) {
 			return true
 		}
 	}

@@ -38,7 +38,7 @@ func TestMetadataHost(t *testing.T) {
 }
 
 func TestPrivateHost(t *testing.T) {
-	for _, h := range []string{"10.0.0.5", "10.0.0.5:8080", "192.168.1.10", "172.16.0.1", "127.0.0.1", "127.0.0.1:11434", "::1", "fd00::1", "localhost", "foo.localhost"} {
+	for _, h := range []string{"10.0.0.5", "10.0.0.5:8080", "192.168.1.10", "172.16.0.1", "100.64.1.1", "127.0.0.1", "127.0.0.1:11434", "::1", "fd00::1", "localhost", "foo.localhost"} {
 		if !PrivateHost(h) {
 			t.Fatalf("PrivateHost(%q) = false, want true", h)
 		}
@@ -140,6 +140,8 @@ func TestMetadataHostMappedAndIPv6IMDS(t *testing.T) {
 		"[::ffff:100.100.100.200]:80",
 		"fd00:ec2::254",
 		"[fd00:ec2::254]:80",
+		"fd00:ec2::254%eth0",
+		"[fd00:ec2::254%25eth0]:80",
 		"100.100.100.200.",
 		"169.254.169.254.",
 		// Non-canonical IPv4 (inet_aton forms) and IPv6 zone IDs.

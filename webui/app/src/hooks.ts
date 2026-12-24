@@ -331,6 +331,11 @@ export function orbitPhaseFromTraces(
       case 'plan_intervention':
       case 'plan_adjustment_read':
       case 'supervision_round':
+      case 'supervise':
+      case 'judge_start':
+      case 'verdict':
+      case 'clarification':
+      case 'context_overflow':
       case 'artifact_transfer':
         phase = Math.max(phase, 2) as 0 | 1 | 2 | 3
         break
@@ -338,6 +343,43 @@ export function orbitPhaseFromTraces(
   }
   if (phase === 2 && isTerminal(taskState)) phase = 3
   return phase
+}
+
+export function useAliveRef(): { current: boolean } {
+  const ref = useRef(true)
+  useEffect(() => {
+    ref.current = true
+    return () => {
+      ref.current = false
+    }
+  }, [])
+  return ref
+}
+
+/** Subscribe to assistant fingerprint (and reconnect) changes on the shared
+ *  SSE bus without duplicating lastAsst boilerplate across views. Uses a ref
+ *  for onChange so callers never tear down/re-subscribe when state changes. */
+export function useAssistantChange(onChange: () => void): void {
+  const cbRef = useRef(onChange)
+  cbRef.current = onChange
+  useEffect(() => {
+    let lastAsst: string | undefined
+    return busSubscribeChange((ev) => {
+      if (ev.kinds.includes('reconnect')) {
+        lastAsst = ev.assistantFP
+        cbRef.current()
+        return
+      }
+      if (lastAsst === undefined) {
+        lastAsst = ev.assistantFP
+        return
+      }
+      if (ev.assistantFP !== lastAsst) {
+        lastAsst = ev.assistantFP
+        cbRef.current()
+      }
+    })
+  }, [])
 }
 
 function isTerminal(s?: string): boolean {

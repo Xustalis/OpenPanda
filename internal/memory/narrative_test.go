@@ -5,6 +5,8 @@ package memory
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -76,5 +78,18 @@ func TestNarrativeSynthesizeAndVaultCAS(t *testing.T) {
 	// Stale SHA triggers CAS conflict without overwriting.
 	if _, err := v.WriteNarrativeCAS("stale-sha", "overwrite", "", "user", true); !errors.Is(err, ErrVaultConflict) {
 		t.Fatalf("expected ErrVaultConflict, got %v", err)
+	}
+	// Externally deleted NARRATIVE.md with non-empty expectedSHA256 must conflict
+	// without recreating NARRATIVE.md or scaffold files.
+	emptyRoot := t.TempDir()
+	vEmpty := NewVault(emptyRoot)
+	if _, err := vEmpty.WriteNarrativeCAS("deleted-sha", "resurrect", "", "user", true); !errors.Is(err, ErrVaultConflict) {
+		t.Fatalf("expected ErrVaultConflict for deleted narrative, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyRoot, "profile", "NARRATIVE.md")); !os.IsNotExist(err) {
+		t.Fatalf("WriteNarrativeCAS must not recreate deleted NARRATIVE.md on conflict, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyRoot, "MEMORY.md")); !os.IsNotExist(err) {
+		t.Fatalf("WriteNarrativeCAS must not create scaffold MEMORY.md on conflict, stat err=%v", err)
 	}
 }

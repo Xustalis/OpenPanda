@@ -84,11 +84,11 @@ type Router struct {
 	// runProcess runs the adapter process with injected environment.
 	runProcess func(ctx context.Context, adapter string, prompt string, cwd string, env []string) AgentResult
 	// agentBlocked reports whether the node's agent circuit breaker currently
-	// has this agent open (defense.CircuitBreaker.Blocked). Injected by the
-	// owner of the breaker — the core — so ranking demotes an agent the node
-	// already knows is failing without maintaining a second record. Nil means
-	// "no breaker here" and never demotes.
+	// has this agent open (defense.CircuitBreaker.Blocked).
 	agentBlocked func(name string) bool
+	// agentEmpirical returns a bounded Bayesian multiplier [0.75, 1.25] from
+	// historical harness_attempt_result outcomes once an agent has >= 3 runs.
+	agentEmpirical func(name string) float64
 
 	// cooldown is the router's own short-memory of dispatch failures. The
 	// static availability probe cannot see a CLI that is installed but not
@@ -102,6 +102,14 @@ type Router struct {
 	// from shareable working habits and current project memory before local
 	// agent dispatch (never injected into unconsented remote-origin tasks).
 	briefCompiler *BriefCompiler
+}
+
+// SetAgentEmpirical installs an optional historical-performance multiplier
+// hook queried during agent ranking (cold-start safe when nil or returning 1).
+func (r *Router) SetAgentEmpirical(fn func(name string) float64) {
+	if r != nil {
+		r.agentEmpirical = fn
+	}
 }
 
 // SetBriefCompiler attaches a v0.2.0 BriefCompiler to enrich local agent runs
@@ -580,6 +588,11 @@ func (r *Router) rankAgents(required []string, task TaskRouting) []AgentCandidat
 		if r.agentBlocked != nil && r.agentBlocked(name) {
 			score *= agentBlockedPenalty
 		}
+		if r.agentEmpirical != nil {
+			if m := r.agentEmpirical(name); m >= 0.5 && m <= 1.5 {
+				score *= m
+			}
+		}
 		// The same demotion for an agent whose last run never got off the
 		// ground (missing credential, dead background service). The static
 		// probe cannot see that state; the runtime just did. Demoted rather
@@ -908,7 +921,11 @@ func (r *Router) Execute(ctx context.Context, plan Plan, prompt string, cwd stri
 			if projName == "" {
 				projName = filepath.Base(cwd)
 			}
-			if brief, _, err := r.briefCompiler.CompileWithAudit(ctx, TaskID(ctx), projName, prompt); err == nil && brief != "" {
+			briefQuery := TaskIntent(ctx)
+			if briefQuery == "" {
+				briefQuery = prompt
+			}
+			if brief, _, err := r.briefCompiler.CompileWithAudit(ctx, TaskID(ctx), projName, briefQuery); err == nil && brief != "" {
 				prompt = brief + "\n" + prompt
 			}
 		}

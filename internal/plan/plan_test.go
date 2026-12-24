@@ -3,6 +3,7 @@
 package plan
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -132,6 +133,48 @@ func TestValidateRejectsBrokenPlans(t *testing.T) {
 				{ID: "root", Intent: "entry", Needs: []string{"a"}},
 				{ID: "a", Intent: "first", Needs: []string{"b"}},
 				{ID: "b", Intent: "second", Needs: []string{"a"}},
+			}},
+		},
+		{
+			name: "negative cpu resource",
+			want: "negative resources",
+			p: Plan{Goal: "g", Stages: []Stage{
+				{ID: "a", Intent: "work", Resources: entry.ResourceProfile{CPU: -1}},
+			}},
+		},
+		{
+			name: "nan ram resource",
+			want: "invalid resources",
+			p: Plan{Goal: "g", Stages: []Stage{
+				{ID: "a", Intent: "work", Resources: entry.ResourceProfile{RAMGB: math.NaN()}},
+			}},
+		},
+		{
+			name: "pos inf ram resource",
+			want: "invalid resources",
+			p: Plan{Goal: "g", Stages: []Stage{
+				{ID: "a", Intent: "work", Resources: entry.ResourceProfile{RAMGB: math.Inf(1)}},
+			}},
+		},
+		{
+			name: "neg inf vram resource",
+			want: "invalid resources",
+			p: Plan{Goal: "g", Stages: []Stage{
+				{ID: "a", Intent: "work", Resources: entry.ResourceProfile{GPUVRAMGB: math.Inf(-1)}},
+			}},
+		},
+		{
+			name: "nan vram resource",
+			want: "invalid resources",
+			p: Plan{Goal: "g", Stages: []Stage{
+				{ID: "a", Intent: "work", Resources: entry.ResourceProfile{GPUVRAMGB: math.NaN()}},
+			}},
+		},
+		{
+			name: "pos inf vram resource",
+			want: "invalid resources",
+			p: Plan{Goal: "g", Stages: []Stage{
+				{ID: "a", Intent: "work", Resources: entry.ResourceProfile{GPUVRAMGB: math.Inf(1)}},
 			}},
 		},
 	}

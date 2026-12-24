@@ -9,13 +9,8 @@
 // session view publishes the action once and the leaves consume it.
 
 import { createContext } from 'preact'
-import { useContext } from 'preact/hooks'
 
 /** insert puts text into the composer without sending it. */
 export type ComposerInserter = (text: string) => void
 
 export const ComposerContext = createContext<ComposerInserter | null>(null)
-
-export function useComposerInsert(): ComposerInserter | null {
-  return useContext(ComposerContext)
-}

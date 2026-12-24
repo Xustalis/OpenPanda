@@ -83,12 +83,18 @@ func (d *CDPDriver) NavigateAndSnapshot(ctx context.Context, spaceID, targetURL 
 	if !ok {
 		return PageSnapshot{}, fmt.Errorf("%w: %s", ErrSpaceNotFound, spaceID)
 	}
+	if !ts.ExpiresAt.IsZero() && d.now().After(ts.ExpiresAt) {
+		return PageSnapshot{}, fmt.Errorf("%w: taskspace %s expired", ErrSpaceNotFound, spaceID)
+	}
 	if err := ValidateAllowedURL(targetURL, ts.AllowedDomains); err != nil {
 		return PageSnapshot{}, err
 	}
 	res, err := d.mgr.Open(targetURL, browser.DefaultViewport)
 	if err != nil {
 		return PageSnapshot{}, err
+	}
+	if err := ValidateAllowedURL(res.URL, ts.AllowedDomains); err != nil {
+		return PageSnapshot{}, fmt.Errorf("work/chrome-cdp: post-redirect URL blocked: %w", err)
 	}
 	tree := res.Tree
 	if tree == "" {

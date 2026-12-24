@@ -288,3 +288,52 @@ func TestEgressPolicySummaryAggregatesLedger(t *testing.T) {
 		t.Fatalf("chat source summary = %+v, want rows=1 tokens=900", got)
 	}
 }
+
+func TestEgressPolicyFailClosedAndS0AllTiers(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	audit := NewAudit(db)
+	p := NewEgressPolicy(db, audit)
+
+	// S0 must be refused for cloud calls across all tiers, while local model
+	// calls stay on the host under standard/local_only (strict still refuses).
+	if err := p.SetTier(ctx, "local_src", TierLocalOnly); err != nil {
+		t.Fatalf("set tier: %v", err)
+	}
+	for _, tc := range []EgressCall{
+		{Source: "chat", Provider: "openai", Sensitivity: SensitivityS0, LocalModel: false},
+		{Source: "local_src", Provider: "openai", Sensitivity: SensitivityS0, LocalModel: false},
+	} {
+		dec, err := p.Decide(ctx, tc)
+		if err != nil {
+			t.Fatalf("Decide(%+v) err = %v", tc, err)
+		}
+		if dec.Allowed || dec.Err() != ErrS0Blocked {
+			t.Fatalf("Decide(%+v) = %+v, want refused ErrS0Blocked", tc, dec)
+		}
+	}
+	for _, tc := range []EgressCall{
+		{Source: "chat", Provider: "ollama", Sensitivity: SensitivityS0, LocalModel: true},
+		{Source: "local_src", Provider: "ollama", Sensitivity: SensitivityS0, LocalModel: true},
+	} {
+		dec, err := p.Decide(ctx, tc)
+		if err != nil {
+			t.Fatalf("Decide(%+v) err = %v", tc, err)
+		}
+		if !dec.Allowed {
+			t.Fatalf("Decide(%+v) = %+v, want allowed for local model", tc, dec)
+		}
+	}
+
+	// DB error must fail closed in TierOf and Decide.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	if got := p.TierOf(ctx, "chat"); got != TierLocalOnly {
+		t.Fatalf("TierOf on DB error = %q, want %q", got, TierLocalOnly)
+	}
+	dec, err := p.Decide(ctx, EgressCall{Source: "chat", Provider: "openai"})
+	if err == nil || dec.Allowed || dec.Tier != TierLocalOnly {
+		t.Fatalf("Decide on DB error = (%+v, %v), want refused local_only + error", dec, err)
+	}
+}

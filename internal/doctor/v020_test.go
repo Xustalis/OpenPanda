@@ -149,6 +149,30 @@ func TestCheckV020AssistantAutonomy(t *testing.T) {
 	if _, ok := find(checkV020Assistant(cfg), "doctor.autonomy.unknown_model"); ok {
 		t.Fatal("a registry row named light was reported as an unknown model")
 	}
+
+	// Case-insensitive match and explicit "primary" keyword.
+	cfg.Assistant.Autonomy.Slots[0].Model = "LIGHT"
+	if _, ok := find(checkV020Assistant(cfg), "doctor.autonomy.unknown_model"); ok {
+		t.Fatal("case-insensitive registry lookup failed")
+	}
+	cfg.Assistant.Autonomy.Slots[0].Model = "primary"
+	if _, ok := find(checkV020Assistant(cfg), "doctor.autonomy.unknown_model"); ok {
+		t.Fatal("primary model reference was reported as unknown")
+	}
+
+	// When trigger candidates exist, autonomyChecks emits doctor.autonomy.candidates.ok.
+	db, err = storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO todos(title, status, due_at, created_at, updated_at) VALUES('due','pending',?,1,1)`, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("insert due todo: %v", err)
+	}
+	_ = db.Close()
+	checks = checkV020Assistant(cfg)
+	if c, ok := find(checks, "doctor.autonomy.candidates.ok"); !ok || !c.OK {
+		t.Fatalf("expected doctor.autonomy.candidates.ok PASS, got %+v", checks)
+	}
 }
 
 // TestDoctorReportsEgressPausesAndPrivacyTiers keeps the diagnostic surface

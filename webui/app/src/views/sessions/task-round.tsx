@@ -199,7 +199,7 @@ function LiveRoundSteps({ task }: { task: Task }) {
   const traces = useTraceForTask(task.id, emptyTraces)
   const step = recentAttemptSteps(mergeLive(events, traces), task.attempt_id).at(-1)
   return <span class="session-round-live">
-    {step ? <span class="session-round-live-step">
+    {step ? <span key={step.key} class="session-round-live-step">
       <span class="session-round-meta">{step.label}</span>
       <span>{step.summary}</span>
     </span> : <span class="session-round-meta">{t(error ? 'sessions.deliveryStepsUnavailable' : 'sessions.liveWaiting')}</span>}

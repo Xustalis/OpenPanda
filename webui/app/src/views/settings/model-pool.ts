@@ -31,11 +31,6 @@ export interface ModelPoolConfig {
   daily_limit_tokens?: number
 }
 
-export interface ModelPoolsPayload {
-  tempo: AutonomyTempo
-  model_pools: Partial<Record<SemanticSlot, ModelPoolConfig>>
-}
-
 export function defaultTempo(): AutonomyTempo {
   return 'off'
 }

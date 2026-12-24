@@ -859,6 +859,8 @@ export interface AskResult {
   executor?: string
   /** The entry model that served the ask's own classify/answer calls. */
   entry_model?: string
+  /** Compact, privacy-safe attribution for why this answer was produced. */
+  intelligence?: TurnIntelligence
   /** LLM-generated summary of the task outcome. Filled by SummarizeResult
    *  after every inline task so the UI shows a human-readable summary
    *  instead of raw stdout/stderr. */
@@ -1509,7 +1511,7 @@ export const api = {
   assistantCreateIntent(body: { title: string; kind?: string; horizon?: string; opportunity_patterns?: string[] }): Promise<AssistantIntent> {
     return request('POST', '/api/assistant/intents', body)
   },
-  assistantSearchMemory(q: string): Promise<{ query: string; hits: Array<{ doc_id: string; scope: string; content: string; score: number }> }> {
+  assistantSearchMemory(q: string): Promise<{ query: string; hits: AssistantMemorySearchHit[] }> {
     return request('GET', `/api/assistant/memory/search?q=${encodeURIComponent(q)}`)
   },
   assistantMemoryFacts(): Promise<{ facts: AssistantMemoryFact[]; episodes: AssistantMemoryEpisode[] }> {
@@ -1549,8 +1551,11 @@ export const api = {
   assistantSynthesizeNarrative(loc?: string): Promise<{ ok: boolean; narrative: AssistantMemoryNarrative }> {
     return request('POST', '/api/assistant/memory/narrative/synthesize', { locale: loc ?? '' })
   },
-  assistantVault(): Promise<{ root: string; profiles: AssistantVaultDoc[] }> {
+  assistantVault(): Promise<{ root: string; profiles: AssistantVaultDoc[]; docs?: AssistantVaultBrowseDoc[] }> {
     return request('GET', '/api/assistant/vault')
+  },
+  assistantSaveVaultDoc(relPath: string, expectedSha256: string, content: string): Promise<{ ok: boolean; doc?: AssistantVaultBrowseDoc }> {
+    return request('PUT', '/api/assistant/vault-doc', { rel_path: relPath, expected_sha256: expectedSha256, content })
   },
   assistantSaveVaultProfile(name: string, expectedSha256: string, content: string): Promise<{ ok: boolean; profile?: AssistantVaultDoc }> {
     return request('POST', `/api/assistant/vault/${encodeURIComponent(name)}`, { expected_sha256: expectedSha256, content })
@@ -1598,8 +1603,14 @@ export const api = {
     const q = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : ''
     return request('GET', `/api/assistant/commitments${q}`)
   },
-  assistantCommitmentAction(id: string, action: string): Promise<{ ok: boolean; commitment: AssistantCommitment }> {
-    return request('POST', `/api/assistant/commitments/${encodeURIComponent(id)}/action`, { action })
+  assistantCreateCommitment(body: { counterparty?: string; summary: string; direction?: 'i_owe' | 'they_owe'; due_at?: number; source_ref?: string }): Promise<{ ok: boolean; commitment: AssistantCommitment }> {
+    return request('POST', '/api/assistant/commitments', body)
+  },
+  assistantCommitmentAction(id: string, action: string, opts?: { confirm_and_grant?: boolean }): Promise<{ ok: boolean; commitment: AssistantCommitment }> {
+    return request('POST', `/api/assistant/commitments/${encodeURIComponent(id)}/action`, {
+      action,
+      ...(opts?.confirm_and_grant ? { confirm_and_grant: true } : {}),
+    })
   },
   assistantProactiveDiagnostics(): Promise<ProactiveDiagnosticsResponse> {
     return request('GET', '/api/assistant/proactive/diagnostics')
@@ -1679,11 +1690,41 @@ export const api = {
   assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean; applied_path?: string; applied_files?: string[] }> {
     return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/${action}`)
   },
+  assistantSnoozeCard(cardId: string, seconds: number): Promise<{ ok: boolean; card_id: string; snoozed_until: number }> {
+    return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/snooze`, { seconds })
+  },
+  assistantResolveTension(key: string): Promise<{ ok: boolean; key: string }> {
+    return request('POST', `/api/assistant/tensions/${encodeURIComponent(key)}/resolve`, {})
+  },
+  assistantRoutingInsights(): Promise<{
+    ok: boolean
+    agents: AgentRoutingStat[]
+    brief_prefs?: Array<{ fact_id: string; applied: number; done: number; failed: number; success_rate: number }>
+    decision_calibration?: { samples: number; min_samples: number; learned_active: boolean }
+  }> {
+    return request('GET', '/api/assistant/routing-insights')
+  },
+  colliderProposals(): Promise<ColliderProposal[]> {
+    return request('GET', '/api/collider/proposals')
+  },
+  resolveColliderProposal(id: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean; proposal_id: string; status: string }> {
+    return request('POST', `/api/collider/proposals/${encodeURIComponent(id)}/${action}`, {})
+  },
+  subplansPending(planId?: string): Promise<SubPlanProposal[]> {
+    const q = planId ? `?plan_id=${encodeURIComponent(planId)}` : ''
+    return request('GET', `/api/subplans/pending${q}`)
+  },
+  rejectSubPlan(id: string): Promise<{ ok: boolean; proposal_id: string }> {
+    return request('POST', `/api/subplans/${encodeURIComponent(id)}/reject`, {})
+  },
+  assistantUpdateIntent(id: string, body: { action: 'promote' | 'status' | 'archive' | 'block'; status?: string; horizon?: string; north_star_md?: string }): Promise<{ ok: boolean; intent_id: string }> {
+    return request('POST', `/api/assistant/intents/${encodeURIComponent(id)}`, body)
+  },
   assistantDecisionOutcome(body: { chosen: Record<string, unknown>; rejected: Record<string, unknown>; tainted?: boolean }): Promise<{ ok: boolean; weights: Record<string, number> }> {
     return request('POST', '/api/assistant/decision/outcome', body)
   },
-  assistantMind(): Promise<AssistantMindResponse> {
-    return request('GET', '/api/assistant/mind')
+  assistantMind(verify?: boolean): Promise<AssistantMindResponse> {
+    return request('GET', verify ? '/api/assistant/mind?verify=1' : '/api/assistant/mind')
   },
   assistantFractalCompact(): Promise<{ ok: boolean; report: AssistantFractalReport }> {
     return request('POST', '/api/assistant/fractal/compact')
@@ -3507,6 +3548,7 @@ export interface MemoryFiles {
   project_limit: number
   topics: TopicFile[] // topics/*.md — selective-load memory files
   daily: TopicFile[] // warm-layer diary (read-only, newest first)
+  legacy_has_content?: boolean // true when Hermes USER/MEMORY/topics/daily hold data
 }
 
 /** GET /api/memory/graph — admitted long-term facts and their owning files.
@@ -3610,6 +3652,9 @@ export interface SessionTurn {
    *  long thread can be read against the clock. Absent on transcripts written
    *  before the field existed. */
   ts?: number
+  /** Compact, privacy-safe, display-only attribution for why this answer was
+   *  produced (recalled memories, active context counts, routing rationale). */
+  intelligence?: TurnIntelligence
 }
 
 export interface SessionOperation {
@@ -4493,11 +4538,34 @@ export interface AssistantIntent {
   opportunity_patterns?: string[]
 }
 
+export interface AssistantMemorySearchHit {
+  doc_id: string
+  scope: string
+  content: string
+  score: number
+  kind?: string
+  subject?: string
+  category?: string
+  importance?: number
+  age_days?: number
+  rel?: number
+  sem?: number
+  kw?: number
+  visibility?: string
+  editable?: boolean
+  deletable?: boolean
+}
+
 export interface AssistantVaultDoc {
   name: string
   path: string
   sha256: string
   content: string
+}
+
+export interface AssistantVaultBrowseDoc extends AssistantVaultDoc {
+  rel_path: string
+  group: 'profile' | 'world' | 'projects'
 }
 
 export interface AssistantWeeklyReview {
@@ -4530,6 +4598,9 @@ export interface AssistantMindResponse {
   fractal_counts: Record<string, number>
   chain_ok: boolean
   events_verified: number
+  twin?: {
+    tensions?: Array<{ key: string; stated: string; revealed: string; observations?: number }>
+  }
   weekly_review?: AssistantWeeklyReview
   egress_summary?: Array<{ provider: string; calls: number; total_tokens: number; redacted_calls: number }>
 }
@@ -4706,8 +4777,69 @@ export interface AssistantPulse {
   innerlife: Array<{ emotion: string; level: number; enabled: boolean }>
   personality?: AssistantPersonalitySliders
   weekly_review: AssistantWeeklyReview
+  weekly_notice?: string
   brain_lease?: { owner_node: string; epoch: number; failover_mode: string }
   brain_initialized?: boolean
+  preference_conflicts?: AssistantPrefConflict[]
+  collider_proposals?: ColliderProposal[]
+  subplans?: SubPlanProposal[]
+  reminders?: Array<{ id: string; text: string; fire_at: number }>
+  todos?: Array<{ id: string; title: string; status: string; due_at: number }>
+  relationship_stage?: string
+  turn_count?: number
+  decision_calibration?: { samples: number; learned_active: boolean; min_samples: number }
+  agent_routing_stats?: AgentRoutingStat[]
+}
+
+export interface RecalledRef {
+  id: string
+  title: string
+  subject?: string
+  score?: number
+  source?: string
+  kind?: string
+  private?: boolean
+}
+
+export interface TurnIntelligence {
+  recalled_memories?: RecalledRef[]
+  active_context?: { commitments?: number; intents?: number; calendar?: number; pending_cards?: number; todos?: number; reminders?: number }
+  route_rationale?: { model?: string; pool?: string; fast_path?: boolean; fallback_from?: string; reason?: string }
+  skills_loaded?: string[]
+  deep_recall_used?: boolean
+  memory_tokens?: number
+  collision_note?: { trigger?: string; confidence?: number; text?: string; proposal_id?: string }
+}
+
+export interface AgentRoutingStat {
+  agent: string
+  runs: number
+  success_rate: number
+  avg_latency_ms: number
+}
+
+export interface ColliderProposal {
+  proposal_id: string
+  unresolved_id?: string
+  trigger_fragment?: string
+  insight_md?: string
+  confidence: number
+  status: string
+  pushed_at?: number
+  created_at: number
+}
+
+export interface SubPlanProposal {
+  proposal_id: string
+  parent_plan_id: string
+  anchor_stage: string
+  source_task_id?: string
+  proposer_node?: string
+  sub_plan?: { Goal?: string }
+  rationale?: string
+  status: string
+  created_at: number
+  resolved_at?: number
 }
 
 export interface NodeProfileData {

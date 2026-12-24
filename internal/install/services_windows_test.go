@@ -61,6 +61,7 @@ func TestStopServicesCommandsAndWrapperAreIsolated(t *testing.T) {
 	services.stopServices()
 	want := [][]string{
 		{"schtasks.exe", "/Delete", "/TN", NodeTaskName, "/F"},
+		{"reg.exe", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", NodeTaskName, "/f"},
 		{"schtasks.exe", "/End", "/TN", WebServiceTaskName},
 		{"schtasks.exe", "/Delete", "/TN", WebServiceTaskName, "/F"},
 		{"remove", filepath.Join(os.Getenv("LOCALAPPDATA"), "openpanda-data", "panda-web.cmd")},
@@ -83,7 +84,7 @@ func TestStopServicesContinuesAfterIndividualFailures(t *testing.T) {
 		return errors.New("wrapper absent")
 	}
 	services.stopServices()
-	if calls != 3 || removed != services.webWrapperPath {
+	if calls != 4 || removed != services.webWrapperPath {
 		t.Fatalf("best-effort stop skipped work: commands=%d wrapper=%q", calls, removed)
 	}
 }
@@ -95,7 +96,11 @@ func TestWindowsServiceControlIsLocalToEachCall(t *testing.T) {
 	first.webWrapperPath = filepath.Join(t.TempDir(), "fixture-web.cmd")
 	var targets []string
 	first.runCommand = func(name string, args ...string) error {
-		targets = append(targets, args[2])
+		if name == "reg.exe" {
+			targets = append(targets, args[3])
+		} else {
+			targets = append(targets, args[2])
+		}
 		return nil
 	}
 	first.removeFile = func(path string) error {
@@ -105,7 +110,7 @@ func TestWindowsServiceControlIsLocalToEachCall(t *testing.T) {
 		return nil
 	}
 	first.stopServices()
-	if !reflect.DeepEqual(targets, []string{"fixture-node", "fixture-web", "fixture-web"}) {
+	if !reflect.DeepEqual(targets, []string{"fixture-node", "fixture-node", "fixture-web", "fixture-web"}) {
 		t.Fatal(targets)
 	}
 	if second.nodeTask != NodeTaskName || second.webTask != WebServiceTaskName || second.webWrapperPath == first.webWrapperPath {

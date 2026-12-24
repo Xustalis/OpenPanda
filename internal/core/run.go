@@ -25,6 +25,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
+	"github.com/Xustalis/OpenPanda/internal/objectives"
 	"github.com/Xustalis/OpenPanda/internal/providers"
 	"github.com/Xustalis/OpenPanda/internal/scheduler"
 	"github.com/Xustalis/OpenPanda/internal/scout"
@@ -603,6 +604,36 @@ func (c *Core) resolveRunPlan(ctx context.Context, taskID string, required []str
 	return c.resolveRunPlanWithRouter(ctx, taskID, required, c.currentRouter())
 }
 
+// promoteAlternateAgent advances plan to the first healthy alternate agent
+// accepted by allow and removes it from plan.Alternates.
+func promoteAlternateAgent(plan *commander.Plan, router *commander.Router, allow func(string) bool) (string, bool) {
+	if plan == nil || router == nil {
+		return "", false
+	}
+	for i, alt := range plan.Alternates {
+		if allow != nil && !allow("agent:"+alt) {
+			continue
+		}
+		altAg, ok := router.Agent(alt)
+		if !ok {
+			continue
+		}
+		plan.Agent = alt
+		plan.Ability = alt
+		plan.Adapter = altAg.Adapter
+		plan.Tier = altAg.Tier
+		if plan.Tier == 0 {
+			plan.Tier = defense.TierReversible
+		}
+		newAlts := make([]string, 0, len(plan.Alternates)-1)
+		newAlts = append(newAlts, plan.Alternates[:i]...)
+		newAlts = append(newAlts, plan.Alternates[i+1:]...)
+		plan.Alternates = newAlts
+		return alt, true
+	}
+	return "", false
+}
+
 func (c *Core) resolveRunPlanWithRouter(ctx context.Context, taskID string, required []string, router *commander.Router) (commander.Plan, *commander.Router, string, error) {
 	if router == nil {
 		// No capability card loaded: nothing to execute.
@@ -638,32 +669,14 @@ func (c *Core) resolveRunPlanWithRouter(ctx context.Context, taskID string, requ
 		breakerKey = "agent:" + plan.Agent
 		if !c.breaker.Allow(breakerKey) {
 			// If the primary agent is circuit-open, try to fail over to the first healthy alternate.
-			promoted := false
-			for i, alt := range plan.Alternates {
-				if c.breaker.Allow("agent:" + alt) {
-					if altAg, ok := router.Agent(alt); ok {
-						c.audit(ctx, taskID, "agent:spawn", plan.Agent, "open", "circuit open; failing over to "+alt)
-						plan.Agent = alt
-						plan.Ability = alt
-						plan.Adapter = altAg.Adapter
-						plan.Tier = altAg.Tier
-						if plan.Tier == 0 {
-							plan.Tier = defense.TierReversible
-						}
-						newAlts := make([]string, 0, len(plan.Alternates)-1)
-						newAlts = append(newAlts, plan.Alternates[:i]...)
-						newAlts = append(newAlts, plan.Alternates[i+1:]...)
-						plan.Alternates = newAlts
-						breakerKey = "agent:" + alt
-						promoted = true
-						break
-					}
-				}
-			}
+			prevAgent := plan.Agent
+			alt, promoted := promoteAlternateAgent(&plan, router, c.breaker.Allow)
 			if !promoted {
-				c.audit(ctx, taskID, "agent:spawn", plan.Agent, "open", "circuit open")
-				return commander.Plan{}, nil, "", fmt.Errorf("agent %s circuit open", plan.Agent)
+				c.audit(ctx, taskID, "agent:spawn", prevAgent, "open", "circuit open")
+				return commander.Plan{}, nil, "", fmt.Errorf("agent %s circuit open", prevAgent)
 			}
+			c.audit(ctx, taskID, "agent:spawn", prevAgent, "open", "circuit open; failing over to "+alt)
+			breakerKey = "agent:" + alt
 		}
 		// Drop circuit-open alternates before the fallback chain runs. The
 		// commander's fallback only knows about CLI availability, not breaker
@@ -1252,9 +1265,11 @@ func (c *Core) decorateExecCtx(execCtx, ctx context.Context, taskID string, task
 		// not just a progress line. Durable history is complete; only the
 		// streaming preview is bounded independently by the display layer.
 		execCtx = commander.WithHarnessOutcomes(execCtx, func(out commander.HarnessOutcome) {
+			fuseTripped := out.ExitCode == 124 && strings.Contains(strings.ToLower(out.Reason), "agent tool-call budget exhausted")
 			if err := c.store.RecordEvent(context.WithoutCancel(ctx), taskID, "harness_attempt_result", map[string]any{
 				"attempt_id": task.AttemptID, "executor_id": c.nodeID, "harness_attempt_id": out.ID,
-				"agent": out.Agent, "adapter": out.Adapter, "ok": out.OK, "exit_code": out.ExitCode, "reason": out.Reason,
+				"agent": out.Agent, "adapter": out.Adapter, "ok": out.OK, "cancelled": out.Cancelled,
+				"exit_code": out.ExitCode, "reason": out.Reason, "fuse_tripped": fuseTripped,
 			}); err != nil {
 				c.logger.Warn("record harness outcome", "task", taskID, "err", err)
 			}
@@ -1543,6 +1558,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 	// separate from baseIntent so a context-overflow retry can compress
 	// the accretion (compactRunNotes) without touching the spec itself.
 	var intentSteers, intentNotes []string
+	rawStdoutEmpty := false
 	// Pending directives can still be edited or deleted after a round
 	// is interrupted. Keep them apart from the delivered prompt history.
 	var pendingSteers []*steerNote
@@ -2047,11 +2063,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 			var withdrawn atomic.Bool
 			if steerable {
 				roundCtx, roundCancel = context.WithCancel(runCtx)
+				watchCtx := roundCtx
 				c.registerInterrupt(taskID, roundCancel)
 				watcherDone = make(chan struct{})
-				go c.watchRoundSteer(roundCtx, taskID, boardSeen, roundCancel, watcherDone, func() bool {
+				go c.watchRoundSteer(watchCtx, taskID, boardSeen, roundCancel, watcherDone, func() bool {
 					canChange := func() bool { return !handoffStarted.Load() && !promptAcknowledged.Load() }
-					changed := canChange() && c.promptSteerWithdrawn(roundCtx, taskID, picked) && canChange()
+					changed := canChange() && c.promptSteerWithdrawn(watchCtx, taskID, picked) && canChange()
 					withdrawn.Store(changed)
 					return changed
 				})
@@ -2062,6 +2079,10 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 				// contract, including native commands (which have no sandbox).
 				roundAuthorized = false
 				roundCtx = commander.WithRestricted(roundCtx)
+			}
+			if task.Title != "" || intent != "" {
+				briefSeed := strings.TrimSpace(task.Title + "\n" + intent)
+				roundCtx = commander.WithTaskIntent(roundCtx, briefSeed)
 			}
 			res = router.Execute(roundCtx, *plan, prompt, workDir, roundAuthorized)
 			if handoffID != "" {
@@ -2074,7 +2095,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 			modelRecovery = commander.Result{}
 			if steerable {
 				c.clearInterrupt(taskID)
-				interrupted = roundCtx.Err() != nil && (withdrawn.Load() || c.steerUnseen(execCtx, taskID, boardSeen))
+				interrupted = execCtx.Err() == nil && roundCtx.Err() != nil && (withdrawn.Load() || c.steerUnseen(execCtx, taskID, boardSeen))
 				roundCancel()
 				<-watcherDone
 			}
@@ -2514,6 +2535,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					roundInjection.Reason = "credential rescue: the agent's own model failed, panda's model was injected for the retry"
 				}
 			}
+			rawStdoutEmpty = strings.TrimSpace(res.Stdout) == ""
 			if roundInjection.Inject && res.Agent != "" {
 				notice := commander.InjectionNotice(roundInjection, res.Agent)
 				if res.Stdout != "" {
@@ -2535,8 +2557,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					}
 				}
 			}
+			roundBreakerKey := breakerKey
+			if res.Agent != "" {
+				roundBreakerKey = "agent:" + res.Agent
+			}
 			if res.OK {
-				c.breaker.RecordSuccess(breakerKey)
+				c.breaker.RecordSuccess(roundBreakerKey)
 			} else if ctx.Err() != nil || execCtx.Err() != nil {
 				// A failure born of a cancelled/expired context is the caller's
 				// deadline or an operator cancel, not the agent's fault — feeding
@@ -2557,8 +2583,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 				// resumes it with a higher cap.
 				c.logger.Debug("breaker: turn-cap stop is progress, not a failure",
 					"agent", breakerKey, "task", taskID)
-			} else if c.breaker.RecordFailure(breakerKey) {
-				c.audit(ctx, taskID, "circuit:open", plan.Agent, "failed", "agent failure threshold reached")
+			} else if c.breaker.RecordFailure(roundBreakerKey) {
+				agentName := plan.Agent
+				if res.Agent != "" {
+					agentName = res.Agent
+				}
+				c.audit(ctx, taskID, "circuit:open", agentName, "failed", "agent failure threshold reached")
 			}
 			// Skills only steer agent execution; record their use so the lifecycle
 			// (dormant/expired) reflects real usage.
@@ -2801,7 +2831,11 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					}
 					return roundOutcome{}, fmt.Errorf("park overflowed task: %w", err)
 				}
-				c.logFailedTask(task.Title, task.Project, msg)
+				c.logFailedTaskWithEvidence(task.Title, task.Project, msg, TaskLessonEvidence{
+					Outcome:      "failed",
+					FilesChanged: lastChanged[:min(len(lastChanged), maxFilesChangedReport)],
+					ErrorTail:    res.Stderr,
+				})
 				trackTask(c, task.Project, required, task.Title, false)
 				return roundOutcome{done: true, payload: bus.TaskResultPayload{
 					TaskID: taskID, AttemptID: attemptID, State: StateReview,
@@ -2872,7 +2906,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					}
 					return roundOutcome{}, fmt.Errorf("park failed agent recovery: %w", err)
 				}
-				c.logFailedTask(task.Title, task.Project, reason)
+				c.logFailedTaskWithEvidence(task.Title, task.Project, reason, TaskLessonEvidence{
+					Outcome:       "failed",
+					FilesChanged:  lastChanged[:min(len(lastChanged), maxFilesChangedReport)],
+					ErrorTail:     reason,
+					VerdictReason: reviewReason,
+				})
 				trackTask(c, task.Project, required, task.Title, false)
 				return roundOutcome{done: true, payload: bus.TaskResultPayload{
 					TaskID: taskID, AttemptID: attemptID, State: StateReview,
@@ -2891,7 +2930,11 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 				}
 				return roundOutcome{}, fmt.Errorf("fail: %w", err)
 			}
-			c.logFailedTask(task.Title, task.Project, res.Stderr)
+			c.logFailedTaskWithEvidence(task.Title, task.Project, res.Stderr, TaskLessonEvidence{
+				Outcome:      "failed",
+				FilesChanged: lastChanged[:min(len(lastChanged), maxFilesChangedReport)],
+				ErrorTail:    res.Stderr,
+			})
 			trackTask(c, task.Project, required, task.Title, false)
 			// A receipt without a result can hide completed side effects.
 			// Only the existing timeout-with-checkpoint path can resume it.
@@ -2974,7 +3017,13 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// mid-call, parking work for review that a live judge would have
 		// accepted (or rejected with a real verdict).
 		options := c.planReviewOptions(execCtx, task, c.supervisionOptions(execCtx, taskID, supervisor))
-		v, serr := entry.Supervise(execCtx, supervisor, fullIntent(), judgeResult, options)
+		var v entry.SuperviseVerdict
+		var serr error
+		if policy, perr := objectives.FromSpecJSON(task.SpecJSON); perr == nil && objectives.HasMax(policy) {
+			v, serr = entry.SuperviseObjectives(execCtx, supervisor, fullIntent(), judgeResult, maxCriteria(policy), options)
+		} else {
+			v, serr = entry.Supervise(execCtx, supervisor, fullIntent(), judgeResult, options)
+		}
 		if serr != nil {
 			// Supervisor unreachable: Supervise parks the result for review rather
 			// than accepting it unverified (review P1-6). The work stops here and
@@ -2989,7 +3038,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// for a human instead of closing the task on silence. This is the one
 		// completion rule that needs no second model call.
 		if verdict.Status == entry.VerdictDone && beforeOK &&
-			strings.TrimSpace(res.Stdout) == "" && len(lastChanged) == 0 {
+			rawStdoutEmpty && len(lastChanged) == 0 {
 			verdict.Status = entry.VerdictReview
 			verdict.Reason = "agent reported success with no output and no changed files"
 		}
@@ -3025,39 +3074,22 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// Stagnation detection: if this agent repeated identical output across rounds on a continue verdict,
 		// it is stuck in a loop. Failover to an alternate agent if available, or stop early.
 		if round > 0 && res.Agent == lastAgent && isOutputStagnant(res.Stdout, lastOutput, res.Stderr, lastStderr) {
-			promoted := false
-			for i, alt := range plan.Alternates {
-				if c.breaker.Allow("agent:" + alt) {
-					if altAg, ok := router.Agent(alt); ok {
-						c.audit(ctx, taskID, "agent:stagnation_failover", lastAgent, "failover", "agent "+lastAgent+" stagnated across rounds; failing over to "+alt)
-						if recErr := c.store.RecordEvent(context.WithoutCancel(ctx), taskID, EvAgentFallback, map[string]any{
-							"from": lastAgent, "to": alt, "reason": "stagnation",
-						}); recErr != nil {
-							c.logger.Warn("record agent stagnation fallback event", "task", taskID, "err", recErr)
-						}
-						plan.Agent = alt
-						plan.Ability = alt
-						plan.Adapter = altAg.Adapter
-						plan.Tier = altAg.Tier
-						if plan.Tier == 0 {
-							plan.Tier = defense.TierReversible
-						}
-						newAlts := make([]string, 0, len(plan.Alternates)-1)
-						newAlts = append(newAlts, plan.Alternates[:i]...)
-						newAlts = append(newAlts, plan.Alternates[i+1:]...)
-						plan.Alternates = newAlts
-						sessionID = ""
-						sessionAdapter = ""
-						// A different agent owns no handle to the old one's
-						// conversation; leaving it persisted would resume the
-						// wrong adapter's session on the next interruption.
-						_ = c.store.SetAgentSession(context.WithoutCancel(execCtx), taskID, "", "", "")
-						promoted = true
-						break
-					}
+			alt, promoted := promoteAlternateAgent(plan, router, c.breaker.Allow)
+			if promoted {
+				c.audit(ctx, taskID, "agent:stagnation_failover", lastAgent, "failover", "agent "+lastAgent+" stagnated across rounds; failing over to "+alt)
+				if recErr := c.store.RecordEvent(context.WithoutCancel(ctx), taskID, EvAgentFallback, map[string]any{
+					"from": lastAgent, "to": alt, "reason": "stagnation",
+				}); recErr != nil {
+					c.logger.Warn("record agent stagnation fallback event", "task", taskID, "err", recErr)
 				}
-			}
-			if !promoted {
+				breakerKey = "agent:" + alt
+				sessionID = ""
+				sessionAdapter = ""
+				// A different agent owns no handle to the old one's
+				// conversation; leaving it persisted would resume the
+				// wrong adapter's session on the next interruption.
+				_ = c.store.SetAgentSession(context.WithoutCancel(execCtx), taskID, "", "", "")
+			} else {
 				c.audit(ctx, taskID, "agent:stalled", res.Agent, "stalled", "no progress across rounds and no alternate agents available")
 				verdict.Status = entry.VerdictReview
 				verdict.Reason = "agent " + res.Agent + stagnationReasonSuffix
@@ -3084,7 +3116,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 	unverified := false
 	if plan.Kind == "agent" && supervisor == nil && len(w.checks) == 0 &&
 		verdict.Status == entry.VerdictDone {
-		if beforeOK && strings.TrimSpace(res.Stdout) == "" && len(lastChanged) == 0 {
+		if beforeOK && rawStdoutEmpty && len(lastChanged) == 0 {
 			verdict.Status = entry.VerdictReview
 			verdict.Reason = "agent finished with no output and no changed files; no supervisor or contract was configured to verify it"
 		} else {
@@ -3322,7 +3354,12 @@ func (c *Core) finalizeRun(ctx context.Context, taskID string, task Task, plan c
 				}
 				return bus.TaskResultPayload{}, fmt.Errorf("fail on acceptance: %w", err)
 			}
-			c.logFailedTask(task.Title, task.Project, reason)
+			c.logFailedTaskWithEvidence(task.Title, task.Project, reason, TaskLessonEvidence{
+				Outcome:       "failed",
+				FilesChanged:  filesChanged,
+				ErrorTail:     reason,
+				VerdictReason: verdict.Reason,
+			})
 			trackTask(c, task.Project, required, task.Title, false)
 			return bus.TaskResultPayload{
 				TaskID: taskID, AttemptID: attemptID, State: StateFailed,
@@ -3370,8 +3407,8 @@ func (c *Core) finalizeRun(ctx context.Context, taskID string, task Task, plan c
 				}
 				return bus.TaskResultPayload{}, fmt.Errorf("pause for approval: %w", err)
 			}
-			c.logProjectTask(task.Title, true, task.Project)
-			trackTask(c, task.Project, required, task.Title, true)
+			// Do not record success or train skill creation while parked pending
+			// Tier-2 human approval.
 			return bus.TaskResultPayload{
 				TaskID: taskID, AttemptID: attemptID, State: StateReview,
 				ApprovalDisposition: string(ApprovalAcceptWork),
@@ -3447,7 +3484,11 @@ func (c *Core) finalizeRun(ctx context.Context, taskID string, task Task, plan c
 	// A finished run's session handle is dead weight: the adapter may purge
 	// it, and a later re-run must start fresh rather than resume a stale id.
 	_ = c.store.SetAgentSessionID(wCtx, taskID, "")
-	c.logProjectTask(task.Title, true, task.Project)
+	c.logProjectTaskWithEvidence(task.Title, true, task.Project, TaskLessonEvidence{
+		Outcome:       "success",
+		FilesChanged:  filesChanged,
+		VerdictReason: verdict.Reason,
+	})
 	trackTask(c, task.Project, required, task.Title, true)
 	return bus.TaskResultPayload{
 		TaskID: taskID, AttemptID: attemptID, State: StateDone, OK: true, ExitCode: res.ExitCode, Stdout: res.Stdout,

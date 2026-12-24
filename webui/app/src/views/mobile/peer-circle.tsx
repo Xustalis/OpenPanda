@@ -3,9 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   api,
-  type AssistantJournalResponse,
   type AssistantMemoryFact,
-  type AssistantMindResponse,
   type AssistantPeerCircleResponse,
   type CalendarEventItem,
   type CalendarUndoToken,
@@ -17,7 +15,7 @@ import { CALENDAR_CHANGED_EVENT, notifyCalendarChanged } from '../../components/
 import { Icon } from '../../components/icons'
 import { toast, toastError } from '../../components/toast'
 import { VoiceInput } from '../../components/voice-input'
-import { busSubscribeChange, useLocaleRerender } from '../../hooks'
+import { useAssistantChange, useLocaleRerender } from '../../hooks'
 import { t } from '../../i18n'
 import { formatPeerCardSummary } from './peer-circle'
 
@@ -43,8 +41,6 @@ export function MobilePeerCircleView() {
   const [undoTokens, setUndoTokens] = useState<CalendarUndoToken[]>([])
   const [shares, setShares] = useState<Awaited<ReturnType<typeof api.pendingShares>>>([])
   const [reviewing, setReviewing] = useState(false)
-  const [journal, setJournal] = useState<AssistantJournalResponse | null>(null)
-  const [mind, setMind] = useState<AssistantMindResponse | null>(null)
   const [shareFacts, setShareFacts] = useState<AssistantMemoryFact[]>([])
   const [selectedFactId, setSelectedFactId] = useState('')
   const [proposing, setProposing] = useState(false)
@@ -57,16 +53,12 @@ export function MobilePeerCircleView() {
       api.pendingShares(),
       api.assistantPeerCircle(),
       api.assistantCalendar(),
-      api.assistantJournal(),
-      api.assistantMind(),
       api.self(),
       api.assistantMemoryFacts(),
-    ]).then(([shareResult, circleResult, calendarResult, journalResult, mindResult, selfResult, factsResult]) => {
+    ]).then(([shareResult, circleResult, calendarResult, selfResult, factsResult]) => {
       if (!aliveRef.current || gen !== genRef.current) return
       const localId = selfResult.status === 'fulfilled' ? (selfResult.value.node_id ?? '') : ''
       if (localId) setSelfNodeId(localId)
-      if (journalResult.status === 'fulfilled') setJournal(journalResult.value)
-      if (mindResult.status === 'fulfilled') setMind(mindResult.value)
       if (factsResult.status === 'fulfilled') {
         const publicFacts = (factsResult.value.facts ?? []).filter((f) => f.visibility !== 'private')
         setShareFacts(publicFacts)
@@ -105,28 +97,13 @@ export function MobilePeerCircleView() {
     aliveRef.current = true
     refresh()
     window.addEventListener(CALENDAR_CHANGED_EVENT, refresh)
-    let lastAsst: string | undefined
-    const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect')) {
-        lastAsst = ev.assistantFP
-        refresh()
-        return
-      }
-      if (lastAsst === undefined) {
-        lastAsst = ev.assistantFP
-        return
-      }
-      if (ev.assistantFP !== lastAsst) {
-        lastAsst = ev.assistantFP
-        refresh()
-      }
-    })
     return () => {
       aliveRef.current = false
       window.removeEventListener(CALENDAR_CHANGED_EVENT, refresh)
-      stop()
     }
   }, [refresh])
+
+  useAssistantChange(refresh)
 
   const peers = data?.peers ?? []
   const groups = data?.groups ?? []
@@ -145,7 +122,6 @@ export function MobilePeerCircleView() {
   )
   const recipients = activePeer && !isSelfPeer ? [activePeer] : []
   const nextUndo = nextEvent ? undoTokens.find((token) => token.bundle_id === nextEvent.bundle_id) : undefined
-  const latestJournal = journal?.daily && journal.daily.length > 0 ? journal.daily[0] : undefined
 
   async function review(share: typeof shares[number], approve: boolean) {
     if (reviewing) return
@@ -293,43 +269,17 @@ export function MobilePeerCircleView() {
         </div>
       )}
 
-      {(latestJournal || mind) && (
-        <article class="pc-peer-card pc-local-feed">
-          <div class="pc-card-title">
-            <Icon name="sparkles" size={15} />
-            <span>{t('partner.localFeedTitle')}</span>
-          </div>
-          {mind && (
-            <p class="dim pc-local-meta">
-              {t('partner.localStage', {
-                stage: t(`autonomy.stage.${mind.mind.stage}`, mind.mind.stage),
-                turns: mind.mind.turn_count,
-              })}
-            </p>
-          )}
-          {mind?.mind.worldview && mind.mind.worldview.length > 0 && (
-            <div class="pc-local-block">
-              <span class="pc-privacy-pill">{t('partner.localWorldview')}</span>
-              <p class="pc-peer-bio">{mind.mind.worldview.slice(0, 2).join(t('partner.listSep'))}</p>
-            </div>
-          )}
-          {latestJournal && (
-            <div class="pc-local-block">
-              <span class="pc-privacy-pill">{t('partner.localJournal')} · {latestJournal.period_key}</span>
-              <p class="pc-peer-bio">{latestJournal.content.slice(0, 260)}</p>
-            </div>
-          )}
-        </article>
-      )}
-
-      {shares.map((share) => (
-        <details key={share.persuasion_id || share.digest} class="pc-peer-card">
-          <summary>{t('partner.preview')} · <bdi>{share.peer_id}</bdi></summary>
-          <p dir="auto" class="pc-share-text">{share.proposed_summary}</p>
-          <button type="button" class="btn small primary" disabled={reviewing} onClick={() => void review(share, true)}>{t('partner.approve')}</button>
-          <button type="button" class="btn small" disabled={reviewing} onClick={() => void review(share, false)}>{t('common.cancel')}</button>
-        </details>
-      ))}
+      {shares.map((share) => {
+        const peerName = data?.peers?.find((p) => p.node_id === share.peer_id)?.display_name || share.peer_id
+        return (
+          <details key={share.persuasion_id || share.digest} class="pc-peer-card">
+            <summary>{t('partner.preview')} · <bdi>{peerName}</bdi></summary>
+            <p dir="auto" class="pc-share-text">{share.proposed_summary}</p>
+            <button type="button" class="btn small primary" disabled={reviewing} onClick={() => void review(share, true)}>{t('partner.approve')}</button>
+            <button type="button" class="btn small" disabled={reviewing} onClick={() => void review(share, false)}>{t('common.cancel')}</button>
+          </details>
+        )
+      })}
 
       {loading && !data && !loadError && (
         <p class="dim">{t('common.loading')}</p>

@@ -215,3 +215,53 @@ func TestLongTermFactCRUDCategoriesAndToolBridge(t *testing.T) {
 		t.Fatalf("forgotten episode still returned: %+v", hits)
 	}
 }
+
+func TestVaultWriteCASNoScaffoldOnConflictAndReadOnlyVerifyChain(t *testing.T) {
+	// 1. WriteProfileCAS / WriteDocCAS conflict on missing file must NOT create scaffold files.
+	root := t.TempDir()
+	v := NewVault(root)
+	if _, err := v.WriteProfileCAS("USER.md", "deadbeef", "# USER\nupdate\n"); !errors.Is(err, ErrVaultConflict) {
+		t.Fatalf("WriteProfileCAS expected ErrVaultConflict, got %v", err)
+	}
+	if _, err := os.Stat(root + "/profile/USER.md"); !os.IsNotExist(err) {
+		t.Fatalf("WriteProfileCAS must not create starter USER.md on conflict, stat err=%v", err)
+	}
+	if _, err := os.Stat(root + "/MEMORY.md"); !os.IsNotExist(err) {
+		t.Fatalf("WriteProfileCAS must not create scaffold MEMORY.md on conflict, stat err=%v", err)
+	}
+
+	rootDoc := t.TempDir()
+	vd := NewVault(rootDoc)
+	if _, err := vd.WriteDocCAS("projects/gone/MEMORY.md", "# gone\n", "deadbeef"); !errors.Is(err, ErrVaultConflict) {
+		t.Fatalf("WriteDocCAS expected ErrVaultConflict, got %v", err)
+	}
+	if _, err := os.Stat(rootDoc + "/profile/USER.md"); !os.IsNotExist(err) {
+		t.Fatalf("WriteDocCAS must not create scaffold profile/USER.md on conflict, stat err=%v", err)
+	}
+	if _, err := os.Stat(rootDoc + "/projects/gone/MEMORY.md"); !os.IsNotExist(err) {
+		t.Fatalf("WriteDocCAS must not recreate deleted doc on conflict, stat err=%v", err)
+	}
+	// Symlink parent rejected by WriteDocCAS.
+	outside := t.TempDir()
+	if err := os.MkdirAll(rootDoc+"/projects", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, rootDoc+"/projects/link"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vd.WriteDocCAS("projects/link/MEMORY.md", "escape", ""); !errors.Is(err, ErrVaultSymlink) {
+		t.Fatalf("WriteDocCAS expected ErrVaultSymlink, got %v", err)
+	}
+
+	// 2. VerifyChain on an empty DB must NOT insert device_hmac_secret into memory_meta.
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	if count, err := st.VerifyChain(ctx); err != nil || count != 0 {
+		t.Fatalf("VerifyChain empty DB: count=%d err=%v", count, err)
+	}
+	var metaCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_meta WHERE meta_key = 'device_hmac_secret'`).Scan(&metaCount); err != nil || metaCount != 0 {
+		t.Fatalf("VerifyChain must not write device_hmac_secret on empty DB, count=%d err=%v", metaCount, err)
+	}
+}

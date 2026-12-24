@@ -56,8 +56,9 @@ func seatbeltProfile(p Policy) string {
 	denyWrite := canonicalPaths(p.DenyWritePaths)
 
 	// Holes first. DenyWritePaths lose write access in every mode; under
-	// ModeStrict they lose read too, and DenyReadPaths join them. A deny on a
-	// path that is also writable still wins — that is what makes it a deny.
+	// ModeStrict, DenyReadPaths lose both read and write access while
+	// DenyWritePaths remain readable. A deny on a path that is also writable
+	// still wins — that is what makes it a deny.
 	sb.WriteString(";; deny list\n")
 	for _, d := range denyWrite {
 		for _, dp := range canonicalPaths([]string{d}) {
@@ -65,7 +66,7 @@ func seatbeltProfile(p Policy) string {
 		}
 	}
 	if p.Mode == ModeStrict {
-		for _, d := range canonicalPaths(append(denyWrite, p.DenyReadPaths...)) {
+		for _, d := range canonicalPaths(p.DenyReadPaths) {
 			fmt.Fprintf(&sb, "(deny file-read* file-write* (literal %q) (subpath %q))\n", d, d)
 		}
 	}

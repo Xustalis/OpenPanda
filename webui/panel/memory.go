@@ -163,6 +163,7 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	legacyHasContent := strings.TrimSpace(user) != "" || strings.TrimSpace(mem) != "" || len(topics) > 0 || len(daily) > 0
 	resp := map[string]any{
 		"user":             user,
 		"memory":           mem,
@@ -173,13 +174,14 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 			"memory": memVersion,
 			"dreams": dreams.Version,
 		},
-		"time":            time.Now().Format(time.RFC3339),
-		"user_limit":      limits.User,
-		"mem_limit":       limits.Memory,
-		"project_limit":   limits.Project,
-		"topics":          topics,
-		"daily":           daily,
-		"curated_entries": curated,
+		"time":               time.Now().Format(time.RFC3339),
+		"user_limit":         limits.User,
+		"mem_limit":          limits.Memory,
+		"project_limit":      limits.Project,
+		"topics":             topics,
+		"daily":              daily,
+		"curated_entries":    curated,
+		"legacy_has_content": legacyHasContent,
 	}
 	writeJSON(w, resp)
 }
@@ -232,11 +234,6 @@ func (h *handler) putMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if security.ClassifySensitivity(content) == security.SensitivityS0 {
-		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
-		return
-	}
-
 	if security.ClassifySensitivity(content) == security.SensitivityS0 {
 		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
 		return

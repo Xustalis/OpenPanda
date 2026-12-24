@@ -19,6 +19,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -141,6 +142,9 @@ func Validate(p Plan) error {
 		}
 		if !(s.Complexity >= 0 && s.Complexity <= 1) {
 			return fmt.Errorf("plan: stage %q complexity outside [0,1]", id)
+		}
+		if r := s.Resources; math.IsNaN(r.RAMGB) || math.IsInf(r.RAMGB, 0) || math.IsNaN(r.GPUVRAMGB) || math.IsInf(r.GPUVRAMGB, 0) {
+			return fmt.Errorf("plan: stage %q requests invalid resources", id)
 		}
 		if r := s.Resources; r.CPU < 0 || r.RAMGB < 0 || r.GPUVRAMGB < 0 {
 			// A negative request is never satisfiable; rejected here so it

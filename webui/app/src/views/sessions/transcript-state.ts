@@ -21,6 +21,7 @@ export interface ChatMsg extends SessionTurn {
   k: string
   streaming?: boolean
   status?: string
+  statusEv?: AskStatusEvent
   result?: AskResult
   /** Provider-supplied reasoning/summary, kept separate from answer replay. */
   thought?: string

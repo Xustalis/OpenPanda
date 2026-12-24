@@ -168,15 +168,16 @@ func (x *Executor) Run(ctx context.Context, prop WorkProposal) (ProactiveCard, e
 	}
 
 	why := map[string]any{
-		"proposal_id":      prop.ProposalID,
-		"purpose":          prop.Purpose,
-		"source_card_id":   prop.SourceCardID,
-		"intent_id":        prop.IntentID,
-		"level":            level,
-		"downgraded":       downgraded,
-		"required_actions": prop.RequiredActions,
-		"tainted":          prop.Tainted,
-		"estimated_tokens": prop.EstimatedTokens,
+		"proposal_id":         prop.ProposalID,
+		"purpose":             prop.Purpose,
+		"origin_trigger_kind": string(prop.OriginTriggerKind),
+		"source_card_id":      prop.SourceCardID,
+		"intent_id":           prop.IntentID,
+		"level":               level,
+		"downgraded":          downgraded,
+		"required_actions":    prop.RequiredActions,
+		"tainted":             prop.Tainted,
+		"estimated_tokens":    prop.EstimatedTokens,
 	}
 	card := ProactiveCard{
 		Title:   boundLine(prop.Goal),

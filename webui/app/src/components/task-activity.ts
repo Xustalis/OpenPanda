@@ -162,6 +162,18 @@ export function latestActivity(
       const round = data.round !== undefined ? String(data.round) : ''
       return round ? t('queue.live.supervise', { round }) : t('queue.live.judge')
     }
+    case 'verdict': {
+      const status = str(data.status)
+      return status ? `${t('queue.live.judge')} · ${status}` : t('queue.live.judge')
+    }
+    case 'clarification':
+      return str(data.question) ? clipLine(str(data.question), 72) ?? t('events.clarification') : t('events.clarification')
+    case 'context_overflow':
+      return t('events.context_overflow')
+    case 'model_injection': {
+      const model = str(data.model)
+      return model ? `${t('events.model_injection')} · ${model}` : t('events.model_injection')
+    }
     case 'result':
       return t('queue.live.resultIn')
   }

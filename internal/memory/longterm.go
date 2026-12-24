@@ -155,11 +155,35 @@ type LongTermStore struct {
 	hmacSecret []byte
 }
 
+var (
+	defaultEmbedderMu sync.RWMutex
+	defaultEmbedder   Embedder
+)
+
+// SetDefaultEmbedder configures the process-wide runtime embedder inherited by
+// NewLongTermStore so every store reads and writes one vector space. Passing
+// nil restores the deterministic LocalSemanticEmbedder fallback.
+func SetDefaultEmbedder(e Embedder) {
+	defaultEmbedderMu.Lock()
+	defaultEmbedder = e
+	defaultEmbedderMu.Unlock()
+}
+
+func currentDefaultEmbedder() Embedder {
+	defaultEmbedderMu.RLock()
+	e := defaultEmbedder
+	defaultEmbedderMu.RUnlock()
+	if e != nil {
+		return e
+	}
+	return NewLocalSemanticEmbedder()
+}
+
 func NewLongTermStore(db *sql.DB) *LongTermStore {
 	return &LongTermStore{
 		db:       db,
 		now:      time.Now,
-		embedder: NewLocalSemanticEmbedder(),
+		embedder: currentDefaultEmbedder(),
 	}
 }
 
@@ -169,6 +193,19 @@ func (s *LongTermStore) WithEmbedder(e Embedder) *LongTermStore {
 		s.embedder = e
 	}
 	return s
+}
+
+// EmbedderModelTag returns the active embedder's model tag, or "" if unset.
+func (s *LongTermStore) EmbedderModelTag() string {
+	if s == nil || s.embedder == nil {
+		return ""
+	}
+	return s.embedder.ModelTag()
+}
+
+// SameDB reports whether this store reads and writes db.
+func (s *LongTermStore) SameDB(db *sql.DB) bool {
+	return s != nil && db != nil && s.db == db
 }
 
 func (s *LongTermStore) deviceHMACSecret(ctx context.Context) ([]byte, error) {
@@ -794,15 +831,35 @@ func (s *LongTermStore) isEngineManagedPath(target string, vault *Vault, mounts 
 	return false
 }
 
+func (s *LongTermStore) readChainKey(ctx context.Context) ([]byte, error) {
+	s.secretMu.Lock()
+	defer s.secretMu.Unlock()
+	if len(s.hmacSecret) > 0 {
+		return s.hmacSecret, nil
+	}
+	var hexKey string
+	err := s.db.QueryRowContext(ctx, `SELECT meta_value FROM memory_meta WHERE meta_key = 'device_hmac_secret'`).Scan(&hexKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(hexKey))
+	if err != nil || len(key) < 16 {
+		return nil, errors.New("memory: invalid event chain key")
+	}
+	s.hmacSecret = key
+	return key, nil
+}
+
 // VerifyChain validates the entire memory_events hash chain (supporting both
-// HMAC-SHA256 payload hashes and legacy plain SHA-256 hashes, plus tombstones).
+// HMAC-SHA256 payload hashes and legacy plain SHA-256 hashes, plus tombstones)
+// without writing to memory_meta when the database is empty or read-only.
 func (s *LongTermStore) VerifyChain(ctx context.Context) (int, error) {
-	secret, err := s.deviceHMACSecret(ctx)
+	secret, err := s.readChainKey(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("memory: load hmac secret for chain verification: %w", err)
-	}
-	if len(secret) == 0 {
-		return 0, errors.New("memory: empty hmac secret for chain verification")
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT event_id, seq, prev_hash, payload_hash, chain_hash, payload_json, deleted_at, created_at
@@ -824,6 +881,9 @@ func (s *LongTermStore) VerifyChain(ctx context.Context) (int, error) {
 		}
 		if ev.DeletedAt == 0 {
 			if strings.HasPrefix(ev.PayloadHash, "hmac:") {
+				if len(secret) == 0 {
+					return count, errors.New("memory: empty hmac secret for chain verification")
+				}
 				if computeHMACPayloadHash(secret, ev.PayloadJSON) != ev.PayloadHash {
 					return count, fmt.Errorf("memory_events seq %d hmac payload tampered", ev.Seq)
 				}
@@ -832,6 +892,9 @@ func (s *LongTermStore) VerifyChain(ctx context.Context) (int, error) {
 			}
 		}
 		if strings.HasPrefix(ev.EventID, gapPrefix) {
+			if len(secret) == 0 {
+				return count, errors.New("memory: empty hmac secret for chain verification")
+			}
 			gap := SyncChainGap{Seq: ev.Seq, Prev: ev.PrevHash, Head: ev.ChainHash, MAC: ev.PayloadHash}
 			if ev.EventID != gapPrefix+ev.ChainHash || ev.DeletedAt == 0 || ev.PayloadJSON != "" || !gap.valid(secret) {
 				return count, ErrInvalidSyncChain
@@ -1274,20 +1337,196 @@ func (s *LongTermStore) ForgetFact(ctx context.Context, factID string) error {
 // (case-insensitive substring match). Used to keep Hermes memory_remove and
 // SQLite LongTermStore in sync.
 func (s *LongTermStore) ForgetFactsMatching(ctx context.Context, needle string) (int, error) {
+	return s.ForgetFactsMatchingInVault(ctx, needle, nil)
+}
+
+// ForgetFactsMatchingInVault removes active non-private facts and curated
+// entries whose content contains needle. Vault lines are removed when v is
+// non-nil so subsequent SyncEntriesFromVault sweeps cannot resurrect them;
+// entries with a backing Vault file are only retired when v is provided (or
+// their file is empty).
+func (s *LongTermStore) ForgetFactsMatchingInVault(ctx context.Context, needle string, v *Vault) (int, error) {
+	return s.ForgetFactsMatchingScoped(ctx, needle, v, nil, false)
+}
+
+// ForgetFactsMatchingScoped removes active facts and curated entries whose
+// content contains needle, constrained to subjects (when non-empty) and
+// excluding visibility:private rows unless includePrivate is true. When v is
+// non-nil, the node must be the primary brain or ErrNotPrimaryBrain is
+// returned before any database or Vault mutation.
+func (s *LongTermStore) ForgetFactsMatchingScoped(ctx context.Context, needle string, v *Vault, subjects []string, includePrivate bool) (int, error) {
+	if v != nil && !s.isPrimary() {
+		return 0, ErrNotPrimaryBrain
+	}
 	needle = strings.ToLower(strings.TrimSpace(needle))
 	if len([]rune(needle)) < 2 {
 		return 0, nil
 	}
-	facts, err := s.ListActiveFacts(ctx, "", 500)
-	if err != nil {
-		return 0, err
-	}
-	removed := 0
-	for _, f := range facts {
-		if strings.Contains(strings.ToLower(f.Content), needle) {
-			if err := s.ForgetFact(ctx, f.FactID); err == nil {
-				removed++
+	var cleanSubjects []string
+	if len(subjects) > 0 {
+		for _, sub := range subjects {
+			if sub = strings.TrimSpace(sub); sub != "" {
+				cleanSubjects = append(cleanSubjects, sub)
 			}
+		}
+		if len(cleanSubjects) == 0 {
+			return 0, nil
+		}
+	}
+
+	const pageSize = 500
+	removed := 0
+
+	// Keyset-paginate active facts so matches beyond 500 rows are retired.
+	lastFactID := ""
+	for {
+		query := `SELECT fact_id, content FROM memory_facts WHERE valid_to = 0 AND fact_id > ?`
+		args := []any{lastFactID}
+		if !includePrivate {
+			query += ` AND visibility != 'private'`
+		}
+		if len(cleanSubjects) > 0 {
+			query += ` AND scope IN (` + strings.TrimSuffix(strings.Repeat("?,", len(cleanSubjects)), ",") + `)`
+			for _, sub := range cleanSubjects {
+				args = append(args, sub)
+			}
+		}
+		query += ` ORDER BY fact_id ASC LIMIT ?`
+		args = append(args, pageSize)
+
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return removed, err
+		}
+		type factRow struct{ id, content string }
+		var batch []factRow
+		for rows.Next() {
+			var r factRow
+			if err := rows.Scan(&r.id, &r.content); err != nil {
+				_ = rows.Close()
+				return removed, err
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return removed, err
+		}
+		if err := rows.Close(); err != nil {
+			return removed, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, f := range batch {
+			lastFactID = f.id
+			if !strings.Contains(strings.ToLower(f.content), needle) {
+				continue
+			}
+			if err := s.ForgetFact(ctx, f.id); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return removed, err
+			}
+			removed++
+		}
+		if len(batch) < pageSize {
+			break
+		}
+	}
+
+	// Keyset-paginate active curated entries so skipped Vault-backed rows (when
+	// v == nil) cannot stall pagination or cause infinite loops.
+	now := s.now().Unix()
+	lastEntryID := ""
+	for {
+		query := `SELECT ` + entryColumns + ` FROM memory_entries WHERE status = ? AND entry_id > ?`
+		args := []any{EntryStatusActive, lastEntryID}
+		if !includePrivate {
+			query += ` AND visibility != 'private'`
+		}
+		if len(cleanSubjects) > 0 {
+			query += ` AND subject IN (` + strings.TrimSuffix(strings.Repeat("?,", len(cleanSubjects)), ",") + `)`
+			for _, sub := range cleanSubjects {
+				args = append(args, sub)
+			}
+		}
+		query += ` ORDER BY entry_id ASC LIMIT ?`
+		args = append(args, pageSize)
+
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return removed, err
+		}
+		var batch []Entry
+		for rows.Next() {
+			e, err := scanEntry(rows)
+			if err != nil {
+				_ = rows.Close()
+				return removed, err
+			}
+			batch = append(batch, e)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return removed, err
+		}
+		if err := rows.Close(); err != nil {
+			return removed, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, e := range batch {
+			lastEntryID = e.EntryID
+			if !strings.Contains(strings.ToLower(e.Content), needle) {
+				continue
+			}
+			if v == nil && strings.TrimSpace(e.File) != "" {
+				continue
+			}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				return removed, err
+			}
+			res, err := tx.ExecContext(ctx,
+				`UPDATE memory_entries SET status = ?, valid_to = ?, updated_at = ? WHERE entry_id = ? AND status = ?`,
+				EntryStatusSuperseded, now, now, e.EntryID, EntryStatusActive)
+			if err != nil {
+				_ = tx.Rollback()
+				return removed, err
+			}
+			aff, _ := res.RowsAffected()
+			if aff == 0 {
+				_ = tx.Rollback()
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, e.EntryID); err != nil {
+				_ = tx.Rollback()
+				return removed, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, e.EntryID, triggerVectorDocID(e.EntryID)); err != nil {
+				_ = tx.Rollback()
+				return removed, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO memory_sync_tombstones(kind, item_id, deleted_at) VALUES('entry', ?, ?)
+				 ON CONFLICT(kind, item_id) DO UPDATE SET deleted_at = excluded.deleted_at`,
+				e.EntryID, now); err != nil {
+				_ = tx.Rollback()
+				return removed, err
+			}
+			if err := tx.Commit(); err != nil {
+				return removed, err
+			}
+			if v != nil {
+				RemoveEntryFromVault(v, e)
+			}
+			removed++
+		}
+		if len(batch) < pageSize {
+			break
 		}
 	}
 	return removed, nil
@@ -1389,12 +1628,23 @@ func (s *LongTermStore) RecentEpisodes(ctx context.Context, limit int) ([]Episod
 
 // removeEntryLines takes the given entries' lines out of their curated files.
 func removeEntryLines(v *Vault, entries []Entry) {
+	if v == nil || len(entries) == 0 {
+		return
+	}
 	byFile := map[string][]Entry{}
 	for _, e := range entries {
 		if e.File != "" {
 			byFile[e.File] = append(byFile[e.File], e)
 		}
 	}
+	if len(byFile) == 0 {
+		return
+	}
+	release, err := lockRoot(v.Root())
+	if err != nil {
+		return
+	}
+	defer release()
 	root := filepath.Clean(v.Root())
 	for rel, es := range byFile {
 		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))

@@ -353,3 +353,39 @@ func TestStoredLevel(t *testing.T) {
 		t.Fatalf("StoredLevel(open) = %q", got)
 	}
 }
+
+func TestContextDataHashAndWildcardScreen(t *testing.T) {
+	// ContextData present even when ContextLevel claims "pointer".
+	d := bus.TaskDelegatePayload{
+		ContextLevel: "pointer",
+		ContextData:  []byte("inline-secret-snapshot"),
+		ContextHash:  "hh",
+		ContextType:  "snapshot",
+	}
+	if !NeedsOf(d).FullContext {
+		t.Fatal("NeedsOf must flag FullContext when ContextData is non-empty")
+	}
+	got := DefaultSend(Guarded).Apply(&d)
+	if !got.ContextLevel || len(d.ContextData) != 0 || d.ContextLevel != "pointer" {
+		t.Fatalf("Apply(guarded) did not drop mismatched ContextData: applied=%+v d=%+v", got, d)
+	}
+
+	// ContextHash present even when ContextLevel claims "summary".
+	s := bus.TaskDelegatePayload{
+		ContextLevel: "summary",
+		ContextHash:  "hh",
+		ContextType:  "snapshot",
+	}
+	summaryPol := SendPolicy{Delegate: true, MaxContext: "summary"}
+	if got := summaryPol.Apply(&s); !got.ContextLevel || s.ContextHash != "" || s.ContextType != "" {
+		t.Fatalf("Apply(summary) did not strip ContextHash: applied=%+v s=%+v", got, s)
+	}
+
+	// Wildcard "*" must match ScreenSensitiveSpec in both requires and action_spec.
+	if !ScreenSensitiveSpec([]string{"*"}, "") {
+		t.Fatal("ScreenSensitiveSpec failed to match wildcard requires '*'")
+	}
+	if !ScreenSensitiveSpec(nil, `{"action_spec":{"target_actuator":"*","action":"x"}}`) {
+		t.Fatal("ScreenSensitiveSpec failed to match wildcard action_spec target_actuator '*'")
+	}
+}

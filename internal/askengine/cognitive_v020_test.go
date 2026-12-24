@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/cognition"
 	"github.com/Xustalis/OpenPanda/internal/config"
@@ -21,6 +22,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/proactive"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
@@ -673,5 +675,150 @@ func TestNextGenCognitiveLoopMindDecisionProxyAndInspectUI(t *testing.T) {
 	}
 	if !strings.Contains(cuOut, "@u1") || !strings.Contains(cuOut, "保存草稿") {
 		t.Fatalf("expected semantic UI tree from inspect_ui, got: %s", cuOut)
+	}
+}
+
+func TestAssistantManageDecisionLearningZeroEditAndReversed(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	e := &Engine{db: db, cfg: config.Default()}
+	loop := proactive.NewLoopStore(db)
+	decEng := decision.NewEngine(db)
+	reg := entry.NewRegistry()
+	registerCognitiveTools(reg, e)
+	tool, _ := reg.Lookup("assistant_manage")
+
+	// 1. Deliberate zero-edit acceptance updates weights and records deliberate=1.
+	c1, err := loop.CreateCard(ctx, proactive.ProactiveCard{Kind: "draft", Title: "零修改接受", Summary: "s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w0 := decEng.LoadWeights(ctx)
+	if _, err := tool.Run(withAskTaint(ctx, false), map[string]any{
+		"action":     "accept_draft",
+		"card_id":    c1.CardID,
+		"dwell_ms":   float64(4500),
+		"edit_ratio": float64(0),
+		"reversed":   false,
+	}); err != nil {
+		t.Fatalf("accept_draft zero-edit: %v", err)
+	}
+	w1 := decEng.LoadWeights(ctx)
+	if w1.Efficiency <= w0.Efficiency {
+		t.Fatalf("expected Efficiency weight to rise on deliberate zero-edit accept: before=%.4f after=%.4f", w0.Efficiency, w1.Efficiency)
+	}
+	var delib, rev int
+	if err := db.QueryRow(`SELECT deliberate, reversed FROM decision_records WHERE recommended_id = ?`, c1.CardID).Scan(&delib, &rev); err != nil || delib != 1 || rev != 0 {
+		t.Fatalf("unexpected zero-edit decision_records row: delib=%d rev=%d err=%v", delib, rev, err)
+	}
+
+	// 2. Reversed dismissal records reversed=1 and updates weights toward efficiency.
+	c2, err := loop.CreateCard(ctx, proactive.ProactiveCard{Kind: "draft", Title: "撤销忽略", Summary: "s2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Run(withAskTaint(ctx, false), map[string]any{
+		"action":   "dismiss_draft",
+		"card_id":  c2.CardID,
+		"reversed": true,
+	}); err != nil {
+		t.Fatalf("dismiss_draft reversed: %v", err)
+	}
+	w2 := decEng.LoadWeights(ctx)
+	if w2.Efficiency <= w1.Efficiency {
+		t.Fatalf("expected Efficiency weight to rise on reversed dismissal: before=%.4f after=%.4f", w1.Efficiency, w2.Efficiency)
+	}
+	if err := db.QueryRow(`SELECT deliberate, reversed FROM decision_records WHERE recommended_id = ?`, c2.CardID).Scan(&delib, &rev); err != nil || delib != 0 || rev != 1 {
+		t.Fatalf("unexpected reversed decision_records row: delib=%d rev=%d err=%v", delib, rev, err)
+	}
+
+	// 3. Tainted reversal must not mutate weights.
+	c3, err := loop.CreateCard(ctx, proactive.ProactiveCard{Kind: "draft", Title: "污点撤销", Summary: "s3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Run(withAskTaint(ctx, true), map[string]any{
+		"action":   "dismiss_draft",
+		"card_id":  c3.CardID,
+		"reversed": true,
+	}); err != nil {
+		t.Fatalf("tainted dismiss_draft reversed returned unexpected error: %v", err)
+	}
+	if w3 := decEng.LoadWeights(ctx); w3 != w2 {
+		t.Fatalf("tainted reversal mutated weights: before=%+v after=%+v", w2, w3)
+	}
+}
+
+func TestCognitiveContextCJKBudgetAndRecalledRefKind(t *testing.T) {
+	// cutUTF8Bytes must stay strictly <= maxBytes and never split a multi-byte rune.
+	s := strings.Repeat("汉", 6000) // 18,000 bytes
+	got := cutUTF8Bytes(s, 12_000)
+	if len(got) > 12_000 || !utf8.ValidString(got) || len(got) != 12_000 {
+		t.Fatalf("cutUTF8Bytes(18000 CJK, 12000): len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+	gotOdd := cutUTF8Bytes("你好世界", 7)
+	if gotOdd != "你好" || len(gotOdd) > 7 || !utf8.ValidString(gotOdd) {
+		t.Fatalf("cutUTF8Bytes odd boundary: got=%q len=%d valid=%v", gotOdd, len(gotOdd), utf8.ValidString(gotOdd))
+	}
+
+	// End-to-end cognitive context cap with a huge CJK profile stays <= 12,000 bytes.
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+	e := &Engine{cfg: cfg, db: db}
+	v := memory.NewVault(filepath.Join(tmp, "vault"))
+	soulDoc, _ := v.ReadProfile("SOUL.md")
+	_, _ = v.WriteProfileCAS("SOUL.md", soulDoc.SHA256, "# SOUL\n"+strings.Repeat("记忆", 4000)+"\n")
+	lt := memory.NewLongTermStore(db)
+	if _, err := lt.RecordEpisode(context.Background(), memory.Episode{
+		Granularity: "capture",
+		Summary:     "关键发布策略：零 CGO 构建流程",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	joined, _, intel := e.enrichCognitiveMemoryWithIntel(context.Background(), "零 CGO 构建流程", "")
+	if len(joined) > 12_000 || !utf8.ValidString(joined) {
+		t.Fatalf("cognitive context exceeded 12000 bytes or broke UTF-8: len=%d valid=%v", len(joined), utf8.ValidString(joined))
+	}
+	if intel.MemoryTokens != len([]rune(joined))/3 {
+		t.Fatalf("MemoryTokens=%d, want %d", intel.MemoryTokens, len([]rune(joined))/3)
+	}
+
+	// RecalledRef.Kind survives appendRecalledRef and normalizeTurnIntelligence.
+	ti := newTurnIntelligence()
+	appendRecalledRef(ti, sessions.RecalledRef{ID: "ep-1", Title: "发布流程", Subject: "world", Kind: "episode", Source: "fts"})
+	norm := normalizeTurnIntelligence(ti)
+	if norm == nil || len(norm.RecalledMemories) != 1 || norm.RecalledMemories[0].Kind != "episode" {
+		t.Fatalf("RecalledRef.Kind lost during normalization: %+v", norm)
+	}
+
+	// Triggered curated entries must carry Kind == "entry" in TurnIntelligence.
+	// Use a trigger phrase disjoint from content so it enters via MatchTriggersForOwner
+	// rather than being deduplicated behind an FTS hit.
+	if _, err := lt.UpsertEntry(context.Background(), memory.Entry{
+		EntryID:     "ent-trig-kind",
+		Subject:     "user",
+		AttrKey:     "pref.deploy_trigger",
+		Content:     "每次发版前必须核对蓝绿流量",
+		Triggers:    []string{"上线口令核验"},
+		Status:      memory.EntryStatusActive,
+		OriginClass: string(memory.OriginOwner),
+		SessionKind: string(memory.SessionInteractive),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, trigIntel := e.enrichCognitiveMemoryWithIntel(context.Background(), "上线口令核验", "")
+	foundTrig := false
+	for _, ref := range trigIntel.RecalledMemories {
+		if ref.ID == "ent-trig-kind" && ref.Source == "trigger" {
+			if ref.Kind != "entry" {
+				t.Fatalf("triggered RecalledRef.Kind = %q, want %q", ref.Kind, "entry")
+			}
+			foundTrig = true
+		}
+	}
+	if !foundTrig {
+		t.Fatalf("expected triggered entry ent-trig-kind in RecalledMemories, got %+v", trigIntel.RecalledMemories)
 	}
 }

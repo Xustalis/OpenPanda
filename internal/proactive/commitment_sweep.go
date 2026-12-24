@@ -52,16 +52,33 @@ func (r *InnerMindRunner) sweepCommitments(ctx context.Context, now time.Time) {
 		_, _ = commitments.ExtractAndStore(ctx, r.db, ledger, sources, now)
 		r.modelExtractCommitments(ctx, ledger, sources, now)
 	}
+	_, _ = ledger.MarkOverdue(ctx, now.Unix())
+	_, _ = r.db.ExecContext(ctx,
+		`DELETE FROM partner_jobs WHERE job_key LIKE 'journal_draft:%' AND expires_at > 0 AND expires_at <= ?`,
+		now.Unix())
+	if r.cfg.JournalRoot == "" {
+		return
+	}
 	loc := r.locale()
 	tr := commitments.DraftTranslator(func(key string, pairs ...string) string { return i18n.Tf(loc, key, pairs...) })
-	plans, err := commitments.DraftFollowups(ctx, r.db, ledger, now, tr)
+	// Passive local journal drafts must NOT call ledger.RecordFollowup and
+	// starve DiscoveryRunner's 24h follow-up cooldown. Dedupe them per day
+	// inside partner_jobs instead.
+	dayKey := now.UTC().Format("2006-01-02")
+	plans, err := commitments.PreviewFollowups(ctx, r.db, ledger, now, tr)
 	if err != nil || len(plans) == 0 {
 		return
 	}
 	for _, plan := range plans {
-		if r.cfg.JournalRoot == "" {
-			break
+		jobKey := "journal_draft:" + plan.Commitment.CommitmentID + ":" + dayKey
+		var exists int
+		if qerr := r.db.QueryRowContext(ctx, `SELECT 1 FROM partner_jobs WHERE job_key = ?`, jobKey).Scan(&exists); qerr == nil && exists == 1 {
+			continue
 		}
-		_, _ = commitments.WriteDraftFile(ctx, r.cfg.JournalRoot, plan, now)
+		if _, werr := commitments.WriteDraftFile(ctx, r.cfg.JournalRoot, plan, now); werr == nil {
+			_, _ = r.db.ExecContext(ctx,
+				`INSERT INTO partner_jobs(job_key, holder, expires_at) VALUES(?, 'journal', ?) ON CONFLICT(job_key) DO NOTHING`,
+				jobKey, now.Add(48*time.Hour).Unix())
+		}
 	}
 }

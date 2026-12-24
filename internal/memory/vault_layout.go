@@ -28,7 +28,7 @@ func SelfFileForCategory(category string) string {
 		return "WORLDVIEW.md"
 	case "taste":
 		return "TASTE.md"
-	case "relationship":
+	case "relationship", "milestone":
 		return "RELATIONSHIP.md"
 	default:
 		return "SOUL.md"

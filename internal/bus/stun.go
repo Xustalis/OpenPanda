@@ -176,7 +176,14 @@ func (u *UDPConn) allowSTUN(ip string) bool {
 	st := u.stunRate[ip]
 	if st == nil || now.After(st.reset) {
 		if st == nil && len(u.stunRate) >= stunRateCap {
-			return false
+			for k, v := range u.stunRate {
+				if now.After(v.reset) {
+					delete(u.stunRate, k)
+				}
+			}
+			if len(u.stunRate) >= stunRateCap {
+				return false
+			}
 		}
 		st = &stunRateState{reset: now.Add(stunRateWindow)}
 		u.stunRate[ip] = st

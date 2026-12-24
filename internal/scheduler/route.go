@@ -340,6 +340,9 @@ func linkCost(u ledger.Node, v string) int64 {
 func graphFirstHop(self ledger.Node, employees []ledger.Node, seen map[string]bool, required []string, req ledger.ResourceProfile) string {
 	online := make(map[string]ledger.Node, len(employees))
 	for _, n := range employees {
+		// Keep disk-starved online nodes routable as relays so they can
+		// forward toward a healthy worker behind them; destination eligibility
+		// below enforces !DiskStarved(n).
 		if n.Status == "online" {
 			online[n.ID] = n
 		}
@@ -371,7 +374,7 @@ func graphFirstHop(self ledger.Node, employees []ledger.Node, seen map[string]bo
 				continue
 			}
 			curNode = n
-			if (len(required) == 0 || n.Matches(required)) && n.Fits(req) {
+			if (len(required) == 0 || n.Matches(required)) && n.Fits(req) && !DiskStarved(n) {
 				return first[cur]
 			}
 		}

@@ -3,8 +3,10 @@
 package work
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -82,4 +84,124 @@ func TestWorkbenchAnalyzeTableSearchAndReversibleOrganize(t *testing.T) {
 		t.Fatalf("expected empty Spreadsheets/ dir removed after undo, err=%v", err)
 	}
 	_ = strings.TrimSpace("")
+}
+
+func TestWorkbenchHardening(t *testing.T) {
+	// 1. uniqueTargetPath returns an error after 999 collisions.
+	collDir := t.TempDir()
+	planned := map[string]bool{filepath.Join(collDir, "doc.txt"): true}
+	for i := 1; i < 1000; i++ {
+		planned[filepath.Join(collDir, "doc-"+itoaForTest(i)+".txt")] = true
+	}
+	if _, err := uniqueTargetPath(collDir, "doc.txt", planned); err == nil {
+		t.Fatal("expected error after 999 collisions")
+	}
+
+	// 2. SearchWorkspaceDocuments skips symlinks and scans when rootDir starts with '.'.
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		secretFile := filepath.Join(outside, "leak.md")
+		_ = os.WriteFile(secretFile, []byte("magicneedle"), 0o644)
+
+		hiddenRoot := filepath.Join(t.TempDir(), ".workspace")
+		if err := os.MkdirAll(hiddenRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(hiddenRoot, "local.md"), []byte("magicneedle"), 0o644)
+		if err := os.Symlink(secretFile, filepath.Join(hiddenRoot, "sym.md")); err != nil {
+			t.Fatal(err)
+		}
+		hits, err := SearchWorkspaceDocuments(hiddenRoot, "magicneedle", 10)
+		if err != nil {
+			t.Fatalf("SearchWorkspaceDocuments: %v", err)
+		}
+		if len(hits) != 1 || filepath.Base(hits[0].Path) != "local.md" {
+			t.Fatalf("expected only local.md hit (no symlink escape), got %+v", hits)
+		}
+	}
+
+	// 3. ApplyOrganizePlan saves partial receipt in defer when a mid-loop rename fails.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "a.xlsx"), []byte("sheet"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "b.png"), []byte("img"), 0o644)
+		imagesDir := filepath.Join(dir, "Images")
+		if err := os.Mkdir(imagesDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(imagesDir, 0o755)
+		receipt, err := ApplyOrganizePlan(dir)
+		if err == nil {
+			t.Fatal("expected mid-loop organize failure writing into read-only Images/")
+		}
+		if len(receipt.Moves) != 1 {
+			t.Fatalf("expected 1 completed move before failure, got %+v", receipt.Moves)
+		}
+		if _, rerr := os.Stat(filepath.Join(dir, organizeReceiptFilename)); rerr != nil {
+			t.Fatalf("partial receipt was not persisted on error: %v", rerr)
+		}
+	}
+
+	// 4. UndoOrganizeDir enforces confinement and retains failed/unsafe moves in order.
+	undoDir := t.TempDir()
+	outside := t.TempDir()
+	escapeFrom := filepath.Join(outside, "escape.txt")
+	escapeTo := filepath.Join(outside, "moved.txt")
+	_ = os.WriteFile(escapeTo, []byte("x"), 0o644)
+	validFrom := filepath.Join(undoDir, "ok.txt")
+	validTo := filepath.Join(undoDir, "Documents", "ok.txt")
+	_ = os.MkdirAll(filepath.Dir(validTo), 0o755)
+	_ = os.WriteFile(validTo, []byte("ok"), 0o644)
+	blockedFrom := filepath.Join(undoDir, "blocked.txt")
+	blockedTo := filepath.Join(undoDir, "Documents", "blocked.txt")
+	_ = os.WriteFile(blockedFrom, []byte("newer"), 0o644)
+	_ = os.WriteFile(blockedTo, []byte("older"), 0o644)
+
+	rec := OrganizeReceipt{
+		Dir: undoDir,
+		Moves: []OrganizeMove{
+			{From: escapeFrom, To: escapeTo, Category: "Other"},
+			{From: validFrom, To: validTo, Category: "Documents"},
+			{From: blockedFrom, To: blockedTo, Category: "Documents"},
+		},
+	}
+	raw, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(undoDir, organizeReceiptFilename), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := UndoOrganizeDir(undoDir)
+	if err != nil {
+		t.Fatalf("UndoOrganizeDir: %v", err)
+	}
+	if restored != 1 {
+		t.Fatalf("restored = %d, want 1", restored)
+	}
+	if _, err := os.Stat(escapeFrom); !os.IsNotExist(err) {
+		t.Fatal("UndoOrganizeDir escaped root directory")
+	}
+	rawAfter, err := os.ReadFile(filepath.Join(undoDir, organizeReceiptFilename))
+	if err != nil {
+		t.Fatalf("receipt should be retained for failed moves: %v", err)
+	}
+	var retained OrganizeReceipt
+	if err := json.Unmarshal(rawAfter, &retained); err != nil {
+		t.Fatal(err)
+	}
+	if len(retained.Moves) != 2 || retained.Moves[0].From != escapeFrom || retained.Moves[1].From != blockedFrom {
+		t.Fatalf("unexpected retained moves/order: %+v", retained.Moves)
+	}
+}
+
+func itoaForTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }

@@ -27,19 +27,15 @@ const (
 var ErrS0Blocked = errors.New("security: S0 secret material blocked from egress or memory")
 
 var (
-	s0Patterns = []*regexp.Regexp{
-		regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`),
-		regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`),
-		regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}\b`),
-		regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
-		regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
-		regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
-		regexp.MustCompile(`\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}\b`),
-		regexp.MustCompile(`(?i)\b(?:bearer|cookie|session_id)\s*[:=]\s*[A-Za-z0-9._-]{12,}`),
+	s0Patterns = append(append([]*regexp.Regexp(nil), providerSecretPatterns...),
+		regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}`),
+		regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*basic\s+[A-Za-z0-9+/=]{8,}`),
+		regexp.MustCompile(`(?i)\b(?:bearer|cookie|session_id|authorization|private_key)\s*[:=]\s*[A-Za-z0-9._+/=-]{12,}`),
+		regexp.MustCompile(`(?i)(?:api[_-]?key|apikey|access[_-]?token|accesstoken|refresh[_-]?token|refreshtoken|client[_-]?secret|clientsecret)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{12,}`),
 		regexp.MustCompile(`(?i)(?:verification code|验证码|otp)[^\d]{0,16}\b\d{6}\b`),
 		regexp.MustCompile(`-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`),
 		regexp.MustCompile(`\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b`), // 18-digit CN ID
-	}
+	)
 	s1PhoneRe = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
 	s1EmailRe = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
 )

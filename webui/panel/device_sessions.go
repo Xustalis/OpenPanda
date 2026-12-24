@@ -34,7 +34,6 @@ const (
 	// not the Authorization header: that one belongs to the shared panel
 	// token, and a LAN client needs both.
 	deviceTokenHeader   = "X-Device-Token"
-	devicePairPath      = "/api/devices/pair"
 	devicePairClaimPath = "/api/devices/pair/claim"
 	// devicePairPlatform scopes a pairing code to console devices so an IM
 	// pairing code can never be redeemed for a console session.

@@ -98,14 +98,26 @@ func TestMatchGrantScope(t *testing.T) {
 	if MatchGrantScope("{bad", nil) || MatchGrantScope(`{"unknown":true}`, nil) || MatchGrantScope(`[]`, nil) {
 		t.Fatal("malformed or unrecognized scope keys must fail closed")
 	}
+	if !MatchGrantScope(`{"domains":["example.com"]}`, map[string]string{"url": "https://example.com/api"}) {
+		t.Fatal("exact domain should match domain scope")
+	}
 	if !MatchGrantScope(`{"domains":["example.com"]}`, map[string]string{"url": "https://sub.example.com/api"}) {
 		t.Fatal("subdomain should match domain scope")
+	}
+	if !MatchGrantScope(`{"domains":["*.example.com"]}`, map[string]string{"url": "https://sub.example.com/api"}) {
+		t.Fatal("wildcard domain scope should match subdomain")
 	}
 	if MatchGrantScope(`{"allowed_domains":["example.com"]}`, map[string]string{"url": "https://evil-example.com/api"}) {
 		t.Fatal("lookalike domain must not match")
 	}
-	if !MatchGrantScope(`{"recipients":["@corp.test","alice@other.test"]}`, map[string]string{"to": "bob@corp.test, alice@other.test"}) {
+	if !MatchGrantScope(`{"recipients":["@corp.test","alice@other.test"]}`, map[string]string{"to": "Bob <bob@corp.test>, alice@other.test"}) {
 		t.Fatal("valid recipients should match")
+	}
+	if MatchGrantScope(`{"allowed_recipients":["@corp.test"]}`, map[string]string{"to": ",,,"}) {
+		t.Fatal("empty delimiter-only recipients must fail closed")
+	}
+	if MatchGrantScope(`{"allowed_recipients":["@corp.test"]}`, map[string]string{"to": "not-an-email"}) {
+		t.Fatal("malformed recipient must fail closed")
 	}
 	if MatchGrantScope(`{"allowed_recipients":["@corp.test"]}`, map[string]string{"to": "bob@corp.test, mallory@evil.test"}) {
 		t.Fatal("mixed recipient list with disallowed address must fail")

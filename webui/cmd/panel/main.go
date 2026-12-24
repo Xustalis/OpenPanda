@@ -42,6 +42,13 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "panda-webui: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	var (
 		configPath = flag.String("config", "", fmt.Sprintf("path to config.yaml (default %s)", config.SystemConfigPath()))
 		staticDir  = flag.String("static", "", "serve a directory instead of the embedded web app (dev override)")
@@ -73,7 +80,7 @@ func main() {
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		fatal("load config", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 	if mig, merr := config.MigrateAutonomy(config.ResolvePath(*configPath)); merr == nil && mig.Changed {
 		fmt.Fprintf(os.Stderr, "panda-webui: merged legacy autonomy model settings into one source; backup saved to %s\n", mig.BackupPath)
@@ -111,11 +118,11 @@ func main() {
 
 	db, err := storage.Open(cfg.Storage.DBPath)
 	if err != nil {
-		fatal("open database", err)
+		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
 	if err := storage.Migrate(db); err != nil {
-		fatal("migrate database", err)
+		return fmt.Errorf("migrate database: %w", err)
 	}
 	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, security.NewAudit(db)))
 
@@ -135,7 +142,7 @@ func main() {
 		MeshNode: true, HoldIdentityLock: true, ConfigPath: *configPath, Logger: logger,
 	})
 	if err != nil {
-		fatal("init ask engine", err)
+		return fmt.Errorf("init ask engine: %w", err)
 	}
 	defer engines.Close()
 
@@ -171,7 +178,7 @@ func main() {
 	if cfg.Push.Enabled {
 		keys, err := push.LoadOrCreateVAPIDKeys(cfg.Push.VAPIDKeyPath, cfg.Push.VAPIDSubject)
 		if err != nil {
-			fatal("load vapid keys", err)
+			return fmt.Errorf("load vapid keys: %w", err)
 		}
 		pushSvc = push.NewService(keys, push.NewStore(db), logger)
 		notifyReview := func(t core.Task) {
@@ -326,14 +333,17 @@ func main() {
 		if err := srv.Shutdown(sctx); err != nil {
 			logger.Warn("panel: HTTP shutdown incomplete", "err", err)
 		}
-		if err := storage.Checkpoint(sctx, db, "TRUNCATE"); err != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
+		if err := storage.Checkpoint(cctx, db, "TRUNCATE"); err != nil {
 			logger.Warn("panel: WAL checkpoint incomplete", "err", err)
 		}
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
-			fatal("panel server", err)
+			return fmt.Errorf("panel server: %w", err)
 		}
 	}
+	return nil
 }
 
 // openWorktreesBestEffort mirrors `panda web`: worktree isolation is an
@@ -345,11 +355,6 @@ func openWorktreesBestEffort(workPath string) *sessions.Worktrees {
 		return nil
 	}
 	return wt
-}
-
-func fatal(step string, err error) {
-	fmt.Fprintf(os.Stderr, "panda-webui: %s: %v\n", step, err)
-	os.Exit(1)
 }
 
 // configPathOrDefault mirrors config.Load's path resolution so the settings

@@ -19,6 +19,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodeidentity"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 	"github.com/Xustalis/OpenPanda/internal/version"
 )
 
@@ -77,6 +78,9 @@ type askResult struct {
 	// Answer; the structured set lets a card render the options.
 	NeedsClarification bool               `json:"needs_clarification,omitempty"`
 	Clarification      *entry.ClarifySpec `json:"clarification,omitempty"`
+	// Intelligence holds compact, privacy-safe, display-only attribution for
+	// an assistant reply (recalled memories, context counts, route rationale).
+	Intelligence *sessions.TurnIntelligence `json:"intelligence,omitempty"`
 	// Warning is a non-fatal advisory the surface should show alongside the
 	// result — currently the "queued work with no consumer to drain this
 	// store" notice, which distinguishes parked work from dispatched work.
@@ -121,6 +125,7 @@ func planResultOf(out *askengine.Result) askResult {
 		Warning:            out.Warning,
 		NeedsClarification: out.NeedsClarification,
 		Clarification:      out.Clarification,
+		Intelligence:       out.Intelligence,
 	}
 	if out.NeedsApproval && out.Approval != nil {
 		res.NeedsApproval = true

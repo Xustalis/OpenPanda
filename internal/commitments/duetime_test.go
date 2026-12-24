@@ -41,6 +41,11 @@ func TestParseDueRelativeDeadlines(t *testing.T) {
 		{"thursday from Tuesday", "我答应周四前回复确认", at(2026, 12, 24, 0, 0)},
 		{"cn clock with minutes", "我答应明天三点四十五分前发给张教授", at(2026, 12, 23, 3, 45)},
 		{"bare one dian is not a clock", "我有一点忙，我答应明天把周报发给张教授", at(2026, 12, 23, 0, 0)},
+		{"eod gets end of day clock", "I will send the deck by eod", at(2026, 12, 22, 23, 59)},
+		{"end of day gets end of day clock", "I will send the deck by end of day", at(2026, 12, 22, 23, 59)},
+		{"eow resolves to Friday", "I will send the deck by eow", at(2026, 12, 25, 0, 0)},
+		{"homeowner does not match eow", "I will call the homeowner about the lease", 0},
+		{"deodorant does not match eod", "I will buy deodorant after work", 0},
 		{"no deadline", "我答应把周报发给张教授", 0},
 	}
 	for _, tc := range cases {

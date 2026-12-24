@@ -83,19 +83,43 @@ func encrypt(uaPublic, authSecret, payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A push message is a single record, so the plaintext is the payload with
-	// the 0x02 padding delimiter appended and no zero padding (RFC 8188 §2
-	// last-record rule).
-	pt := make([]byte, 0, len(payload)+1)
-	pt = append(pt, payload...)
-	pt = append(pt, 0x02)
-	ct := gcm.Seal(nil, nonce, pt, nil)
-
-	body := make([]byte, 0, 16+4+1+len(asPublic)+len(ct))
+	// Per RFC 8188 §2, each aes128gcm record carries up to rs - 16 (GCM tag)
+	// - 1 (padding delimiter) plaintext bytes. Non-final records carry 0x01;
+	// the final record carries 0x02. Splitting keeps arbitrarily sized
+	// payloads valid instead of overflowing a single 4096-byte record.
+	maxPlainChunk := recordSize - gcm.Overhead() - 1
+	body := make([]byte, 0, 16+4+1+len(asPublic)+len(payload)+gcm.Overhead()+1)
 	body = append(body, salt...)
 	body = append(body, byte(recordSize>>24), byte(recordSize>>16), byte(recordSize>>8), byte(recordSize&0xff))
 	body = append(body, byte(len(asPublic)))
 	body = append(body, asPublic...)
-	body = append(body, ct...)
+	seq := uint64(0)
+	baseNonce := make([]byte, len(nonce))
+	copy(baseNonce, nonce)
+	for offset := 0; ; offset += maxPlainChunk {
+		end := offset + maxPlainChunk
+		final := end >= len(payload)
+		if final {
+			end = len(payload)
+		}
+		pt := make([]byte, 0, (end-offset)+1)
+		pt = append(pt, payload[offset:end]...)
+		if final {
+			pt = append(pt, 0x02)
+		} else {
+			pt = append(pt, 0x01)
+		}
+		recNonce := make([]byte, len(baseNonce))
+		copy(recNonce, baseNonce)
+		for i := 0; i < 8; i++ {
+			recNonce[len(recNonce)-1-i] ^= byte(seq >> (8 * i))
+		}
+		ct := gcm.Seal(nil, recNonce, pt, nil)
+		body = append(body, ct...)
+		seq++
+		if final {
+			break
+		}
+	}
 	return body, nil
 }

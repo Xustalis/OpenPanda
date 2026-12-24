@@ -414,7 +414,7 @@ func TestConsolidatorHardening(t *testing.T) {
 	c.appendFallback(fileSnapshot{rel: "profile/USER.md", activeKeys: map[string]bool{}}, []Entry{
 		{Subject: "", AttrKey: "k", Content: "missing subject"},
 		{Subject: "user", AttrKey: "k2", Content: "cron", SessionKind: string(SessionCron)},
-	}, &rep)
+	}, map[string]bool{}, &rep)
 	if len(rep.Promoted) != 0 {
 		t.Fatalf("appendFallback promoted invalid entries: %+v", rep.Promoted)
 	}

@@ -150,22 +150,10 @@ func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 	if auto.LegacyEnabled {
 		out = append(out, pass("doctor.autonomy.legacy_enabled"))
 	}
-	knownModels := make(map[string]bool, len(cfg.Models)*2)
-	for _, m := range cfg.Models {
-		if n := strings.TrimSpace(m.Name); n != "" {
-			knownModels[strings.ToLower(n)] = true
-		}
-		if id := strings.TrimSpace(m.Model); id != "" {
-			knownModels[strings.ToLower(id)] = true
-		}
-		if a := strings.TrimSpace(m.Alias()); a != "" {
-			knownModels[strings.ToLower(a)] = true
-		}
-	}
 	for poolName, pool := range auto.ModelPools {
 		for _, mem := range pool.Members {
 			ref := strings.TrimSpace(mem.Model)
-			if ref != "" && !knownModels[strings.ToLower(ref)] {
+			if ref != "" && !config.ModelNameKnown(cfg.Models, ref) {
 				out = append(out, fail("doctor.autonomy.unknown_model", "purpose", "pool:"+poolName, "model", ref))
 			}
 		}
@@ -176,7 +164,7 @@ func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 		if slot.Pool != nil {
 			for _, mem := range slot.Pool.Members {
 				ref := strings.TrimSpace(mem.Model)
-				if ref != "" && !knownModels[strings.ToLower(ref)] {
+				if ref != "" && !config.ModelNameKnown(cfg.Models, ref) {
 					out = append(out, fail("doctor.autonomy.unknown_model", "purpose", slot.Purpose, "model", ref))
 				}
 			}
@@ -204,7 +192,7 @@ func autonomyChecks(cfg *config.Config, db *sql.DB) []Check {
 		if candidates == 0 {
 			out = append(out, fail("doctor.autonomy.no_candidates"))
 		} else {
-			out = append(out, pass("doctor.autonomy.no_candidates", "candidates", strconv.Itoa(candidates)))
+			out = append(out, pass("doctor.autonomy.candidates.ok", "candidates", strconv.Itoa(candidates)))
 		}
 		draftOnly := len(auto.Slots) > 0
 		for _, slot := range auto.Slots {

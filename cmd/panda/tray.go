@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -146,6 +147,19 @@ func runTrayInstall(args []string) {
 	fmt.Printf("installed desktop quick-capture helper: %s\n%s\n", path, hint)
 }
 
+// desktopExecQuote quotes a path for a freedesktop.org .desktop Exec= field,
+// escaping field-code % signs and shell/desktop-entry metacharacters.
+func desktopExecQuote(exe string) string {
+	s := strings.ReplaceAll(exe, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "`", "\\`")
+	s = strings.ReplaceAll(s, "$", `\$`)
+	s = strings.ReplaceAll(s, "%", "%%")
+	return `"` + s + `"`
+}
+
 func installTrayLauncher(overrideDir, exe string) (string, string, error) {
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
@@ -172,7 +186,7 @@ func installTrayLauncher(overrideDir, exe string) (string, string, error) {
 			return "", "", err
 		}
 		p := filepath.Join(dir, "OpenPanda-Quick-Capture.cmd")
-		content := fmt.Sprintf("@echo off\r\n\"%s\" tray capture\r\n", exe)
+		content := fmt.Sprintf("@echo off\r\n\"%s\" tray capture\r\n", escapeWindowsBatchValue(exe))
 		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 			return "", "", err
 		}
@@ -186,7 +200,7 @@ func installTrayLauncher(overrideDir, exe string) (string, string, error) {
 			return "", "", err
 		}
 		p := filepath.Join(dir, "openpanda-capture.desktop")
-		content := fmt.Sprintf("[Desktop Entry]\nType=Application\nName=OpenPanda Quick Capture\nExec=%s tray capture\nTerminal=false\nCategories=Utility;\n", exe)
+		content := fmt.Sprintf("[Desktop Entry]\nType=Application\nName=OpenPanda Quick Capture\nExec=%s tray capture\nTerminal=false\nCategories=Utility;\n", desktopExecQuote(exe))
 		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 			return "", "", err
 		}
@@ -225,14 +239,13 @@ func runTrayStart(args []string) {
 	}
 
 	fmt.Printf("OpenPanda desktop tray helper active (polling %s every %s; Ctrl+C to stop)\n", trayPanelBaseURL(cfg), *interval)
-	seen := make(map[string]bool)
+	seen := newTraySeenSet(traySeenMax)
 	poll := func() {
 		cards := fetchPendingCardsForTray(ctx, cfg)
 		for _, c := range cards {
-			if seen[c.CardID] {
+			if !seen.Add(c.CardID) {
 				continue
 			}
-			seen[c.CardID] = true
 			notifyOS("OpenPanda · "+c.Title, c.Summary)
 		}
 	}
@@ -272,6 +285,40 @@ func trayPanelBaseURL(cfg *config.Config) string {
 	return strings.TrimRight(addr, "/")
 }
 
+const (
+	trayMaxHTTPBodyBytes = 1 << 20
+	traySeenMax          = 4096
+)
+
+type traySeenSet struct {
+	cap   int
+	order []string
+	items map[string]struct{}
+}
+
+func newTraySeenSet(max int) *traySeenSet {
+	if max <= 0 {
+		max = traySeenMax
+	}
+	return &traySeenSet{cap: max, items: make(map[string]struct{})}
+}
+
+// Add inserts id and returns true when it was not already tracked, evicting
+// oldest entries once cap is reached so memory stays bounded.
+func (s *traySeenSet) Add(id string) bool {
+	if _, ok := s.items[id]; ok {
+		return false
+	}
+	for len(s.items) >= s.cap && len(s.order) > 0 {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		delete(s.items, oldest)
+	}
+	s.items[id] = struct{}{}
+	s.order = append(s.order, id)
+	return true
+}
+
 func postTrayCaptureToPanel(cfg *config.Config, text string) (string, bool) {
 	body, _ := json.Marshal(map[string]string{"text": text})
 	req, err := http.NewRequest(http.MethodPost, trayPanelBaseURL(cfg)+"/api/assistant/capture", bytes.NewReader(body))
@@ -289,7 +336,7 @@ func postTrayCaptureToPanel(cfg *config.Config, text string) (string, bool) {
 	}
 	defer resp.Body.Close()
 	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(resp.Body)
+	_, _ = buf.ReadFrom(io.LimitReader(resp.Body, trayMaxHTTPBodyBytes))
 	if resp.StatusCode == http.StatusUnprocessableEntity {
 		fatal("tray capture blocked", errors.New("S0 secret material blocked"))
 	}
@@ -319,7 +366,7 @@ func fetchPendingCardsForTray(ctx context.Context, cfg *config.Config) []trayCar
 	var payload struct {
 		Cards []trayCardBrief `json:"cards"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&payload) != nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, trayMaxHTTPBodyBytes)).Decode(&payload) != nil {
 		return nil
 	}
 	return payload.Cards

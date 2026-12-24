@@ -375,9 +375,19 @@ func (c *Core) signConsentGrant(p *bus.TaskDelegatePayload) {
 	if !ok {
 		return
 	}
+	// Clamp to the outbound wire budget before signing so the digest matches
+	// the payload that crosses the wire while ConsentDigest keeps v0.1.7's
+	// 2 MiB threshold for inbound compatibility.
+	p.ClampForWire()
+	digest := p.ConsentDigest()
 	p.AuthTs = time.Now().Unix()
-	p.AuthSig = bus.SignAuthorization(priv, p.TaskID, p.Authorized, p.AuthTs, p.ConsentDigest())
+	p.AuthSig = bus.SignAuthorization(priv, p.TaskID, p.Authorized, p.AuthTs, digest)
 	p.AuthPub = hex.EncodeToString(pub)
+	if p.AuthMaxHops > 0 {
+		p.AuthHopsSig = bus.SignAuthMaxHops(priv, digest, p.AuthMaxHops)
+	} else {
+		p.AuthHopsSig = ""
+	}
 }
 
 // grantConsentFor mints or re-emits the consent grant on an outbound
@@ -410,6 +420,9 @@ func (c *Core) consentGrantValid(p bus.TaskDelegatePayload, sender string) bool 
 	if p.AuthSig == "" || p.AuthPub == "" || p.AuthTs == 0 {
 		return false
 	}
+	if p.AuthHops < 0 || p.AuthMaxHops < 0 || (p.AuthMaxHops > 0 && p.AuthHops <= 0) {
+		return false
+	}
 	origin := sender
 	if len(p.Chain) > 0 {
 		origin = p.Chain[0]
@@ -427,5 +440,17 @@ func (c *Core) consentGrantValid(p bus.TaskDelegatePayload, sender string) bool 
 	if err != nil || !bytes.Equal(presented, stored) {
 		return false
 	}
-	return bus.VerifyAuthorization(stored, p.TaskID, p.Authorized, p.AuthTs, p.ConsentDigest(), p.AuthSig)
+	digest := p.ConsentDigest()
+	if !bus.VerifyAuthorization(stored, p.TaskID, p.Authorized, p.AuthTs, digest, p.AuthSig) {
+		return false
+	}
+	// AuthMaxHops rides outside v1 ConsentDigest for v0.1.7 interoperability
+	// and is bound by AuthHopsSig instead. When either field is present, both
+	// must verify so relays cannot tamper with or strip AuthMaxHops alone.
+	if p.AuthMaxHops > 0 || p.AuthHopsSig != "" {
+		if p.AuthMaxHops <= 0 || !bus.VerifyAuthMaxHops(stored, digest, p.AuthMaxHops, p.AuthHopsSig) {
+			return false
+		}
+	}
+	return true
 }

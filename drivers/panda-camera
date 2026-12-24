@@ -29,9 +29,9 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --out)    out="$2"; shift 2 ;;
-        --device) device="$2"; shift 2 ;;
-        --res)    res="$2"; shift 2 ;;
+        --out)    [ $# -ge 2 ] || { usage; exit 2; }; out="$2"; shift 2 ;;
+        --device) [ $# -ge 2 ] || { usage; exit 2; }; device="$2"; shift 2 ;;
+        --res)    [ $# -ge 2 ] || { usage; exit 2; }; res="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
@@ -43,8 +43,13 @@ fi
 
 os=$(uname -s 2>/dev/null || echo unknown)
 
+case "$device" in
+    /dev/*) vdev="$device" ;;
+    *)      vdev="/dev/video$device" ;;
+esac
+
 if command -v fswebcam >/dev/null 2>&1; then
-    if ! fswebcam -q --no-banner -r "$res" -d "/dev/video$device" "$out"; then
+    if ! fswebcam -q --no-banner -r "$res" -d "$vdev" "$out"; then
         echo "panda-camera: fswebcam capture failed" >&2; exit 1
     fi
 elif [ "$os" = "Darwin" ] && command -v imagesnap >/dev/null 2>&1; then
@@ -60,7 +65,7 @@ elif command -v ffmpeg >/dev/null 2>&1; then
         ffmpeg -loglevel error -y -f avfoundation -framerate 30 -i "$device:none" -frames:v 1 "$out" || ok=$?
     else
         ok=0
-        ffmpeg -loglevel error -y -f v4l2 -i "/dev/video$device" -frames:v 1 "$out" || ok=$?
+        ffmpeg -loglevel error -y -f v4l2 -i "$vdev" -frames:v 1 "$out" || ok=$?
     fi
     if [ "$ok" -ne 0 ]; then
         echo "panda-camera: ffmpeg capture failed" >&2; exit 1

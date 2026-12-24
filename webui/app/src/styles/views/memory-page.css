@@ -558,6 +558,125 @@
   margin-top: 6px;
 }
 
+/* ---- Status page, vault grouping, project picker, legacy fold ----------- */
+.memory-status-page {
+  display: grid;
+  gap: var(--sp-4);
+}
+.memory-status-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: var(--sp-3) var(--sp-5);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.memory-status-note {
+  margin: 0;
+  padding: var(--sp-3) var(--sp-5) 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  line-height: 1.55;
+}
+.memory-status-list {
+  margin: 0;
+  padding: var(--sp-3) var(--sp-5) var(--sp-4) 36px;
+  display: grid;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+.memory-status-journal {
+  margin: 0;
+  padding: var(--sp-4) var(--sp-5);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+.memory-quick-project {
+  width: 128px;
+  height: 30px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
+.memory-search-score {
+  color: var(--text-tertiary);
+}
+.memory-vault-group {
+  margin-top: 8px;
+}
+.memory-vault-group:first-child {
+  margin-top: 0;
+}
+.memory-vault-group-label {
+  padding: 4px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+}
+.memory-vault-chain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.memory-chain-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.memory-chain-badge.is-warn {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.memory-legacy-fold {
+  margin-top: var(--sp-4);
+}
+.memory-legacy-fold > summary {
+  cursor: pointer;
+  padding: var(--sp-3) var(--sp-4);
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  user-select: none;
+}
+.memory-legacy-fold[open] > summary {
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-secondary);
+}
+.memory-legacy-body {
+  padding: var(--sp-3);
+}
+.memory-subject-tag {
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+.memory-status-empty {
+  margin: 0;
+  padding: var(--sp-4) var(--sp-5);
+  font-size: var(--text-sm);
+}
+.memory-tabs-sep {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  margin-inline: 4px;
+  align-self: center;
+  background: var(--border-soft);
+  flex: none;
+}
+
 @media (max-width: 640px) {
   .memory-prose,
   .memory-card .memory-prose-editor,

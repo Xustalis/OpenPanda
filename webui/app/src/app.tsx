@@ -24,7 +24,6 @@ const DetailView = lazy(() => import('./views/detail').then((m) => ({ default: m
 const WorkspaceView = lazy(() => import('./views/workspace').then((m) => ({ default: m.WorkspaceView })))
 const TeamView = lazy(() => import('./views/team').then((m) => ({ default: m.TeamView })))
 const MemoryView = lazy(() => import('./views/memory').then((m) => ({ default: m.MemoryView })))
-const CommitmentLedgerView = lazy(() => import('./views/commitments.tsx').then((m) => ({ default: m.CommitmentLedgerView })))
 const ProactiveInbox = lazy(() => import('./components/proactive-inbox.tsx').then((m) => ({ default: m.ProactiveInbox })))
 const MobilePeerCircleView = lazy(() => import('./views/mobile/peer-circle.tsx').then((m) => ({ default: m.MobilePeerCircleView })))
 const ProfileView = lazy(() => import('./views/profile').then((m) => ({ default: m.ProfileView })))
@@ -43,7 +42,6 @@ const ROUTE_CHUNKS: Array<() => Promise<unknown>> = [
   () => import('./views/workspace'),
   () => import('./views/memory'),
   () => import('./components/proactive-inbox.tsx'),
-  () => import('./views/autonomy-settings.tsx'),
   () => import('./views/mobile/peer-circle.tsx'),
   () => import('./views/profile'),
   () => import('./views/settings'),
@@ -510,8 +508,7 @@ export function App() {
         {teamEnabled && base.view === 'team' && <TeamView tab={base.tab || 'spaces'} />}
         {teamEnabled && base.view === 'work' && <TeamView taskKey={base.key} connection={base.connection} />}
         {base.view === 'memory' && <MemoryView />}
-        {base.view === 'commitments' && <CommitmentLedgerView />}
-        {base.view === 'inbox' && <ProactiveInbox />}
+        {base.view === 'inbox' && <ProactiveInbox tab={base.tab} />}
         {base.view === 'circle' && <MobilePeerCircleView />}
         {base.view === 'workspace' && <WorkspaceView />}
         {base.view === 'profile' && <ProfileView />}

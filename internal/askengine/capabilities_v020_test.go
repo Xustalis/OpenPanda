@@ -4,6 +4,7 @@ package askengine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/skills"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
@@ -171,7 +173,9 @@ func TestExtendedCapabilityToolsAndTaintSecurityEndToEnd(t *testing.T) {
 		t.Fatalf("obsidian_vault sync failed: out=%s err=%v", syncOut, err)
 	}
 
-	// 6. skill_manage crystallizes an L2 reusable SKILL.md and reads it back.
+	// 6. skill_manage crystallizes an L2 reusable SKILL.md as pending; reading
+	//    it before approval must be denied, and reading after approval must not
+	//    record a synthetic successful use.
 	skTool, _ := reg.Lookup("skill_manage")
 	if _, err := skTool.Run(ctx, map[string]any{
 		"action":      "save",
@@ -182,9 +186,18 @@ func TestExtendedCapabilityToolsAndTaintSecurityEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("skill_manage save: %v", err)
 	}
+	if _, err := skTool.Run(ctx, map[string]any{"action": "read", "name": "weekly-finance-audit"}); !errors.Is(err, skills.ErrUnavailable) {
+		t.Fatalf("expected pending skill read to fail with ErrUnavailable, got err=%v", err)
+	}
+	if err := skills.NewStore(skillsDir).Approve(skills.ScopeGlobal, "", "weekly-finance-audit"); err != nil {
+		t.Fatalf("Approve global skill: %v", err)
+	}
 	readSkOut, err := skTool.Run(ctx, map[string]any{"action": "read", "name": "weekly-finance-audit"})
 	if err != nil || !strings.Contains(readSkOut, "workspace_workbench") {
 		t.Fatalf("skill_manage read failed: out=%s err=%v", readSkOut, err)
+	}
+	if sk, err := skills.NewStore(skillsDir).Load(skills.ScopeGlobal, "", "weekly-finance-audit"); err != nil || sk == nil || sk.UseCount != 0 || sk.SuccessCount != 0 {
+		t.Fatalf("reading skill must not call RecordUse: sk=%+v err=%v", sk, err)
 	}
 
 	// 7. Strict taint guard: tainted session MUST block mutating actions across ALL new tools!
@@ -201,5 +214,100 @@ func TestExtendedCapabilityToolsAndTaintSecurityEndToEnd(t *testing.T) {
 		} else if reason == "" {
 			t.Fatalf("expected clear refusal reason for %+v", tc)
 		}
+	}
+}
+
+func TestSkillManageDeviceScopeAndExpiredRead(t *testing.T) {
+	tmp := t.TempDir()
+	skillsDir := filepath.Join(tmp, "skills")
+	cfg := config.Default()
+	cfg.Storage.SkillsPath = skillsDir
+	cfg.Node.Name = "node-alpha"
+	st := skills.NewStore(skillsDir)
+	e := &Engine{cfg: cfg, skills: st}
+	reg := entry.NewRegistry()
+	registerCognitiveTools(reg, e)
+	registerSkillTools(reg, e)
+	skTool, _ := reg.Lookup("skill_manage")
+	ctx := context.Background()
+
+	// Denied when device is not in access.Devices.
+	if _, err := skTool.Run(ctx, map[string]any{
+		"action": "save",
+		"scope":  "device",
+		"device": "node-beta",
+		"name":   "beta-only",
+		"body":   "echo beta",
+	}); !errors.Is(err, skills.ErrUnavailable) {
+		t.Fatalf("expected save for foreign device to fail with ErrUnavailable, got err=%v", err)
+	}
+	if _, err := skTool.Run(ctx, map[string]any{
+		"action": "read",
+		"scope":  "device",
+		"device": "node-beta",
+		"name":   "beta-only",
+	}); !errors.Is(err, skills.ErrUnavailable) {
+		t.Fatalf("expected read for foreign device to fail with ErrUnavailable, got err=%v", err)
+	}
+
+	// Succeeds when device matches access.Devices and persists trimmed sk.Device.
+	if _, err := skTool.Run(ctx, map[string]any{
+		"action":      "save",
+		"scope":       "device",
+		"device":      "  node-alpha  ",
+		"name":        "alpha-ops",
+		"description": "Device-scoped maintenance procedure",
+		"body":        "systemctl status panda",
+	}); err != nil {
+		t.Fatalf("device skill save failed: %v", err)
+	}
+	saved, err := st.Load(skills.ScopeDevice, "node-alpha", "alpha-ops")
+	if err != nil || saved == nil || saved.Device != "node-alpha" || saved.Status != skills.StatusPending {
+		t.Fatalf("unexpected saved device skill: sk=%+v err=%v", saved, err)
+	}
+	if _, err := skTool.Run(ctx, map[string]any{
+		"action": "read",
+		"scope":  "device",
+		"device": "node-alpha",
+		"name":   "alpha-ops",
+	}); !errors.Is(err, skills.ErrUnavailable) {
+		t.Fatalf("expected pending device skill read to fail with ErrUnavailable, got err=%v", err)
+	}
+	if err := st.Approve(skills.ScopeDevice, "node-alpha", "alpha-ops"); err != nil {
+		t.Fatalf("Approve device skill: %v", err)
+	}
+	out, err := skTool.Run(ctx, map[string]any{
+		"action": "read",
+		"scope":  "device",
+		"device": "  node-alpha  ",
+		"name":   "alpha-ops",
+	})
+	if err != nil || !strings.Contains(out, "systemctl status panda") {
+		t.Fatalf("device skill read failed: out=%q err=%v", out, err)
+	}
+	// skill_show (toolSkillRead) must also not record synthetic use.
+	showTool, _ := reg.Lookup("skill_show")
+	if _, err := showTool.Run(ctx, map[string]any{"name": "alpha-ops"}); err != nil {
+		t.Fatalf("skill_show failed: %v", err)
+	}
+	after, err := st.Load(skills.ScopeDevice, "node-alpha", "alpha-ops")
+	if err != nil || after == nil || after.UseCount != 0 || after.SuccessCount != 0 {
+		t.Fatalf("reading device skill must not increment use/success counts: sk=%+v err=%v", after, err)
+	}
+
+	// Expired skill read is rejected with ErrUnavailable.
+	if err := st.Save(&skills.Skill{
+		Name: "expired-ops", Description: "Expired device procedure", Scope: skills.ScopeDevice, Device: "node-alpha",
+		Status: skills.StatusExpired, Body: "stale body",
+	}); err != nil {
+		t.Fatalf("save expired skill: %v", err)
+	}
+	if _, err := skTool.Run(ctx, map[string]any{
+		"action": "read",
+		"scope":  "device",
+		"device": "node-alpha",
+		"name":   "expired-ops",
+	}); !errors.Is(err, skills.ErrUnavailable) {
+		t.Fatalf("expected expired skill read to fail with ErrUnavailable, got err=%v", err)
 	}
 }

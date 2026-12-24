@@ -22,7 +22,7 @@ import {
 import { buildReminderBundles } from './notifications.bundle'
 import { formatDuration, relativeTime } from '../format/time'
 import { trustLabel } from '../format/trust'
-import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval, busSubscribeChange } from '../hooks'
+import { useAsync, useAssistantChange, useChangeSignal, useLocaleRerender, useVisibleInterval, busSubscribeChange } from '../hooks'
 import { isProactiveTurn } from '../views/sessions/quiet-presence'
 import { locale, t } from '../i18n'
 import { navigate } from '../nav'
@@ -477,6 +477,9 @@ function NotificationsWindow(props: {
 }) {
   const [filter, setFilter] = useState<Filter>(props.initialTab)
   const [busy, setBusy] = useState('')
+  useEffect(() => {
+    setFilter(props.initialTab)
+  }, [props.initialTab])
 
   const shown = filter === 'all' ? props.items : props.items.filter((it) => it.kind === filter)
   const counts: Record<Filter, number> = {
@@ -574,6 +577,7 @@ function NotificationsWindow(props: {
               type="button"
               class={`notif-tab${filter === tab.id ? ' on' : ''}`}
               aria-current={filter === tab.id ? 'true' : undefined}
+              title={tab.id === 'reminder' && props.bundleCount > 0 ? t('notifications.reminderBundleSplit', { reminders: props.pendingReminders.length, bundles: props.bundleCount }) : undefined}
               onClick={() => setFilter(tab.id)}
             >
               <Icon name={tab.icon} size={14} />
@@ -582,6 +586,14 @@ function NotificationsWindow(props: {
             </button>
           ))}
           <p class="notif-rail-note dim">{t('notifications.railNote')}</p>
+          <button
+            type="button"
+            class="notif-tab notif-inbox-shortcut"
+            onClick={goInbox}
+          >
+            <Icon name="sparkles" size={14} />
+            <span class="notif-tab-label">{t('inbox.title')}</span>
+          </button>
         </nav>
 
         {filter === 'reminder' ? (
@@ -1004,28 +1016,15 @@ function ReminderBundlesSection(props: { onBundleCount?(count: number): void }) 
     void refresh()
     const onCal = () => void refresh()
     window.addEventListener(CALENDAR_CHANGED_EVENT, onCal)
-    let lastAsst: string | undefined
-    const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect')) {
-        lastAsst = ev.assistantFP
-        void refresh()
-        return
-      }
-      if (lastAsst === undefined) {
-        lastAsst = ev.assistantFP
-        return
-      }
-      if (ev.assistantFP !== lastAsst) {
-        lastAsst = ev.assistantFP
-        void refresh()
-      }
-    })
     return () => {
       aliveRef.current = false
       window.removeEventListener(CALENDAR_CHANGED_EVENT, onCal)
-      stop()
     }
   }, [refresh])
+
+  useAssistantChange(() => {
+    void refresh()
+  })
 
   const bundles = buildReminderBundles(events)
 

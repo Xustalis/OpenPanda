@@ -57,8 +57,12 @@ func dedupe(in []string) []string {
 // creates ~/.profile when none exist — rare, but a fresh minimal box should
 // still work). Returns the files it touched; an empty slice with nil error
 // means the marker is already present (idempotent re-install).
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func AddToPATH(dir string) ([]string, error) {
-	block := fmt.Sprintf("%s\nexport PATH=%q:$PATH\n%s\n", markerBegin, dir, markerEnd)
+	block := fmt.Sprintf("%s\nexport PATH=%s:$PATH\n%s\n", markerBegin, shellQuote(dir), markerEnd)
 	var candidates []string
 	already := false
 	for _, rc := range rcCandidates() {

@@ -304,9 +304,12 @@ func SearchWorkspaceDocuments(rootDir, query string, maxHits int) ([]DocSearchHi
 		}
 		if d.IsDir() {
 			base := d.Name()
-			if base != "." && (strings.HasPrefix(base, ".") || base == "node_modules" || base == "vendor") {
+			if path != rootDir && (strings.HasPrefix(base, ".") || base == "node_modules" || base == "vendor") {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if scanned >= 400 {
@@ -423,7 +426,10 @@ func PlanOrganizeDir(dir string) (OrganizePlan, error) {
 		}
 		cat := classifyFileCategory(filepath.Ext(name))
 		src := filepath.Join(dir, name)
-		dst := uniqueTargetPath(filepath.Join(dir, cat), name, plannedTargets)
+		dst, uerr := uniqueTargetPath(filepath.Join(dir, cat), name, plannedTargets)
+		if uerr != nil {
+			return OrganizePlan{}, uerr
+		}
 		plannedTargets[dst] = true
 		plan.Moves = append(plan.Moves, OrganizeMove{
 			From:     src,
@@ -435,15 +441,30 @@ func PlanOrganizeDir(dir string) (OrganizePlan, error) {
 }
 
 // ApplyOrganizePlan executes PlanOrganizeDir and saves a reversible receipt.
-func ApplyOrganizePlan(dir string) (OrganizeReceipt, error) {
+func ApplyOrganizePlan(dir string) (receipt OrganizeReceipt, retErr error) {
 	plan, err := PlanOrganizeDir(dir)
 	if err != nil {
 		return OrganizeReceipt{}, err
 	}
-	receipt := OrganizeReceipt{
+	receipt = OrganizeReceipt{
 		Dir:       dir,
 		AppliedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	defer func() {
+		if len(receipt.Moves) == 0 {
+			return
+		}
+		raw, merr := json.MarshalIndent(receipt, "", "  ")
+		if merr != nil {
+			if retErr == nil {
+				retErr = merr
+			}
+			return
+		}
+		if werr := os.WriteFile(filepath.Join(dir, organizeReceiptFilename), append(raw, '\n'), 0o600); werr != nil && retErr == nil {
+			retErr = werr
+		}
+	}()
 	for _, mv := range plan.Moves {
 		if err := os.MkdirAll(filepath.Dir(mv.To), 0o755); err != nil {
 			return receipt, err
@@ -453,15 +474,67 @@ func ApplyOrganizePlan(dir string) (OrganizeReceipt, error) {
 		}
 		receipt.Moves = append(receipt.Moves, mv)
 	}
-	if len(receipt.Moves) > 0 {
-		raw, _ := json.MarshalIndent(receipt, "", "  ")
-		_ = os.WriteFile(filepath.Join(dir, organizeReceiptFilename), append(raw, '\n'), 0o600)
-	}
 	return receipt, nil
 }
 
+// strictlyInsideDir reports whether candidate resolves strictly within root
+// (not equal to root, no traversal outside root, and not a symlink).
+func strictlyInsideDir(root, candidate string) bool {
+	if strings.TrimSpace(candidate) == "" {
+		return false
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return false
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rootAbs, candAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if info, lerr := os.Lstat(candAbs); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		realCand, rerr := filepath.EvalSymlinks(candAbs)
+		if rerr != nil {
+			return false
+		}
+		rrel, rerr := filepath.Rel(realRoot, realCand)
+		return rerr == nil && rrel != "." && rrel != ".." && !strings.HasPrefix(rrel, ".."+string(filepath.Separator))
+	}
+	// Candidate does not exist yet (e.g. restore target mv.From): resolve its
+	// deepest existing ancestor so a symlink parent cannot redirect outside root.
+	cur := filepath.Dir(candAbs)
+	tail := []string{filepath.Base(candAbs)}
+	for {
+		if realCur, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+			resolved := realCur
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			rrel, rerr := filepath.Rel(realRoot, resolved)
+			return rerr == nil && rrel != "." && rrel != ".." && !strings.HasPrefix(rrel, ".."+string(filepath.Separator))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 // UndoOrganizeDir reverses the last ApplyOrganizePlan using its saved receipt
-// and removes any category subdirectories that become empty.
+// and removes any category subdirectories that become empty. Moves that fail
+// safety checks or cannot be restored are retained in the receipt.
 func UndoOrganizeDir(dir string) (int, error) {
 	receiptPath := filepath.Join(dir, organizeReceiptFilename)
 	raw, err := os.ReadFile(receiptPath)
@@ -474,25 +547,48 @@ func UndoOrganizeDir(dir string) (int, error) {
 	}
 	restored := 0
 	touchedDirs := make(map[string]bool)
+	var remaining []OrganizeMove
 	for i := len(receipt.Moves) - 1; i >= 0; i-- {
 		mv := receipt.Moves[i]
-		if _, err := os.Stat(mv.To); err != nil {
+		if !strictlyInsideDir(dir, mv.From) || !strictlyInsideDir(dir, mv.To) {
+			remaining = append(remaining, mv)
 			continue
 		}
-		if _, err := os.Stat(mv.From); err == nil {
-			continue // never overwrite a newer file sitting at the original path
+		if _, err := os.Lstat(mv.To); err != nil {
+			remaining = append(remaining, mv)
+			continue
 		}
-		if err := os.Rename(mv.To, mv.From); err == nil {
-			restored++
-			touchedDirs[filepath.Dir(mv.To)] = true
+		if _, err := os.Lstat(mv.From); err == nil {
+			remaining = append(remaining, mv)
+			continue // never overwrite a newer file or symlink sitting at the original path
 		}
+		if err := os.Rename(mv.To, mv.From); err != nil {
+			remaining = append(remaining, mv)
+			continue
+		}
+		restored++
+		touchedDirs[filepath.Dir(mv.To)] = true
 	}
 	for d := range touchedDirs {
+		if !strictlyInsideDir(dir, d) {
+			continue
+		}
 		if ents, err := os.ReadDir(d); err == nil && len(ents) == 0 {
 			_ = os.Remove(d)
 		}
 	}
-	_ = os.Remove(receiptPath)
+	if len(remaining) == 0 {
+		_ = os.Remove(receiptPath)
+	} else {
+		// Restore original move order before persisting retained entries.
+		for l, r := 0, len(remaining)-1; l < r; l, r = l+1, r-1 {
+			remaining[l], remaining[r] = remaining[r], remaining[l]
+		}
+		receipt.Moves = remaining
+		if updated, merr := json.MarshalIndent(receipt, "", "  "); merr == nil {
+			_ = os.WriteFile(receiptPath, append(updated, '\n'), 0o600)
+		}
+	}
 	return restored, nil
 }
 
@@ -519,11 +615,11 @@ func classifyFileCategory(ext string) string {
 	}
 }
 
-func uniqueTargetPath(dir, name string, planned map[string]bool) string {
+func uniqueTargetPath(dir, name string, planned map[string]bool) (string, error) {
 	candidate := filepath.Join(dir, name)
 	if !planned[candidate] {
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate, nil
 		}
 	}
 	ext := filepath.Ext(name)
@@ -531,10 +627,10 @@ func uniqueTargetPath(dir, name string, planned map[string]bool) string {
 	for i := 1; i < 1000; i++ {
 		c := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
 		if !planned[c] {
-			if _, err := os.Stat(c); os.IsNotExist(err) {
-				return c
+			if _, err := os.Lstat(c); os.IsNotExist(err) {
+				return c, nil
 			}
 		}
 	}
-	return candidate
+	return "", fmt.Errorf("work/workbench: too many filename collisions for %s in %s", name, dir)
 }

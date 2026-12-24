@@ -56,6 +56,7 @@ const discoverySQL = `WITH sources(kind,id,body,stamp,priority) AS (
  UNION ALL SELECT CASE WHEN kind='campaign_pave' THEN 'stagnant_campaign' ELSE 'signal' END,
   card_id,title||char(10)||summary,created_at,2 FROM proactive_cards
   WHERE kind IN ('campaign_pave','emergent_discovery','strategic_horizon') AND status='pending' AND expires_at>?1
+    AND (snoozed_until=0 OR snoozed_until<=?1)
  UNION ALL SELECT 'user_wish',intent_id,
   title||char(10)||COALESCE(north_star_md,'')||char(10)||COALESCE(done_criteria,'')||char(10)||COALESCE(current_phase,''),
   updated_at,1 FROM intents
@@ -85,7 +86,7 @@ func isTransientDiscoveryErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrTempoOff) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, ErrTempoOff) || errors.Is(err, ErrSlotUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var status interface{ HTTPStatusCode() int }

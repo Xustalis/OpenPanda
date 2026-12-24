@@ -66,33 +66,6 @@ func (g *IdeaQualityGate) CurrentExpressionThreshold(ctx context.Context) float6
 	return w
 }
 
-// SampleWeeklyIdeas returns up to limit (default 10) recent pushed/pending thought
-// cards from the last 7 days for lightweight 1-click user review.
-func (g *IdeaQualityGate) SampleWeeklyIdeas(ctx context.Context, limit int) ([]ProactiveCard, error) {
-	if limit <= 0 || limit > 10 {
-		limit = 10
-	}
-	since := g.now().AddDate(0, 0, -7).Unix()
-	rows, err := g.db.QueryContext(ctx,
-		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
-		 FROM proactive_cards
-		 WHERE kind IN ('collider', 'emergent_discovery', 'strategic_horizon') AND created_at >= ?
-		 ORDER BY created_at DESC LIMIT ?`, since, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ProactiveCard
-	for rows.Next() {
-		var c ProactiveCard
-		if err := rows.Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
 // RecordRating logs one user rating ("valuable" + optional 1..5 cross-domain novelty).
 func (g *IdeaQualityGate) RecordRating(ctx context.Context, weekKey, cardID string, noveltyRating int, valuable bool) (IdeaSample, error) {
 	if strings.TrimSpace(weekKey) == "" {

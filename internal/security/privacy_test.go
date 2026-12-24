@@ -85,3 +85,28 @@ func TestRedactionSessionMultiTurnNoCollisionAndStreamRestore(t *testing.T) {
 		t.Fatalf("stream restore failed: %q", got)
 	}
 }
+
+func TestClassifySensitivityUnifiedS0Patterns(t *testing.T) {
+	s0Inputs := []string{
+		"github_pat_11ABCDEFG0123456789_abcdef",
+		"ASIAIOSFODNN7EXAMPLE",
+		"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+		"xoxp-1234567890-abcdef",
+		"sk_live_0123456789abcdef",
+		"ghr_0123456789abcdefghij",
+		"Authorization: Basic dXNlcjpwYXNz",
+		"Bearer eyJhbGciOiJIUzI1NiJ9",
+		"cookie=abcdef123456789",
+		"authorization=abcdef123456789",
+		"private_key=abcdef123456789",
+		"apiKey: abcdef123456789",
+		"accessToken=abcdef123456789",
+		"refreshToken=abcdef123456789",
+		"clientSecret=abcdef123456789",
+	}
+	for _, s := range s0Inputs {
+		if got := ClassifySensitivity(s); got != SensitivityS0 {
+			t.Errorf("ClassifySensitivity(%q) = %s, want S0", s, got)
+		}
+	}
+}

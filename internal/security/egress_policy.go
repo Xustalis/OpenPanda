@@ -243,19 +243,35 @@ func (p *EgressPolicy) SetTier(ctx context.Context, source, tier string) error {
 	return err
 }
 
-// TierOf returns the source's tier, defaulting to standard when it has none.
+// TierOf returns the source's tier, defaulting to standard when no row exists.
+// On a DB error or invalid stored tier it fails closed to TierLocalOnly so a
+// transient error never downgrades a restricted source.
 func (p *EgressPolicy) TierOf(ctx context.Context, source string) string {
+	tier, err := p.tierOfErr(ctx, source)
+	if err != nil {
+		return TierLocalOnly
+	}
+	return tier
+}
+
+func (p *EgressPolicy) tierOfErr(ctx context.Context, source string) (string, error) {
 	if p == nil || p.db == nil {
-		return TierStandard
+		return TierLocalOnly, ErrNoEgressDB
 	}
 	var tier string
 	key := CanonicalSource(source)
 	err := p.db.QueryRowContext(ctx,
 		`SELECT tier FROM source_privacy_tiers WHERE source = ?`, key).Scan(&tier)
-	if err != nil || !validTier(tier) {
-		return TierStandard
+	if errors.Is(err, sql.ErrNoRows) {
+		return TierStandard, nil
 	}
-	return tier
+	if err != nil {
+		return TierLocalOnly, err
+	}
+	if !validTier(tier) {
+		return TierLocalOnly, fmt.Errorf("security: invalid privacy tier %q for source %q", tier, key)
+	}
+	return tier, nil
 }
 
 // Tiers returns every explicit tier row keyed by source.
@@ -286,7 +302,11 @@ func (p *EgressPolicy) Decide(ctx context.Context, call EgressCall) (EgressDecis
 	if p == nil || p.db == nil {
 		return EgressDecision{}, ErrNoEgressDB
 	}
-	tier := p.TierOf(ctx, call.Source)
+	tier, err := p.tierOfErr(ctx, call.Source)
+	if err != nil {
+		// Fail closed: an unreadable tier must not downgrade to standard.
+		return EgressDecision{Allowed: false, Tier: tier}, err
+	}
 	dec := EgressDecision{Allowed: true, Tier: tier}
 	if tier == TierLocalOnly {
 		dec.Note = LocalOnlyCapabilityNote
@@ -309,26 +329,25 @@ func (p *EgressPolicy) Decide(ctx context.Context, call EgressCall) (EgressDecis
 				ErrEgressPaused)
 		}
 	}
+	// S0 secrets never cross a cloud egress boundary under any tier, and
+	// under strict tier they are refused even for local models. Local model
+	// calls under standard/local_only stay on the host.
+	if call.Sensitivity == SensitivityS0 && (tier == TierStrict || !call.LocalModel) {
+		return p.refuse(ctx, call, dec, "sensitivity",
+			fmt.Sprintf("source %q payload contains S0 secrets", source),
+			ErrS0Blocked)
+	}
 	if tier == TierLocalOnly && !call.LocalModel {
 		return p.refuse(ctx, call, dec, "tier",
 			fmt.Sprintf("source %q is local_only and the target model is not local", source),
 			ErrEgressLocalOnly)
 	}
-	// strict means "leaves the machine with redaction applied". An S0
-	// payload is refused even to a local model (secrets never go on the wire),
-	// and an S1 payload whose PII was not replaced must not be sent to a
-	// non-local model.
-	if tier == TierStrict {
-		if call.Sensitivity == SensitivityS0 {
-			return p.refuse(ctx, call, dec, "tier",
-				fmt.Sprintf("source %q is strict and the payload contains S0 secrets", source),
-				ErrS0Blocked)
-		}
-		if call.Sensitivity == SensitivityS1 {
-			return p.refuse(ctx, call, dec, "tier",
-				fmt.Sprintf("source %q is strict and the payload was not redacted before egress", source),
-				ErrStrictRequiresRedaction)
-		}
+	// strict means "leaves the machine with redaction applied". An S1 payload
+	// whose PII was not replaced must not be sent.
+	if tier == TierStrict && call.Sensitivity == SensitivityS1 {
+		return p.refuse(ctx, call, dec, "tier",
+			fmt.Sprintf("source %q is strict and the payload was not redacted before egress", source),
+			ErrStrictRequiresRedaction)
 	}
 	return dec, nil
 }

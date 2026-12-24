@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/fslock"
 	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
@@ -77,7 +79,7 @@ func DefaultStateDir() string {
 	return filepath.Join(home, ".local", "state", "openpanda")
 }
 
-func (s *Store) load() (map[string]Token, error) {
+func (s *Store) loadStrict() (map[string]Token, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -87,10 +89,23 @@ func (s *Store) load() (map[string]Token, error) {
 	}
 	var tokens map[string]Token
 	if err := json.Unmarshal(data, &tokens); err != nil {
-		return map[string]Token{}, nil // a corrupt file degrades to empty
+		return nil, fmt.Errorf("auth: corrupt %s: %w", s.path, err)
 	}
 	if tokens == nil {
 		tokens = map[string]Token{}
+	}
+	return tokens, nil
+}
+
+func (s *Store) load() (map[string]Token, error) {
+	tokens, err := s.loadStrict()
+	if err != nil {
+		var synErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &synErr) || errors.As(err, &typeErr) {
+			return map[string]Token{}, nil
+		}
+		return nil, err
 	}
 	return tokens, nil
 }
@@ -113,7 +128,12 @@ func (s *Store) save(tokens map[string]Token) error {
 func (s *Store) Put(provider string, tok Token) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
+	unlock, err := fslock.Acquire(s.path+".lock", true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tokens, err := s.loadStrict()
 	if err != nil {
 		return err
 	}
@@ -125,7 +145,12 @@ func (s *Store) Put(provider string, tok Token) error {
 func (s *Store) Delete(provider string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
+	unlock, err := fslock.Acquire(s.path+".lock", true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tokens, err := s.loadStrict()
 	if err != nil {
 		return err
 	}
@@ -177,7 +202,12 @@ func (s *Store) Token(ctx context.Context, provider string) (Token, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
+	unlock, err := fslock.AcquireStrict(ctx, s.path+".lock")
+	if err != nil {
+		return Token{}, err
+	}
+	defer unlock()
+	tokens, err := s.loadStrict()
 	if err != nil {
 		return Token{}, err
 	}

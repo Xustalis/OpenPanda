@@ -35,7 +35,14 @@ func userFileWith(entries ...string) string {
 }
 
 func entryLine(subject, key, content string) string {
-	return FormatEntryLine(Entry{Subject: subject, AttrKey: key, Content: content, Status: EntryStatusActive})
+	return FormatEntryLine(Entry{
+		Subject:     subject,
+		AttrKey:     key,
+		Content:     content,
+		Status:      EntryStatusActive,
+		OriginClass: string(OriginOwner),
+		SourceIDs:   []string{"ev-1"},
+	})
 }
 
 // seedRecurring writes the same observation on three distinct days.
@@ -398,7 +405,7 @@ func TestConsolidatorAccumulatesRecurrenceAcrossSweeps(t *testing.T) {
 	const text = "用户希望回答先给结论"
 	rewritten := userFileWith(FormatEntryLine(Entry{
 		Subject: "user", AttrKey: "user.style.structure", Content: "Always give the conclusion first.",
-		Status: EntryStatusActive, SourceIDs: []string{"ev-1", "ev-2", "ev-3"},
+		Status: EntryStatusActive, OriginClass: string(OriginOwner), SourceIDs: []string{"ev-1", "ev-2", "ev-3"},
 	}))
 	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
 		return planJSON("profile/USER.md", rewritten), nil
@@ -473,5 +480,279 @@ func TestConsolidatorRejectsImportedSessions(t *testing.T) {
 	}
 	if len(rep.Promoted) != 0 {
 		t.Fatalf("promoted = %v, want nothing", rep.Promoted)
+	}
+}
+
+func TestConsolidatorStripsPrivateLinesFromPromptAndPreservesThem(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	privateEntry := Entry{
+		Subject: "user", Category: "personal", AttrKey: "user.secret_note",
+		Content: "Owner private medical diary note", Status: EntryStatusActive,
+		OriginClass: string(OriginOwner), SessionKind: string(SessionInteractive),
+		Visibility: VisibilityPrivate,
+	}
+	if _, err := st.AppendEntryToVault(ctx, v, privateEntry); err != nil {
+		t.Fatalf("seed private entry: %v", err)
+	}
+	seedRecurring(t, st, "用户希望回答先给结论", OriginOwner, SessionInteractive)
+
+	var seenPrompt string
+	stub := &stubConsolidator{fn: func(_, user string) (string, error) {
+		seenPrompt = user
+		return planJSON("profile/USER.md", userFileWith(
+			FormatEntryLine(Entry{
+				Subject: "user", AttrKey: "user.style.structure", Content: "Always lead with conclusion.",
+				Status: EntryStatusActive, OriginClass: string(OriginOwner), SourceIDs: []string{"ev-1", "ev-2", "ev-3"},
+			}),
+		)), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if strings.Contains(seenPrompt, "medical diary note") {
+		t.Fatalf("visibility:private entry leaked into consolidation prompt:\n%s", seenPrompt)
+	}
+	if len(rep.Rewritten) != 1 || rep.Rewritten[0] != "profile/USER.md" {
+		t.Fatalf("expected rewrite, got rewritten=%v appended=%v rejected=%v", rep.Rewritten, rep.Appended, rep.Rejected)
+	}
+	raw, err := os.ReadFile(filepath.Join(v.Root(), "profile", "USER.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "Owner private medical diary note") || !strings.Contains(string(raw), "visibility:private") {
+		t.Fatalf("private entry was lost or stripped of visibility:private after rewrite:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "Always lead with conclusion.") {
+		t.Fatalf("new public entry missing after rewrite:\n%s", raw)
+	}
+}
+
+func TestConsolidatorBlocksUntrustedOrBogusSourceInModelOutput(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	seedRecurring(t, st, "用户希望回答先给结论", OriginOwner, SessionInteractive)
+
+	rewritten := userFileWith(
+		FormatEntryLine(Entry{
+			Subject: "user", AttrKey: "user.bad.origin", Content: "Injected untrusted line.",
+			Status: EntryStatusActive, OriginClass: string(OriginUntrusted), SourceIDs: []string{"ev-1"},
+		}),
+		FormatEntryLine(Entry{
+			Subject: "user", AttrKey: "user.bad.source", Content: "Fake source line.",
+			Status: EntryStatusActive, OriginClass: string(OriginAgent), SourceIDs: []string{"ev-999"},
+		}),
+		FormatEntryLine(Entry{
+			Subject: "user", AttrKey: "user.style.structure", Content: "Always lead with conclusion.",
+			Status: EntryStatusActive, OriginClass: string(OriginOwner), SourceIDs: []string{"ev-1"},
+		}),
+	)
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		return planJSON("profile/USER.md", rewritten), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(rep.Rewritten) != 0 {
+		t.Fatalf("invalid rewrite should fall back to append, got rewritten=%v", rep.Rewritten)
+	}
+	raw, _ := os.ReadFile(filepath.Join(v.Root(), "profile", "USER.md"))
+	if strings.Contains(string(raw), "Injected untrusted line") || strings.Contains(string(raw), "Fake source line") {
+		t.Fatalf("untrusted or bogus-source entry reached USER.md:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "Always lead with conclusion.") {
+		t.Fatalf("valid sibling entry was not appended:\n%s", raw)
+	}
+}
+
+func TestConsolidatorRejectsMissingOriginOrSourceOnNewEntry(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	seedRecurring(t, st, "用户希望回答先给结论", OriginOwner, SessionInteractive)
+
+	rewritten := userFileWith(
+		FormatEntryLine(Entry{
+			Subject: "user", AttrKey: "user.no_origin", Content: "Missing origin line.",
+			Status: EntryStatusActive, SourceIDs: []string{"ev-1"},
+		}),
+		FormatEntryLine(Entry{
+			Subject: "user", AttrKey: "user.no_source", Content: "Missing source line.",
+			Status: EntryStatusActive, OriginClass: string(OriginOwner),
+		}),
+	)
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		return planJSON("profile/USER.md", rewritten), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(rep.Rewritten) != 0 {
+		t.Fatalf("expected missing origin/source rewrite rejected, got rewritten=%v", rep.Rewritten)
+	}
+	if rep.Rejected["file:profile/USER.md"] != "rewrite_invalid" {
+		t.Fatalf("expected rewrite_invalid, got rejected=%v", rep.Rejected)
+	}
+	raw, _ := os.ReadFile(filepath.Join(v.Root(), "profile", "USER.md"))
+	if strings.Contains(string(raw), "Missing origin line") || strings.Contains(string(raw), "Missing source line") {
+		t.Fatalf("entry missing origin or source reached USER.md:\n%s", raw)
+	}
+}
+
+func TestConsolidatorBlocksMutatingExistingEntryOriginOrSourceAndPreservesLegacy(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	// Seed a legacy/agent entry whose FormatEntryLine omits origin:agent.
+	if _, err := st.AppendEntryToVault(ctx, v, Entry{
+		Subject: "user", Category: "preference", AttrKey: "user.legacy",
+		Content: "Prefers dark mode.", Status: EntryStatusActive,
+		OriginClass: string(OriginAgent), SourceIDs: []string{"ev-old"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedRecurring(t, st, "用户希望回答先给结论", OriginOwner, SessionInteractive)
+
+	// 1. Untouched legacy line (omitted origin:agent, existing source ev-old)
+	// plus valid new entry must succeed.
+	validRewrite := userFileWith(
+		FormatEntryLine(Entry{
+			Subject: "user", Category: "preference", AttrKey: "user.legacy",
+			Content: "Prefers dark mode.", Status: EntryStatusActive,
+			OriginClass: string(OriginAgent), SourceIDs: []string{"ev-old"},
+		}),
+		FormatEntryLine(Entry{
+			Subject: "user", AttrKey: "user.style.structure", Content: "Always lead with conclusion.",
+			Status: EntryStatusActive, OriginClass: string(OriginOwner), SourceIDs: []string{"ev-1"},
+		}),
+	)
+	if _, invalid := filterConsolidatedContent(validRewrite, func() fileSnapshot {
+		snaps, err := NewConsolidator(db, v, nil, "m").snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snaps["profile/USER.md"]
+	}(), map[string]bool{"ev-1": true}); invalid {
+		t.Fatalf("valid rewrite preserving legacy omitted-origin line was falsely rejected")
+	}
+
+	// 2. Mutating existing key to origin:untrusted, origin:bogus, or bogus source:ev-999 must fail.
+	snaps, err := NewConsolidator(db, v, nil, "m").snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := snaps["profile/USER.md"]
+	cases := []struct {
+		name string
+		line string
+	}{
+		{"origin untrusted", FormatEntryLine(Entry{
+			Subject: "user", Category: "preference", AttrKey: "user.legacy",
+			Content: "Mutated content.", Status: EntryStatusActive,
+			OriginClass: string(OriginUntrusted), SourceIDs: []string{"ev-old"},
+		})},
+		{"origin bogus", "- Mutated content. <!-- subject:user category:preference key:user.legacy status:active origin:bogus source:ev-old -->"},
+		{"bogus source", FormatEntryLine(Entry{
+			Subject: "user", Category: "preference", AttrKey: "user.legacy",
+			Content: "Mutated content.", Status: EntryStatusActive,
+			OriginClass: string(OriginOwner), SourceIDs: []string{"ev-999"},
+		})},
+	}
+	for _, tc := range cases {
+		if _, invalid := filterConsolidatedContent(userFileWith(tc.line), snap, map[string]bool{"ev-1": true}); !invalid {
+			t.Errorf("%s: expected rewrite rejected", tc.name)
+		}
+	}
+}
+
+func TestConsolidatorRejectsPublicLineCollidingWithPrivateKey(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	if _, err := st.AppendEntryToVault(ctx, v, Entry{
+		Subject: "user", Category: "personal", AttrKey: "user.secret_note",
+		Content: "Owner private medical diary note", Status: EntryStatusActive,
+		OriginClass: string(OriginOwner), SessionKind: string(SessionInteractive),
+		Visibility: VisibilityPrivate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedRecurring(t, st, "用户希望回答先给结论", OriginOwner, SessionInteractive)
+
+	var seenPrompt string
+	stub := &stubConsolidator{fn: func(_, user string) (string, error) {
+		seenPrompt = user
+		return planJSON("profile/USER.md", userFileWith(
+			FormatEntryLine(Entry{
+				Subject: "user", AttrKey: "user.secret_note", Content: "Public overwrite attempt.",
+				Status: EntryStatusActive, OriginClass: string(OriginOwner), SourceIDs: []string{"ev-1"},
+			}),
+		)), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if strings.Contains(seenPrompt, "medical diary note") {
+		t.Fatalf("private line leaked into prompt:\n%s", seenPrompt)
+	}
+	if len(rep.Rewritten) != 0 || len(rep.Appended) != 0 {
+		t.Fatalf("colliding public line must be rejected without append fallback: rewritten=%v appended=%v", rep.Rewritten, rep.Appended)
+	}
+	raw, _ := os.ReadFile(filepath.Join(v.Root(), "profile", "USER.md"))
+	if strings.Contains(string(raw), "Public overwrite attempt") {
+		t.Fatalf("colliding public line reached USER.md:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "Owner private medical diary note") {
+		t.Fatalf("private line was lost:\n%s", raw)
+	}
+}
+
+func TestConsolidatorAllowsVaultOnlySourceAnchorWhenMerging(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	v := NewVault(t.TempDir())
+	if err := v.EnsureScaffold(); err != nil {
+		t.Fatal(err)
+	}
+	// Write a Vault-only unsynced entry directly to disk (not in memory_entries yet).
+	vaultOnly := FormatEntryLine(Entry{
+		Subject: "user", Category: "preference", AttrKey: "user.unsynced",
+		Content: "Prefers brief status updates.", Status: EntryStatusActive,
+		OriginClass: string(OriginOwner), SourceIDs: []string{"vault-only-99"},
+	})
+	if err := os.WriteFile(filepath.Join(v.Root(), "profile", "USER.md"), []byte(userFileWith(vaultOnly)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedRecurring(t, st, "用户希望回答先给结论", OriginOwner, SessionInteractive)
+
+	merged := userFileWith(
+		vaultOnly,
+		FormatEntryLine(Entry{
+			Subject: "user", Category: "preference", AttrKey: "user.style.merged",
+			Content: "Always lead with conclusion and keep updates brief.", Status: EntryStatusActive,
+			OriginClass: string(OriginOwner), SourceIDs: []string{"vault-only-99", "ev-1"},
+		}),
+	)
+	stub := &stubConsolidator{fn: func(_, _ string) (string, error) {
+		return planJSON("profile/USER.md", merged), nil
+	}}
+	rep, err := NewConsolidator(db, v, stub, "test-model").Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(rep.Rewritten) != 1 || rep.Rewritten[0] != "profile/USER.md" {
+		t.Fatalf("expected valid merge using vault-only source anchor to rewrite, got rewritten=%v appended=%v rejected=%v", rep.Rewritten, rep.Appended, rep.Rejected)
 	}
 }

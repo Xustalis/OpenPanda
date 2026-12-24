@@ -5,6 +5,7 @@ package security
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"strings"
@@ -177,5 +178,25 @@ func TestPeekEncryptedDetectsSealedStream(t *testing.T) {
 	}
 	if string(got) != "payload" {
 		t.Fatalf("decrypted = %q, want payload", got)
+	}
+}
+
+func TestOpenerRejectsInvalidChunkSize(t *testing.T) {
+	archive := sealAll(t, "pw", []byte("ok"))
+	hdrLen := len(memcryptMagic) + memcryptSaltLen + memcryptNoncePrefix
+	overhead := uint32(16) // AES-GCM tag
+	for _, badSize := range []uint32{0, overhead - 1, uint32(memcryptChunkSize) + overhead + 1, 0xFFFFFFFF} {
+		var buf bytes.Buffer
+		buf.Write(archive[:hdrLen])
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], badSize)
+		buf.Write(lenBuf[:])
+		o, err := NewOpener(&buf, "pw")
+		if err != nil {
+			t.Fatalf("NewOpener(size=%d): %v", badSize, err)
+		}
+		if _, err := io.ReadAll(o); err == nil {
+			t.Fatalf("Opener accepted invalid chunk size %d", badSize)
+		}
 	}
 }

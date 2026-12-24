@@ -150,6 +150,9 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 	if rem != nil {
 		registerReminderTools(reg, rem)
 	}
+	if e.db != nil {
+		registerTodoTools(reg, e.db)
+	}
 
 	return reg
 }

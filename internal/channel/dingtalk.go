@@ -7,7 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -15,14 +18,16 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // DingTalkDriver connects to DingTalk's official Stream WebSocket gateway
 // (zero public IP required) and replies via the per-session webhook or
 // open-API robot endpoint.
 type DingTalkDriver struct {
-	cfg    config.DingTalkConfig
-	client *http.Client
+	cfg           config.DingTalkConfig
+	client        *http.Client
+	webhookClient *http.Client
 
 	hookMu   sync.RWMutex
 	webhooks map[string]string // chatID -> latest sessionWebhook
@@ -31,10 +36,57 @@ type DingTalkDriver struct {
 // NewDingTalkDriver creates a DingTalk Stream channel driver.
 func NewDingTalkDriver(cfg config.DingTalkConfig) *DingTalkDriver {
 	return &DingTalkDriver{
-		cfg:      cfg,
-		client:   newHTTPClient(30 * time.Second),
-		webhooks: make(map[string]string),
+		cfg:           cfg,
+		client:        newHTTPClient(30 * time.Second),
+		webhookClient: newDingTalkWebhookClient(30 * time.Second),
+		webhooks:      make(map[string]string),
 	}
+}
+
+func newDingTalkWebhookClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:               security.ProxyForRequest,
+			DialContext:         security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
+			MaxIdleConns:        16,
+			IdleConnTimeout:     60 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("dingtalk webhook: too many redirects")
+			}
+			orig := via[0].URL
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("dingtalk webhook: refusing redirect downgrade to %q", req.URL.Scheme)
+			}
+			if !strings.EqualFold(req.URL.Host, orig.Host) {
+				return fmt.Errorf("dingtalk webhook: refusing cross-host redirect to %q", req.URL.Host)
+			}
+			if err := security.CheckEndpointHost(req.URL.Hostname(), false); err != nil {
+				return fmt.Errorf("dingtalk webhook redirect refused: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
+func validateDingTalkWebhook(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("dingtalk: invalid sessionWebhook URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("dingtalk: sessionWebhook must use https (got %q)", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("dingtalk: sessionWebhook must not contain userinfo")
+	}
+	if err := security.CheckEndpointHost(u.Hostname(), false); err != nil {
+		return nil, fmt.Errorf("dingtalk: sessionWebhook refused: %w", err)
+	}
+	return u, nil
 }
 
 func (d *DingTalkDriver) Name() string { return PlatformDingTalk }
@@ -66,15 +118,22 @@ func (d *DingTalkDriver) openStream(ctx context.Context) (string, string, error)
 		return "", "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+		return "", "", fmt.Errorf("dingtalk stream open HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		Endpoint string `json:"endpoint"`
 		Ticket   string `json:"ticket"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", "", err
 	}
 	if res.Endpoint == "" || res.Ticket == "" {
 		return "", "", fmt.Errorf("dingtalk stream open returned empty endpoint/ticket")
+	}
+	if err := validateChannelWSURL("dingtalk", res.Endpoint); err != nil {
+		return "", "", err
 	}
 	return res.Endpoint, res.Ticket, nil
 }
@@ -90,18 +149,25 @@ func (d *DingTalkDriver) Start(ctx context.Context, onMsg func(InboundMessage), 
 	if strings.Contains(endpoint, "?") {
 		sep = "&"
 	}
-	wsURL := endpoint + sep + "ticket=" + ticket
-	dialer := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 15 * time.Second}
+	wsURL := endpoint + sep + "ticket=" + url.QueryEscape(ticket)
+	if err := validateChannelWSURL("dingtalk", wsURL); err != nil {
+		return err
+	}
+	dialer := websocket.Dialer{Proxy: security.ProxyForRequest, HandshakeTimeout: 15 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return fmt.Errorf("dingtalk stream dial: %w", err)
 	}
+	conn.SetReadLimit(channelMaxWSReadBytes)
 	defer conn.Close()
 
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 	go func() {
-		<-ctx.Done()
+		<-connCtx.Done()
 		_ = conn.Close()
 	}()
+	msgSem := make(chan struct{}, channelMaxMsgWorkers)
 
 	for {
 		var frame struct {
@@ -121,6 +187,7 @@ func (d *DingTalkDriver) Start(ctx context.Context, onMsg func(InboundMessage), 
 		}
 		// Acknowledge every SYSTEM / CALLBACK frame so DingTalk does not retry.
 		if frame.Headers.MessageID != "" {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			_ = conn.WriteJSON(map[string]any{
 				"code": 200,
 				"headers": map[string]string{
@@ -157,12 +224,14 @@ func (d *DingTalkDriver) Start(ctx context.Context, onMsg func(InboundMessage), 
 			chatID = uid
 		}
 		if ev.SessionWebhook != "" {
-			d.hookMu.Lock()
-			d.webhooks[chatID] = ev.SessionWebhook
-			d.hookMu.Unlock()
+			if _, werr := validateDingTalkWebhook(ev.SessionWebhook); werr == nil {
+				d.hookMu.Lock()
+				d.webhooks[chatID] = ev.SessionWebhook
+				d.hookMu.Unlock()
+			}
 		}
 		if strings.TrimSpace(ev.Text.Content) != "" {
-			onMsg(InboundMessage{
+			msg := InboundMessage{
 				Platform:  PlatformDingTalk,
 				MessageID: ev.MsgID,
 				ChatID:    chatID,
@@ -170,7 +239,10 @@ func (d *DingTalkDriver) Start(ctx context.Context, onMsg func(InboundMessage), 
 				UserName:  ev.SenderNick,
 				Text:      strings.TrimSpace(ev.Text.Content),
 				Timestamp: time.Now(),
-			})
+			}
+			if !dispatchBounded(connCtx, msgSem, func() { onMsg(msg) }) {
+				return nil
+			}
 		}
 	}
 }
@@ -203,17 +275,26 @@ func (d *DingTalkDriver) postWebhook(ctx context.Context, chatID string, payload
 	if hook == "" {
 		return "", fmt.Errorf("dingtalk: no active sessionWebhook for chat %s", chatID)
 	}
+	u, err := validateDingTalkWebhook(hook)
+	if err != nil {
+		return "", err
+	}
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := d.client.Do(req)
+	client := d.webhookClient
+	if client == nil {
+		client = newDingTalkWebhookClient(30 * time.Second)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
 	if resp.StatusCode >= 300 {
 		return "", fmt.Errorf("dingtalk webhook HTTP %d", resp.StatusCode)
 	}

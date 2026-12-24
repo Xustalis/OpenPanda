@@ -59,6 +59,9 @@ func (s *Store) AddEvery(ctx context.Context, message string, dueAt time.Time, e
 	if every < 0 {
 		every = 0
 	}
+	if every > 0 && every < time.Second {
+		return Reminder{}, fmt.Errorf("reminder repeat interval must be at least 1s, got %s", every)
+	}
 	r := Reminder{
 		Message:       message,
 		DueAt:         dueAt.Unix(),
@@ -252,20 +255,20 @@ func (s *Store) rollbackClaim(ctx context.Context, c claimCandidate, now int64) 
 	return err
 }
 
-// NextDue returns the earliest pending due_at after `from`, or false when the
-// board is empty — the adaptive scanner's sleep target. Recurring rows always
-// have a pending due_at (their next occurrence).
+// NextDue returns the earliest pending due_at, or false when the board is
+// empty — the adaptive scanner's sleep target. Recurring rows always have a
+// pending due_at (their next occurrence). Overdue rows at epoch or earlier
+// still report true so the scanner does not back off to idle.
 func (s *Store) NextDue(ctx context.Context) (time.Time, bool) {
-	var due int64
+	var due sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
 		SELECT MIN(due_at) FROM reminders
 		WHERE fired_at IS NULL OR repeat_seconds > 0`).Scan(&due)
-	if err != nil {
-		// MIN over an empty set returns NULL — sql.Rows scans it as an error
-		// into int64 on some drivers, into 0 on others; either way "no rows".
+	if err != nil || !due.Valid {
+		// MIN over an empty set returns NULL.
 		return time.Time{}, false
 	}
-	return time.Unix(due, 0), due > 0
+	return time.Unix(due.Int64, 0), true
 }
 
 // Scanner polls the store and invokes OnFire for each reminder as it comes
@@ -311,22 +314,31 @@ func NewScanner(store *Store, every time.Duration, onFire func(Reminder), logger
 	return &Scanner{Store: store, Every: every, OnFire: onFire, Logger: logger, wake: make(chan struct{}, 1)}
 }
 
-// scanOnce claims everything currently due and fires it. It is also the probe
-// Run calls after every wake — the scanner is event-driven, so "due" items are
+const scanBatchLimit = 50
+
+// scanOnce claims everything currently due (draining full batches without
+// waiting for the next sleep cycle) and fires it. It is also the probe Run
+// calls after every wake — the scanner is event-driven, so "due" items are
 // always taken immediately rather than waiting for the next cadence.
 //
 // A batch that fails partway still delivers what it did claim: those rows are
 // already stamped fired_at, so dropping them on the error would retire them
 // without a notification that no later scan can recover.
 func (s *Scanner) scanOnce(ctx context.Context) {
-	due, err := s.Store.ClaimDue(ctx, time.Now(), 50)
-	if err != nil && ctx.Err() == nil {
-		s.Logger.Warn("reminders scan", "err", err)
-	}
-	for _, r := range due {
-		s.Logger.Info("reminder fired", "id", r.ID, "message", r.Message, "repeat", r.RepeatSeconds)
-		if s.OnFire != nil {
-			s.OnFire(r)
+	scanAt := time.Now()
+	for {
+		due, err := s.Store.ClaimDue(ctx, scanAt, scanBatchLimit)
+		if err != nil && ctx.Err() == nil {
+			s.Logger.Warn("reminders scan", "err", err)
+		}
+		for _, r := range due {
+			s.Logger.Info("reminder fired", "id", r.ID, "message", r.Message, "repeat", r.RepeatSeconds)
+			if s.OnFire != nil {
+				s.OnFire(r)
+			}
+		}
+		if len(due) < scanBatchLimit || err != nil || ctx.Err() != nil {
+			return
 		}
 	}
 }

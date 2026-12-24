@@ -17,6 +17,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/conversation"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
 
@@ -448,7 +449,8 @@ func (s *ConversationService) goalReceipts(ctx context.Context, g *conversation.
  UNION SELECT task_id,state,title,result_json,updated_at FROM removed
  )
  SELECT task_id,state,substr(title,1,150),substr(CASE WHEN json_valid(result_json) THEN
- COALESCE(NULLIF(json_extract(result_json,'$.verdict_reason'),''),NULLIF(json_extract(result_json,'$.stderr'),''),json_extract(result_json,'$.stdout'),'') ELSE '' END,1,600)
+ COALESCE(NULLIF(json_extract(result_json,'$.verdict_reason'),''),NULLIF(json_extract(result_json,'$.stderr'),''),json_extract(result_json,'$.stdout'),'') ELSE '' END,1,600),
+ COALESCE(CASE WHEN json_valid(result_json) THEN COALESCE(json_extract(result_json,'$.files_changed'),'') ELSE '' END,'')
  FROM evidence ORDER BY updated_at DESC,task_id DESC LIMIT 8`, g.ID, g.Generation)
 	if err != nil {
 		return ""
@@ -456,11 +458,14 @@ func (s *ConversationService) goalReceipts(ctx context.Context, g *conversation.
 	defer rows.Close()
 	var receipts strings.Builder
 	for rows.Next() {
-		var id, state, title, summary string
-		if rows.Scan(&id, &state, &title, &summary) != nil {
+		var id, state, title, summary, filesChanged string
+		if rows.Scan(&id, &state, &title, &summary, &filesChanged) != nil {
 			return ""
 		}
 		fmt.Fprintf(&receipts, "\n- %s [%s] %s: %s", id, state, title, summary)
+		if strings.TrimSpace(filesChanged) != "" && filesChanged != "[]" && filesChanged != "null" {
+			fmt.Fprintf(&receipts, " (files: %s)", cutRunes(security.Redact(strings.TrimSpace(filesChanged)), 240))
+		}
 	}
 	if receipts.Len() == 0 {
 		return ""

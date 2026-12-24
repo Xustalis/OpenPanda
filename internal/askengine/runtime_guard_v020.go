@@ -157,7 +157,7 @@ func isTaintedGrantRequiredRead(call *entry.ToolCall) bool {
 // ScopeJSON matching via defense.MatchGrantScope), dual-domain taint
 // propagation (eval.Evaluate), fail-closed handling for unmapped non-read-only
 // tools when tainted, and L3 self-evolution taint blocking.
-func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *entry.ToolCall) (bool, string) {
+func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *entry.ToolCall, regOpt ...*entry.Registry) (bool, string) {
 	if call == nil {
 		return true, ""
 	}
@@ -178,11 +178,15 @@ func (e *Engine) checkRuntimeToolGuard(ctx context.Context, tainted bool, call *
 	// Fail closed on unmapped non-read-only tools when the session is tainted.
 	if !governed {
 		readOnly := false
-		if e != nil {
-			if reg := e.currentRegistry(); reg != nil {
-				if tool, ok := reg.Lookup(call.Tool); ok && tool.ReadOnly {
-					readOnly = true
-				}
+		var reg *entry.Registry
+		if len(regOpt) > 0 && regOpt[0] != nil {
+			reg = regOpt[0]
+		} else if e != nil {
+			reg = e.currentRegistry()
+		}
+		if reg != nil {
+			if tool, ok := reg.Lookup(call.Tool); ok && tool.ReadOnly {
+				readOnly = true
 			}
 		}
 		if !readOnly {

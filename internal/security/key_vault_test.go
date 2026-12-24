@@ -56,3 +56,36 @@ func TestRedactJSONCredentialValues(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestRedactUnifiedSecretPatterns(t *testing.T) {
+	secrets := []string{
+		"github_pat_11ABCDEFG0123456789_abcdef",
+		"ASIAIOSFODNN7EXAMPLE",
+		"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+		"xoxb-1234567890-abcdef",
+		"sk_live_0123456789abcdef",
+		"rk_test_0123456789abcdef",
+		"ghp_0123456789abcdefghij",
+		"Authorization: Basic dXNlcjpwYXNz",
+		`apiKey="my-secret-key-123456"`,
+		`accessToken=tok_123456789012`,
+		`refreshToken=ref_123456789012`,
+		`clientSecret=cls_123456789012`,
+		`cookie=session_value_12345`,
+		`private_key=my_private_key_val`,
+	}
+	for _, s := range secrets {
+		got := Redact(s)
+		if !strings.Contains(got, "[redacted]") {
+			t.Errorf("Redact(%q) = %q, did not redact secret", s, got)
+		}
+	}
+	// JSON camelCase keys and cookie/authorization fields.
+	raw := []byte(`{"apiKey":"abc","accessToken":"def","refreshToken":"ghi","clientSecret":"jkl","cookie":"mno","authorization":"pqr"}`)
+	gotJSON := string(RedactJSON(raw))
+	for _, leak := range []string{`"abc"`, `"def"`, `"ghi"`, `"jkl"`, `"mno"`, `"pqr"`} {
+		if strings.Contains(gotJSON, leak) {
+			t.Errorf("RedactJSON leaked %s in %s", leak, gotJSON)
+		}
+	}
+}

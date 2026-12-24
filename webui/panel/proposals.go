@@ -83,8 +83,16 @@ func (h *handler) resolveColliderProposal(status string) http.HandlerFunc {
 			writeErr(w, http.StatusNotFound, err)
 			return
 		}
-		// Keep the mirrored proactive card ("col-" + id) in sync.
-		_ = proactive.NewLoopStore(h.db).ResolveCard(r.Context(), "col-"+id, status)
+		// Keep the mirrored proactive card ("col-" + id) in sync, and still
+		// record implicit feedback when no mirrored card row existed.
+		loop := proactive.NewLoopStore(h.db)
+		if rerr := loop.ResolveCard(r.Context(), "col-"+id, status); errors.Is(rerr, proactive.ErrCardNotFound) {
+			delta := -0.08
+			if status == "accepted" {
+				delta = 0.05
+			}
+			_ = loop.RecordImplicitFeedback(r.Context(), "kind:collider", "kind", delta)
+		}
 		writeJSON(w, map[string]any{"ok": true, "proposal_id": id, "status": status})
 	}
 }

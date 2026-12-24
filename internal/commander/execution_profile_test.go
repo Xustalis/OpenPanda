@@ -58,3 +58,33 @@ print(json.dumps({"ok":True,"result":"done","exit_code":0}))
 		t.Fatalf("missing reproducible execution boundary: %+v", p)
 	}
 }
+
+func TestHarnessOutcomeReportsCancelled(t *testing.T) {
+	dir := t.TempDir()
+	old := adapterDir
+	adapterDir = dir
+	defer func() { adapterDir = old }()
+	stub := `import json,sys,time
+_ = sys.stdin.read()
+time.sleep(0.05)
+print(json.dumps({"ok":False,"result":"canceled","exit_code":1}))
+`
+	if err := os.WriteFile(filepath.Join(dir, "codex.py"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var outcomes []HarnessOutcome
+	r := &Router{
+		runProcess: func(context.Context, string, string, string, []string) AgentResult {
+			return AgentResult{OK: false, ExitCode: 1, Result: "canceled"}
+		},
+	}
+	baseCtx := WithHarnessOutcomes(WithAgentName(context.Background(), "codex"), func(out HarnessOutcome) {
+		outcomes = append(outcomes, out)
+	})
+	canceledCtx, cancel := context.WithCancel(baseCtx)
+	cancel()
+	_ = r.runHarnessAttempt(canceledCtx, "codex.py", "p", t.TempDir(), nil)
+	if len(outcomes) != 1 || !outcomes[0].Cancelled {
+		t.Fatalf("expected Cancelled=true outcome, got %+v", outcomes)
+	}
+}

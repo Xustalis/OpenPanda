@@ -92,6 +92,7 @@ def _porcupine(duration):
         raise RuntimeError("OPENPANDA_PORCUPINE_KEY not set")
     import pvporcupine
     import pyaudio
+    import struct
 
     keyword = os.environ.get("OPENPANDA_WAKE_KEYWORD", "") or DEFAULT_KEYWORD_PORCUPINE
     porcupine = pvporcupine.create(access_key=key, keywords=[keyword])
@@ -105,7 +106,8 @@ def _porcupine(duration):
     try:
         while deadline is None or time.time() < deadline:
             pcm = stream.read(porcupine.frame_length, exception_on_overflow=False)
-            if porcupine.process(pcm) >= 0:
+            frame = struct.unpack_from("h" * porcupine.frame_length, pcm)
+            if porcupine.process(frame) >= 0:
                 detected = True
                 break
     finally:

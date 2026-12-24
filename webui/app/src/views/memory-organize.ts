@@ -4,6 +4,7 @@ import type {
   AssistantMemoryCategory,
   AssistantMemoryEpisode,
   AssistantMemoryFact,
+  AssistantMemorySearchHit,
   MemoryFiles,
 } from '../api/client.ts'
 
@@ -12,8 +13,9 @@ export type OrganizedCategory = AssistantMemoryCategory
 export type OrganizedSource =
   | { kind: 'hermes'; file: 'user' | 'memory'; index: number; raw: string; factIds: string[] }
   | { kind: 'topic'; topic: string; index: number; raw: string; factIds: string[] }
-  | { kind: 'fact'; factId: string; subject?: string }
+  | { kind: 'fact'; factId: string; subject?: string; backingHermes?: Array<{ file: 'user' | 'memory'; raw: string; index: number }>; backingTopics?: Array<{ topic: string; raw: string; index: number }> }
   | { kind: 'episode'; episodeId: string }
+  | { kind: 'event'; eventId: string }
   | { kind: 'external'; docId: string }
 
 export interface OrganizedItem {
@@ -26,8 +28,13 @@ export interface OrganizedItem {
   editable: boolean
   deletable?: boolean
   source: OrganizedSource
+  /** Explicit subject (`user` | `self` | `world` | `project:<id>`). */
+  subject?: string
   /** Unix seconds when the backing fact/episode was last written. */
   updatedAt?: number
+  /** Hybrid retrieval relevance metadata (search results only). */
+  score?: number
+  ageDays?: number
 }
 
 export interface OrganizedGroup {
@@ -77,14 +84,15 @@ function categoryForHermes(file: 'user' | 'memory', factCategory?: string): Orga
     case 'environment':
       return 'projects'
   }
-  return file === 'user' ? 'about' : 'preferences'
+  return file === 'user' ? 'about' : 'projects'
 }
 
 export const ORGANIZED_ORDER: OrganizedCategory[] = ['about', 'preferences', 'projects', 'events']
 
-/** Merge Hermes files (USER.md, MEMORY.md, topics) with SQLite active facts
- *  and episodes into four human-centered groups with automatic deduplication.
- *  Empty groups are omitted. */
+/** Merge curated Vault entries (facts/memory_entries) first as the single
+ *  source of truth, then fold in legacy Hermes files (USER.md, MEMORY.md,
+ *  topics) and recent episodes with automatic deduplication so rich metadata
+ *  (visibility, subject, updatedAt) is never lost to a legacy duplicate. */
 export function organizeMemories(
   files: Pick<MemoryFiles, 'user' | 'memory' | 'topics'>,
   facts: AssistantMemoryFact[],
@@ -96,9 +104,31 @@ export function organizeMemories(
     projects: [],
     events: [],
   }
-  // Map normalized text -> OrganizedItem so mirrored Hermes + SQLite facts
-  // appear once while retaining all backing IDs for clean edit/delete.
   const seen = new Map<string, OrganizedItem>()
+
+  for (const f of facts ?? []) {
+    const { text } = cleanMemoryText(f.content)
+    if (!text) continue
+    const key = normalizeKey(text)
+    if (seen.has(key)) continue
+    const category: OrganizedCategory = ORGANIZED_ORDER.includes(f.category) ? f.category : 'events'
+    const subject = (f.subject || f.scope || 'user').toLowerCase().trim()
+    const badge = subject.startsWith('project:') ? subject.slice('project:'.length) : undefined
+    const item: OrganizedItem = {
+      id: `fact:${f.fact_id}`,
+      category,
+      text,
+      badge,
+      visibility: f.visibility,
+      editable: true,
+      deletable: true,
+      subject,
+      source: { kind: 'fact', factId: f.fact_id, subject },
+      updatedAt: f.updated_at || undefined,
+    }
+    seen.set(key, item)
+    byCategory[category].push(item)
+  }
 
   const pushHermes = (file: 'user' | 'memory', content: string) => {
     const entries = parseSectionEntries(content)
@@ -106,7 +136,13 @@ export function organizeMemories(
       const { text, factCategory, fromLog } = cleanMemoryText(raw)
       if (!text) return
       const key = normalizeKey(text)
-      if (seen.has(key)) return
+      const existing = seen.get(key)
+      if (existing) {
+        if (existing.source.kind === 'fact') {
+          existing.source.backingHermes = [...(existing.source.backingHermes ?? []), { file, raw, index }]
+        }
+        return
+      }
       const category = categoryForHermes(file, factCategory)
       const item: OrganizedItem = {
         id: `hermes:${file}:${index}`,
@@ -114,6 +150,8 @@ export function organizeMemories(
         text,
         fromLog,
         editable: true,
+        deletable: true,
+        subject: file === 'user' ? 'user' : 'world',
         source: { kind: 'hermes', file, index, raw, factIds: [] },
       }
       seen.set(key, item)
@@ -130,7 +168,13 @@ export function organizeMemories(
       const { text, fromLog } = cleanMemoryText(raw)
       if (!text) return
       const key = normalizeKey(text)
-      if (seen.has(key)) return
+      const existing = seen.get(key)
+      if (existing) {
+        if (existing.source.kind === 'fact') {
+          existing.source.backingTopics = [...(existing.source.backingTopics ?? []), { topic: topic.name, raw, index }]
+        }
+        return
+      }
       const item: OrganizedItem = {
         id: `topic:${topic.name}:${index}`,
         category: 'projects',
@@ -138,39 +182,13 @@ export function organizeMemories(
         badge: topic.name,
         fromLog,
         editable: true,
+        deletable: true,
+        subject: `project:${topic.name}`,
         source: { kind: 'topic', topic: topic.name, index, raw, factIds: [] },
       }
       seen.set(key, item)
       byCategory.projects.push(item)
     })
-  }
-
-  for (const f of facts ?? []) {
-    const { text } = cleanMemoryText(f.content)
-    if (!text) continue
-    const key = normalizeKey(text)
-    const existing = seen.get(key)
-    if (existing) {
-      if (existing.source.kind === 'hermes' || existing.source.kind === 'topic') {
-        existing.source.factIds.push(f.fact_id)
-      }
-      continue
-    }
-    const category: OrganizedCategory = ORGANIZED_ORDER.includes(f.category) ? f.category : 'events'
-    const badge = f.scope.startsWith('project:') ? f.scope.slice('project:'.length) : undefined
-    const item: OrganizedItem = {
-      id: `fact:${f.fact_id}`,
-      category,
-      text,
-      badge,
-      visibility: f.visibility,
-      editable: true,
-      deletable: true,
-      source: { kind: 'fact', factId: f.fact_id, subject: f.subject || f.scope },
-      updatedAt: f.updated_at || undefined,
-    }
-    seen.set(key, item)
-    byCategory[category].push(item)
   }
 
   for (const ep of episodes ?? []) {
@@ -184,6 +202,8 @@ export function organizeMemories(
       text,
       badge: ep.period_key || undefined,
       editable: false,
+      deletable: true,
+      subject: 'user',
       source: { kind: 'episode', episodeId: ep.episode_id },
       updatedAt: ep.created_at || undefined,
     }
@@ -197,11 +217,11 @@ export function organizeMemories(
 }
 
 /** Merge instant local substring matches with ranked backend hybrid search hits
- *  into one deduplicated list, preserving rich edit/delete metadata when known. */
+ *  using structured `kind` and `subject` metadata returned by the API. */
 export function mergeSearchResults(
   query: string,
   groups: OrganizedGroup[],
-  remoteHits: Array<{ doc_id: string; scope: string; content: string; score: number }>,
+  remoteHits: AssistantMemorySearchHit[],
 ): OrganizedItem[] {
   const q = query.trim().toLowerCase()
   if (!q) return []
@@ -221,36 +241,53 @@ export function mergeSearchResults(
 
   const out: OrganizedItem[] = []
   const emitted = new Set<string>()
-  const push = (it: OrganizedItem) => {
+  const push = (it: OrganizedItem, score?: number, ageDays?: number) => {
     const k = normalizeKey(it.text)
     if (emitted.has(k)) return
     emitted.add(k)
-    out.push(it)
+    out.push(score != null || ageDays != null ? { ...it, score: score ?? it.score, ageDays: ageDays ?? it.ageDays } : it)
   }
 
   for (const hit of remoteHits ?? []) {
     const matched = byFactId.get(hit.doc_id) ?? byEpisodeId.get(hit.doc_id) ?? byText.get(normalizeKey(hit.content))
     if (matched) {
-      push(matched)
-    } else {
-      const { text } = cleanMemoryText(hit.content)
-      if (!text) continue
-      const isEp = hit.doc_id.startsWith('ep-')
-      const isKnownFact = hit.doc_id.startsWith('fact-') || hit.doc_id.startsWith('ent-')
-      push({
-        id: `hit:${hit.doc_id}`,
-        category: isEp ? 'events' : hit.scope.startsWith('project:') ? 'projects' : 'about',
-        text,
-        badge: hit.scope.startsWith('project:') ? hit.scope.slice('project:'.length) : undefined,
-        editable: isKnownFact,
-        deletable: isEp || isKnownFact,
-        source: isEp
-          ? { kind: 'episode', episodeId: hit.doc_id }
-          : isKnownFact
-            ? { kind: 'fact', factId: hit.doc_id }
-            : { kind: 'external', docId: hit.doc_id },
-      })
+      push(matched, hit.score, hit.age_days)
+      continue
     }
+    const { text } = cleanMemoryText(hit.content)
+    if (!text) continue
+    const subject = (hit.subject || hit.scope || '').toLowerCase().trim()
+    const kind = (hit.kind || '').toLowerCase().trim()
+    const isEp = kind === 'episode'
+    const isEvent = kind === 'event'
+    const isEditableFact = hit.editable ?? (kind === 'entry' || kind === 'fact')
+    const isDeletable = hit.deletable ?? (isEp || isEditableFact)
+    const fallbackCat: OrganizedCategory =
+      hit.category && ORGANIZED_ORDER.includes(hit.category as OrganizedCategory)
+        ? (hit.category as OrganizedCategory)
+        : isEp || isEvent
+          ? 'events'
+          : subject.startsWith('project:')
+            ? 'projects'
+            : 'about'
+
+    push({
+      id: `hit:${hit.doc_id}`,
+      category: fallbackCat,
+      text,
+      badge: subject.startsWith('project:') ? subject.slice('project:'.length) : undefined,
+      visibility: hit.visibility,
+      editable: isEditableFact,
+      deletable: isDeletable,
+      subject: subject || undefined,
+      source: isEp
+        ? { kind: 'episode', episodeId: hit.doc_id }
+        : isEvent
+          ? { kind: 'event', eventId: hit.doc_id }
+          : isEditableFact
+            ? { kind: 'fact', factId: hit.doc_id, subject: subject || undefined }
+            : { kind: 'external', docId: hit.doc_id },
+    }, hit.score, hit.age_days)
   }
 
   for (const it of allItems) {
@@ -261,32 +298,36 @@ export function mergeSearchResults(
   return out
 }
 
-/** The three plain-language subjects the default memory page answers. */
-export type MemorySubjectSection = 'you' | 'self' | 'projects'
+/** The four closed memory subjects (`user`, `self`, `world`, `project:<id>`). */
+export type MemorySubjectSection = 'you' | 'self' | 'world' | 'projects'
 
-export const SUBJECT_ORDER: MemorySubjectSection[] = ['you', 'self', 'projects']
+export const SUBJECT_ORDER: MemorySubjectSection[] = ['you', 'self', 'world', 'projects']
 
-/** Map one organized item onto the subject section it answers. USER.md and
- *  user-facing facts/episodes belong to "you"; MEMORY.md and self-curated
- *  notes belong to "self"; project-scoped facts and topic files belong to
- *  "projects". */
+/** Map one organized item strictly onto its closed-set subject section. */
 export function subjectForItem(item: OrganizedItem): MemorySubjectSection {
+  const sub = (item.subject ?? '').toLowerCase().trim()
+  if (sub === 'self') return 'self'
+  if (sub === 'world') return 'world'
+  if (sub.startsWith('project:')) return 'projects'
+  if (sub === 'user') return 'you'
+
   const src = item.source
   if (src.kind === 'fact') {
-    const sub = (src.subject ?? '').toLowerCase().trim()
-    if (sub === 'self') return 'self'
-    if (sub.startsWith('project:') || sub === 'world') return 'projects'
-    if (sub === 'user') return 'you'
-    return item.category === 'projects' ? 'projects' : 'you'
+    const fsub = (src.subject ?? '').toLowerCase().trim()
+    if (fsub === 'self') return 'self'
+    if (fsub === 'world') return 'world'
+    if (fsub.startsWith('project:')) return 'projects'
+    return 'you'
   }
-  if (src.kind === 'hermes') return src.file === 'user' ? 'you' : 'self'
+  if (src.kind === 'hermes') return src.file === 'user' ? 'you' : 'world'
   if (src.kind === 'topic') return 'projects'
   return 'you'
 }
 
-/** Re-bucket the four category groups into the three subject sections. */
+/** Re-bucket organized items into the four mutually-exclusive subject sections
+ *  so `all` always equals the sum of the section pills. */
 export function organizeBySubject(groups: OrganizedGroup[]): Array<{ subject: MemorySubjectSection; items: OrganizedItem[] }> {
-  const buckets: Record<MemorySubjectSection, OrganizedItem[]> = { you: [], self: [], projects: [] }
+  const buckets: Record<MemorySubjectSection, OrganizedItem[]> = { you: [], self: [], world: [], projects: [] }
   for (const group of groups) {
     for (const item of group.items) buckets[subjectForItem(item)].push(item)
   }

@@ -490,6 +490,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/collider/proposals/{id}/dismiss", h.resolveColliderProposal(memory.ColliderStatusDismissed))
 	mux.HandleFunc("GET /api/assistant/pulse", h.assistantPulse)
 	mux.HandleFunc("GET /api/assistant/commitments", h.assistantListCommitments)
+	mux.HandleFunc("POST /api/assistant/commitments", h.assistantCreateCommitment)
 	mux.HandleFunc("POST /api/assistant/commitments/{id}/action", h.assistantCommitmentAction)
 	mux.HandleFunc("POST /api/assistant/capture", h.assistantCapture)
 	mux.HandleFunc("POST /api/assistant/intents", h.assistantCreateIntent)
@@ -540,8 +541,11 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/proactive/reach-now", h.assistantProactiveReachNow)
 	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/edit", h.assistantEditCardDraft)
+	mux.HandleFunc("POST /api/assistant/cards/{id}/snooze", h.assistantSnoozeCard)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/accept", h.assistantResolveCard("accepted"))
 	mux.HandleFunc("POST /api/assistant/cards/{id}/dismiss", h.assistantResolveCard("dismissed"))
+	mux.HandleFunc("POST /api/assistant/tensions/{key}/resolve", h.assistantResolveTension)
+	mux.HandleFunc("GET /api/assistant/routing-insights", h.assistantRoutingInsights)
 	mux.HandleFunc("POST /api/assistant/decision/outcome", h.assistantDecisionOutcome)
 	mux.HandleFunc("GET /api/assistant/brain", h.assistantBrainStatus)
 	mux.HandleFunc("POST /api/assistant/brain/sync", h.assistantBrainSync)
@@ -550,6 +554,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/brain/sync-now", h.assistantBrainSyncNow)
 	mux.HandleFunc("GET /api/assistant/brain/orphans", h.assistantBrainOrphans)
 	mux.HandleFunc("GET /api/assistant/vault", h.assistantVault)
+	mux.HandleFunc("PUT /api/assistant/vault-doc", h.assistantSaveVaultDoc)
 	mux.HandleFunc("POST /api/assistant/vault/{name}", h.assistantSaveVaultProfile)
 	mux.HandleFunc("POST /api/assistant/vault/sync", h.assistantVaultSync)
 	mux.HandleFunc("GET /api/assistant/mind", h.assistantMind)
@@ -1755,6 +1760,13 @@ var visibleTraceTypes = map[string]bool{
 	"plan_intervention":         true,
 	"plan_adjustment_read":      true,
 	"artifact_transfer":         true,
+	"agent_usage":               true,
+	"judge_start":               true,
+	"supervise":                 true,
+	"context_overflow":          true,
+	"clarification":             true,
+	"verdict":                   true,
+	"model_injection":           true,
 	core.EvUserMsg:              true,
 	core.EvUserMsgConsumed:      true,
 }

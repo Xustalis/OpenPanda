@@ -20,6 +20,7 @@ import {
 } from '../api/client'
 import { Icon } from '../components/icons'
 import { Dock, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH, type DockEnv, type DockTab } from '../components/dock'
+import { PartnerDockContext } from '../components/partner-dock-context'
 import { DockBrowser, type BrowserArtifact, type BrowserPageRequest } from '../components/dock-browser'
 import { DockFiles } from '../components/dock-files'
 import { DockChanges } from '../components/dock-changes'
@@ -2168,7 +2169,7 @@ export function SessionsView({
             })),
           onActivity: record => patch(m => ({ ...m, activities: upsertActivity(m.activities ?? [], record), lastActivity: Date.now() })),
           onStatus: (text, ev) =>
-            patch((m) => ({ ...m, status: statusNote(text, ev), lastActivity: Date.now() })),
+            patch((m) => ({ ...m, status: statusNote(text, ev), statusEv: ev, lastActivity: Date.now() })),
           // The note typed mid-turn reached a round. This is the upgrade from
           // "queued" to "delivered" — without it the user cannot tell a steer
           // the model read from one the turn ended before reaching.
@@ -2176,6 +2177,7 @@ export function SessionsView({
             patch((m) => ({
               ...m,
               status: t('sessions.steerDelivered', { n: String(round) }),
+              statusEv: { kind: 'steer', text: t('sessions.steerDelivered', { n: String(round) }) },
               lastActivity: Date.now(),
             })),
           // The entry model asked before it will create the task (or the
@@ -2641,6 +2643,32 @@ export function SessionsView({
         armMode('plan')
       } },
       { id: 'cmd:plans', group: grp, label: '/plans', hint: t('sessions.cmdPlans'), run: go('control:plans') },
+      { id: 'cmd:brief', group: grp, label: '/brief', hint: t('sessions.cmdBrief'), run: go('inbox') },
+      { id: 'cmd:commitments', group: grp, label: '/commit', hint: t('sessions.cmdCommitments'), run: go('inbox:commitments') },
+      { id: 'cmd:autonomy', group: grp, label: '/autonomy', hint: t('sessions.cmdAutonomy'), run: go('settings:autonomy') },
+      {
+        id: 'cmd:capture',
+        group: grp,
+        label: '/capture',
+        hint: t('sessions.cmdCapture'),
+        run: (arg) => {
+          const text = (arg ?? '').trim()
+          if (!text) { go('inbox')(); return }
+          api.assistantCapture(text).then(() => toast(t('inbox.saved'), 'success')).catch(toastError)
+        },
+      },
+      {
+        id: 'cmd:pause',
+        group: grp,
+        label: '/pause',
+        hint: t('sessions.cmdPause'),
+        run: () => {
+          api.assistantPulse()
+            .then((p) => api.assistantSetPaused(!p.paused))
+            .then((r) => toast(t(r.paused ? 'inbox.paused' : 'inbox.statusReady'), 'success'))
+            .catch(toastError)
+        },
+      },
       {
         id: 'cmd:read',
         group: grp,
@@ -3610,6 +3638,7 @@ export function SessionsView({
         tab={dockTab === 'plan' && !planSelected ? '' : dockTab}
         width={dockW}
         env={dockEnv}
+        topSlot={session?.kind === 'primary_partner' ? <PartnerDockContext /> : undefined}
         badges={{ changes: shownDiff?.changes.length ?? 0 }}
         tools={
           <>

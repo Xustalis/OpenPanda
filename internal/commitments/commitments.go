@@ -51,6 +51,9 @@ var (
 	cnWeekendRe  = regexp.MustCompile(`(下下|下|本|这)?(?:个)?周末`)
 	enWeekendRe  = regexp.MustCompile(`(?i)\b(?:(next|this)\s+)?weekend\b`)
 	daysWithinRe = regexp.MustCompile(`(\d+|[一二两三四五六七八九十])\s*天内`)
+	enInDaysRe   = regexp.MustCompile(`(?i)\bin\s+(\d{1,3})\s+days?\b`)
+	eowRe        = regexp.MustCompile(`(?i)\beow\b`)
+	eodRe        = regexp.MustCompile(`(?i)\beod\b`)
 	endMonthRe   = regexp.MustCompile(`(?i)月(?:底|末)|end of (?:the )?month`)
 	// cnClockRe reads "下午三点", "明晚八点半" or "三点四十五分" without a
 	// colon. Period and minute are optional; a bare ambiguous "一点" (as in
@@ -363,7 +366,11 @@ func relativeDay(s string, now, dayStart time.Time, loc *time.Location) (time.Ti
 			case "下", "下个":
 				return monday.AddDate(0, 0, 7+wd), true
 			case "本", "这", "这个":
-				return monday.AddDate(0, 0, wd), true
+				d := monday.AddDate(0, 0, wd)
+				if d.Before(dayStart) {
+					d = d.AddDate(0, 0, 7)
+				}
+				return d, true
 			case "上":
 				return monday.AddDate(0, 0, -7+wd), true
 			default:
@@ -381,7 +388,11 @@ func relativeDay(s string, now, dayStart time.Time, loc *time.Location) (time.Ti
 			case "next":
 				return monday.AddDate(0, 0, 7+wd), true
 			case "this":
-				return monday.AddDate(0, 0, wd), true
+				d := monday.AddDate(0, 0, wd)
+				if d.Before(dayStart) {
+					d = d.AddDate(0, 0, 7)
+				}
+				return d, true
 			case "last":
 				return monday.AddDate(0, 0, -7+wd), true
 			default:
@@ -433,6 +444,21 @@ func relativeDay(s string, now, dayStart time.Time, loc *time.Location) (time.Ti
 		if n, ok := cnNumber(m[1]); ok && n > 0 && n <= 365 {
 			return dayStart.AddDate(0, 0, n), true
 		}
+	}
+	if m := enInDaysRe.FindStringSubmatch(low); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 365 {
+			return dayStart.AddDate(0, 0, n), true
+		}
+	}
+	if eowRe.MatchString(low) || strings.Contains(low, "end of week") || strings.Contains(low, "end of the week") {
+		d := monday.AddDate(0, 0, 4)
+		if d.Before(dayStart) {
+			d = d.AddDate(0, 0, 7)
+		}
+		return d, true
+	}
+	if eodRe.MatchString(low) || strings.Contains(low, "end of day") || strings.Contains(low, "end of the day") {
+		return dayStart, true
 	}
 	if endMonthRe.MatchString(low) {
 		return time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, loc), true
@@ -560,6 +586,8 @@ func defaultClockFor(s string) (int, int, bool) {
 	case strings.Contains(low, "今早") || strings.Contains(low, "明早") ||
 		strings.Contains(low, "明天早上") || strings.Contains(low, "明天上午"):
 		return 9, 0, true
+	case eodRe.MatchString(low) || strings.Contains(low, "end of day") || strings.Contains(low, "end of the day"):
+		return 23, 59, true
 	}
 	return 0, 0, false
 }
@@ -735,6 +763,34 @@ func ExtractAndStore(ctx context.Context, db *sql.DB, ledger *defense.Commitment
 type FollowupPlan struct {
 	Commitment defense.Commitment
 	Draft      string
+}
+
+// PreviewFollowups marks overdue commitments and builds local draft text for
+// overdue or long-waiting commitments without stamping last_followup_at, so
+// passive journal notes do not suppress active DiscoveryRunner follow-ups.
+func PreviewFollowups(ctx context.Context, db *sql.DB, ledger *defense.CommitmentLedger, now time.Time, translate ...DraftTranslator) ([]FollowupPlan, error) {
+	var tr DraftTranslator
+	if len(translate) > 0 {
+		tr = translate[0]
+	}
+	if ledger == nil {
+		return nil, errors.New("commitments: ledger is nil")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if _, err := ledger.MarkOverdue(ctx, now.Unix()); err != nil {
+		return nil, err
+	}
+	due, err := ledger.ListDueFollowups(ctx, now.Unix(), 10)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FollowupPlan, 0, len(due))
+	for _, c := range due {
+		out = append(out, FollowupPlan{Commitment: c, Draft: draftText(c, now, tr)})
+	}
+	return out, nil
 }
 
 // DraftFollowups marks overdue commitments and produces local draft text for

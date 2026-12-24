@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/mail"
 	"net/url"
 	"path"
 	"strconv"
@@ -386,10 +387,19 @@ func matchScopeRecipients(allowed []string, params map[string]string) bool {
 	if len(parts) == 0 {
 		return false
 	}
+	matchedCount := 0
 	for _, p := range parts {
-		rcpt := strings.ToLower(strings.TrimSpace(p))
-		if rcpt == "" {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
 			continue
+		}
+		addr, err := mail.ParseAddress(trimmed)
+		if err != nil {
+			return false
+		}
+		rcpt := strings.ToLower(strings.TrimSpace(addr.Address))
+		if rcpt == "" {
+			return false
 		}
 		matched := false
 		for _, a := range allowed {
@@ -407,8 +417,9 @@ func matchScopeRecipients(allowed []string, params map[string]string) bool {
 		if !matched {
 			return false
 		}
+		matchedCount++
 	}
-	return true
+	return matchedCount > 0
 }
 
 func matchScopeAmount(limit float64, raw string) bool {

@@ -120,6 +120,8 @@ def expand(template, prompt, cwd="", resume="", max_turns=0, task_id="",
         argv = shlex.split(template, posix=(os.name != "nt"))
     except ValueError:
         return None, False
+    if os.name == "nt":
+        argv = [_strip_win_quotes(a) for a in argv]
     optional = {
         # {cwd} always resolves (the adapter's own cwd when the request left
         # it unset), so it never drops its element; the others drop.
@@ -154,8 +156,14 @@ def expand(template, prompt, cwd="", resume="", max_turns=0, task_id="",
     if not out:
         return None, use_stdin
     if not seen_prompt and not use_stdin:
-        out.append(prompt)
+        out.extend(harness.prompt_argv(prompt))
     return out, use_stdin
+
+
+def _strip_win_quotes(token):
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        return token[1:-1]
+    return token
 
 
 def _substitute_arg(arg, optional, prompt):

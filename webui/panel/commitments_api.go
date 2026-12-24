@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/defense"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 type commitmentView struct {
@@ -136,7 +138,60 @@ func queryCommitmentsByStatus(ctx context.Context, db *sql.DB, statuses []string
 }
 
 type commitmentActionRequest struct {
-	Action string `json:"action"`
+	Action          string `json:"action"`
+	ConfirmAndGrant bool   `json:"confirm_and_grant,omitempty"`
+}
+
+type createCommitmentRequest struct {
+	Counterparty string `json:"counterparty"`
+	Summary      string `json:"summary"`
+	Direction    string `json:"direction,omitempty"` // i_owe | they_owe
+	DueAt        int64  `json:"due_at,omitempty"`
+	SourceRef    string `json:"source_ref,omitempty"`
+}
+
+// assistantCreateCommitment serves POST /api/assistant/commitments — lets users
+// add a manual commitment directly from the Console with optional due date.
+func (h *handler) assistantCreateCommitment(w http.ResponseWriter, r *http.Request) {
+	if h.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("database not attached"))
+		return
+	}
+	var req createCommitmentRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	summary := strings.TrimSpace(req.Summary)
+	if summary == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("summary is required"))
+		return
+	}
+	counterparty := strings.TrimSpace(req.Counterparty)
+	if counterparty == "" {
+		counterparty = "self"
+	}
+	direction := defense.DirectionIOwe
+	if strings.EqualFold(strings.TrimSpace(req.Direction), defense.DirectionTheyOwe) {
+		direction = defense.DirectionTheyOwe
+	}
+	ledger := defense.NewCommitmentLedger(h.db)
+	rec, err := ledger.RecordExtracted(r.Context(), defense.Commitment{
+		Counterparty: counterparty,
+		Summary:      summary,
+		ActionClass:  "commitment.accept",
+		Direction:    direction,
+		SourceKind:   "manual",
+		SourceRef:    strings.TrimSpace(req.SourceRef),
+		EvidenceRef:  strings.TrimSpace(req.SourceRef),
+		Confidence:   1.0,
+		DueAt:        req.DueAt,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "commitment": commitmentViewOf(rec, time.Now())})
 }
 
 // assistantCommitmentAction serves POST /api/assistant/commitments/{id}/action —
@@ -178,10 +233,32 @@ func (h *handler) assistantCommitmentAction(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		if grantID == "" {
-			// Accepting an extracted promise from the console is a user decision;
-			// the ledger still requires a matching commitment.accept Grant.
-			writeErr(w, http.StatusConflict, defense.ErrGrantMismatch)
-			return
+			if !req.ConfirmAndGrant {
+				// Return structured metadata so the Console can offer an explicit
+				// one-click grant + confirm prompt while keeping the kernel strict.
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-OpenPanda-Error", "grant_required")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":        defense.ErrGrantMismatch.Error(),
+					"code":         "grant_required",
+					"action_class": c.ActionClass,
+				})
+				return
+			}
+			g, gerr := defense.NewGrantStore(h.db).CreateUserGrant(ctx, c.ActionClass, "{}", 0, "user_confirmed")
+			if gerr != nil {
+				writeErr(w, http.StatusInternalServerError, gerr)
+				return
+			}
+			_ = security.NewAudit(h.db).Record(ctx, security.Entry{
+				Who:    "console_user",
+				What:   "grant_and_confirm_commitment",
+				Target: id,
+				Result: "ok",
+				Detail: "action_class=" + c.ActionClass + " grant_id=" + g.GrantID,
+			})
+			grantID = g.GrantID
 		}
 		if err := ledger.Confirm(ctx, id, grantID); err != nil {
 			code := http.StatusConflict
@@ -191,6 +268,7 @@ func (h *handler) assistantCommitmentAction(w http.ResponseWriter, r *http.Reque
 			writeErr(w, code, err)
 			return
 		}
+		_ = proactive.NewLoopStore(h.db).RecordImplicitFeedback(ctx, "kind:commitment", "kind", 0.04)
 	case "waiting":
 		if err := ledger.MarkWaiting(ctx, id); err != nil {
 			code := http.StatusConflict
@@ -220,6 +298,7 @@ func (h *handler) assistantCommitmentAction(w http.ResponseWriter, r *http.Reque
 			writeErr(w, commitmentErrCode(err), err)
 			return
 		}
+		_ = proactive.NewLoopStore(h.db).RecordImplicitFeedback(ctx, "kind:commitment", "kind", -0.06)
 	default:
 		writeErr(w, http.StatusBadRequest, errors.New("unknown commitment action"))
 		return

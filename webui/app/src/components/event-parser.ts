@@ -902,12 +902,22 @@ export function formatTaskEvent(type: string, rawData?: string): FormattedEvent 
       return { type, label: t('events.agent_switch'), tags, rawJson, badgeClass: 'warn', summary: str(data?.note) || str(data?.reason) || undefined }
     case 'harness_attempt_result':
       return { type, label: [str(data?.agent), t(data?.ok ? 'activity.status.success' : 'activity.status.failed')].filter(Boolean).join(' · '), tags, rawJson, badgeClass: data?.ok ? 'info' : 'danger', summary: str(data?.reason) || undefined }
+    case 'verdict': {
+      const status = str(data?.status)
+      return {
+        type,
+        label: status ? `${t('events.verdict')} · ${status}` : t('events.verdict'),
+        tags,
+        rawJson,
+        badgeClass: 'info',
+        summary: str(data?.reason) || str(data?.detail) || undefined,
+      }
+    }
     case 'remote_activity_cursor':
     case 'recovery_assessment':
     case 'trust_policy':
     case 'contract_set':
     case 'check_result':
-    case 'verdict':
     case 'exec_agent_stop':
     case 'agent_context':
     case 'agent_session_affinity':

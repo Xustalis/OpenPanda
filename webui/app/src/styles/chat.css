@@ -7177,7 +7177,31 @@
 .history-count { font-size: var(--text-xs); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .thread-group-head .history-caret { flex: none; opacity: .65; transition: transform var(--dur-fast); }
 .thread-group-head[aria-expanded=true] .history-caret { transform: rotate(90deg); }
-.bubble-slot-row.slot-status .status-line { padding: 4px 9px; border-radius: 8px; background: color-mix(in srgb,var(--task-blue) 7%,var(--bg-raised)); color: var(--text-secondary); }
+.bubble-slot-row.slot-status .status-line {
+  position: relative;
+  overflow: hidden;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb,var(--task-blue) 7%,var(--bg-raised));
+  color: var(--text-secondary);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.bubble-slot-row.slot-status .status-line[data-kind='retry'] {
+  background: var(--semantic-warn-soft);
+  border-color: var(--semantic-warn-border);
+  color: var(--warn);
+}
+.bubble-slot-row.slot-status .status-line[data-kind='offline'] {
+  background: var(--semantic-info-soft);
+  border-color: var(--semantic-info-border);
+  color: var(--info);
+}
+.bubble-slot-row.slot-status .status-line[data-kind='steer'] {
+  background: var(--semantic-good-soft);
+  border-color: var(--semantic-good-border);
+  color: var(--good);
+}
 
 /* Quiet inline memory changes inside an assistant turn, with one-click undo. */
 .turn-memory-notes {

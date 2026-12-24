@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 func TestComputerUseTrustZoneAndEphemeralScreenshotCleanup(t *testing.T) {
@@ -71,5 +73,28 @@ func TestComputerUseTrustZoneAndEphemeralScreenshotCleanup(t *testing.T) {
 	out, err := ctrl.ExecuteInput(ctx, "local", true, "click", "120,240")
 	if err != nil || !strings.Contains(out, "executed:click 120,240") {
 		t.Fatalf("expected valid local click to succeed, got out=%q err=%v", out, err)
+	}
+
+	// 4. S0 secrets are blocked on "type".
+	if _, err := ctrl.ExecuteInput(ctx, "local", true, "type", "ANTHROPIC_API_KEY=sk-ant-super-secret"); !errors.Is(err, security.ErrS0Blocked) {
+		t.Fatalf("expected ErrS0Blocked for S0 type input, got %v", err)
+	}
+
+	// 5. Subprocess env is filtered and error output is redacted.
+	t.Setenv("OPENAI_API_KEY", "sk-openai-env-leak")
+	envLog := filepath.Join(tmp, "cu_env.log")
+	failInput := filepath.Join(tmp, "panda-input")
+	if err := os.WriteFile(failInput, []byte("#!/bin/sh\nenv >> \""+envLog+"\"\necho \"ANTHROPIC_API_KEY=sk-input-err-secret\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err = ctrl.ExecuteInput(ctx, "local", true, "click", "10,20")
+	if err == nil {
+		t.Fatal("expected failure from mock panda-input")
+	}
+	if strings.Contains(out, "sk-input-err-secret") || strings.Contains(err.Error(), "sk-input-err-secret") {
+		t.Fatalf("panda-input error leaked secret: out=%q err=%v", out, err)
+	}
+	if rawEnv, rerr := os.ReadFile(envLog); rerr == nil && strings.Contains(string(rawEnv), "sk-openai-env-leak") {
+		t.Fatal("panda-input inherited OPENAI_API_KEY")
 	}
 }

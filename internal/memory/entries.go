@@ -343,20 +343,25 @@ func (s *LongTermStore) GetEntry(ctx context.Context, entryID string) (Entry, er
 }
 
 // SetVisibility updates an entry's visibility tier without rewriting
-// content_sha256, FTS, or vector rows (visibility is metadata, not content).
+// content_sha256 or FTS. Marking an entry private also purges its vector rows
+// so private text never lingers in the semantic index.
 func (s *LongTermStore) SetVisibility(ctx context.Context, entryID string, v Visibility) error {
 	if !ValidVisibility(v) {
 		return fmt.Errorf("memory: invalid visibility %q", v)
 	}
+	id := strings.TrimSpace(entryID)
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE memory_entries SET visibility = ?, updated_at = ? WHERE entry_id = ?`,
-		string(v), s.now().Unix(), strings.TrimSpace(entryID))
+		string(v), s.now().Unix(), id)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return sql.ErrNoRows
+	}
+	if v == VisibilityPrivate {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ? OR doc_id = ?`, id, triggerVectorDocID(id))
 	}
 	return nil
 }
@@ -591,6 +596,11 @@ func ReplaceEntryLineInVault(v *Vault, prev, next Entry) error {
 	if v == nil || strings.TrimSpace(prev.File) == "" {
 		return nil
 	}
+	release, err := lockRoot(v.Root())
+	if err != nil {
+		return err
+	}
+	defer release()
 	path, err := confinedVaultPath(v, prev.File)
 	if err != nil {
 		return err
@@ -630,6 +640,11 @@ func UpdateEntryLineInVault(v *Vault, e Entry) error {
 	if v == nil || strings.TrimSpace(e.File) == "" {
 		return nil
 	}
+	release, err := lockRoot(v.Root())
+	if err != nil {
+		return err
+	}
+	defer release()
 	path, err := confinedVaultPath(v, e.File)
 	if err != nil {
 		return err
@@ -669,6 +684,11 @@ func RestoreEntryToVault(v *Vault, e Entry) error {
 	if v == nil || strings.TrimSpace(e.File) == "" {
 		return nil
 	}
+	release, err := lockRoot(v.Root())
+	if err != nil {
+		return err
+	}
+	defer release()
 	path, err := confinedVaultPath(v, e.File)
 	if err != nil {
 		return err

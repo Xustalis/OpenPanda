@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/testdb"
@@ -166,5 +167,120 @@ func TestReembedPendingLeavesVectorsAloneWhileEndpointIsDown(t *testing.T) {
 	}
 	if tag != "local-http:nomic-embed-text" || dims != 768 {
 		t.Fatalf("row after the sweep = %s/%d, want the endpoint vector untouched", tag, dims)
+	}
+}
+
+func TestReembedPendingBackfillsDeletedVectorsAndSkipsPrivateAndS1(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+
+	pub, err := st.UpsertEntry(ctx, Entry{
+		Subject: "world", AttrKey: "world.stack", Content: "Backend uses Go and SQLite",
+		Triggers: []string{"golang", "sqlite"}, Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := st.UpsertEntry(ctx, Entry{
+		Subject: "user", AttrKey: "user.private", Content: "Private family preference",
+		Visibility: VisibilityPrivate, Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := st.UpsertEntry(ctx, Entry{
+		Subject: "user", AttrKey: "personal.email", Content: "Reach me at bob@example.com",
+		Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an edit deleting the vector rows.
+	if _, err := db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, pub.EntryID, triggerVectorDocID(pub.EntryID)); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := st.ReembedPending(ctx, 10)
+	if err != nil {
+		t.Fatalf("ReembedPending: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 backfilled vectors (entry + trigger), got %d", n)
+	}
+	for _, docID := range []string{pub.EntryID, triggerVectorDocID(pub.EntryID)} {
+		var cnt int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_vectors WHERE doc_id = ?`, docID).Scan(&cnt); err != nil || cnt != 1 {
+			t.Fatalf("expected vector for %s, got count=%d err=%v", docID, cnt, err)
+		}
+	}
+	for _, docID := range []string{priv.EntryID, s1.EntryID} {
+		var cnt int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_vectors WHERE doc_id = ?`, docID).Scan(&cnt); err != nil || cnt != 0 {
+			t.Fatalf("expected no vector for %s, got count=%d err=%v", docID, cnt, err)
+		}
+	}
+}
+
+func TestReembedPendingBlankTriggersAndPaginatesPastUnembeddable(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+
+	// Older valid entry missing its vector.
+	older, err := st.UpsertEntry(ctx, Entry{
+		Subject: "world", AttrKey: "world.older", Content: "older valid architecture note",
+		Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, older.EntryID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE memory_entries SET updated_at = 100 WHERE entry_id = ?`, older.EntryID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Blank-trigger entry must return ("", false) from docTextForEmbedding.
+	blankTrig, err := st.UpsertEntry(ctx, Entry{
+		Subject: "world", AttrKey: "world.blank_trig", Content: "has blank trigger list",
+		Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE memory_entries SET triggers = '["", "   "]', updated_at = 200 WHERE entry_id = ?`, blankTrig.EntryID); err != nil {
+		t.Fatal(err)
+	}
+	if text, ok := st.docTextForEmbedding(ctx, triggerVectorDocID(blankTrig.EntryID)); ok || text != "" {
+		t.Fatalf("expected blank trigger docTextForEmbedding to return ('', false), got (%q, %v)", text, ok)
+	}
+
+	// Seed 105 newer unembeddable entries (S1 in attr_key, S1 in triggers) to
+	// exceed the 100-row page size and verify pagination still reaches older.
+	for i := 0; i < 105; i++ {
+		e, err := st.UpsertEntry(ctx, Entry{
+			Subject: "user", AttrKey: "user.s1." + strconv.Itoa(i),
+			Content: "clean body text", Status: EntryStatusActive,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE memory_entries SET updated_at = ?, attr_key = ? WHERE entry_id = ?`,
+			300+i, "alice."+strconv.Itoa(i)+"@example.com", e.EntryID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, e.EntryID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.ReembedPending(ctx, 10); err != nil {
+		t.Fatalf("ReembedPending: %v", err)
+	}
+	var cnt int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_vectors WHERE doc_id = ?`, older.EntryID).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("older valid entry was starved by unembeddable newer rows: count=%d err=%v", cnt, err)
 	}
 }

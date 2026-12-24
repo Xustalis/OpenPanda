@@ -64,8 +64,8 @@ def _speak_piper(text):
     voice = PiperVoice.load(model)
     chunks = []
     for chunk in voice.synthesize_stream_raw(text):
-        chunks.append(chunk)
-    audio = np.concatenate(chunks)
+        chunks.append(getattr(chunk, "audio_int16_bytes", chunk))
+    audio = np.frombuffer(b"".join(chunks), dtype=np.int16)
     sd.play(audio, voice.config.sample_rate)
     sd.wait()
 

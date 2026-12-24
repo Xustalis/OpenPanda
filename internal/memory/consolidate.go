@@ -177,11 +177,12 @@ type candidate struct {
 }
 
 type fileSnapshot struct {
-	rel         string
-	content     string
-	hash        string
-	activeCount int
-	activeKeys  map[string]bool
+	rel          string
+	content      string
+	privateLines []string
+	hash         string
+	activeCount  int
+	activeKeys   map[string]bool
 }
 
 // Sweep runs one Light → REM → Deep consolidation pass.
@@ -274,6 +275,23 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 		return rep, c.saveCursor(ctx, maxSeq)
 	}
 
+	allowedSources := make(map[string]bool, len(anchors))
+	for id := range anchors {
+		allowedSources[id] = true
+	}
+	for _, cand := range eligible {
+		for _, id := range cand.SourceIDs {
+			allowedSources[id] = true
+		}
+	}
+	for _, snap := range snapshot {
+		for _, e := range activeEntriesIn(snap.content) {
+			for _, id := range trimmedSourceIDs(e.SourceIDs) {
+				allowedSources[id] = true
+			}
+		}
+	}
+
 	for _, f := range plan.Files {
 		rel := filepath.ToSlash(strings.TrimSpace(f.Path))
 		snap, ok := snapshot[rel]
@@ -285,40 +303,63 @@ func (c *Consolidator) Sweep(ctx context.Context) (ConsolidationReport, error) {
 			rep.Rejected["file:"+rel] = "s0_secret_blocked"
 			continue
 		}
-		newActive := activeEntriesIn(f.Content)
-		retained := 0
-		for _, e := range newActive {
-			if snap.activeKeys[entryKey(e)] {
-				retained++
+		sanitized, invalid := filterConsolidatedContent(f.Content, snap, allowedSources)
+		newActive := activeEntriesIn(sanitized)
+		tooBigOrLossy := len(sanitized) > maxCuratedFileBytes
+		if !invalid {
+			retained := 0
+			for _, e := range newActive {
+				if snap.activeKeys[entryKey(e)] {
+					retained++
+				}
+			}
+			if float64(retained) < float64(snap.activeCount)*minRetainedFraction {
+				tooBigOrLossy = true
 			}
 		}
-		if len(f.Content) > maxCuratedFileBytes || float64(retained) < float64(snap.activeCount)*minRetainedFraction {
-			c.appendFallback(snap, newActive, &rep)
-			continue
+		release, lerr := lockRoot(c.vault.Root())
+		if lerr != nil {
+			return rep, lerr
 		}
-		path := filepath.Join(c.vault.Root(), filepath.FromSlash(rel))
-		if cur, rerr := os.ReadFile(path); rerr != nil {
-			if errors.Is(rerr, os.ErrNotExist) {
-				// User deleted the file while the model was thinking: never resurrect it.
-				rep.Rejected["file:"+rel] = "file_deleted"
-				continue
+		writeErr := func() error {
+			defer release()
+			if invalid {
+				c.appendFallbackLocked(snap, activeEntriesIn(f.Content), allowedSources, &rep)
+				return nil
 			}
-			return rep, rerr
-		} else if sha256Hex(cur) != snap.hash {
-			// Someone edited the file while the model was thinking: never
-			// overwrite it; append the new entries instead.
-			c.appendFallback(snap, newActive, &rep)
-			continue
-		}
-		c.writePreimage(snap)
-		if err := util.WriteFileAtomic(path, []byte(f.Content), 0o600); err != nil {
-			return rep, err
-		}
-		rep.Rewritten = append(rep.Rewritten, rel)
-		for _, e := range newActive {
-			if !snap.activeKeys[entryKey(e)] {
-				rep.Promoted = append(rep.Promoted, entryKey(e))
+			if tooBigOrLossy {
+				c.appendFallbackLocked(snap, newActive, allowedSources, &rep)
+				return nil
 			}
+			path := filepath.Join(c.vault.Root(), filepath.FromSlash(rel))
+			if cur, rerr := os.ReadFile(path); rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					// User deleted the file while the model was thinking: never resurrect it.
+					rep.Rejected["file:"+rel] = "file_deleted"
+					return nil
+				}
+				return rerr
+			} else if sha256Hex(cur) != snap.hash {
+				// Someone edited the file while the model was thinking: never
+				// overwrite it; append the new entries instead.
+				c.appendFallbackLocked(snap, newActive, allowedSources, &rep)
+				return nil
+			}
+			merged := appendMissingLines(sanitized, snap.privateLines)
+			c.writePreimage(snap)
+			if err := util.WriteFileAtomic(path, []byte(merged), 0o600); err != nil {
+				return err
+			}
+			rep.Rewritten = append(rep.Rewritten, rel)
+			for _, e := range newActive {
+				if !snap.activeKeys[entryKey(e)] {
+					rep.Promoted = append(rep.Promoted, entryKey(e))
+				}
+			}
+			return nil
+		}()
+		if writeErr != nil {
+			return rep, writeErr
 		}
 	}
 
@@ -504,8 +545,8 @@ func payloadExplicit(payload string) bool {
 }
 
 // recordContradictions opens a question for every pair of active curated
-// entries that share a key and an observed day but disagree on the value.
-// The sweep never picks one: the two lines stay until a person decides.
+// entries that share a key (same day or across days) and disagree on value.
+// The sweep never picks one: both values surface until a person decides.
 func (c *Consolidator) recordContradictions(ctx context.Context) {
 	if c.unresolved == nil {
 		return
@@ -519,25 +560,23 @@ func (c *Consolidator) recordContradictions(ctx context.Context) {
 		if rerr != nil {
 			continue
 		}
-		// key -> observed day -> the first value seen for it that day.
-		values := map[string]map[string]string{}
+		// key -> first distinct value seen for it across the file.
+		// Private entries stay strictly out of UNRESOLVED.md so they never
+		// leak into non-private surfaces or <open_questions>.
+		values := map[string]string{}
 		for _, line := range strings.Split(string(raw), "\n") {
 			e, ok := ParseEntryLine(line)
-			if !ok || e.Status != EntryStatusActive || e.AttrKey == "" || e.ObservedAt == 0 {
+			if !ok || e.Status != EntryStatusActive || e.AttrKey == "" || e.Visibility == VisibilityPrivate {
 				continue
 			}
 			key := entryKey(e)
-			day := time.Unix(e.ObservedAt, 0).UTC().Format("2006-01-02")
-			if values[key] == nil {
-				values[key] = map[string]string{}
-			}
-			if prior, seen := values[key][day]; seen {
+			if prior, seen := values[key]; seen {
 				if prior != e.Content {
 					_ = AddFromContradiction(ctx, c.unresolved, prior, e.Content)
 				}
 				continue
 			}
-			values[key][day] = e.Content
+			values[key] = e.Content
 		}
 	}
 }
@@ -685,31 +724,239 @@ func (c *Consolidator) snapshot() (map[string]fileSnapshot, error) {
 			}
 			return nil, rerr
 		}
-		active := activeEntriesIn(string(raw))
+		// Keep private lines out of the prompt body while hashing the full
+		// on-disk bytes so CAS still detects concurrent edits to private rows.
+		publicContent, privateLines := splitPrivateLines(string(raw))
+		active := activeEntriesIn(publicContent)
 		keys := make(map[string]bool, len(active))
 		for _, e := range active {
 			keys[entryKey(e)] = true
 		}
 		out[rel] = fileSnapshot{
-			rel:         rel,
-			content:     string(raw),
-			hash:        sha256Hex(raw),
-			activeCount: len(active),
-			activeKeys:  keys,
+			rel:          rel,
+			content:      publicContent,
+			privateLines: privateLines,
+			hash:         sha256Hex(raw),
+			activeCount:  len(active),
+			activeKeys:   keys,
 		}
 	}
 	return out, nil
 }
 
-// appendFallback adds only the entries a rejected rewrite introduced, leaving
-// every existing line (including a concurrent human edit) untouched.
-func (c *Consolidator) appendFallback(snap fileSnapshot, entries []Entry, rep *ConsolidationReport) {
-	var fresh []Entry
-	for _, e := range entries {
-		if !ValidSubject(e.Subject) || !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind)) {
+// splitPrivateLines separates visibility:private curated lines from the body
+// sent to the consolidation model so private entries never leave the host and
+// are restored verbatim after a rewrite.
+func splitPrivateLines(raw string) (publicBody string, privateLines []string) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var kept []string
+	for _, line := range lines {
+		if e, ok := ParseEntryLine(line); ok && e.Visibility == VisibilityPrivate {
+			privateLines = append(privateLines, line)
 			continue
 		}
-		if !snap.activeKeys[entryKey(e)] {
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n"), privateLines
+}
+
+// appendMissingLines re-attaches preserved lines (such as visibility:private
+// entries) without duplicating lines already present in body.
+func appendMissingLines(body string, extra []string) string {
+	trimmed := strings.TrimRight(body, "\n")
+	if len(extra) == 0 {
+		return trimmed + "\n"
+	}
+	present := make(map[string]bool)
+	for _, line := range strings.Split(trimmed, "\n") {
+		present[strings.TrimSpace(line)] = true
+	}
+	var b strings.Builder
+	b.WriteString(trimmed)
+	for _, line := range extra {
+		if present[strings.TrimSpace(line)] {
+			continue
+		}
+		present[strings.TrimSpace(line)] = true
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+	}
+	b.WriteByte('\n')
+	return b.String()
+}
+
+// trimmedSourceIDs returns the trimmed non-empty source anchors from ids.
+func trimmedSourceIDs(ids []string) []string {
+	var out []string
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// rawOriginAnnotation inspects a curated entry line's HTML comments for an
+// explicit origin: token so unknown/invalid origin values (which ParseEntryLine
+// ignores) can still be rejected during consolidation validation.
+func rawOriginAnnotation(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "- ") {
+		return "", false
+	}
+	body := trimmed[2:]
+	var foundOrigin bool
+	var lastVal string
+	for _, comment := range htmlComments(body) {
+		var current string
+		var value []string
+		flush := func() {
+			if current == "origin" {
+				foundOrigin = true
+				lastVal = strings.TrimSpace(strings.Join(value, " "))
+			}
+		}
+		for _, tok := range strings.Fields(comment) {
+			name, rest, found := strings.Cut(tok, ":")
+			if found && annotationKeys[name] {
+				flush()
+				current, value = name, []string{rest}
+				continue
+			}
+			if current != "" {
+				value = append(value, tok)
+			}
+		}
+		flush()
+	}
+	return lastVal, foundOrigin
+}
+
+func snapshotPrivateKeys(snap fileSnapshot) map[string]bool {
+	keys := make(map[string]bool, len(snap.privateLines))
+	for _, line := range snap.privateLines {
+		if pe, ok := ParseEntryLine(line); ok {
+			keys[entryKey(pe)] = true
+		}
+	}
+	if _, embeddedPrivate := splitPrivateLines(snap.content); len(embeddedPrivate) > 0 {
+		for _, line := range embeddedPrivate {
+			if pe, ok := ParseEntryLine(line); ok {
+				keys[entryKey(pe)] = true
+			}
+		}
+	}
+	return keys
+}
+
+// allowedNewEntry validates a model-proposed entry against structural origin,
+// privacy, and source-anchor boundaries. New entries must carry a valid,
+// promotable origin and at least one source anchor, all within allowedSources.
+func allowedNewEntry(e Entry, allowedSources map[string]bool) bool {
+	if !ValidSubject(e.Subject) {
+		return false
+	}
+	if e.Visibility == VisibilityPrivate {
+		return false
+	}
+	if e.OriginClass == "" || !ValidOrigin(OriginClass(e.OriginClass)) || !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind)) {
+		return false
+	}
+	sources := trimmedSourceIDs(e.SourceIDs)
+	if len(sources) == 0 {
+		return false
+	}
+	for _, id := range sources {
+		if !allowedSources[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// filterConsolidatedContent removes any model-emitted visibility:private line
+// and flags a rewrite as invalid if it introduces an entry failing origin or
+// source-anchor checks, mutates an existing entry to an invalid/untrusted/system
+// origin or unallowed source anchor, or collides with a preserved private key.
+func filterConsolidatedContent(content string, snap fileSnapshot, allowedSources map[string]bool) (string, bool) {
+	publicOnly, _ := splitPrivateLines(content)
+	privKeys := snapshotPrivateKeys(snap)
+	existingByKey := make(map[string]Entry)
+	for _, prev := range activeEntriesIn(snap.content) {
+		existingByKey[entryKey(prev)] = prev
+	}
+	for _, line := range strings.Split(publicOnly, "\n") {
+		e, ok := ParseEntryLine(line)
+		if !ok || e.Status != EntryStatusActive {
+			continue
+		}
+		key := entryKey(e)
+		if privKeys[key] {
+			return "", true
+		}
+		if rawOrigin, hasRawOrigin := rawOriginAnnotation(line); hasRawOrigin {
+			if !ValidOrigin(OriginClass(rawOrigin)) || !Promotable(OriginClass(rawOrigin), SessionKind(e.SessionKind)) {
+				return "", true
+			}
+		}
+		if snap.activeKeys[key] {
+			if !ValidSubject(e.Subject) || e.Visibility == VisibilityPrivate {
+				return "", true
+			}
+			if e.OriginClass != "" && (!ValidOrigin(OriginClass(e.OriginClass)) || !Promotable(OriginClass(e.OriginClass), SessionKind(e.SessionKind))) {
+				return "", true
+			}
+			prev, hasPrev := existingByKey[key]
+			existingSources := make(map[string]bool, len(prev.SourceIDs))
+			if hasPrev {
+				for _, id := range trimmedSourceIDs(prev.SourceIDs) {
+					existingSources[id] = true
+				}
+			}
+			sources := trimmedSourceIDs(e.SourceIDs)
+			if len(existingSources) > 0 && len(sources) == 0 {
+				return "", true
+			}
+			for _, id := range sources {
+				if !allowedSources[id] && !existingSources[id] {
+					return "", true
+				}
+			}
+			continue
+		}
+		if !allowedNewEntry(e, allowedSources) {
+			return "", true
+		}
+	}
+	return publicOnly, false
+}
+
+// appendFallback adds only the entries a rejected rewrite introduced, leaving
+// every existing line (including a concurrent human edit and private rows) untouched.
+func (c *Consolidator) appendFallback(snap fileSnapshot, entries []Entry, allowedSources map[string]bool, rep *ConsolidationReport) {
+	release, err := lockRoot(c.vault.Root())
+	if err != nil {
+		rep.Rejected["file:"+snap.rel] = "append_failed"
+		return
+	}
+	defer release()
+	c.appendFallbackLocked(snap, entries, allowedSources, rep)
+}
+
+func (c *Consolidator) appendFallbackLocked(snap fileSnapshot, entries []Entry, allowedSources map[string]bool, rep *ConsolidationReport) {
+	privKeys := snapshotPrivateKeys(snap)
+	var fresh []Entry
+	for _, e := range entries {
+		key := entryKey(e)
+		if privKeys[key] {
+			continue
+		}
+		if !allowedNewEntry(e, allowedSources) {
+			continue
+		}
+		if !snap.activeKeys[key] {
 			fresh = append(fresh, e)
 		}
 	}
@@ -766,7 +1013,7 @@ func entryKey(e Entry) string {
 }
 
 func tokenJaccard(a, b string) float64 {
-	ta, tb := tokenize(a), tokenize(b)
+	ta, tb := bigramTokenSet(a), bigramTokenSet(b)
 	if len(ta) == 0 || len(tb) == 0 {
 		return 0
 	}
@@ -808,7 +1055,8 @@ func consolidationPrompt(snapshot map[string]fileSnapshot, eligible []*candidate
 	const sys = `You are OpenPanda's memory consolidator. You receive the current curated memory files and a list of candidate observations that already passed the promotion gates. Produce a revised version of each file that needs to change.
 Rules:
 - Merge duplicates, retire superseded entries by key, keep entries compact, preserve source anchors.
-- Every entry is one line: "- <text> <!-- subject:user|self|world|project:<id> category:<c> key:<stable.key> status:active observed:YYYY-MM-DD importance:1-10 trigger:<a,b> source:<ids> -->".
+- Every entry is one line: "- <text> <!-- subject:user|self|world|project:<id> category:<c> key:<stable.key> status:active observed:YYYY-MM-DD importance:1-10 trigger:<a,b> origin:owner|agent lifecycle:durable|ephemeral source:<ids> -->".
+- Preserve origin, asserted, lifecycle, and source annotations from existing entries and candidates. Never emit visibility:private lines (private entries are preserved separately outside this prompt).
 - For profile/WORLDVIEW.md use subject:self category:belief; for profile/TASTE.md use subject:self category:taste; for profile/RELATIONSHIP.md use subject:self category:milestone.
 - Never invent facts beyond the candidates. Never drop more than half of the existing active entries.
 - If an <audited_local_journal> section is present, use it only as user-audited narrative context; never promote facts absent from Candidates or removed from the journal.

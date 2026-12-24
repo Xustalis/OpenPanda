@@ -82,9 +82,30 @@ func TestMergeShadowRestoresAndConflicts(t *testing.T) {
 	if got := read(t, dir, "src/mine.go"); got != "mine v1" {
 		t.Fatalf("untouched file = %q", got)
 	}
-	// The shadow is consumed: a second merge must not replay.
-	if _, err := os.Stat(ShadowRoot(dir, "t1")); !os.IsNotExist(err) {
-		t.Fatal("shadow dir not consumed after merge")
+	// Conflicts must preserve the shadow dir so conflicted bytes are not lost.
+	if _, err := os.Stat(ShadowRoot(dir, "t1")); err != nil {
+		t.Fatalf("shadow dir must survive conflict merge, stat err=%v", err)
+	}
+}
+
+func TestMergeShadowDeletesWhenClean(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "src/clean.go", "clean v1")
+	if err := SaveShadow(dir, "t-clean", []string{"src"}); err != nil {
+		t.Fatalf("SaveShadow: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "src", "clean.go")); err != nil {
+		t.Fatal(err)
+	}
+	restored, conflicts, err := MergeShadow(dir, "t-clean")
+	if err != nil {
+		t.Fatalf("MergeShadow: %v", err)
+	}
+	if len(conflicts) != 0 || len(restored) != 1 || restored[0] != "src/clean.go" {
+		t.Fatalf("unexpected clean merge: restored=%v conflicts=%v", restored, conflicts)
+	}
+	if _, err := os.Stat(ShadowRoot(dir, "t-clean")); !os.IsNotExist(err) {
+		t.Fatal("shadow dir not deleted after clean merge")
 	}
 }
 

@@ -453,6 +453,19 @@ func (m *Manager) EnsureWorktree(ctx context.Context) error {
 	}
 	wt := m.WorktreePath()
 	if _, err := os.Stat(filepath.Join(wt, ".git")); err == nil {
+		wtCommon, err1 := gitOut(ctx, wt, "rev-parse", "--git-common-dir")
+		repoCommon, err2 := gitOut(ctx, m.repo, "rev-parse", "--git-common-dir")
+		if err1 != nil {
+			return fmt.Errorf("verify worktree %s: %s", wt, wtCommon)
+		}
+		if err2 != nil {
+			return fmt.Errorf("verify repo %s: %s", m.repo, repoCommon)
+		}
+		wtDir := resolveGitDir(wt, strings.TrimSpace(wtCommon))
+		repoDir := resolveGitDir(m.repo, strings.TrimSpace(repoCommon))
+		if !sameDir(wtDir, repoDir) {
+			return fmt.Errorf("worktree %s belongs to %s, not %s", wt, wtDir, repoDir)
+		}
 		return nil
 	}
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
@@ -571,14 +584,19 @@ func (m *Manager) rebaseOntoLocked(ctx context.Context, id, newBase string, pub 
 		return fmt.Errorf("rebased set is empty against %s", newBase)
 	}
 	patch := "0001-rebased.patch"
-	for _, f := range set.Manifest.Files {
-		os.Remove(filepath.Join(set.Dir, f))
+	for _, old := range set.Manifest.Files {
+		if old == patch {
+			patch = fmt.Sprintf("0001-rebased-%s.patch", shortBase(newBase))
+			break
+		}
 	}
-	if err := os.WriteFile(filepath.Join(set.Dir, patch), []byte(diff), 0o644); err != nil {
+	patchPath := filepath.Join(set.Dir, patch)
+	if err := writeFileAtomic(patchPath, []byte(diff), 0o644); err != nil {
 		return err
 	}
 	digests, err := patchDigests(set.Dir, []string{patch})
 	if err != nil {
+		_ = os.Remove(patchPath)
 		return err
 	}
 	mf := set.Manifest
@@ -602,16 +620,24 @@ func (m *Manager) rebaseOntoLocked(ctx context.Context, id, newBase string, pub 
 		"; orig " + shortBase(strings.TrimPrefix(set.Manifest.Producer, "k:")) + ")"
 	crit, _, cerr := TouchesCritical(set.Dir, mf.Files)
 	if cerr != nil {
+		_ = os.Remove(patchPath)
 		return cerr
 	}
 	mf.TouchesCritical = crit
 	if err := mf.Validate(); err != nil {
+		_ = os.Remove(patchPath)
 		return fmt.Errorf("rebased manifest: %w", err)
 	}
 	mf.Sign(priv)
 	body, _ := json.MarshalIndent(mf, "", "  ")
-	if err := os.WriteFile(filepath.Join(set.Dir, "manifest.json"), body, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(set.Dir, "manifest.json"), body, 0o644); err != nil {
+		_ = os.Remove(patchPath)
 		return err
+	}
+	for _, f := range set.Manifest.Files {
+		if f != patch {
+			_ = os.Remove(filepath.Join(set.Dir, f))
+		}
 	}
 	// Read the set back through the same path the queue uses: a manifest that
 	// does not load (bad base form, patch digest mismatch) must fail the
@@ -656,6 +682,69 @@ func shortBase(b string) string {
 		return b[:12]
 	}
 	return b
+}
+
+func resolveGitDir(base, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(base, raw)
+	}
+	if abs, err := filepath.Abs(raw); err == nil {
+		raw = abs
+	}
+	if real, err := filepath.EvalSymlinks(raw); err == nil {
+		raw = real
+	}
+	return filepath.Clean(raw)
+}
+
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if ai, err1 := os.Stat(a); err1 == nil {
+		if bi, err2 := os.Stat(b); err2 == nil {
+			return os.SameFile(ai, bi)
+		}
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // GitHead resolves repo's HEAD commit — the base a rebase sweep targets.

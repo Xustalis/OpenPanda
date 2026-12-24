@@ -152,8 +152,13 @@ func sourceReadEvidence(call *entry.ToolCall, result string, runErr error) bool 
 		return false
 	}
 	path, _ := call.Arguments["path"].(string)
+	base := strings.ToLower(filepath.Base(path))
+	switch base {
+	case "makefile", "dockerfile", "containerfile", "go.mod", "go.sum", "justfile", "procfile":
+		return true
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".c", ".cpp", ".h", ".sql", ".yaml", ".yml", ".json", ".sh", ".toml":
+	case ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".c", ".cpp", ".h", ".sql", ".yaml", ".yml", ".json", ".sh", ".toml", ".mod", ".css", ".html", ".htm", ".proto", ".xml", ".ini", ".cfg":
 		return true
 	}
 	return false

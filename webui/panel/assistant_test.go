@@ -354,3 +354,143 @@ func TestAssistantBrainCrossSubnetEndpointsAndScopedHMACAuth(t *testing.T) {
 		t.Fatalf("expected 1 pending outbox item on replica")
 	}
 }
+
+func TestAssistantSaveVaultDocCASAndParentSymlink(t *testing.T) {
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	memRoot := filepath.Join(tmp, "memory")
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Storage.DBPath = filepath.Join(tmp, "panda.db")
+	cfg.Storage.MemoryPath = memRoot
+	cfg.Storage.WorkPath = filepath.Join(tmp, "work")
+
+	h := New(Deps{DB: db, Cfg: cfg, Token: "test-token"})
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/assistant/vault-doc", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. CAS against an externally deleted file must return 409 instead of recreating it.
+	vaultRoot := filepath.Join(tmp, "vault")
+	deletedDir := filepath.Join(vaultRoot, "projects", "deleted")
+	if err := os.MkdirAll(deletedDir, 0o700); err != nil {
+		t.Fatalf("mkdir deleted project: %v", err)
+	}
+	rec := put(`{"rel_path":"projects/deleted/MEMORY.md","expected_sha256":"deadbeef","content":"recovered draft"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when expected_sha256 set for missing file, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(deletedDir, "MEMORY.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected projects/deleted/MEMORY.md not to be recreated on CAS conflict, stat err=%v", err)
+	}
+	if !strings.Contains(rec.Body.String(), `"conflict_copy"`) {
+		t.Fatalf("expected conflict_copy in 409 response body=%s", rec.Body.String())
+	}
+
+	// 2. Parent directory symlink under vault root must be rejected before reading or writing.
+	projectsDir := filepath.Join(vaultRoot, "projects")
+	if err := os.MkdirAll(projectsDir, 0o700); err != nil {
+		t.Fatalf("mkdir projects: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(projectsDir, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	recSym := put(`{"rel_path":"projects/escape/MEMORY.md","expected_sha256":"","content":"escape write"}`)
+	if recSym.Code != http.StatusBadRequest || !strings.Contains(recSym.Body.String(), "symlink") {
+		t.Fatalf("expected 400 symlink rejection, got %d body=%s", recSym.Code, recSym.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(outside, "MEMORY.md")); !os.IsNotExist(err) {
+		t.Fatalf("must not write through symlinked parent dir, stat err=%v", err)
+	}
+}
+
+func TestAssistantFactMutationsTransactionalAndRoutingFuseTripped(t *testing.T) {
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Storage.DBPath = filepath.Join(tmp, "panda.db")
+	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+	cfg.Storage.WorkPath = filepath.Join(tmp, "work")
+	h := New(Deps{DB: db, Cfg: cfg, Token: "test-token"})
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create an entry, delete it once (200), then repeat update and delete (both 404).
+	recCreate := doReq(http.MethodPost, "/api/assistant/memory/facts", `{"content":"偏好用 go test 验证改动","category":"preferences"}`)
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("create fact: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var createRes struct {
+		Fact struct {
+			FactID string `json:"fact_id"`
+		} `json:"fact"`
+	}
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &createRes); err != nil || createRes.Fact.FactID == "" {
+		t.Fatalf("decode create fact: %v %s", err, recCreate.Body.String())
+	}
+	id := createRes.Fact.FactID
+
+	// Update active entry succeeds and updates FTS + Vault atomically.
+	recUpd := doReq(http.MethodPut, "/api/assistant/memory/facts/"+id, `{"content":"偏好先跑单元测试再提交"}`)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("update active fact: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+	var ftsCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_fts WHERE doc_id = ?`, id).Scan(&ftsCnt); err != nil || ftsCnt != 1 {
+		t.Fatalf("expected 1 FTS row after update, got %d err=%v", ftsCnt, err)
+	}
+
+	// Delete active entry removes FTS, vectors, records tombstone, and clears Vault line.
+	recDel := doReq(http.MethodDelete, "/api/assistant/memory/facts/"+id, "")
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("delete active fact: %d %s", recDel.Code, recDel.Body.String())
+	}
+	var tombCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_sync_tombstones WHERE kind = 'entry' AND item_id = ?`, id).Scan(&tombCnt); err != nil || tombCnt != 1 {
+		t.Fatalf("expected entry tombstone after delete, got %d err=%v", tombCnt, err)
+	}
+
+	// Stale/inactive ID must return 404 for both PUT and DELETE without modifying Vault.
+	userMD := filepath.Join(tmp, "vault", "profile", "USER.md")
+	beforeVault, _ := os.ReadFile(userMD)
+	if rec := doReq(http.MethodPut, "/api/assistant/memory/facts/"+id, `{"content":"should not apply"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 updating inactive entry, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodDelete, "/api/assistant/memory/facts/"+id, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting inactive entry, got %d %s", rec.Code, rec.Body.String())
+	}
+	afterVault, _ := os.ReadFile(userMD)
+	if string(beforeVault) != string(afterVault) {
+		t.Fatalf("inactive entry mutation modified USER.md")
+	}
+
+	// loadAgentRoutingStats must count exit_code=124 with fuse_tripped=true as a real failure,
+	// while still excluding plain exit_code=124 timeouts.
+	now := time.Now().Unix()
+	events := []string{
+		`{"agent":"codex","ok":1}`,
+		`{"agent":"codex","ok":0,"exit_code":124,"reason":"plain timeout"}`,
+		`{"agent":"codex","ok":0,"exit_code":124,"fuse_tripped":true,"reason":"loop halted"}`,
+	}
+	for _, ev := range events {
+		if _, err := db.Exec(`INSERT INTO task_events(task_id, type, data_json, ts) VALUES('t1', 'harness_attempt_result', ?, ?)`, ev, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats := loadAgentRoutingStats(context.Background(), db)
+	if len(stats) != 1 || stats[0].Agent != "codex" || stats[0].Runs != 2 || stats[0].SuccessRate != 0.5 {
+		t.Fatalf("unexpected routing stats (want runs=2, success_rate=0.5): %+v", stats)
+	}
+}

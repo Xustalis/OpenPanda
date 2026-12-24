@@ -295,18 +295,19 @@ func (r *SensoryRunner) RunOnce(ctx context.Context) (int, error) {
 		r.thought.WithAutonomyResolver(func() config.AutonomyConfig { return autoCfg })
 	}
 	if gate != nil && !gate.Allow("sense_summarize") {
-		// Still run 0-LLM local hygiene (expired draft GC, local Obsidian sync,
-		// local embeddings, expired browser tab reaping) before returning ErrTempoOff.
-		r.runZeroLLMMaintenance(ctx)
+		// Run 0-LLM local hygiene only when tempo is not explicitly off and
+		// proactive actions are not globally paused.
+		if !tempoGateIsOff(gate) {
+			r.runZeroLLMMaintenance(ctx)
+		}
 		return 0, ErrTempoOff
 	}
 	loop := NewLoopStore(r.db).WithSpeculativeRoot(r.cfg.SpeculativeRoot)
 	loop.now = r.now
-	_, _ = loop.GCExpired(ctx)
-
 	if paused, err := loop.IsGlobalPaused(ctx); err != nil || paused {
 		return 0, err
 	}
+	_, _ = loop.GCExpired(ctx)
 	bm := NewBudgetManagerForAutonomy(r.db, autoCfg)
 	bm.now = r.now
 	if err := bm.CanSpend(ctx, BucketWork, 1); err != nil {
@@ -351,8 +352,13 @@ func (r *SensoryRunner) collectSensorySignals(ctx context.Context, gate *TempoGa
 		return nil, nil, err
 	}
 
+	// Enforce per-source privacy/pause policy BEFORE polling any external or
+	// local sensory source so paused sources never make outbound fetches.
+	loop := NewLoopStore(r.db)
+	loop.now = r.now
+
 	// Sync mounted external Obsidian vaults incrementally into FTS5 + signal stream.
-	if r.vaultSyncer != nil {
+	if r.vaultSyncer != nil && loop.SourceAllowed(ctx, "obsidian_vault") {
 		if vchanges, verr := r.vaultSyncer.SyncOnce(ctx); verr == nil {
 			for _, vc := range vchanges {
 				signals = append(signals, intake.SensorySignal{
@@ -371,12 +377,14 @@ func (r *SensoryRunner) collectSensorySignals(ctx context.Context, gate *TempoGa
 
 	// Poll configured macro worldview RSS/Atom feeds for Strategic Horizon digestion.
 	var macroSignals []intake.SensorySignal
-	for _, rf := range r.cfg.RSSFeeds {
-		rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
-		items, rerr := r.rssWatcher.Poll(rctx, rf, 6)
-		rcancel()
-		if rerr == nil && len(items) > 0 {
-			macroSignals = append(macroSignals, items...)
+	if loop.SourceAllowed(ctx, "rss_macro") {
+		for _, rf := range r.cfg.RSSFeeds {
+			rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
+			items, rerr := r.rssWatcher.Poll(rctx, rf, 6)
+			rcancel()
+			if rerr == nil && len(items) > 0 {
+				macroSignals = append(macroSignals, items...)
+			}
 		}
 	}
 
@@ -385,32 +393,36 @@ func (r *SensoryRunner) collectSensorySignals(ctx context.Context, gate *TempoGa
 	}
 
 	// Poll configured + dynamically discovered read-only WebWatcher URLs (0-token SHA-256 diff).
-	for _, wu := range r.ActiveWatchURLs() {
-		targetURL := strings.TrimSpace(wu.URL)
-		if targetURL == "" {
-			continue
-		}
-		label := strings.TrimSpace(wu.Label)
-		if label == "" {
-			label = targetURL
-		}
-		wctx, wcancel := context.WithTimeout(ctx, 15*time.Second)
-		sig, changed, werr := r.webWatcher.Poll(wctx, targetURL, label)
-		wcancel()
-		if werr == nil && changed {
-			signals = append(signals, sig)
+	if loop.SourceAllowed(ctx, "web_watch") {
+		for _, wu := range r.ActiveWatchURLs() {
+			targetURL := strings.TrimSpace(wu.URL)
+			if targetURL == "" {
+				continue
+			}
+			label := strings.TrimSpace(wu.Label)
+			if label == "" {
+				label = targetURL
+			}
+			wctx, wcancel := context.WithTimeout(ctx, 15*time.Second)
+			sig, changed, werr := r.webWatcher.Poll(wctx, targetURL, label)
+			wcancel()
+			if werr == nil && changed {
+				signals = append(signals, sig)
+			}
 		}
 	}
 
 	// Poll configured read-only *.ics local calendars (48h horizon).
-	if calSigs := CollectLocalCalendarSignals(r.cfg.CalendarDir, now); len(calSigs) > 0 {
-		signals = append(signals, calSigs...)
+	if loop.SourceAllowed(ctx, "calendar_ics") {
+		if calSigs := CollectLocalCalendarSignals(r.cfg.CalendarDir, now); len(calSigs) > 0 {
+			signals = append(signals, calSigs...)
+		}
 	}
 
 	// Poll configured read-only IMAP mailboxes (RFC 3501 EXAMINE + BODY.PEEK).
 	// A successful non-empty round becomes the latest IMAP snapshot that
 	// commitment extraction consumes (never re-polling the mailbox).
-	mailAllowed := NewLoopStore(r.db).SourceAllowed(ctx, "imap_readonly")
+	mailAllowed := loop.SourceAllowed(ctx, "imap_readonly")
 	var roundIMAP []intake.SensorySignal
 	for _, acc := range r.cfg.IMAPAccounts {
 		if !mailAllowed {
@@ -526,7 +538,11 @@ func (r *SensoryRunner) processMatchedSignals(
 		fetchedURL := ""
 		if r.cfg.Browser != nil {
 			if refURL := signalURLRe.FindString(sig.Snippet); refURL != "" {
-				if u, uErr := url.Parse(refURL); uErr == nil && u.Hostname() != "" {
+				if u, uErr := url.Parse(refURL); uErr == nil &&
+					(strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) &&
+					u.Hostname() != "" &&
+					!security.ProxyTargetMetadata(refURL) &&
+					security.CheckEndpointHost(u.Hostname(), false) == nil {
 					bctx, bcancel := context.WithTimeout(ctx, 25*time.Second)
 					if ts, oErr := r.cfg.Browser.OpenTaskSpace(bctx, work.TaskSpaceOptions{
 						Goal:           "speculative-read-" + top.ID,
@@ -733,14 +749,37 @@ func (r *SensoryRunner) runPeriodicMaintenance(ctx context.Context, now time.Tim
 	}
 }
 
+func tempoGateIsOff(g *TempoGate) bool {
+	if g == nil {
+		return true
+	}
+	if g.current != nil {
+		return g.current().EffectiveTempo() == config.TempoOff
+	}
+	return g.cfg.EffectiveTempo() == config.TempoOff
+}
+
 // runZeroLLMMaintenance performs strictly 0-LLM local housekeeping so local
 // embeddings, mounted Obsidian vaults, speculative GC, and browser leases stay
-// healthy even while background tempo is off.
+// healthy when background tempo is non-off and proactive actions are not paused.
 func (r *SensoryRunner) runZeroLLMMaintenance(ctx context.Context) {
+	if r == nil || r.db == nil {
+		return
+	}
+	if r.cfg.ResolveRouter != nil {
+		if router := r.cfg.ResolveRouter(); router == nil || router.cfg.EffectiveTempo() == config.TempoOff {
+			return
+		}
+	} else if tempoGateIsOff(r.gate) {
+		return
+	}
 	loop := NewLoopStore(r.db).WithSpeculativeRoot(r.cfg.SpeculativeRoot)
 	loop.now = r.now
+	if paused, err := loop.IsGlobalPaused(ctx); err != nil || paused {
+		return
+	}
 	_, _ = loop.GCExpired(ctx)
-	if r.vaultSyncer != nil {
+	if r.vaultSyncer != nil && loop.SourceAllowed(ctx, "obsidian_vault") {
 		_, _ = r.vaultSyncer.SyncOnce(ctx)
 	}
 	if ep := strings.TrimSpace(r.cfg.EmbeddingEndpoint); ep != "" {
@@ -790,7 +829,7 @@ func (r *SensoryRunner) paveStagnantCampaigns(
 	if err != nil || len(all) == 0 {
 		return 0
 	}
-	pendingCards, _ := loop.ListPendingCards(ctx, 40)
+	pendingCards, _ := loop.ListAllPendingCards(ctx, 40)
 	pendingCampaignPaves := make(map[string]bool)
 	for _, c := range pendingCards {
 		if c.Kind == "campaign_pave" {
@@ -946,18 +985,37 @@ func (r *SensoryRunner) refreshLivingNarrativeIfStale(
 		return
 	}
 	var in memory.NarrativeInputs
+	seen := make(map[string]bool)
+	addNarrativeItem := func(cat, text string) {
+		text = strings.TrimSpace(text)
+		if text == "" || seen[text] {
+			return
+		}
+		seen[text] = true
+		switch cat {
+		case "about":
+			in.About = append(in.About, text)
+		case "preferences":
+			in.Preferences = append(in.Preferences, text)
+		case "projects":
+			in.Projects = append(in.Projects, text)
+		default:
+			in.Recent = append(in.Recent, text)
+		}
+	}
+	// Read curated Vault memory_entries (v0.2.0 authority) first, then merge
+	// legacy memory_facts so nothing written before the entry layer disappears.
+	if entries, eerr := lt.ListEntries(ctx, memory.EntryFilter{Status: memory.EntryStatusActive, Limit: 120}); eerr == nil {
+		for _, en := range entries {
+			if en.Visibility == memory.VisibilityPrivate {
+				continue
+			}
+			addNarrativeItem(memory.FactCategory(en.Subject, en.AttrKey), en.Content)
+		}
+	}
 	if facts, ferr := lt.ListActiveFacts(ctx, "", 120); ferr == nil {
 		for _, f := range facts {
-			switch memory.FactCategory(f.Scope, f.AttrKey) {
-			case "about":
-				in.About = append(in.About, f.Content)
-			case "preferences":
-				in.Preferences = append(in.Preferences, f.Content)
-			case "projects":
-				in.Projects = append(in.Projects, f.Content)
-			default:
-				in.Recent = append(in.Recent, f.Content)
-			}
+			addNarrativeItem(memory.FactCategory(f.Scope, f.AttrKey), f.Content)
 		}
 	}
 	if intentStore != nil {

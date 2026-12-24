@@ -213,6 +213,59 @@ func TestInstallAdaptersPrunesStale(t *testing.T) {
 	}
 }
 
+func TestInstallDriversSyncsAndPrunes(t *testing.T) {
+	src := t.TempDir()
+	drivers := filepath.Join(src, "drivers")
+	if err := os.MkdirAll(drivers, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(drivers, "panda-camera"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(drivers, "panda-input.ps1"), []byte("# ps1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	dst := filepath.Join(work, "drivers")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, driversManifest), []byte("panda-camera\nstale-driver\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"stale-driver", "custom-driver"} {
+		if err := os.WriteFile(filepath.Join(dst, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := installDrivers(&stagedRelease{root: src}); err != nil {
+		t.Fatalf("installDrivers: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "stale-driver")); !os.IsNotExist(err) {
+		t.Error("stale-driver should have been pruned by .drivers.manifest")
+	}
+	for _, name := range []string{"panda-camera", "panda-input.ps1", "custom-driver"} {
+		if _, err := os.Stat(filepath.Join(dst, name)); err != nil {
+			t.Errorf("%s missing after installDrivers: %v", name, err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dst, driversManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "panda-camera\npanda-input.ps1\n" {
+		t.Errorf("manifest = %q, want %q", got, "panda-camera\npanda-input.ps1\n")
+	}
+}
+
 // TestExtractReleaseWrapper covers the wrapper itself — not the untar/unzip
 // plumbing the other tests pin. The contract: the tree lands under
 // <dest>/openpanda/, the consumed archive is deleted on success but kept on

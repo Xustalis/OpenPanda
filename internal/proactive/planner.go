@@ -77,6 +77,7 @@ type WorkProposal struct {
 	IntentID          string
 	SourceCardID      string
 	ProjectKey        string
+	OriginTriggerKind TriggerKind
 	Tainted           bool
 }
 
@@ -148,15 +149,16 @@ func (p *Planner) Propose(ctx context.Context, t Trigger) (WorkProposal, bool, e
 	}
 
 	prop := WorkProposal{
-		ProposalID: "wp-" + uuid.NewString()[:8],
-		Purpose:    purpose,
-		Goal:       strings.TrimSpace(plan.Goal),
-		Rationale:  strings.TrimSpace(plan.Rationale),
-		Steps:      cleanLines(plan.Steps),
-		Risks:      cleanLines(plan.Risks),
-		Tainted:    t.Tainted,
-		IntentID:   strings.TrimSpace(t.IntentID),
-		ProjectKey: strings.TrimSpace(t.ProjectKey),
+		ProposalID:        "wp-" + uuid.NewString()[:8],
+		Purpose:           purpose,
+		OriginTriggerKind: t.Kind,
+		Goal:              strings.TrimSpace(plan.Goal),
+		Rationale:         strings.TrimSpace(plan.Rationale),
+		Steps:             cleanLines(plan.Steps),
+		Risks:             cleanLines(plan.Risks),
+		Tainted:           t.Tainted,
+		IntentID:          strings.TrimSpace(t.IntentID),
+		ProjectKey:        strings.TrimSpace(t.ProjectKey),
 	}
 	// The model may only ask for what the slot allows; an action it asks for
 	// anyway is not silently dropped — it becomes a decision for the user.

@@ -538,7 +538,7 @@ func (e *Engine) runObsidianVaultTool(ctx context.Context, args map[string]any) 
 	}
 }
 
-func (e *Engine) runSkillManageTool(_ context.Context, args map[string]any) (string, error) {
+func (e *Engine) runSkillManageTool(ctx context.Context, args map[string]any) (string, error) {
 	skillsRoot := e.skillsDirPath()
 	if skillsRoot == "" {
 		return "", fmt.Errorf("skill_manage: skills directory not configured")
@@ -547,6 +547,7 @@ func (e *Engine) runSkillManageTool(_ context.Context, args map[string]any) (str
 		return "", err
 	}
 	st := skills.NewStore(skillsRoot)
+	access := e.skillAccess(ctx)
 	action, _ := args["action"].(string)
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "list":
@@ -554,22 +555,28 @@ func (e *Engine) runSkillManageTool(_ context.Context, args map[string]any) (str
 		if err != nil {
 			return "", err
 		}
-		if entries == nil {
-			entries = []skills.IndexEntry{}
+		filtered := make([]skills.IndexEntry, 0, len(entries))
+		for _, it := range entries {
+			if access.Visible(it) {
+				filtered = append(filtered, it)
+			}
 		}
-		b, _ := json.Marshal(map[string]any{"skills": entries})
+		b, _ := json.Marshal(map[string]any{"skills": filtered})
 		return string(b), nil
 
 	case "read":
 		name, _ := args["name"].(string)
 		scope := parseSkillScope(args["scope"])
 		key := skillScopeKey(scope, args)
+		if !skillScopeAllowed(scope, key, access) {
+			return "", skills.ErrUnavailable
+		}
 		sk, err := st.Load(scope, key, strings.TrimSpace(name))
 		if err != nil {
 			return "", err
 		}
-		if sk == nil {
-			return "", fmt.Errorf("skill %q not found in scope %s", name, scope)
+		if sk == nil || sk.Status == skills.StatusPending || sk.Status == skills.StatusExpired {
+			return "", skills.ErrUnavailable
 		}
 		b, _ := json.Marshal(map[string]any{
 			"name":        sk.Name,
@@ -582,6 +589,9 @@ func (e *Engine) runSkillManageTool(_ context.Context, args map[string]any) (str
 		return string(b), nil
 
 	case "save":
+		if askTaintedFromContext(ctx) {
+			return "", fmt.Errorf("skill_manage save blocked on tainted turn")
+		}
 		name, _ := args["name"].(string)
 		desc, _ := args["description"].(string)
 		body, _ := args["body"].(string)
@@ -592,6 +602,10 @@ func (e *Engine) runSkillManageTool(_ context.Context, args map[string]any) (str
 			return "", security.ErrS0Blocked
 		}
 		scope := parseSkillScope(args["scope"])
+		key := skillScopeKey(scope, args)
+		if !skillScopeAllowed(scope, key, access) {
+			return "", skills.ErrUnavailable
+		}
 		var triggers []string
 		if rawT, ok := args["triggers"].([]any); ok {
 			for _, it := range rawT {
@@ -600,26 +614,48 @@ func (e *Engine) runSkillManageTool(_ context.Context, args map[string]any) (str
 				}
 			}
 		}
+		status := skills.StatusPending
 		sk := &skills.Skill{
 			Name:        strings.TrimSpace(name),
 			Description: strings.TrimSpace(desc),
 			Scope:       scope,
-			Status:      skills.StatusActive,
+			Status:      status,
 			Triggers:    triggers,
 			Body:        strings.TrimSpace(body),
 		}
-		if scope == skills.ScopeProject {
-			sk.Project, _ = args["project"].(string)
+		switch scope {
+		case skills.ScopeProject:
+			sk.Project = key
+		case skills.ScopeDevice:
+			sk.Device = key
 		}
 		if err := st.Save(sk); err != nil {
 			return "", err
 		}
 		path, _ := st.Path(sk)
-		b, _ := json.Marshal(map[string]any{"ok": true, "name": sk.Name, "scope": sk.Scope, "path": path})
+		b, _ := json.Marshal(map[string]any{"ok": true, "name": sk.Name, "scope": sk.Scope, "status": sk.Status, "path": path})
 		return string(b), nil
 
 	default:
 		return "", fmt.Errorf("unknown skill_manage action %q", action)
+	}
+}
+
+func skillScopeAllowed(scope skills.Scope, key string, access skills.Access) bool {
+	switch scope {
+	case skills.ScopeGlobal:
+		return true
+	case skills.ScopeProject:
+		return access.Project != "" && strings.EqualFold(strings.TrimSpace(key), strings.TrimSpace(access.Project))
+	case skills.ScopeDevice:
+		for _, d := range access.Devices {
+			if strings.EqualFold(strings.TrimSpace(key), strings.TrimSpace(d)) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
 }
 
@@ -636,9 +672,14 @@ func parseSkillScope(v any) skills.Scope {
 }
 
 func skillScopeKey(scope skills.Scope, args map[string]any) string {
-	if scope == skills.ScopeProject {
+	switch scope {
+	case skills.ScopeProject:
 		p, _ := args["project"].(string)
 		return strings.TrimSpace(p)
+	case skills.ScopeDevice:
+		d, _ := args["device"].(string)
+		return strings.TrimSpace(d)
+	default:
+		return ""
 	}
-	return ""
 }

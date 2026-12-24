@@ -416,3 +416,17 @@ func (s *Store) ClaimDelivery(ctx context.Context, platform, msgID string) (bool
 	}
 	return n > 0, nil
 }
+
+// PruneDeliveryDedup removes delivery deduplication entries older than
+// olderThan so channel_delivery_dedup stays bounded over long daemon lifetimes.
+func (s *Store) PruneDeliveryDedup(ctx context.Context, olderThan time.Duration) error {
+	if olderThan <= 0 {
+		return nil
+	}
+	cutoff := s.now().Add(-olderThan).Unix()
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM channel_delivery_dedup WHERE received_at < ?`,
+		cutoff,
+	)
+	return err
+}

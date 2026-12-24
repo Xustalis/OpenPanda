@@ -885,7 +885,7 @@ export function AutonomySettingsView() {
                 </select>
                 {activePools.length > 0 && (
                   <p class="dim autonomy-pool-note">
-                    <span>{t('autonomy.poolOverrideNote', { slots: activePools.map(([k]) => k).join(', ') })}</span>
+                    <span>{t('autonomy.poolOverrideNote', { slots: activePools.map(([k]) => t(`modelRoles.slot.${k}`, k)).join(', ') })}</span>
                     {' '}
                     <button type="button" class="link-btn" onClick={() => navigate({ view: 'settings', tab: 'models' })}>
                       {t('autonomy.managePools')}
@@ -950,14 +950,28 @@ export function AutonomySettingsView() {
                   <option value={720}>{t('autonomy.grantTTL.30d')}</option>
                   <option value={0}>{t('autonomy.grantNoExpiry')}</option>
                 </select>
-                <input
-                  type="text"
-                  class="input autonomy-grant-scope mono"
-                  value={grantScope}
-                  placeholder="{}"
+                <select
+                  class="input autonomy-grant-scope"
+                  value={grantScope === '{}' || grantScope === '' ? '{}' : '__custom__'}
                   aria-label={t('autonomy.grantScope')}
-                  onInput={(e) => setGrantScope((e.target as HTMLInputElement).value)}
-                />
+                  onChange={(e) => {
+                    const v = (e.target as HTMLSelectElement).value
+                    setGrantScope(v === '{}' ? '{}' : grantScope === '{}' || grantScope === '' ? '{"scope":""}' : grantScope)
+                  }}
+                >
+                  <option value="{}">{t('autonomy.grantScopeAll')}</option>
+                  <option value="__custom__">{t('autonomy.grantScopeCustom')}</option>
+                </select>
+                {grantScope !== '{}' && grantScope !== '' && (
+                  <input
+                    type="text"
+                    class="input autonomy-grant-scope mono"
+                    value={grantScope}
+                    placeholder="{}"
+                    aria-label={t('autonomy.grantScope')}
+                    onInput={(e) => setGrantScope((e.target as HTMLInputElement).value)}
+                  />
+                )}
                 <button type="submit" class="btn small primary" disabled={grantBusy || !grantClass}>
                   {t('autonomy.grantAdd')}
                 </button>

@@ -20,8 +20,3 @@ export function loadPartnerSession(force = false): Promise<Session> {
   })
   return inflight
 }
-
-export function resetPartnerSessionCache(): void {
-  inflight = null
-  lastValue = null
-}

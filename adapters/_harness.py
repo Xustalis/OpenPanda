@@ -44,6 +44,7 @@ This module never prints secrets.
 """
 import atexit
 from collections import deque
+import errno
 import hashlib
 import json
 import os
@@ -1411,6 +1412,25 @@ def run_probe(cmd, timeout=15):
         raise
 
 
+def spawn_error(ex, label, cmd=None):
+    """Map a subprocess spawn/wait exception to (diagnostic, exit_code)."""
+    if isinstance(ex, subprocess.TimeoutExpired):
+        return label + " timed out", 124
+    if isinstance(ex, UnsafeShimCommand):
+        return str(ex), 126
+    if isinstance(ex, FileNotFoundError):
+        return label + " binary not found", 127
+    if isinstance(ex, PermissionError):
+        if cmd and not os.path.isabs(cmd[0]) and os.sep not in cmd[0] and not _exists_on_path(cmd[0]):
+            return label + " binary not found", 127
+        return label + " is not executable", 126
+    if isinstance(ex, OSError) and (
+            getattr(ex, "errno", None) == errno.E2BIG
+            or getattr(ex, "winerror", None) == 206):
+        return f"{label} argument list too large (prompt exceeded OS argv limit)", 1
+    return f"{label} spawn failed: {ex}", 1
+
+
 def run_simple(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, label=None, input=None,
                heartbeat_s=0):
     """Full plain-adapter main loop: run cmd and emit the unified result.
@@ -1437,19 +1457,7 @@ def run_simple(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, label=None, input=None,
                                          heartbeat_s=heartbeat_s)
     except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError,
             ValueError, OSError) as ex:
-        if isinstance(ex, subprocess.TimeoutExpired):
-            diag, code = label + " timed out", 124
-        elif isinstance(ex, UnsafeShimCommand):
-            diag, code = str(ex), 126
-        elif isinstance(ex, FileNotFoundError):
-            diag, code = label + " binary not found", 127
-        elif isinstance(ex, PermissionError):
-            if cmd and not os.path.isabs(cmd[0]) and os.sep not in cmd[0] and not _exists_on_path(cmd[0]):
-                diag, code = label + " binary not found", 127
-            else:
-                diag, code = label + " is not executable", 126
-        else:
-            diag, code = f"{label} spawn failed: {ex}", 1
+        diag, code = spawn_error(ex, label, cmd)
         # The invocation node never ran — pair it with an error result so
         # the transcript does not show a tool call that hangs open.
         emit_event("tool_result", tool_use_id=label, is_error=True,

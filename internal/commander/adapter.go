@@ -309,6 +309,29 @@ func ProjectName(ctx context.Context) string {
 	return ""
 }
 
+type taskIntentKey struct{}
+
+// WithTaskIntent carries the raw task title+intent onto ctx so BriefCompiler
+// retrieves memory against the real goal instead of static execution headers
+// and workspace maps.
+func WithTaskIntent(ctx context.Context, intent string) context.Context {
+	if ctx == nil || strings.TrimSpace(intent) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, taskIntentKey{}, strings.TrimSpace(intent))
+}
+
+// TaskIntent reads the raw task intent attached by WithTaskIntent.
+func TaskIntent(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(taskIntentKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // resultSchemaKey carries the JSON Schema a run's result validates against.
 type resultSchemaKey struct{}
 
@@ -1454,6 +1477,37 @@ func adapterSupportsSession(agent, adapter string) bool {
 	return ok && k.Capabilities.SupportsSession
 }
 
+// toolCallBudgetExhaustedMsg is returned whenever the Go-side tool-call fuse
+// kills a runaway run (one-shot or pooled session).
+const toolCallBudgetExhaustedMsg = "agent tool-call budget exhausted: the run kept calling tools past its fuse and was killed before it could loop indefinitely"
+
+func toolCallBudget(req AdapterRequest) int {
+	callBudget := adapterToolCallCap
+	if req.MaxTurns > 0 && req.MaxTurns*adapterToolCallsPerTurn > callBudget {
+		callBudget = req.MaxTurns * adapterToolCallsPerTurn
+	}
+	return callBudget
+}
+
+// wrapToolCallFuse wraps base so tool_use events are counted at the Go
+// boundary even when base is nil. Once callBudget is exceeded, onTrip runs
+// exactly once and subsequent events are suppressed.
+func wrapToolCallFuse(base AgentEventFunc, callBudget int, onTrip func()) AgentEventFunc {
+	var calls atomic.Int64
+	var tripped atomic.Bool
+	return func(ev AgentEvent) {
+		if ev.Ev == "tool_use" && callBudget > 0 && calls.Add(1) > int64(callBudget) {
+			if tripped.CompareAndSwap(false, true) && onTrip != nil {
+				onTrip()
+			}
+			return
+		}
+		if base != nil {
+			base(ev)
+		}
+	}
+}
+
 // runAdapterProcess spawns adapters/<name> with a JSON request on stdin and
 // reads a JSON result from stdout. env carries the model-provider override
 // when the injection policy decided one is needed (empty otherwise — the
@@ -1679,25 +1733,15 @@ func runAdapterProcess(ctx context.Context, name string, prompt string, cwd stri
 	// Tool-call fuse (P0): adapters that ignore req.MaxTurns have no other
 	// turn bound — a model that never converges would otherwise loop tool
 	// calls until the wall-clock timeout, spending tokens the whole time.
-	// Count tool_use events at the Go boundary and kill the run past the
-	// budget; an explicit spec max_turns widens the fuse proportionally.
-	if evSink := stderr.evSink; evSink != nil {
-		callBudget := adapterToolCallCap
-		if req.MaxTurns > 0 && req.MaxTurns*adapterToolCallsPerTurn > callBudget {
-			callBudget = req.MaxTurns * adapterToolCallsPerTurn
-		}
-		var calls atomic.Int64
-		stderr.evSink = func(ev AgentEvent) {
-			if ev.Ev == "tool_use" && callBudget > 0 && calls.Add(1) > int64(callBudget) {
-				actMu.Lock()
-				cappedCalls = true
-				actMu.Unlock()
-				cancel()
-				return
-			}
-			evSink(ev)
-		}
-	}
+	// Count tool_use events at the Go boundary even without a transcript sink
+	// and kill the run past the budget; an explicit spec max_turns widens the
+	// fuse proportionally.
+	stderr.evSink = wrapToolCallFuse(AgentEvents(ctx), toolCallBudget(req), func() {
+		actMu.Lock()
+		cappedCalls = true
+		actMu.Unlock()
+		cancel()
+	})
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	// Custom writers spawn copy goroutines Wait blocks on; a detached
@@ -1746,7 +1790,7 @@ func runAdapterProcess(ctx context.Context, name string, prompt string, cwd stri
 			return AgentResult{OK: false, Result: fmt.Sprintf("adapter stalled: no progress or output received for %v (silence timeout)", silenceLimit), ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
 		}
 		if wasCapped {
-			return AgentResult{OK: false, Result: "agent tool-call budget exhausted: the run kept calling tools past its fuse and was killed before it could loop indefinitely", ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
+			return AgentResult{OK: false, Result: toolCallBudgetExhaustedMsg, ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
 		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return AgentResult{OK: false, Result: "adapter timed out (hard limit)", ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
@@ -2024,6 +2068,23 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 		}
 		return AgentResult{ExitCode: 1, Result: err.Error()}, true
 	}
+	// Install the per-turn tool-call fuse matching one-shot mode even when no
+	// transcript sink is attached so a looping model in a pooled session
+	// cannot spin until the hard timeout. Always detach the sink on exit so
+	// late stray events between turns cannot invoke a finished turn's sink.
+	var fuseTripped atomic.Bool
+	wrappedEvSink := wrapToolCallFuse(AgentEvents(ctx), toolCallBudget(req), func() {
+		fuseTripped.Store(true)
+		s.cancel()
+	})
+	s.stderr.mu.Lock()
+	s.stderr.evSink = wrappedEvSink
+	s.stderr.mu.Unlock()
+	defer func() {
+		s.stderr.mu.Lock()
+		s.stderr.evSink = nil
+		s.stderr.mu.Unlock()
+	}()
 	var sendErr error
 	if fresh {
 		sendErr = s.send(req)
@@ -2037,10 +2098,8 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 			return AgentResult{}, false
 		}
 		// A pooled CLI keeps its process, but its next turn belongs to the
-		// current harness attempt. Bind the sink before sending the new prompt.
-		s.stderr.mu.Lock()
-		s.stderr.evSink = AgentEvents(ctx)
-		s.stderr.mu.Unlock()
+		// current harness attempt. The fuse-wrapped sink is already bound
+		// before sending the new prompt.
 		sendErr = s.send(struct {
 			Type          string `json:"type"`
 			Text          string `json:"text"`
@@ -2075,7 +2134,25 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 	if res.OK || res.hasWorkEvidence() || toolCalls > toolCallsBeforeTurn {
 		deliver()
 	}
-	res.WorkObserved = toolCalls > 0
+	res.WorkObserved = toolCalls > toolCallsBeforeTurn
+	if fuseTripped.Load() {
+		p.discard(key, s)
+		stderrText := res.Stderr
+		if stderrText == "" {
+			stderrText = security.Redact(s.stderr.diag())
+		}
+		return AgentResult{
+			OK:           false,
+			ExitCode:     124,
+			Result:       toolCallBudgetExhaustedMsg,
+			Stderr:       stderrText,
+			Tokens:       res.Tokens,
+			Cost:         res.Cost,
+			Usage:        res.Usage,
+			SessionID:    res.SessionID,
+			WorkObserved: true,
+		}, true
+	}
 	if ctx.Err() != nil && !s.isDead() {
 		// The caller aborted this turn while the CLI was mid-generation (a
 		// user inject's round cancel, a task cancel). The session cannot be
@@ -2245,8 +2322,9 @@ func startAgentSession(spawnCtx, turnCtx context.Context, name string, req Adapt
 	// limit configured so the heartbeat notes keep a silent session visible.
 	// The tuning vars are read here, synchronously — inside the goroutine
 	// they would race the test knobs that retune them.
+	limit, heartbeat, startupGrace := silenceTimeout, silenceHeartbeat, adapterStartupGrace
 	guard.Go(nil, "commander: session silence watch", nil, func() {
-		s.watchSilence(sessCtx, silenceTimeout, silenceHeartbeat, adapterStartupGrace)
+		s.watchSilence(sessCtx, limit, heartbeat, startupGrace)
 	})
 	return s, nil
 }

@@ -265,10 +265,21 @@ def main():
                            content="openclaw timed out")
         harness.emit(False, "openclaw timed out", 124)
         return
+    except harness.UnsafeShimCommand as ex:
+        harness.emit_event("tool_result", tool_use_id=label, is_error=True,
+                           content=str(ex))
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit_event("tool_result", tool_use_id=label, is_error=True,
                            content="openclaw binary not found")
         harness.emit(False, "openclaw binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, label, cmd)
+        harness.emit_event("tool_result", tool_use_id=label, is_error=True,
+                           content=diag)
+        harness.emit(False, diag, code)
         return
 
     doc = _reduce(out) if out else None

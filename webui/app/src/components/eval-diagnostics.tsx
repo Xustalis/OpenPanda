@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, type AssistantAdoptionSummary, type AssistantBlindEvalSummary } from '../api/client'
+import { api, type AgentRoutingStat, type AssistantAdoptionSummary, type AssistantBlindEvalSummary } from '../api/client'
 import { t } from '../i18n'
 import { toast, toastError } from './toast'
 
@@ -16,22 +16,34 @@ export function EvalDiagnostics() {
   const [blindNotes, setBlindNotes] = useState('')
   const [chosen, setChosen] = useState('')
   const [rejected, setRejected] = useState('')
+  const [calibration, setCalibration] = useState<{ samples: number; learned_active: boolean; min_samples: number } | null>(null)
+  const [routingStats, setRoutingStats] = useState<AgentRoutingStat[]>([])
+  const [briefPrefs, setBriefPrefs] = useState<Array<{ fact_id: string; applied: number; done: number; failed: number; success_rate: number }>>([])
   const [blindBusy, setBlindBusy] = useState(false)
   const [decisionBusy, setDecisionBusy] = useState(false)
+  const [loadError, setLoadError] = useState('')
   const aliveRef = useRef(true)
 
   async function refreshBlind() {
-    try {
-      const res = await api.assistantBlindEvalSummary()
-      if (aliveRef.current) setBlind(res.summary)
-    } catch {
-      /* optional diagnostic summary */
+    const [blindRes, adoptRes, insightsRes] = await Promise.allSettled([
+      api.assistantBlindEvalSummary(),
+      api.assistantAdoptionSummary(),
+      api.assistantRoutingInsights(),
+    ])
+    if (!aliveRef.current) return
+    if (blindRes.status === 'fulfilled') setBlind(blindRes.value.summary)
+    if (adoptRes.status === 'fulfilled') setAdoption(adoptRes.value.summary)
+    if (insightsRes.status === 'fulfilled') {
+      const insights = insightsRes.value
+      setBriefPrefs(insights.brief_prefs ?? [])
+      if (insights.decision_calibration) setCalibration(insights.decision_calibration)
+      setRoutingStats(insights.agents ?? [])
     }
-    try {
-      const res = await api.assistantAdoptionSummary()
-      if (aliveRef.current) setAdoption(res.summary)
-    } catch {
-      /* optional diagnostic summary */
+    if (blindRes.status === 'rejected' && adoptRes.status === 'rejected' && insightsRes.status === 'rejected') {
+      const err = insightsRes.reason ?? blindRes.reason ?? adoptRes.reason
+      setLoadError(err instanceof Error ? err.message : String(err))
+    } else {
+      setLoadError('')
     }
   }
 
@@ -69,8 +81,10 @@ export function EvalDiagnostics() {
 
   async function recordDecision() {
     if (decisionBusy) return
-    const a = parseJSON(chosen)
-    const b = parseJSON(rejected)
+    const trimmedA = chosen.trim()
+    const trimmedB = rejected.trim()
+    const a = trimmedA.startsWith('{') ? parseJSON(trimmedA) : (trimmedA ? { id: 'choice-' + Date.now(), title: trimmedA } : null)
+    const b = trimmedB.startsWith('{') ? parseJSON(trimmedB) : (trimmedB ? { id: 'reject-' + Date.now(), title: trimmedB } : null)
     if (!a || !b || (!a.id && !a.title) || (!b.id && !b.title)) {
       toast(t('inbox.decisionInvalid'), 'error')
       return
@@ -91,6 +105,12 @@ export function EvalDiagnostics() {
 
   return (
     <div class="eval-diagnostics">
+      {loadError && (
+        <div class="memory-card-sub">
+          <p class="dim">{loadError}</p>
+          <button type="button" class="btn small" onClick={() => void refreshBlind()}>{t('common.retry')}</button>
+        </div>
+      )}
       {adoption && (
         <>
           <div class="memory-card-head">
@@ -123,19 +143,21 @@ export function EvalDiagnostics() {
       <div class="memory-search-bar">
         <input
           type="text"
+          class="input"
           value={blindTask}
           disabled={blindBusy}
           placeholder={t('inbox.blindTask')}
           aria-label={t('inbox.blindTask')}
           onInput={(e) => setBlindTask((e.target as HTMLInputElement).value)}
         />
-        <select value={blindWinner} disabled={blindBusy} aria-label={t('inbox.blindWinner')} onChange={(e) => setBlindWinner((e.target as HTMLSelectElement).value as 'engine' | 'direct' | 'tie')}>
+        <select class="memory-fact-select" value={blindWinner} disabled={blindBusy} aria-label={t('inbox.blindWinner')} onChange={(e) => setBlindWinner((e.target as HTMLSelectElement).value as 'engine' | 'direct' | 'tie')}>
           <option value="engine">{t('inbox.blindWinner.engine')}</option>
           <option value="direct">{t('inbox.blindWinner.direct')}</option>
           <option value="tie">{t('inbox.blindWinner.tie')}</option>
         </select>
         <input
           type="text"
+          class="input"
           value={blindNotes}
           disabled={blindBusy}
           placeholder={t('inbox.blindNotes')}
@@ -147,28 +169,101 @@ export function EvalDiagnostics() {
         </button>
       </div>
 
+      {calibration && (
+        <div class="memory-card-sub">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('eval.calibrationTitle')}</span>
+            <span class="memory-card-count mono">
+              {calibration.samples} / {calibration.min_samples}
+            </span>
+          </div>
+          <div class="eval-meter" aria-hidden="true">
+            <div class="eval-meter-fill" style={{ transform: `scaleX(${Math.min(1, calibration.samples / Math.max(1, calibration.min_samples))})` }} />
+          </div>
+          <p class="dim">{t(calibration.learned_active ? 'eval.calibrationActive' : 'eval.calibrationCold')}</p>
+        </div>
+      )}
+
+      {routingStats.length > 0 && (
+        <div class="memory-card-sub">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('eval.routingTitle')}</span>
+          </div>
+          <table class="table">
+            <thead>
+              <tr>
+                <th>{t('eval.routingAgent')}</th>
+                <th>{t('eval.routingRuns')}</th>
+                <th>{t('eval.routingRate')}</th>
+                <th>{t('eval.routingLatency')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {routingStats.map((r) => (
+                <tr key={r.agent}>
+                  <td class="mono">{r.agent}</td>
+                  <td class="mono">{r.runs}</td>
+                  <td class="mono">{Math.round(r.success_rate * 100)}%</td>
+                  <td class="mono">{r.avg_latency_ms > 0 ? `${r.avg_latency_ms}ms` : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {briefPrefs.length > 0 && (
+        <div class="memory-card-sub">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('eval.briefPrefsTitle')}</span>
+          </div>
+          <table class="table">
+            <thead>
+              <tr>
+                <th>{t('eval.briefPrefsTitle')}</th>
+                <th>{t('eval.routingRuns')}</th>
+                <th>{t('eval.briefPrefsHitRate')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {briefPrefs.map((bp) => (
+                <tr key={bp.fact_id}>
+                  <td class="mono">{bp.fact_id}</td>
+                  <td class="mono">{bp.applied}</td>
+                  <td class="mono">{Math.round(bp.success_rate * 100)}% ({bp.done}/{bp.done + bp.failed})</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <div class="memory-card-head">
         <span class="memory-card-name">{t('inbox.decisionTitle')}</span>
       </div>
-      <textarea
-        rows={4}
-        value={chosen}
-        disabled={decisionBusy}
-        placeholder={t('inbox.decisionChosen')}
-        aria-label={t('inbox.decisionChosen')}
-        onInput={(e) => setChosen((e.target as HTMLTextAreaElement).value)}
-      />
-      <textarea
-        rows={4}
-        value={rejected}
-        disabled={decisionBusy}
-        placeholder={t('inbox.decisionRejected')}
-        aria-label={t('inbox.decisionRejected')}
-        onInput={(e) => setRejected((e.target as HTMLTextAreaElement).value)}
-      />
-      <button type="button" class="btn small" disabled={decisionBusy} onClick={() => void recordDecision()}>
-        {t('inbox.decisionRecord')}
-      </button>
+      <div class="memory-search-bar">
+        <input
+          type="text"
+          class="input"
+          value={chosen}
+          disabled={decisionBusy}
+          placeholder={t('eval.decisionChosenPlaceholder')}
+          aria-label={t('inbox.decisionChosen')}
+          onInput={(e) => setChosen((e.target as HTMLInputElement).value)}
+        />
+        <input
+          type="text"
+          class="input"
+          value={rejected}
+          disabled={decisionBusy}
+          placeholder={t('eval.decisionRejectedPlaceholder')}
+          aria-label={t('inbox.decisionRejected')}
+          onInput={(e) => setRejected((e.target as HTMLInputElement).value)}
+        />
+        <button type="button" class="btn small" disabled={decisionBusy || !chosen.trim() || !rejected.trim()} onClick={() => void recordDecision()}>
+          {t('inbox.decisionRecord')}
+        </button>
+      </div>
     </div>
   )
 }

@@ -417,8 +417,15 @@ def main():
         except subprocess.TimeoutExpired:
             harness.emit(False, "pi timed out", 124)
             return
+        except harness.UnsafeShimCommand as ex:
+            harness.emit(False, str(ex), 126)
+            return
         except FileNotFoundError:
             harness.emit(False, "pi binary not found", 127)
+            return
+        except (PermissionError, ValueError, OSError) as ex:
+            diag, code = harness.spawn_error(ex, "pi")
+            harness.emit(False, diag, code)
             return
         if plain_fallback:
             # Older pi without --mode json: one-shot print-mode run. The command
@@ -448,8 +455,15 @@ def main():
             except subprocess.TimeoutExpired:
                 harness.emit(False, "pi timed out", 124)
                 return
+            except harness.UnsafeShimCommand as ex:
+                harness.emit(False, str(ex), 126)
+                return
             except FileNotFoundError:
                 harness.emit(False, "pi binary not found", 127)
+                return
+            except (PermissionError, ValueError, OSError) as ex:
+                diag, code = harness.spawn_error(ex, "pi", plain)
+                harness.emit(False, diag, code)
                 return
             harness.emit(rc == 0, text.strip() or err.strip(), rc)
             return
@@ -459,6 +473,14 @@ def main():
     finally:
         if agent_dir:
             shutil.rmtree(agent_dir, ignore_errors=True)
+
+
+_STDERR_PROVIDER_FAIL_RE = re.compile(
+    r"(?:^\s*(?:error|fatal)(?::|\s)|\blevel=error\b|\[error\])"
+    r".*\b(?:rate limit(?:ed| exceeded)?|econnrefused|invalid api key)\b"
+    r"|^\s*(?:econnrefused|invalid api key)\b",
+    re.IGNORECASE,
+)
 
 
 def _run_events(cmd, cwd, timeout):
@@ -483,8 +505,9 @@ def _run_events(cmd, cwd, timeout):
         _fold(ev, state)
 
     def on_stderr(chunk):
-        low = chunk.lower()
-        if "rate limit" in low or "econnrefused" in low or "invalid api key" in low:
+        # Match only structured CLI error lines so logged tool output that
+        # merely mentions "rate limit" cannot kill healthy runs.
+        if _STDERR_PROVIDER_FAIL_RE.search(chunk):
             exc = ProviderFailure(chunk.strip())
             exc.state = state
             raise exc

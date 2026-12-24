@@ -281,7 +281,7 @@ func NeedsOf(p bus.TaskDelegatePayload) Needs {
 		// context_type=file as an input need. Counting it here keeps the
 		// dispatch path and the re-route path on the same verdict.
 		Inputs:      len(p.Inputs) > 0 || len(p.BundledArtifacts) > 0 || p.ContextType == "file",
-		FullContext: contextRank(p.ContextLevel) >= 2,
+		FullContext: contextRank(p.ContextLevel) >= 2 || len(p.ContextData) > 0,
 		Consent:     p.Authorized,
 		// A stage consuming a screen-marked input is itself display-bound:
 		// its working tree (and therefore its output artifact) can embed the
@@ -309,7 +309,7 @@ func InputsScreen(refs []bus.ArtifactRef) bool {
 // and a malformed action_spec cannot execute the actuator anyway.
 func ScreenSensitiveSpec(requires []string, specJSON string) bool {
 	for _, r := range requires {
-		if ledger.ScreenSensitiveAbility(r) {
+		if strings.TrimSpace(r) == "*" || ledger.ScreenSensitiveAbility(r) {
 			return true
 		}
 	}
@@ -322,7 +322,8 @@ func ScreenSensitiveSpec(requires []string, specJSON string) bool {
 	if err := json.Unmarshal([]byte(specJSON), &holder); err != nil || holder.ActionSpec == nil {
 		return false
 	}
-	return ledger.ScreenSensitiveAbility(holder.ActionSpec.TargetActuator)
+	target := strings.TrimSpace(holder.ActionSpec.TargetActuator)
+	return target == "*" || ledger.ScreenSensitiveAbility(target)
 }
 
 // ExecutorOK reports whether a peer at this policy's tier may EXECUTE a task
@@ -387,7 +388,9 @@ func (c ClampApplied) Any() bool {
 // clamped.
 func (p SendPolicy) Apply(d *bus.TaskDelegatePayload) ClampApplied {
 	var out ClampApplied
-	if contextRank(d.ContextLevel) > contextRank(p.MaxContext) {
+	if contextRank(d.ContextLevel) > contextRank(p.MaxContext) ||
+		(len(d.ContextData) > 0 && contextRank(p.MaxContext) < 2) ||
+		(d.ContextHash != "" && contextRank(p.MaxContext) < 1) {
 		// Downgrade toward the ceiling. "full" carrying inline bytes becomes
 		// "pointer" (the hash stays — the fetch is the authorization point);
 		// under a "summary" ceiling the reference itself is stripped so the

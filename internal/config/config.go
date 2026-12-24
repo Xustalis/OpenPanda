@@ -2411,7 +2411,13 @@ func (c *Config) applyEnv() {
 		c.Network.UDPListen = v
 	}
 	if v := os.Getenv("OPENPANDA_STUN_SERVERS"); v != "" {
-		c.Network.STUNServers = strings.Split(v, ",")
+		var servers []string
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				servers = append(servers, s)
+			}
+		}
+		c.Network.STUNServers = servers
 	}
 	if v := os.Getenv("OPENPANDA_DB_PATH"); v != "" {
 		c.Storage.DBPath = v
@@ -2528,15 +2534,15 @@ func updateModelSections(path string, mc *ModelConfig, models *[]ModelConfig, al
 		doc := Default()
 		if mc != nil {
 			doc.Model = *mc
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				return err
-			}
 		}
 		if models != nil {
 			doc.Models = *models
 		}
 		out, err := yaml.Marshal(doc)
 		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
 		return writeConfigFile(path, out)
@@ -2705,6 +2711,9 @@ func UpdateMCPSection(path string, command string) error {
 		doc.MCP.Command = command
 		out, err := yaml.Marshal(doc)
 		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
 		return writeConfigFile(path, out)
@@ -2877,21 +2886,32 @@ func stringSeqNode(values []string) *yaml.Node {
 }
 
 // setPeerSeq is setMapFieldSeq for the structured peers list: each entry
-// writes as a bare scalar when it carries no trust tier (the legacy shape),
-// or as an {addr, trust} mapping when it does.
+// writes as a bare scalar only when it carries no structured fields (matching
+// PeerEntry.MarshalYAML), or as a mapping preserving trust and relay_priority.
 func setPeerSeq(m *yaml.Node, key string, entries []PeerEntry) {
 	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 	for _, e := range entries {
-		if e.Trust == "" {
+		if e.Trust == "" && e.RelayPriority == "" {
 			seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Addr})
 			continue
 		}
-		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{
+		fields := []*yaml.Node{
 			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "addr"},
 			{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Addr},
-			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "trust"},
-			{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Trust},
-		}})
+		}
+		if e.Trust != "" {
+			fields = append(fields,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "trust"},
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Trust},
+			)
+		}
+		if e.RelayPriority != "" {
+			fields = append(fields,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "relay_priority"},
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.RelayPriority},
+			)
+		}
+		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: fields})
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
 		if m.Content[i].Value == key {
@@ -3117,20 +3137,71 @@ func hardenSecretPerms(path string, data []byte) {
 			PanelToken   string `yaml:"panel_token"`
 		} `yaml:"network"`
 		Model struct {
-			APIKey string `yaml:"api_key"`
+			APIKey  string            `yaml:"api_key"`
+			Headers map[string]string `yaml:"headers"`
 		} `yaml:"model"`
 		Models []struct {
-			APIKey string `yaml:"api_key"`
+			APIKey  string            `yaml:"api_key"`
+			Headers map[string]string `yaml:"headers"`
 		} `yaml:"models"`
+		ASR struct {
+			APIKey string `yaml:"api_key"`
+		} `yaml:"asr"`
+		Search struct {
+			APIKey string `yaml:"api_key"`
+		} `yaml:"search"`
+		Intake struct {
+			GitHub struct {
+				Secret string `yaml:"secret"`
+			} `yaml:"github"`
+		} `yaml:"intake"`
+		Injection struct {
+			Agents map[string]struct {
+				APIKey  string            `yaml:"api_key"`
+				Headers map[string]string `yaml:"headers"`
+			} `yaml:"agents"`
+		} `yaml:"injection"`
+		Channels ChannelsConfig `yaml:"channels"`
 	}
 	if err := yaml.Unmarshal(data, &probe); err != nil {
 		return // the real unmarshal already reported any syntax error
 	}
-	hasKey := probe.Network.SharedSecret != "" || probe.Network.PanelToken != "" || probe.Model.APIKey != ""
-	for _, m := range probe.Models {
-		if m.APIKey != "" {
-			hasKey = true
-			break
+	hasAuthHeader := func(headers map[string]string) bool {
+		for k, v := range headers {
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			kl := strings.ToLower(k)
+			if strings.Contains(kl, "auth") || strings.Contains(kl, "key") ||
+				strings.Contains(kl, "token") || strings.Contains(kl, "secret") ||
+				strings.Contains(kl, "cookie") {
+				return true
+			}
+		}
+		return false
+	}
+	hasKey := probe.Network.SharedSecret != "" ||
+		probe.Network.PanelToken != "" ||
+		probe.Model.APIKey != "" ||
+		hasAuthHeader(probe.Model.Headers) ||
+		probe.ASR.APIKey != "" ||
+		probe.Search.APIKey != "" ||
+		probe.Intake.GitHub.Secret != "" ||
+		len(probe.Channels.Secrets()) > 0
+	if !hasKey {
+		for _, m := range probe.Models {
+			if m.APIKey != "" || hasAuthHeader(m.Headers) {
+				hasKey = true
+				break
+			}
+		}
+	}
+	if !hasKey {
+		for _, a := range probe.Injection.Agents {
+			if a.APIKey != "" || hasAuthHeader(a.Headers) {
+				hasKey = true
+				break
+			}
 		}
 	}
 	if !hasKey {

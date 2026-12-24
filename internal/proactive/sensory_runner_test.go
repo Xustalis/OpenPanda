@@ -429,3 +429,9 @@ func TestSensoryRunnerCrossProcessLeaseAndPrimaryGate(t *testing.T) {
 		t.Fatalf("expected sweep after cooldown expires: created=%d err=%v", created, err)
 	}
 }
+
+func TestTempoGateIsOffFailsClosedOnNil(t *testing.T) {
+	if !tempoGateIsOff(nil) {
+		t.Fatal("tempoGateIsOff(nil) must fail closed (return true)")
+	}
+}

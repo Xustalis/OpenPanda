@@ -20,6 +20,9 @@ func TestIsLocalModelURLPrivateAndLinkLocal(t *testing.T) {
 		{"http://169.254.1.2:11434/v1", true},
 		{"http://my-host.local:11434/v1", true},
 		{"http://box.tail1234.ts.net:11434/v1", true},
+		{"http://panda-tailscale:11434/v1", true},
+		{"http://box.panda-tailscale.ts.net:11434/v1", true},
+		{"https://panda-tailscale.attacker.com/v1", false},
 		// Public endpoints stay remote.
 		{"https://api.example.com/v1", false},
 		{"https://8.8.8.8/v1", false},

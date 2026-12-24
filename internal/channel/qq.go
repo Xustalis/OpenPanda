@@ -311,7 +311,10 @@ func (d *QQDriver) Start(ctx context.Context, onMsg func(InboundMessage), _ func
 					select {
 					case msgSem <- struct{}{}:
 						go func(m InboundMessage) {
-							defer func() { <-msgSem }()
+							defer func() {
+								_ = recover()
+								<-msgSem
+							}()
 							onMsg(m)
 						}(msg)
 					case <-connCtx.Done():

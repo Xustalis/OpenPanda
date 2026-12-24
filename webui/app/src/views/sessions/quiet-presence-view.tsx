@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, type CalendarEventItem, type CalendarUndoToken } from '../../api/client'
+import { useEffect, useState } from 'preact/hooks'
+import { api, type AssistantPulse, type CalendarEventItem, type CalendarUndoToken } from '../../api/client'
 import { PandaMark } from '../../brand/panda'
 import { CALENDAR_CHANGED_EVENT, notifyCalendarChanged } from '../../components/calendar-change'
 import { Icon, type IconName } from '../../components/icons'
 import { toast, toastError } from '../../components/toast'
-import { busSubscribeChange } from '../../hooks'
+import { useAliveRef, useAssistantChange } from '../../hooks'
 import { t } from '../../i18n'
+import { navigate } from '../../nav'
 import {
   stepScrollDamping,
   partnerSchedule,
@@ -46,58 +47,33 @@ export function QuietPresenceView({
   const [damping, setDamping] = useState<ScrollDampingState>({ consecutiveUpCount: 0, revealed: false })
   const [nextEvent, setNextEvent] = useState<CalendarEventItem | null>(null)
   const [changing, setChanging] = useState(false)
+  const [scanning, setScanning] = useState(false)
+  const [pulse, setPulse] = useState<AssistantPulse | null>(null)
   const [undoTokens, setUndoTokens] = useState<CalendarUndoToken[]>([])
-  const aliveRef = useRef(true)
+  const aliveRef = useAliveRef()
 
-  useEffect(() => {
-    aliveRef.current = true
-    return () => { aliveRef.current = false }
-  }, [])
-
-  useEffect(() => {
-    let alive = true
-    setNextEvent(null)
-    setUndoTokens([])
+  const reload = () => {
     api.assistantCalendar().then((res) => {
-      if (!alive) return
+      if (!aliveRef.current) return
       setNextEvent(partnerSchedule(res.events ?? [], proactiveMessage))
       setUndoTokens(res.undo_tokens ?? [])
     }).catch(() => {})
-    return () => { alive = false }
-  }, [proactiveMessage?.ref, proactiveMessage?.idempotency_key])
+    api.assistantPulse().then((p) => {
+      if (aliveRef.current) setPulse(p)
+    }).catch(() => {})
+  }
 
   useEffect(() => {
-    let alive = true
-    const reload = () => {
-      api.assistantCalendar().then((res) => {
-        if (!alive) return
-        setNextEvent(partnerSchedule(res.events ?? [], proactiveMessage))
-        setUndoTokens(res.undo_tokens ?? [])
-      }).catch(() => {})
-    }
+    setNextEvent(null)
+    setUndoTokens([])
+    reload()
     window.addEventListener(CALENDAR_CHANGED_EVENT, reload)
-    let lastAsst: string | undefined
-    const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect')) {
-        lastAsst = ev.assistantFP
-        reload()
-        return
-      }
-      if (lastAsst === undefined) {
-        lastAsst = ev.assistantFP
-        return
-      }
-      if (ev.assistantFP !== lastAsst) {
-        lastAsst = ev.assistantFP
-        reload()
-      }
-    })
     return () => {
-      alive = false
       window.removeEventListener(CALENDAR_CHANGED_EVENT, reload)
-      stop()
     }
   }, [proactiveMessage?.ref, proactiveMessage?.idempotency_key])
+
+  useAssistantChange(reload)
 
   function handleWheel(e: WheelEvent) {
     if (!hasHistory || e.deltaY >= 0) return
@@ -126,11 +102,6 @@ export function QuietPresenceView({
       }
       if (action === 'cancel') {
         setNextEvent(null)
-      } else {
-        const cal = await api.assistantCalendar()
-        if (!aliveRef.current) return
-        setNextEvent(partnerSchedule(cal.events ?? [], proactiveMessage))
-        setUndoTokens(cal.undo_tokens ?? [])
       }
       notifyCalendarChanged()
       toast(t('partner.bundleUndoHint'), 'success')
@@ -159,6 +130,31 @@ export function QuietPresenceView({
       if (aliveRef.current) setChanging(false)
     }
   }
+
+  async function triggerScan() {
+    if (scanning) return
+    setScanning(true)
+    try {
+      const res = await api.assistantSensoryScan()
+      if (!aliveRef.current) return
+      const next = await api.assistantPulse().catch(() => null)
+      if (aliveRef.current && next) setPulse(next)
+      toast(t('partner.scanDone', { n: res.cards_created ?? 0 }), 'success')
+    } catch (err) {
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setScanning(false)
+    }
+  }
+
+  const pendingCards = pulse?.cards?.length ?? 0
+  const openCommitments = pulse?.commitments?.length ?? 0
+  const prefConflicts = pulse?.preference_conflicts?.length ?? 0
+  const activeIntents = (pulse?.intents ?? []).filter((it) => it.status === 'active' || it.status === 'advancing' || it.status === 'review_due').length
+  const pendingProposals = activeIntents + (pulse?.collider_proposals?.filter((p) => p.status === 'pending' || p.status === 'pushed').length ?? 0) + (pulse?.subplans?.length ?? 0)
+  const dueReminders = pulse?.reminders?.length ?? 0
+  const topEmotion = (pulse?.innerlife ?? []).find((em) => em.enabled && em.level >= 0.25)
+  const stage = pulse?.relationship_stage
 
   return (
     <div class="chat-empty qp-stage" onWheel={handleWheel}>
@@ -260,6 +256,59 @@ export function QuietPresenceView({
               <Icon name="arrow-right" size={12} />
             </button>
           )}
+          {(pendingCards > 0 || openCommitments > 0 || prefConflicts > 0 || pendingProposals > 0 || dueReminders > 0 || topEmotion || stage) && (
+            <div class="qp-pulse-strip" role="group" aria-label={t('partner.pulseAria')}>
+              {stage && (
+                <span class="qp-pulse-chip is-stage">
+                  {t(`autonomy.stage.${stage}`, stage)}
+                </span>
+              )}
+              {topEmotion && (
+                <span class="qp-pulse-chip is-mood">
+                  {t(`partner.emotion.${topEmotion.emotion}`, topEmotion.emotion)}
+                </span>
+              )}
+              {pendingCards > 0 && (
+                <button type="button" class="qp-pulse-chip" onClick={() => navigate({ view: 'inbox', tab: 'cards' })}>
+                  <Icon name="sparkles" size={11} />
+                  <span>{t('partner.pulseCards', { n: pendingCards })}</span>
+                </button>
+              )}
+              {openCommitments > 0 && (
+                <button type="button" class="qp-pulse-chip" onClick={() => navigate({ view: 'inbox', tab: 'commitments' })}>
+                  <Icon name="list-checks" size={11} />
+                  <span>{t('partner.pulseCommitments', { n: openCommitments })}</span>
+                </button>
+              )}
+              {prefConflicts > 0 && (
+                <button type="button" class="qp-pulse-chip is-warn" onClick={() => navigate({ view: 'memory' })}>
+                  <Icon name="alert" size={11} />
+                  <span>{t('partner.pulseConflicts', { n: prefConflicts })}</span>
+                </button>
+              )}
+              {pendingProposals > 0 && (
+                <button type="button" class="qp-pulse-chip" onClick={() => navigate({ view: 'inbox', tab: 'proposals' })}>
+                  <Icon name="orbit" size={11} />
+                  <span>{t('partner.pulseIntents', { n: pendingProposals })}</span>
+                </button>
+              )}
+              {dueReminders > 0 && (
+                <button type="button" class="qp-pulse-chip" onClick={onOpenBundles}>
+                  <Icon name="clock" size={11} />
+                  <span>{t('partner.pulseReminders', { n: dueReminders })}</span>
+                </button>
+              )}
+            </div>
+          )}
+          <div class="qp-quick-bar">
+            {pulse?.weekly_notice && (
+              <p class="qp-weekly-notice">{pulse.weekly_notice}</p>
+            )}
+            <button type="button" class="btn small ghost" disabled={scanning} onClick={() => void triggerScan()}>
+              <Icon name="refresh" size={12} class={scanning ? 'qp-spin' : undefined} />
+              <span>{scanning ? t('common.loading') : t('partner.scanNow')}</span>
+            </button>
+          </div>
         </div>
       )}
 

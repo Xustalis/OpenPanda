@@ -244,6 +244,7 @@ func (s *UnresolvedStore) DecayExcept(factor float64, hitID string) (remaining i
 		now = s.now().Unix()
 	}
 	var kept []UnresolvedItem
+	var dropped []string
 	for _, it := range items {
 		if hitID != "" && it.ID == hitID {
 			it.Weight = min(1.0, it.Weight+0.10)
@@ -254,10 +255,19 @@ func (s *UnresolvedStore) DecayExcept(factor float64, hitID string) (remaining i
 		it.Weight *= factor
 		if it.Weight >= unresolvedMinWeight {
 			kept = append(kept, it)
+		} else {
+			dropped = append(dropped, it.ID)
 		}
 	}
 	if err := s.saveUnlocked(kept); err != nil {
 		return 0, err
+	}
+	if s.index != nil && len(dropped) > 0 {
+		for _, id := range dropped {
+			docID := unresolvedDocPrefix + id
+			_, _ = s.index.db.Exec(`DELETE FROM memory_fts WHERE doc_id = ?`, docID)
+			_, _ = s.index.db.Exec(`DELETE FROM memory_vectors WHERE doc_id = ?`, docID)
+		}
 	}
 	return len(kept), nil
 }

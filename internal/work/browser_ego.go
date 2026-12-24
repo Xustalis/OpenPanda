@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,6 +113,10 @@ console.log(%q + JSON.stringify({ spaceId: String(task.spaceId), name: task.name
 	}
 
 	now := d.now()
+	if err := ctx.Err(); err != nil {
+		_ = d.closeRemoteSpace(ctx, resp.SpaceID)
+		return TaskSpace{}, err
+	}
 	ts := TaskSpace{
 		ID:             resp.SpaceID,
 		Driver:         d.Name(),
@@ -133,6 +138,9 @@ func (d *EgoDriver) NavigateAndSnapshot(ctx context.Context, spaceID, targetURL 
 	d.mu.Unlock()
 	if !ok {
 		return PageSnapshot{}, fmt.Errorf("%w: %s", ErrSpaceNotFound, spaceID)
+	}
+	if !ts.ExpiresAt.IsZero() && d.now().After(ts.ExpiresAt) {
+		return PageSnapshot{}, fmt.Errorf("%w: taskspace %s expired", ErrSpaceNotFound, spaceID)
 	}
 	if err := ValidateAllowedURL(targetURL, ts.AllowedDomains); err != nil {
 		return PageSnapshot{}, err
@@ -157,6 +165,9 @@ console.log(%q + JSON.stringify({ url, title, tree: String(snap) }));
 	if err := d.runScript(ctx, script, &resp); err != nil {
 		return PageSnapshot{}, err
 	}
+	if err := ValidateAllowedURL(resp.URL, ts.AllowedDomains); err != nil {
+		return PageSnapshot{}, fmt.Errorf("work/ego: post-redirect URL blocked: %w", err)
+	}
 	return PageSnapshot{
 		URL:        resp.URL,
 		Title:      resp.Title,
@@ -175,6 +186,9 @@ func (d *EgoDriver) PerformAction(ctx context.Context, spaceID string, act Brows
 	d.mu.Unlock()
 	if !ok {
 		return PageSnapshot{}, fmt.Errorf("%w: %s", ErrSpaceNotFound, spaceID)
+	}
+	if !ts.ExpiresAt.IsZero() && d.now().After(ts.ExpiresAt) {
+		return PageSnapshot{}, fmt.Errorf("%w: taskspace %s expired", ErrSpaceNotFound, spaceID)
 	}
 
 	kind := strings.ToLower(strings.TrimSpace(act.Kind))
@@ -198,23 +212,49 @@ func (d *EgoDriver) PerformAction(ctx context.Context, spaceID string, act Brows
 	selJSON, _ := json.Marshal(strings.TrimSpace(act.Selector))
 	valJSON, _ := json.Marshal(act.Value)
 
+	var guardJS string
+	if isMutating && strings.TrimSpace(act.Selector) != "" {
+		guardJS = fmt.Sprintf(`
+const targetEl = page.locator(%s).first();
+const elMeta = await targetEl.evaluate((el) => ({
+  type: String(el.getAttribute?.("type") || "").toLowerCase(),
+  autocomplete: String(el.getAttribute?.("autocomplete") || "").toLowerCase(),
+  name: String(el.getAttribute?.("name") || "").toLowerCase(),
+  id: String(el.getAttribute?.("id") || "").toLowerCase(),
+  ariaLabel: String(el.getAttribute?.("aria-label") || "").toLowerCase(),
+  placeholder: String(el.getAttribute?.("placeholder") || "").toLowerCase(),
+})).catch(() => ({ type: "", autocomplete: "", name: "", id: "", ariaLabel: "", placeholder: "" }));
+const metaText = Object.values(elMeta).join(" ");
+if (
+  elMeta.type === "password" ||
+  elMeta.autocomplete.includes("password") ||
+  elMeta.autocomplete.includes("one-time-code") ||
+  elMeta.autocomplete.includes("cc-") ||
+  /(password|passwd|cvv|cvc|credit-card|card-number|card_number|cardnumber|one-time-code|passcode|captcha|turnstile|recaptcha|hcaptcha|pay-now|confirm-payment|place-order|wire-transfer|\b(?:otp|2fa|mfa|totp|ssn|iban)\b|付款|支付|验证码|确认转账|密码|银行卡|身份证|安全码|动态码|提交订单|确认支付|转账|提现)/i.test(metaText)
+) {
+  console.log(%q + JSON.stringify({ sensitiveBlocked: true, reason: "element attributes indicate sensitive boundary" }));
+  return;
+}
+`, string(selJSON), egoResultPrefix)
+	}
+
 	var opJS string
 	switch kind {
 	case "click":
 		if strings.TrimSpace(act.Selector) == "" {
 			return PageSnapshot{}, fmt.Errorf("work/ego: click requires selector")
 		}
-		opJS = fmt.Sprintf(`await page.locator(%s).first().click({ timeout: 10000 });`, string(selJSON))
+		opJS = guardJS + fmt.Sprintf(`await page.locator(%s).first().click({ timeout: 10000 });`, string(selJSON))
 	case "fill":
 		if strings.TrimSpace(act.Selector) == "" {
 			return PageSnapshot{}, fmt.Errorf("work/ego: fill requires selector")
 		}
-		opJS = fmt.Sprintf(`await page.locator(%s).first().fill(%s, { timeout: 10000 });`, string(selJSON), string(valJSON))
+		opJS = guardJS + fmt.Sprintf(`await page.locator(%s).first().fill(%s, { timeout: 10000 });`, string(selJSON), string(valJSON))
 	case "select":
 		if strings.TrimSpace(act.Selector) == "" {
 			return PageSnapshot{}, fmt.Errorf("work/ego: select requires selector")
 		}
-		opJS = fmt.Sprintf(`await page.locator(%s).first().selectOption(%s, { timeout: 10000 });`, string(selJSON), string(valJSON))
+		opJS = guardJS + fmt.Sprintf(`await page.locator(%s).first().selectOption(%s, { timeout: 10000 });`, string(selJSON), string(valJSON))
 	case "press":
 		key := strings.TrimSpace(act.Value)
 		if key == "" {
@@ -222,7 +262,7 @@ func (d *EgoDriver) PerformAction(ctx context.Context, spaceID string, act Brows
 		}
 		keyJSON, _ := json.Marshal(key)
 		if strings.TrimSpace(act.Selector) != "" {
-			opJS = fmt.Sprintf(`await page.locator(%s).first().press(%s, { timeout: 10000 });`, string(selJSON), string(keyJSON))
+			opJS = guardJS + fmt.Sprintf(`await page.locator(%s).first().press(%s, { timeout: 10000 });`, string(selJSON), string(keyJSON))
 		} else {
 			opJS = fmt.Sprintf(`await page.keyboard.press(%s);`, string(keyJSON))
 		}
@@ -241,6 +281,7 @@ func (d *EgoDriver) PerformAction(ctx context.Context, spaceID string, act Brows
 	}
 
 	script := fmt.Sprintf(`
+await (async () => {
 const task = await taskSpace(%s);
 const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
 let extraTree = "";
@@ -249,15 +290,24 @@ const snap = extraTree || String(await page.snapshot());
 const url = await page.url();
 const title = await page.title();
 console.log(%q + JSON.stringify({ url, title, tree: snap }));
+})();
 `, idExpr, opJS, egoResultPrefix)
 
 	var resp struct {
-		URL   string `json:"url"`
-		Title string `json:"title"`
-		Tree  string `json:"tree"`
+		URL              string `json:"url"`
+		Title            string `json:"title"`
+		Tree             string `json:"tree"`
+		SensitiveBlocked bool   `json:"sensitiveBlocked"`
+		Reason           string `json:"reason"`
 	}
 	if err := d.runScript(ctx, script, &resp); err != nil {
 		return PageSnapshot{}, err
+	}
+	if resp.SensitiveBlocked {
+		return PageSnapshot{}, fmt.Errorf("%w: selector=%q (%s)", ErrSensitiveActionRequiresHandOff, act.Selector, resp.Reason)
+	}
+	if err := ValidateAllowedURL(resp.URL, ts.AllowedDomains); err != nil {
+		return PageSnapshot{}, fmt.Errorf("work/ego: post-action URL blocked: %w", err)
 	}
 	return PageSnapshot{
 		URL:        resp.URL,
@@ -267,19 +317,51 @@ console.log(%q + JSON.stringify({ url, title, tree: snap }));
 	}, nil
 }
 
-func isSensitiveBrowserBoundary(selector, value string) bool {
-	combined := strings.ToLower(selector + " " + value)
-	for _, kw := range []string{
-		"password", "passwd", "cvv", "credit-card", "cardnumber", "otp", "2fa",
+var (
+	sensitiveSelectorWordRe = regexp.MustCompile(`\b(?:ssn|iban|cvc|otp|2fa|mfa|totp|login|signin|auth)\b`)
+	sensitiveValueWordRe    = regexp.MustCompile(`\b(?:ssn|iban|cvc|otp|2fa|mfa|totp)\b`)
+	sensitiveSharedKeywords = []string{
+		"password", "passwd", "passcode", "cvv", "credit-card", "creditcard",
+		"cardnumber", "card-number", "card_number", "cc-number", "cc-csc", "cc-exp",
+		"one-time-code", "current-password", "new-password", "bank-account",
+		"api-key", "api_key", "apikey", "2-factor",
 		"captcha", "turnstile", "recaptcha", "hcaptcha",
-		"pay-now", "checkout", "confirm-payment", "place-order", "wire-transfer",
-		"付款", "支付", "验证码", "确认转账", "密码",
-	} {
-		if strings.Contains(combined, kw) {
+		"pay-now", "confirm-payment", "place-order", "submit-order",
+		"confirm-order", "complete-purchase", "wire-transfer", "delete-account",
+		"付款", "支付", "验证码", "确认转账", "密码", "银行卡", "身份证",
+		"安全码", "动态码", "提交订单", "确认支付", "转账", "提现", "注销",
+	}
+	sensitiveSelectorOnlyKeywords = []string{"sign-in", "登录"}
+)
+
+func isSensitiveBrowserBoundary(selector, value string) bool {
+	sel := strings.ToLower(selector)
+	for _, kw := range sensitiveSharedKeywords {
+		if strings.Contains(sel, kw) {
 			return true
 		}
 	}
-	return false
+	for _, kw := range sensitiveSelectorOnlyKeywords {
+		if strings.Contains(sel, kw) {
+			return true
+		}
+	}
+	if sensitiveSelectorWordRe.MatchString(sel) {
+		return true
+	}
+	// Do not match ordinary query terms like login/auth/signin/登录 inside
+	// typed input values; inspect values only for unambiguous secret, payment,
+	// or irreversible-action boundaries.
+	val := strings.ToLower(value)
+	if val == "" {
+		return false
+	}
+	for _, kw := range sensitiveSharedKeywords {
+		if strings.Contains(val, kw) {
+			return true
+		}
+	}
+	return sensitiveValueWordRe.MatchString(val)
 }
 
 func (d *EgoDriver) HandOff(ctx context.Context, spaceID, reason string) (HandOffTicket, error) {
@@ -316,13 +398,11 @@ console.log(%q + JSON.stringify({ url }));
 	}, nil
 }
 
-func (d *EgoDriver) CloseTaskSpace(ctx context.Context, spaceID string) error {
-	d.mu.Lock()
-	_, ok := d.spaces[spaceID]
-	d.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrSpaceNotFound, spaceID)
-	}
+const egoCloseTimeout = 5 * time.Second
+
+func (d *EgoDriver) closeRemoteSpace(ctx context.Context, spaceID string) error {
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), egoCloseTimeout)
+	defer cancel()
 	idExpr := jsSpaceIDExpr(spaceID)
 	script := fmt.Sprintf(`
 const task = await taskSpace(%s);
@@ -333,13 +413,36 @@ console.log(%q + JSON.stringify({ closed: true }));
 	var resp struct {
 		Closed bool `json:"closed"`
 	}
-	if err := d.runScript(ctx, script, &resp); err != nil {
-		return err
+	return d.runScript(closeCtx, script, &resp)
+}
+
+func isEgoSpaceGoneError(err error) bool {
+	if err == nil {
+		return false
 	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"not found", "already closed", "no such space", "does not exist", "unknown space", "space closed"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *EgoDriver) CloseTaskSpace(ctx context.Context, spaceID string) error {
 	d.mu.Lock()
-	delete(d.spaces, spaceID)
+	_, ok := d.spaces[spaceID]
 	d.mu.Unlock()
-	return nil
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSpaceNotFound, spaceID)
+	}
+	err := d.closeRemoteSpace(ctx, spaceID)
+	if err == nil || isEgoSpaceGoneError(err) {
+		d.mu.Lock()
+		delete(d.spaces, spaceID)
+		d.mu.Unlock()
+	}
+	return err
 }
 
 // ReapExpired closes any tracked TaskSpace past its TTL (Speculative Workspace GC).
@@ -362,13 +465,51 @@ func (d *EgoDriver) ReapExpired(ctx context.Context) int {
 	return closed
 }
 
+func filteredSubprocessEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || isSecretEnvKey(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func isSecretEnvKey(k string) bool {
+	u := strings.ToUpper(strings.TrimSpace(k))
+	if u == "" || u == "OPENPANDA_EGO_BROWSER" || u == "XAUTHORITY" || u == "SSH_AUTH_SOCK" {
+		return false
+	}
+	if strings.HasPrefix(u, "OPENPANDA_") && (strings.Contains(u, "KEY") || strings.Contains(u, "TOKEN") || strings.Contains(u, "SECRET") || strings.Contains(u, "PASS")) {
+		return true
+	}
+	for _, suffix := range []string{"_API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS", "_AUTH_TOKEN", "_ACCESS_KEY", "_PRIVATE_KEY"} {
+		if strings.HasSuffix(u, suffix) {
+			return true
+		}
+	}
+	switch u {
+	case "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY",
+		"DEEPSEEK_API_KEY", "AZURE_OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN", "AWS_ACCESS_KEY_ID", "GITHUB_TOKEN", "GH_TOKEN",
+		"GITLAB_TOKEN", "NPM_TOKEN", "SLACK_TOKEN", "DISCORD_TOKEN",
+		"TELEGRAM_BOT_TOKEN", "COOKIE", "AUTHORIZATION":
+		return true
+	}
+	return false
+}
+
 func (d *EgoDriver) runScript(ctx context.Context, script string, out any) error {
 	cmd := exec.CommandContext(ctx, d.binPath, "nodejs", "-e", script)
+	cmd.Env = filteredSubprocessEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("work/ego: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("work/ego: %w (stderr: %s)", err, security.Redact(strings.TrimSpace(stderr.String())))
 	}
 	// ego-browser v2.2+ may emit script console.log output on stderr; scan both streams.
 	combined := stdout.String() + "\n" + stderr.String()
@@ -383,7 +524,7 @@ func (d *EgoDriver) runScript(ctx context.Context, script string, out any) error
 		}
 	}
 	return fmt.Errorf("work/ego: missing structured result marker in output (stdout=%q stderr=%q)",
-		strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()))
+		security.Redact(strings.TrimSpace(stdout.String())), security.Redact(strings.TrimSpace(stderr.String())))
 }
 
 func jsSpaceIDExpr(spaceID string) string {

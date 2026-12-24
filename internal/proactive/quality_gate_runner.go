@@ -48,5 +48,11 @@ func (r *InnerMindRunner) auditIdeaQuality(ctx context.Context, now time.Time) {
 	}
 	curKey := isoWeekKey(now)
 	prevKey := isoWeekKey(now.AddDate(0, 0, -7))
-	_, _ = NewIdeaQualityGate(r.db).EvaluateAndAdjustThreshold(ctx, curKey, prevKey)
+	rep, err := NewIdeaQualityGate(r.db).EvaluateAndAdjustThreshold(ctx, curKey, prevKey)
+	if err == nil && rep.WeeklyNotice != "" {
+		_, _ = r.db.ExecContext(ctx,
+			`INSERT INTO settings(key, value) VALUES('collider.weekly_notice', ?)
+			 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			rep.WeeklyNotice)
+	}
 }

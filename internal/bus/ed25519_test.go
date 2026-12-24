@@ -172,3 +172,73 @@ func TestAcceptanceRoundTrip(t *testing.T) {
 		t.Fatal("truncated signature verified")
 	}
 }
+
+func TestVerifyHelloEdV2AndVerifyHelloP(t *testing.T) {
+	pub, priv, err := GenerateNodeKey()
+	if err != nil {
+		t.Fatalf("GenerateNodeKey: %v", err)
+	}
+	xpriv, err := GenerateX25519()
+	if err != nil {
+		t.Fatalf("GenerateX25519: %v", err)
+	}
+	xpub := xpriv.PublicKey()
+	now := time.Now()
+	ts := now.Unix()
+	const (
+		secret   = "mesh-secret"
+		nodeID   = "node-a"
+		receiver = "node-b"
+		nonce    = "n-v2"
+	)
+	xHex := hex.EncodeToString(xpub.Bytes())
+	caps := []string{CapTransitE2E, CapBinaryData, CapSessionAEAD}
+	p := HelloPayload{
+		NodeID:  nodeID,
+		To:      receiver,
+		Ts:      ts,
+		Nonce:   nonce,
+		Sig:     HelloSigN(secret, nodeID, ts, nonce),
+		SigB:    HelloSigB(secret, nodeID, receiver, ts, nonce),
+		PubKey:  hex.EncodeToString(pub),
+		XPub:    xHex,
+		Caps:    caps,
+		EdSig:   SignHelloEd(priv, nodeID, ts, nonce),
+		EdSigB:  SignHelloEdB(priv, nodeID, receiver, ts, nonce),
+		EdSigV2: SignHelloEdV2(priv, nodeID, receiver, ts, nonce, xHex, caps),
+	}
+	if !VerifyHelloP(secret, receiver, p, now) {
+		t.Fatal("valid v2 hello rejected")
+	}
+	// Canonical caps ordering: reordered caps must still verify.
+	reordered := p
+	reordered.Caps = []string{CapSessionAEAD, CapTransitE2E, CapBinaryData}
+	if !VerifyHelloP(secret, receiver, reordered, now) {
+		t.Fatal("reordered caps broke canonical v2 signature")
+	}
+	// XPub swap must be rejected.
+	swapped := p
+	otherXPriv, _ := GenerateX25519()
+	swapped.XPub = hex.EncodeToString(otherXPriv.PublicKey().Bytes())
+	if VerifyHelloP(secret, receiver, swapped, now) {
+		t.Fatal("v2 hello accepted swapped XPub")
+	}
+	// Caps strip must be rejected.
+	stripped := p
+	stripped.Caps = []string{CapBinaryData}
+	if VerifyHelloP(secret, receiver, stripped, now) {
+		t.Fatal("v2 hello accepted stripped Caps")
+	}
+	// Extra/duplicate cap must be rejected.
+	dup := p
+	dup.Caps = append(append([]string(nil), caps...), CapBinaryData)
+	if VerifyHelloP(secret, receiver, dup, now) {
+		t.Fatal("v2 hello accepted duplicated Cap")
+	}
+	// Empty PubKey with EdSigV2 must be rejected.
+	noPub := p
+	noPub.PubKey = ""
+	if VerifyHelloP(secret, receiver, noPub, now) {
+		t.Fatal("v2 hello accepted empty PubKey")
+	}
+}

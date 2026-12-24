@@ -166,7 +166,7 @@ Return STRICT JSON ONLY (no markdown fences):
 			return nil, dec, false, nil
 		}
 	}
-	if pendingCards, cerr := loop.ListPendingCards(ctx, 40); cerr == nil {
+	if pendingCards, cerr := loop.ListAllPendingCards(ctx, 40); cerr == nil {
 		for _, c := range pendingCards {
 			if c.Kind != "emergent_discovery" {
 				continue
@@ -240,7 +240,9 @@ func (t *ThoughtFrameEngine) DigestMacroSignals(
 		return false, nil
 	}
 
-	campaigns, _ := intent.NewStore(t.db).List(ctx, intent.StatusActive, 10)
+	activeCamps, _ := intent.NewStore(t.db).List(ctx, intent.StatusActive, 10)
+	advCamps, _ := intent.NewStore(t.db).List(ctx, intent.StatusAdvancing, 10)
+	campaigns := append(activeCamps, advCamps...)
 	var campLines []string
 	for _, c := range campaigns {
 		if c.Kind == intent.KindCampaign || c.Horizon == "quarter" || c.Horizon == "year" || c.Horizon == "decade" {
@@ -284,6 +286,14 @@ Return STRICT JSON ONLY (no markdown fences):
 	// when confidence clears the feedback-adjusted bar.
 	minConf := loop.AdjustedConfidenceThreshold(ctx, "strategic_horizon", t.minConfidence)
 	if dec.Action == "strategic_alert" && dec.Confidence >= minConf && strings.TrimSpace(dec.StrategicInsight) != "" {
+		summary := strings.TrimSpace(dec.StrategicInsight)
+		if pending, perr := loop.ListAllPendingCards(ctx, 50); perr == nil {
+			for _, pc := range pending {
+				if pc.Kind == "strategic_horizon" && strings.TrimSpace(pc.Summary) == summary {
+					return false, nil
+				}
+			}
+		}
 		why := map[string]any{
 			"trigger":              "strategic_horizon_rss",
 			"affected_campaign_id": dec.AffectedCampaignID,
@@ -299,7 +309,7 @@ Return STRICT JSON ONLY (no markdown fences):
 		_, _ = loop.CreateCard(ctx, ProactiveCard{
 			Kind:    "strategic_horizon",
 			Title:   "大局观动态：外部变化影响你的长期主线",
-			Summary: strings.TrimSpace(dec.StrategicInsight),
+			Summary: summary,
 			WhyJSON: string(whyBytes),
 		})
 		return true, nil

@@ -664,10 +664,11 @@ func runDaemon(args []string) {
 	}
 	if embEP != "" {
 		if emb, err := memory.NewLocalHTTPEmbedder(embEP, embMod); err == nil {
+			memory.SetDefaultEmbedder(emb)
 			consolidator.WithEmbedder(emb)
 		}
 	}
-	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
+	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath).WithIndex(memory.NewLongTermStore(db))
 	consolidator.WithUnresolved(unresolved)
 
 	// Autonomous work: every model call it makes goes through the router, so

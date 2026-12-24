@@ -17,7 +17,7 @@ import (
 // Chinese request even though the tool catalog is written in English.
 var discoveryAliases = []struct{ zh, en string }{
 	{"记住", "memory add remember"}, {"忘记", "memory remove forget"}, {"记忆", "memory"},
-	{"回忆", "memory search recall"}, {"队列", "queue taskq task"}, {"待办", "task taskq"},
+	{"回忆", "memory search recall"}, {"队列", "queue taskq task"}, {"待办", "todo task taskq"},
 	{"提醒", "reminder"}, {"日程", "calendar schedule"}, {"日历", "calendar"},
 	{"模型", "model"}, {"状态", "status"}, {"系统", "system"}, {"时间", "time"},
 	{"天气", "weather"}, {"网页", "web fetch"}, {"抓取", "fetch"}, {"搜索", "search"},

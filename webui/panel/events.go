@@ -69,6 +69,10 @@ var traceEventTypes = map[string]bool{
 	"judge_start":               true,
 	"supervise":                 true,
 	"result":                    true,
+	"context_overflow":          true,
+	"clarification":             true,
+	"verdict":                   true,
+	"model_injection":           true,
 	// User messages, both halves: the post and the round that folded it. The
 	// live stream is where "queued" becomes "read" without a page reload, so a
 	// console that never subscribed here could only poll for it.
@@ -463,6 +467,12 @@ func (h *handler) cachedAssistantFingerprint() string {
 			`SELECT COUNT(*), COALESCE(MAX(created_at), 0) FROM collider_proposals`,
 			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM node_profile`,
 			`SELECT COUNT(*), COALESCE(MAX(expires_at), 0) FROM peer_consents`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM commitment_ledger`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM intents`,
+			`SELECT COUNT(*), COALESCE(MAX(CASE WHEN resolved_at > created_at THEN resolved_at ELSE created_at END), 0) FROM preference_conflicts`,
+			`SELECT COUNT(*), COALESCE(MAX(CASE WHEN fired_at > created_at THEN fired_at ELSE created_at END), 0) FROM reminders`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM todos`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM memory_entries`,
 		}
 		sum := sha256.New()
 		var buf [8]byte

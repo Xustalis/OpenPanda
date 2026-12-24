@@ -208,20 +208,41 @@ def main():
             except subprocess.TimeoutExpired:
                 harness.emit(False, "claude timed out", 124)
                 return
+            except harness.UnsafeShimCommand as ex:
+                harness.emit(False, str(ex), 126)
+                return
             except FileNotFoundError:
                 harness.emit(False, "claude binary not found", 127)
+                return
+            except (PermissionError, ValueError, OSError) as ex:
+                diag, code = harness.spawn_error(ex, "claude")
+                harness.emit(False, diag, code)
                 return
         except subprocess.TimeoutExpired:
             harness.emit(False, "claude timed out", 124)
             return
+        except harness.UnsafeShimCommand as ex:
+            harness.emit(False, str(ex), 126)
+            return
         except FileNotFoundError:
             harness.emit(False, "claude binary not found", 127)
+            return
+        except (PermissionError, ValueError, OSError) as ex:
+            diag, code = harness.spawn_error(ex, "claude")
+            harness.emit(False, diag, code)
             return
     except subprocess.TimeoutExpired:
         harness.emit(False, "claude timed out", 124)
         return
+    except harness.UnsafeShimCommand as ex:
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit(False, "claude binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, "claude")
+        harness.emit(False, diag, code)
         return
 
     harness.emit(out["ok"], out["result"], out["exit_code"],
@@ -767,14 +788,14 @@ def _emit_user_events(ev):
 def _run_plain(base, model, cwd, timeout, req=None, max_turns="30"):
     """One-shot mode for older CLIs: single JSON object on stdout."""
     cmd = base + ["--output-format", "json"]
-    if model:
+    if model and _use_model_arg(model):
         cmd += ["--model", model]
     # Same overflow rule as the stream tiers: a prompt too big for the command
     # line is delivered on stdin, which this tier already supports.
     prompt_input = None
     if req is not None and _prompt_to_stdin(cmd, req.prompt):
         cmd = _base_args(req, max_turns, False, prompt=False) + ["--output-format", "json"]
-        if model:
+        if model and _use_model_arg(model):
             cmd += ["--model", model]
         prompt_input = req.prompt
     returncode, out, err = harness.run_plain(cmd, cwd=cwd, timeout=timeout,
@@ -872,8 +893,15 @@ def _main_session(req, model, max_turns):
 
     try:
         proc, err_chunks = harness.spawn(cmd, cwd=req.cwd)
+    except harness.UnsafeShimCommand as ex:
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit(False, "claude binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, "claude", cmd)
+        harness.emit(False, diag, code)
         return
     deadline = harness.TurnDeadline(proc)
     session_id = ""

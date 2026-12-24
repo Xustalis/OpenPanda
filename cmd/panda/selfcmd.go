@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -203,7 +204,7 @@ func runSelfMint(args []string) {
 		fatal("node key", fmt.Errorf("no Ed25519 identity yet — run the daemon once"))
 	}
 	mintCtx := context.Background()
-	if os.Getenv("OPENPANDA_SESSION_TAINTED") == "1" {
+	if selfSessionTainted(mintCtx, db) {
 		mintCtx = self.WithSessionTaint(mintCtx, "acting", true)
 	}
 	set, err := mgr.Mint(mintCtx, *base, *title,
@@ -249,7 +250,7 @@ func runSelfPropose(args []string) {
 	defer db.Close()
 	eng := selfCore(cfg, db, true)
 	proposeCtx := context.Background()
-	if os.Getenv("OPENPANDA_SESSION_TAINTED") == "1" {
+	if selfSessionTainted(proposeCtx, db) {
 		proposeCtx = self.WithSessionTaint(proposeCtx, "acting", true)
 	}
 	t, err := eng.ProposeSelfMerge(proposeCtx, id)
@@ -428,6 +429,47 @@ func schemaFloor(db *sql.DB) (int, error) {
 		return 0, fmt.Errorf("read schema floor: %w", err)
 	}
 	return v, nil
+}
+
+// selfSessionTainted determines whether the caller runs under a tainted
+// session. Checking both the env flag and the persisted task (plus its
+// ancestors) prevents an agent running under PANDA_TASK_ID from clearing
+// OPENPANDA_SESSION_TAINTED to bypass the L3 self-modification guard.
+func selfSessionTainted(ctx context.Context, db *sql.DB) bool {
+	if os.Getenv("OPENPANDA_SESSION_TAINTED") == "1" {
+		return true
+	}
+	taskID := strings.TrimSpace(os.Getenv("PANDA_TASK_ID"))
+	if taskID == "" {
+		return false
+	}
+	if db == nil {
+		return true
+	}
+	seen := make(map[string]bool)
+	for cur := taskID; cur != "" && len(seen) < 16; {
+		if seen[cur] {
+			break
+		}
+		seen[cur] = true
+		var specJSON, parentID string
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(spec_json, ''), COALESCE(parent_id, '') FROM tasks WHERE task_id = ?`, cur).Scan(&specJSON, &parentID); err != nil {
+			return true
+		}
+		if strings.TrimSpace(specJSON) != "" {
+			var spec struct {
+				Tainted bool `json:"tainted"`
+			}
+			if err := json.Unmarshal([]byte(specJSON), &spec); err != nil {
+				return true
+			}
+			if spec.Tainted {
+				return true
+			}
+		}
+		cur = strings.TrimSpace(parentID)
+	}
+	return false
 }
 
 // selfCore builds the minimal Core a CLI verb needs — propose parks a row on

@@ -34,6 +34,7 @@ type ProactiveCard struct {
 	HandOffSpaceID string `json:"handoff_space_id,omitempty"`
 	WhyJSON        string `json:"why_json,omitempty"`
 	Status         string `json:"status"` // "pending" | "accepted" | "dismissed" | "expired"
+	SnoozedUntil   int64  `json:"snoozed_until,omitempty"`
 	ExpiresAt      int64  `json:"expires_at"`
 	CreatedAt      int64  `json:"created_at"`
 	UpdatedAt      int64  `json:"updated_at"`
@@ -113,26 +114,94 @@ var (
 	ErrCardAlreadyResolved = errors.New("proactive/loop: card already resolved")
 )
 
-func (s *LoopStore) ListPendingCards(ctx context.Context, limit int) ([]ProactiveCard, error) {
-	if limit <= 0 {
-		limit = 20
+// cardPolicyKey resolves the proactive policy bucket key for a card, preferring
+// origin_trigger_kind from why_json routed through discoveryPolicyKind so
+// feedback adjusts the exact policy bucket that discovery reads.
+func cardPolicyKey(kind, whyJSON string) string {
+	policyKey := "kind:" + kind
+	if strings.TrimSpace(whyJSON) != "" {
+		var meta struct {
+			OriginTriggerKind string `json:"origin_trigger_kind"`
+		}
+		if json.Unmarshal([]byte(whyJSON), &meta) == nil && strings.TrimSpace(meta.OriginTriggerKind) != "" {
+			policyKey = "kind:" + discoveryPolicyKind(TriggerKind(strings.TrimSpace(meta.OriginTriggerKind)))
+		}
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
-		 FROM proactive_cards WHERE status = 'pending' ORDER BY created_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
+	return policyKey
+}
+
+func scanProactiveCards(rows *sql.Rows) ([]ProactiveCard, error) {
 	defer rows.Close()
 	var out []ProactiveCard
 	for rows.Next() {
 		var c ProactiveCard
-		if err := rows.Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.SnoozedUntil, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+func (s *LoopStore) ListPendingCards(ctx context.Context, limit int) ([]ProactiveCard, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	now := s.now().Unix()
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, snoozed_until, expires_at, created_at, updated_at
+		 FROM proactive_cards WHERE status = 'pending' AND (snoozed_until = 0 OR snoozed_until <= ?) ORDER BY created_at DESC LIMIT ?`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanProactiveCards(rows)
+}
+
+// ListAllPendingCards returns pending cards regardless of snooze window,
+// used for deduplication so snoozed cards are not recreated by background sweeps.
+func (s *LoopStore) ListAllPendingCards(ctx context.Context, limit int) ([]ProactiveCard, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, snoozed_until, expires_at, created_at, updated_at
+		 FROM proactive_cards WHERE status = 'pending' ORDER BY created_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanProactiveCards(rows)
+}
+
+// SnoozeCard defers a pending proactive card until untilUnix without applying
+// any negative policy weight penalty. If the card would expire before waking,
+// expires_at is extended past the snooze window.
+func (s *LoopStore) SnoozeCard(ctx context.Context, cardID string, untilUnix int64) error {
+	cardID = strings.TrimSpace(cardID)
+	if cardID == "" {
+		return ErrCardNotFound
+	}
+	now := s.now().Unix()
+	if untilUnix <= now {
+		untilUnix = now + 3600
+	}
+	newExpiry := untilUnix + int64(24*time.Hour/time.Second)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE proactive_cards
+		 SET snoozed_until = ?, updated_at = ?,
+		     expires_at = CASE WHEN expires_at > 0 AND expires_at < ? THEN ? ELSE expires_at END
+		 WHERE card_id = ? AND status = 'pending'`,
+		untilUnix, now, newExpiry, newExpiry, cardID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var st string
+		if qerr := s.db.QueryRowContext(ctx, `SELECT status FROM proactive_cards WHERE card_id = ?`, cardID).Scan(&st); qerr != nil {
+			return ErrCardNotFound
+		}
+		return ErrCardAlreadyResolved
+	}
+	return nil
 }
 
 // ListResolvedCards returns recently accepted or dismissed proactive cards so
@@ -142,30 +211,21 @@ func (s *LoopStore) ListResolvedCards(ctx context.Context, limit int) ([]Proacti
 		limit = 10
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
+		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, snoozed_until, expires_at, created_at, updated_at
 		 FROM proactive_cards WHERE status IN ('accepted', 'dismissed') ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []ProactiveCard
-	for rows.Next() {
-		var c ProactiveCard
-		if err := rows.Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return scanProactiveCards(rows)
 }
 
 // GetCard fetches a single proactive card by ID.
 func (s *LoopStore) GetCard(ctx context.Context, cardID string) (ProactiveCard, error) {
 	var c ProactiveCard
 	err := s.db.QueryRowContext(ctx,
-		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, expires_at, created_at, updated_at
+		`SELECT card_id, kind, title, summary, artifact_path, handoff_space_id, why_json, status, snoozed_until, expires_at, created_at, updated_at
 		 FROM proactive_cards WHERE card_id = ?`, strings.TrimSpace(cardID),
-	).Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt)
+	).Scan(&c.CardID, &c.Kind, &c.Title, &c.Summary, &c.ArtifactPath, &c.HandOffSpaceID, &c.WhyJSON, &c.Status, &c.SnoozedUntil, &c.ExpiresAt, &c.CreatedAt, &c.UpdatedAt)
 	return c, err
 }
 
@@ -199,11 +259,12 @@ func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) erro
 		s.materializeProposedIntent(ctx, whyJSON)
 	}
 	if kind != "" {
+		policyKey := cardPolicyKey(kind, whyJSON)
 		delta := -0.08
 		if status == "accepted" {
 			delta = 0.05
 		}
-		if err := s.RecordImplicitFeedback(ctx, "kind:"+kind, "kind", delta); err != nil {
+		if err := s.RecordImplicitFeedback(ctx, policyKey, "kind", delta); err != nil {
 			slog.Default().Warn("proactive: record card implicit feedback", "card_id", cardID, "err", err)
 		}
 		action := eval.ActionDismissed
@@ -321,24 +382,32 @@ func isConfinedSpeculativeSubdir(target, root string) bool {
 func (s *LoopStore) GCExpired(ctx context.Context) (int, error) {
 	now := s.now().Unix()
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT card_id, artifact_path FROM proactive_cards WHERE status = 'pending' AND expires_at > 0 AND expires_at <= ?`, now)
+		`SELECT card_id, kind, why_json, artifact_path FROM proactive_cards WHERE status = 'pending' AND expires_at > 0 AND expires_at <= ?`, now)
 	if err != nil {
 		return 0, err
 	}
-	type item struct{ id, path string }
+	type item struct{ id, kind, why, path string }
 	var expired []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.id, &it.path); err == nil {
+		if err := rows.Scan(&it.id, &it.kind, &it.why, &it.path); err == nil {
 			expired = append(expired, it)
 		}
 	}
 	_ = rows.Close()
 
+	paused, perr := s.IsGlobalPaused(ctx)
 	for _, it := range expired {
 		if _, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = 'expired', updated_at = ? WHERE card_id = ?`, now, it.id); err != nil {
 			slog.Default().Warn("proactive: expire card", "card_id", it.id, "err", err)
 			continue
+		}
+		// Ignored-until-expiry carries a very gentle negative decay so noisy
+		// triggers slowly quiet down without treating silence as hard rejection.
+		// Never mutate policy weights while proactive actions are paused.
+		if it.kind != "" && perr == nil && !paused {
+			policyKey := cardPolicyKey(it.kind, it.why)
+			_ = s.RecordImplicitFeedback(ctx, policyKey, "kind", -0.02)
 		}
 		if strings.TrimSpace(it.path) != "" && isConfinedSpeculativeSubdir(it.path, s.specRoot) {
 			if err := os.RemoveAll(it.path); err != nil {
@@ -744,9 +813,23 @@ func (s *LoopStore) ApplyNLCorrection(ctx context.Context, text string) (string,
 	} else if strings.Contains(low, "白天") || strings.Contains(low, "工作日") || strings.Contains(low, "workday") {
 		dim = "timing"
 		key = "timing:workday_daytime"
+	} else if !isExplicitRestraintCue(low) {
+		return "未识别要调整的具体对象，请说明想减少哪一类主动提醒（如“邮件”“工作日白天”或“少提醒我一点”）。", nil
 	}
 	if err := s.RecordImplicitFeedback(ctx, key, dim, -0.35); err != nil {
 		return "", err
 	}
 	return "已记住你的偏好并下调对应场景的主动打扰频率（" + key + "）。", nil
+}
+
+func isExplicitRestraintCue(low string) bool {
+	for _, cue := range []string{
+		"少提醒", "别打扰", "不要打扰", "安静", "少推", "太吵", "少说", "别老",
+		"less", "fewer", "quiet", "mute", "too many", "stop bothering", "dial back",
+	} {
+		if strings.Contains(low, cue) {
+			return true
+		}
+	}
+	return false
 }

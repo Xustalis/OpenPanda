@@ -403,8 +403,12 @@ func (r *ModelRouter) canSpend(ctx context.Context, slotName string, slot config
 			return fmt.Errorf("%w: %s: %v", ErrPoolBudgetExhausted, slotName, err)
 		}
 	}
-	if slot.Bucket != "" {
-		if err := r.budgets.CanSpend(ctx, slot.Bucket, tokens); err != nil {
+	bucket := strings.TrimSpace(slot.Bucket)
+	if bucket == "" && strings.TrimSpace(slot.Purpose) != "" {
+		bucket = defaultSlotBucket(slot.Purpose)
+	}
+	if bucket != "" {
+		if err := r.budgets.CanSpend(ctx, bucket, tokens); err != nil {
 			return fmt.Errorf("proactive: %s: %w", slot.Purpose, err)
 		}
 	}

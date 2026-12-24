@@ -108,6 +108,7 @@ function IdentityCard({ self }: { self: SelfInfo }) {
   const [bio, setBio] = useState('')
   const [saving, setSaving] = useState(false)
   const [generating, setGenerating] = useState(false)
+  const [agentMeta, setAgentMeta] = useState<{ stage?: string; turns?: number; intents?: number; commitments?: number }>({})
 
   useEffect(() => {
     let alive = true
@@ -116,6 +117,17 @@ function IdentityCard({ self }: { self: SelfInfo }) {
         if (!alive) return
         if (res.profile?.display_name) setDisplayName(res.profile.display_name)
         setBio(res.profile?.bio ?? '')
+      })
+      .catch(() => {})
+    api.assistantPulse()
+      .then((p) => {
+        if (!alive) return
+        setAgentMeta({
+          stage: p.relationship_stage,
+          turns: p.turn_count,
+          intents: (p.intents ?? []).filter((it) => it.status === 'active' || it.status === 'advancing').length,
+          commitments: (p.commitments ?? []).length,
+        })
       })
       .catch(() => {})
     return () => { alive = false }
@@ -227,6 +239,24 @@ function IdentityCard({ self }: { self: SelfInfo }) {
             <dd class="mono profile-node-id" title={self.node_id}>
               {self.node_id}
             </dd>
+          </div>
+        )}
+        {agentMeta.stage && (
+          <div>
+            <dt>{t('profile.fact.relationship')}</dt>
+            <dd>{t(`autonomy.stage.${agentMeta.stage}`, agentMeta.stage)}{agentMeta.turns ? ` · ${agentMeta.turns}` : ''}</dd>
+          </div>
+        )}
+        {!!agentMeta.intents && (
+          <div>
+            <dt>{t('profile.fact.campaigns')}</dt>
+            <dd class="mono">{agentMeta.intents}</dd>
+          </div>
+        )}
+        {!!agentMeta.commitments && (
+          <div>
+            <dt>{t('nav.commitments')}</dt>
+            <dd class="mono">{agentMeta.commitments}</dd>
           </div>
         )}
       </dl>

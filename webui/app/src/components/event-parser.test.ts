@@ -311,3 +311,12 @@ it('formats adapter_execution_profile and localizes agent tag', async () => {
   const overflowZh = formatTaskEvent('context_overflow', JSON.stringify({ action: 'compact_retry' }))
   assert.equal(overflowZh.summary, '压缩上下文后重试')
 })
+
+it('includes status in verdict event label when present', async () => {
+  await setLocale('en')
+  const withStatus = formatTaskEvent('verdict', JSON.stringify({ status: 'pass', reason: 'checks green' }))
+  assert.equal(withStatus.label, `${formatTaskEvent('verdict', '{}').label} · pass`)
+  assert.equal(withStatus.summary, 'checks green')
+  const withoutStatus = formatTaskEvent('verdict', JSON.stringify({ reason: 'pending review' }))
+  assert.ok(!withoutStatus.label.includes('·'))
+})

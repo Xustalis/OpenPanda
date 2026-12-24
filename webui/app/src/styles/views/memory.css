@@ -81,14 +81,9 @@
   max-width: 100%;
 }
 
-/* Three families of surface for ADVANCED_TABS: overview | graph vault topics |
-   daily projects dreams. Air between families says these are distinct kinds of
-   memory, not seven equal drawers. */
-.memory-tabs .seg:nth-child(2),
-.memory-tabs .seg:nth-child(5),
-.memory-tabs .seg:nth-child(8) {
-  margin-left: 9px;
-}
+/* Spacing between tab families is handled explicitly via .memory-tabs-sep so
+   dynamic tab visibility (legacy Hermes tabs hidden on clean installs) never
+   shifts the dividers onto the wrong button. */
 
 /* Entry counts ride the tabs so the strip says where the content is, not
    only which surface you are on. */

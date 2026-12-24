@@ -81,7 +81,7 @@ func parseFlexibleAddr(host string) (netip.Addr, bool) {
 	}
 	host = strings.Replace(host, "%25", "%", 1)
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Unmap(), true
+		return addr.Unmap().WithZone(""), true
 	}
 	if addr, ok := parseLegacyIPv4(host); ok {
 		return addr, true
@@ -209,6 +209,8 @@ func MetadataHost(host string) bool {
 // is either a mistake or a probe — but note that a *model* endpoint on the
 // LAN (a self-hosted Ollama, a vLLM box) is a legitimate use, which is why
 // this is separate from MetadataHost.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 func PrivateHost(host string) bool {
 	host = cleanHost(host)
 	if host == "" {
@@ -221,7 +223,7 @@ func PrivateHost(host string) bool {
 	if !ok {
 		return false
 	}
-	return addr.IsPrivate() || addr.IsLoopback() || addr.IsUnspecified()
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsUnspecified() || cgnatPrefix.Contains(addr)
 }
 
 // CheckEndpointHost validates the host of an endpoint a request asked the

@@ -65,7 +65,7 @@ def _faster_whisper(audio):
     from faster_whisper import WhisperModel
 
     model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    pcm = np.frombuffer(audio.get_raw_data(), np.int16).astype(np.float32) / 32768.0
+    pcm = np.frombuffer(audio.get_raw_data(convert_rate=16000, convert_width=2), np.int16).astype(np.float32) / 32768.0
     segments, _ = model.transcribe(pcm)
     return "".join(s.text for s in segments)
 

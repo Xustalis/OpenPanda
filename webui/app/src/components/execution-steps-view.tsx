@@ -52,12 +52,14 @@ export function ExecutionSteps({ steps, className = '', scope, compact = false, 
    {failed > 0 && <span class="execution-failures">{t('activity.failedCount', { n: String(failed) })}</span>}
    <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={14} class="execution-fold-caret" />
   </button>
-  <div id={contentId} hidden={!expanded}>
-   {expanded && (
-    <SessionScope.Provider value={session ?? null}>
-     <ExecutionList steps={steps} scope={scope} hideTitle />
-    </SessionScope.Provider>
-   )}
+  <div id={contentId} class="exec-disclosure" data-open={expanded ? 'true' : 'false'} aria-hidden={!expanded}>
+   <div class="exec-disclosure-inner">
+    {expanded && (
+     <SessionScope.Provider value={session ?? null}>
+      <ExecutionList steps={steps} scope={scope} hideTitle />
+     </SessionScope.Provider>
+    )}
+   </div>
   </div>
  </div>
 }

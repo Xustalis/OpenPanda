@@ -46,8 +46,8 @@ func goToolchainEnv() []string {
 }
 
 // StageTree builds a staged-release-shaped tree from the worktree at wt:
-// {dst}/bin/panda plus the adapters/ and extensions/voice/ resource dirs the
-// apply step syncs. The binary is stamped with the patch set's version and
+// {dst}/bin/panda plus the adapters/, extensions/voice/, and drivers/ resource
+// dirs the apply step syncs. The binary is stamped with the patch set's version and
 // Provenance=self so `panda version`, the wire provenance, and the trust layer
 // all see the build for what it is — a locally produced artifact, never a
 // signed release — and which self build is running survives the swap.
@@ -85,7 +85,7 @@ func (m *Manager) StageTree(ctx context.Context, wt, dst, version string) error 
 	if combined, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("go build: %s", combined)
 	}
-	for _, dir := range []string{"adapters", "extensions/voice"} {
+	for _, dir := range []string{"adapters", "extensions/voice", "drivers"} {
 		src := filepath.Join(wt, filepath.FromSlash(dir))
 		if _, err := os.Stat(src); err != nil {
 			continue // a tree legitimately lacking a resource dir builds fine

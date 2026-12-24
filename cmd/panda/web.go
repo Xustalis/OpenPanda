@@ -618,6 +618,7 @@ func runWeb(args []string) {
 	var webInnerEmbedder memory.Embedder
 	if webSensoryCfg.EmbeddingEndpoint != "" {
 		if emb, eerr := memory.NewLocalHTTPEmbedder(webSensoryCfg.EmbeddingEndpoint, webSensoryCfg.EmbeddingModel); eerr == nil {
+			memory.SetDefaultEmbedder(emb)
 			webInnerEmbedder = emb
 		}
 	}
@@ -664,15 +665,18 @@ func runWeb(args []string) {
 	if eng := engines.Engine(); eng != nil && eng.OwnsNodeRow() {
 		vaultRoot := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
 		webVault := memory.NewVault(vaultRoot)
-		webUnresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath)
+		webUnresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath).WithIndex(memory.NewLongTermStore(db))
 		webConsolidator := memory.NewConsolidator(db, webVault, memory.NewLazyCompleter(func() memory.PromptCompleter {
 			if r := resolveWebRouter(); r != nil {
 				return r.PurposeClient("dream")
 			}
 			return nil
 		}), "consolidator").WithUnresolved(webUnresolved).WithJournal(memory.NewJournalStore(webJournalRoot).WithRetention(cfg.Journal.Retention))
-		if webSensoryCfg.EmbeddingEndpoint != "" {
+		if webInnerEmbedder != nil {
+			webConsolidator.WithEmbedder(webInnerEmbedder)
+		} else if webSensoryCfg.EmbeddingEndpoint != "" {
 			if emb, eerr := memory.NewLocalHTTPEmbedder(webSensoryCfg.EmbeddingEndpoint, webSensoryCfg.EmbeddingModel); eerr == nil {
+				memory.SetDefaultEmbedder(emb)
 				webConsolidator.WithEmbedder(emb)
 			}
 		}

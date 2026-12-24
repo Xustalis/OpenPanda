@@ -94,3 +94,28 @@ func TestResourceEfficiencyMemoryHeadroom(t *testing.T) {
 		t.Fatalf("tight node should sit at the 0.1 floor, got %v", eTight)
 	}
 }
+
+func TestGraphFirstHopAllowsDiskStarvedRelayToHealthyWorker(t *testing.T) {
+	self := ledger.Node{ID: "a", Status: "online", Neighbors: []string{"relay"}}
+	relay := ledger.Node{
+		ID: "relay", Status: "online", Neighbors: []string{"a", "worker"},
+		Capacity: ledger.Capacity{Live: &ledger.LiveMetrics{DiskFreeGB: 0.1, MemFreeGB: -1, GPUUtil: -1}},
+	}
+	worker := ledger.Node{
+		ID: "worker", Status: "online", Neighbors: []string{"relay"},
+		Native:   []ledger.NativeAbility{{ID: "gpu-train"}},
+		Capacity: ledger.Capacity{Live: &ledger.LiveMetrics{DiskFreeGB: 50, MemFreeGB: -1, GPUUtil: -1}},
+	}
+	if hop := graphFirstHop(self, []ledger.Node{self, relay, worker}, nil, []string{"gpu-train"}, ledger.ResourceProfile{}); hop != "relay" {
+		t.Fatalf("disk-starved relay must still forward to healthy worker, got %q", hop)
+	}
+
+	starvedWorker := ledger.Node{
+		ID: "worker", Status: "online", Neighbors: []string{"relay"},
+		Native:   []ledger.NativeAbility{{ID: "gpu-train"}},
+		Capacity: ledger.Capacity{Live: &ledger.LiveMetrics{DiskFreeGB: 0.1, MemFreeGB: -1, GPUUtil: -1}},
+	}
+	if hop := graphFirstHop(self, []ledger.Node{self, relay, starvedWorker}, nil, []string{"gpu-train"}, ledger.ResourceProfile{}); hop != "" {
+		t.Fatalf("disk-starved destination must not be selected, got %q", hop)
+	}
+}

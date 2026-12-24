@@ -66,7 +66,13 @@ test('no palette destination silently falls back to the thread list', () => {
     assert.notEqual(parsed.view, 'sessions', view + ' fell through to the thread list')
   }
   location.hash = '#/commitments'
-  assert.deepEqual(parseHash(), { view: 'commitments' })
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
+  location.hash = '#/settings?tab=commitments'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
+  location.hash = '#/inbox'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'cards' })
+  location.hash = '#/inbox?tab=commitments'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
 })
 
 test('business details retain full account-scoped keys and execution bookmarks', () => {

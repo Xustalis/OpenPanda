@@ -762,7 +762,7 @@ func (j *JournalStore) SearchArchive(query string, limit int) []JournalEntry {
 	if limit <= 0 {
 		limit = 3
 	}
-	qTokens := tokenize(query)
+	qTokens := bigramTokenSet(query)
 	rawLower := strings.ToLower(strings.TrimSpace(query))
 	if len(qTokens) == 0 && rawLower == "" {
 		return nil
@@ -794,7 +794,7 @@ func journalMatchesQuery(e JournalEntry, rawLower string, qTokens map[string]str
 	if len(qTokens) == 0 {
 		return false
 	}
-	eTokens := tokenize(hay)
+	eTokens := bigramTokenSet(hay)
 	matched := 0
 	for tok := range qTokens {
 		if _, ok := eTokens[tok]; ok {

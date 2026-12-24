@@ -284,6 +284,9 @@ func runNodesAdmit(args []string) {
 		if p.ID != id {
 			continue
 		}
+		if err := config.ValidatePeerAddr(p.Addr); err != nil {
+			fatal("bad address", fmt.Errorf("%s", i18n.Tf(loc, "cli.nodes.badaddr", "addr", p.Addr)))
+		}
 		admitPeerAddr(*configPath, cfg, p.Addr, *trustLevel)
 		_ = ledger.ForgetPending(db, id)
 		fmt.Println(i18n.Tf(loc, "cli.nodes.admit.done", "id", id))
@@ -711,7 +714,10 @@ func runNodesTrust(args []string) {
 	if strings.HasPrefix(id, "k:") {
 		pub := strings.TrimPrefix(id, "k:")
 		if len(rest) == 1 {
-			cur := ledger.PeerTrustByKey(db, pub)
+			cur, err := ledger.PeerTrustByKeyErr(db, pub)
+			if err != nil {
+				fatal("read trust", err)
+			}
 			if cur == "" {
 				cur = string(trust.Mesh)
 			}
@@ -756,7 +762,10 @@ func runNodesTrust(args []string) {
 		fatal("trust node", fmt.Errorf("%s", i18n.Tf(loc, "cli.nodes.none", "id", id)))
 	}
 	if len(rest) == 1 {
-		cur, _ := ledger.PeerTrust(db, found)
+		cur, _, err := ledger.PeerTrustErr(db, found)
+		if err != nil {
+			fatal("read trust", err)
+		}
 		if cur == "" {
 			cur = string(trust.Mesh)
 		}
@@ -1009,15 +1018,23 @@ func pairAnswer(w io.Writer, configPath string, args []string, state string, aut
 	}
 	var target core.PairSessionRow
 	if len(args) > 0 {
-		found := false
+		var matches []core.PairSessionRow
 		for _, s := range ready {
 			if strings.HasPrefix(s.ID, args[0]) || s.PeerName == args[0] {
-				target, found = s, true
-				break
+				matches = append(matches, s)
 			}
 		}
-		if !found {
+		switch len(matches) {
+		case 0:
 			fatal("pair", fmt.Errorf("%s: %s", i18n.T(loc, "cli.pair.confirm.none"), args[0]))
+		case 1:
+			target = matches[0]
+		default:
+			fmt.Fprintln(w, i18n.T(loc, "cli.pair.confirm.busy"))
+			for _, s := range matches {
+				fmt.Fprintf(w, "  %s  %s  %s\n", s.ID[:8], cell(s.PeerName, 20), s.SAS)
+			}
+			os.Exit(2)
 		}
 	} else if len(ready) == 1 {
 		target = ready[0]

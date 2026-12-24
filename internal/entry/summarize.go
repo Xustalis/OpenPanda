@@ -33,7 +33,7 @@ func SummarizeResult(ctx context.Context, c *Client, title, intent string, ok bo
 
 	systemPrompt := i18n.T(targetLoc, "prompt.summarize.system")
 
-	k1 := hashString(fmt.Sprintf("%s\n%s\n%t:%d\n%s", title, intent, ok, exitCode, targetLoc))
+	k1 := hashString(fmt.Sprintf("%s\n%s\n%s\n%t:%d\n%s", c.ModelName(), title, intent, ok, exitCode, targetLoc))
 	k2 := hashString(stdout + "\n---\n" + stderr)
 	if dc := c.diskCache(); dc != nil {
 		var cached string

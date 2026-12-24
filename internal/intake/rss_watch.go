@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +38,7 @@ type RSSWatcher struct {
 
 func NewRSSWatcher(client *http.Client) *RSSWatcher {
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultWebWatchClient()
 	}
 	return &RSSWatcher{
 		client: client,
@@ -50,6 +52,19 @@ func (w *RSSWatcher) Poll(ctx context.Context, target RSSFeedTarget, maxItems in
 	urlStr := strings.TrimSpace(target.URL)
 	if urlStr == "" {
 		return nil, nil
+	}
+	u, err := url.Parse(urlStr)
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("intake/rss: invalid url %q", urlStr)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("intake/rss: unsupported scheme %q", u.Scheme)
+	}
+	if security.ProxyTargetMetadata(urlStr) {
+		return nil, errors.New("intake/rss: metadata endpoint blocked")
+	}
+	if err := security.CheckEndpointHost(u.Hostname(), false); err != nil {
+		return nil, fmt.Errorf("intake/rss: host blocked: %w", err)
 	}
 	if maxItems <= 0 {
 		maxItems = 8

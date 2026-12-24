@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 )
@@ -92,11 +93,20 @@ func (s *TwinStore) SetEnergyRhythm(ctx context.Context, r EnergyRhythm) error {
 	return s.upsert(ctx, AspectEnergy, "default", string(b), 0.8)
 }
 
+// DefaultEnergyRhythm returns balanced default focus/quiet hours before any
+// user-configured or learned rhythm is available.
+func DefaultEnergyRhythm() EnergyRhythm {
+	return EnergyRhythm{PeakHours: []int{9, 10, 11, 14, 15}, FatigueHours: []int{13, 22, 23}, QuietStart: 23, QuietEnd: 8}
+}
+
 func (s *TwinStore) GetEnergyRhythm(ctx context.Context) (EnergyRhythm, error) {
-	def := EnergyRhythm{PeakHours: []int{9, 10, 11, 14, 15}, FatigueHours: []int{13, 22, 23}, QuietStart: 23, QuietEnd: 8}
+	def := DefaultEnergyRhythm()
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM cognitive_twin WHERE aspect = ? AND key = 'default'`, AspectEnergy).Scan(&raw)
 	if err == sql.ErrNoRows {
+		if learned, ok, derr := s.DeriveEnergyRhythm(ctx); derr == nil && ok {
+			return learned, nil
+		}
 		return def, nil
 	}
 	if err != nil {
@@ -236,6 +246,88 @@ func (s *TwinStore) RecordPreferenceTension(ctx context.Context, key, stated, re
 	t := PreferenceTension{Key: key, Stated: stated, Revealed: revealed, Observations: obs, UpdatedAt: s.now().Unix()}
 	b, _ := json.Marshal(t)
 	return s.upsert(ctx, AspectTension, key, string(b), 0.7)
+}
+
+// ResolvePreferenceTension dismisses or clears a resolved stated-vs-revealed
+// tension so it stops appearing in future cognitive twin prompts and UI lists.
+func (s *TwinStore) ResolvePreferenceTension(ctx context.Context, key string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM cognitive_twin WHERE aspect = ? AND key = ?`, AspectTension, key)
+	return err
+}
+
+// DeriveEnergyRhythm learns peak and fatigue hours from real owner turn
+// timestamps once at least 20 interactive turns exist, falling back cleanly to
+// the configured or default rhythm on cold start.
+func (s *TwinStore) DeriveEnergyRhythm(ctx context.Context) (EnergyRhythm, bool, error) {
+	if s == nil || s.db == nil {
+		return DefaultEnergyRhythm(), false, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT created_at FROM memory_events WHERE kind = 'conversation.turn' AND deleted_at = 0 ORDER BY created_at DESC LIMIT 500`)
+	if err != nil {
+		return DefaultEnergyRhythm(), false, err
+	}
+	defer rows.Close()
+	var counts [24]int
+	total := 0
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return DefaultEnergyRhythm(), false, err
+		}
+		if ts > 0 {
+			h := time.Unix(ts, 0).Local().Hour()
+			counts[h]++
+			total++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return DefaultEnergyRhythm(), false, err
+	}
+	if total < 20 {
+		return DefaultEnergyRhythm(), false, nil
+	}
+	type hourBucket struct{ h, c int }
+	buckets := make([]hourBucket, 0, 24)
+	for h := 0; h < 24; h++ {
+		if counts[h] > 0 {
+			buckets = append(buckets, hourBucket{h: h, c: counts[h]})
+		}
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].c != buckets[j].c {
+			return buckets[i].c > buckets[j].c
+		}
+		return buckets[i].h < buckets[j].h
+	})
+	peak := make([]int, 0, 4)
+	for i := 0; i < len(buckets) && i < 4; i++ {
+		peak = append(peak, buckets[i].h)
+	}
+	sort.Ints(peak)
+	peakSet := make(map[int]bool, len(peak))
+	for _, h := range peak {
+		peakSet[h] = true
+	}
+	rhythm := DefaultEnergyRhythm()
+	rhythm.PeakHours = peak
+	fatigue := make([]int, 0, len(rhythm.FatigueHours))
+	for _, h := range rhythm.FatigueHours {
+		if !peakSet[h] {
+			fatigue = append(fatigue, h)
+		}
+	}
+	rhythm.FatigueHours = fatigue
+	// QuietStart/QuietEnd keep the user's default quiet window as a conservative
+	// baseline even if some learned peak hours fall inside it.
+	return rhythm, true, nil
 }
 
 func (s *TwinStore) Snapshot(ctx context.Context) (TwinSnapshot, error) {

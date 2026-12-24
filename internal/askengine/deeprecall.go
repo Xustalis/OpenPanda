@@ -4,12 +4,15 @@ package askengine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -79,7 +82,7 @@ func (e *Engine) deepRecallCompleter() memory.PromptCompleter {
 	if e.lightCompleter != nil {
 		return e.lightCompleter
 	}
-	if c := e.client.Load(); c != nil {
+	if c, _ := e.healthyClient(); c != nil {
 		return c
 	}
 	return nil
@@ -210,6 +213,13 @@ func (e *Engine) runDeepRecallTool(ctx context.Context, reg *entry.Registry, act
 	return security.Redact(result)
 }
 
+type transcriptHit struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	Role      string `json:"role"`
+	Snippet   string `json:"snippet"`
+}
+
 func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, limit int) string {
 	if allowed, explicit := memory.PersonalMemoryAllowed(ctx); explicit && !allowed {
 		return "[]"
@@ -223,20 +233,28 @@ func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, lim
 	}
 	sessRoot := filepath.Join(filepath.Dir(e.cfg.Storage.DBPath), "sessions")
 	store := sessions.NewStore(sessRoot)
-	list, err := store.List()
-	if err != nil || len(list) == 0 {
+	stamps, err := store.Stamps()
+	if err != nil {
+		return "[]"
+	}
+	// Keep the V105 FTS5 index incrementally fresh using stat-only stamps,
+	// including orphan pruning when the last session has been deleted.
+	if e.db != nil {
+		if hits, ok := e.searchSessionTranscriptFTS(ctx, store, stamps, q, limit); ok {
+			raw, _ := json.Marshal(hits)
+			return string(raw)
+		}
+	}
+	if len(stamps) == 0 {
 		return "[]"
 	}
 	type hit struct {
-		SessionID string `json:"session_id"`
-		Title     string `json:"title"`
-		Role      string `json:"role"`
-		Snippet   string `json:"snippet"`
-		score     int
+		transcriptHit
+		score int
 	}
 	var hits []hit
-	for _, meta := range list {
-		sess, gerr := store.Get(meta.ID)
+	for _, st := range stamps {
+		sess, gerr := store.Get(st.ID)
 		if gerr != nil || sess == nil {
 			continue
 		}
@@ -249,16 +267,18 @@ func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, lim
 			if strings.TrimSpace(turn.Text) == "" || security.ClassifySensitivity(turn.Text) == security.SensitivityS0 {
 				continue
 			}
-			score := scoreTranscriptMatch(q, turn.Text)
+			score := scoreTranscriptMatch(q, security.Redact(turn.Text))
 			if score == 0 {
 				continue
 			}
 			hits = append(hits, hit{
-				SessionID: sess.ID,
-				Title:     safeTitle,
-				Role:      turn.Role,
-				Snippet:   cutRunes(security.Redact(turn.Text), 240),
-				score:     score,
+				transcriptHit: transcriptHit{
+					SessionID: sess.ID,
+					Title:     safeTitle,
+					Role:      turn.Role,
+					Snippet:   cutRunes(security.Redact(turn.Text), 240),
+				},
+				score: score,
 			})
 		}
 	}
@@ -266,18 +286,244 @@ func (e *Engine) searchSessionTranscripts(ctx context.Context, query string, lim
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
-	type publicHit struct {
-		SessionID string `json:"session_id"`
-		Title     string `json:"title"`
-		Role      string `json:"role"`
-		Snippet   string `json:"snippet"`
-	}
-	out := make([]publicHit, 0, len(hits))
+	out := make([]transcriptHit, 0, len(hits))
 	for _, h := range hits {
-		out = append(out, publicHit{SessionID: h.SessionID, Title: h.Title, Role: h.Role, Snippet: h.Snippet})
+		out = append(out, h.transcriptHit)
 	}
 	raw, _ := json.Marshal(out)
 	return string(raw)
+}
+
+// transcriptFTSDBByEngine records which *sql.DB each Engine's
+// transcriptFTSStamps cache belongs to using weak pointers so neither Engines
+// nor closed DB handles are retained.
+var (
+	transcriptFTSDBMu       sync.Mutex
+	transcriptFTSDBByEngine = map[weak.Pointer[Engine]]weak.Pointer[sql.DB]{}
+)
+
+func getTranscriptFTSDB(e *Engine) *sql.DB {
+	transcriptFTSDBMu.Lock()
+	defer transcriptFTSDBMu.Unlock()
+	wp, ok := transcriptFTSDBByEngine[weak.Make(e)]
+	if !ok {
+		return nil
+	}
+	return wp.Value()
+}
+
+func setTranscriptFTSDB(e *Engine, db *sql.DB) {
+	transcriptFTSDBMu.Lock()
+	defer transcriptFTSDBMu.Unlock()
+	for k := range transcriptFTSDBByEngine {
+		if k.Value() == nil {
+			delete(transcriptFTSDBByEngine, k)
+		}
+	}
+	transcriptFTSDBByEngine[weak.Make(e)] = weak.Make(db)
+}
+
+func (e *Engine) syncSessionTranscriptFTS(ctx context.Context, store *sessions.Store, stamps []sessions.Stamp) bool {
+	if e == nil || e.db == nil || store == nil {
+		return false
+	}
+	rows, err := e.db.QueryContext(ctx, `SELECT session_id, COALESCE(MAX(ts), 0), COUNT(*) FROM session_transcript_fts GROUP BY session_id`)
+	if err != nil {
+		return false
+	}
+	type idxStat struct {
+		maxTS int64
+		count int
+	}
+	indexed := make(map[string]idxStat)
+	for rows.Next() {
+		var sid string
+		var st idxStat
+		if err := rows.Scan(&sid, &st.maxTS, &st.count); err != nil {
+			_ = rows.Close()
+			return false
+		}
+		indexed[sid] = st
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false
+	}
+	_ = rows.Close()
+
+	e.transcriptFTSMu.Lock()
+	prevDB := getTranscriptFTSDB(e)
+	reset := prevDB != e.db || (len(indexed) == 0 && len(e.transcriptFTSStamps) > 0)
+	if reset || e.transcriptFTSStamps == nil {
+		e.transcriptFTSStamps = make(map[string]sessions.Stamp, len(stamps))
+		setTranscriptFTSDB(e, e.db)
+	}
+	prevStamps := make(map[string]sessions.Stamp, len(e.transcriptFTSStamps))
+	for k, v := range e.transcriptFTSStamps {
+		prevStamps[k] = v
+	}
+	e.transcriptFTSMu.Unlock()
+
+	liveIDs := make(map[string]bool, len(stamps))
+	updatedStamps := make(map[string]sessions.Stamp)
+	for _, stamp := range stamps {
+		liveIDs[stamp.ID] = true
+		if prev, ok := prevStamps[stamp.ID]; ok && prev == stamp {
+			continue
+		}
+		_, exists := indexed[stamp.ID]
+		sess, gerr := store.Get(stamp.ID)
+		if gerr != nil || sess == nil {
+			continue
+		}
+		type ftsRow struct {
+			turnKey string
+			role    string
+			ts      int64
+			body    string
+		}
+		var pending []ftsRow
+		// Keep S0 title handling consistent with the fallback scan: skip
+		// sessions whose title contains S0 material and clear any stale rows.
+		if security.ClassifySensitivity(sess.Title) != security.SensitivityS0 {
+			for i, turn := range sess.Turns {
+				if strings.TrimSpace(turn.Text) == "" || security.ClassifySensitivity(turn.Text) == security.SensitivityS0 {
+					continue
+				}
+				body := memory.PreTokenizeFTS(security.Redact(turn.Text))
+				if strings.TrimSpace(body) == "" {
+					continue
+				}
+				ts := turn.TS
+				if ts <= 0 {
+					ts = sess.UpdatedAt.Unix()
+				}
+				pending = append(pending, ftsRow{
+					turnKey: fmt.Sprintf("%s:%d", sess.ID, i),
+					role:    turn.Role,
+					ts:      ts,
+					body:    body,
+				})
+			}
+		}
+		// Always re-index once a session's Stamp changed so in-place edits,
+		// redactions, or S0 swaps with the same count and maxTS never leave
+		// stale FTS text behind.
+		if !exists && len(pending) == 0 {
+			updatedStamps[stamp.ID] = stamp
+			continue
+		}
+		tx, terr := e.db.BeginTx(ctx, nil)
+		if terr != nil {
+			return false
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM session_transcript_fts WHERE session_id = ?`, sess.ID); err != nil {
+			_ = tx.Rollback()
+			return false
+		}
+		for _, r := range pending {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO session_transcript_fts(session_id, turn_key, role, ts, body) VALUES(?, ?, ?, ?, ?)`,
+				sess.ID, r.turnKey, r.role, r.ts, r.body); err != nil {
+				_ = tx.Rollback()
+				return false
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return false
+		}
+		updatedStamps[stamp.ID] = stamp
+	}
+	// Prune orphaned FTS entries whose session files were deleted from disk.
+	for sid := range indexed {
+		if !liveIDs[sid] {
+			_, _ = e.db.ExecContext(ctx, `DELETE FROM session_transcript_fts WHERE session_id = ?`, sid)
+		}
+	}
+	e.transcriptFTSMu.Lock()
+	for sid := range e.transcriptFTSStamps {
+		if !liveIDs[sid] {
+			delete(e.transcriptFTSStamps, sid)
+		}
+	}
+	for sid, st := range updatedStamps {
+		e.transcriptFTSStamps[sid] = st
+	}
+	e.transcriptFTSMu.Unlock()
+	return true
+}
+
+func (e *Engine) searchSessionTranscriptFTS(ctx context.Context, store *sessions.Store, stamps []sessions.Stamp, query string, limit int) ([]transcriptHit, bool) {
+	if !e.syncSessionTranscriptFTS(ctx, store, stamps) {
+		return nil, false
+	}
+	if len(stamps) == 0 {
+		return []transcriptHit{}, true
+	}
+	tokens := strings.Fields(memory.PreTokenizeFTS(query))
+	var terms []string
+	seen := map[string]bool{}
+	for _, tok := range tokens {
+		tok = strings.Trim(tok, `"`)
+		if tok == "" || seen[tok] || util.IsStopword(tok) {
+			continue
+		}
+		seen[tok] = true
+		terms = append(terms, `"`+strings.ReplaceAll(tok, `"`, `""`)+`"`)
+	}
+	if len(terms) == 0 {
+		return []transcriptHit{}, true
+	}
+	ftsQuery := strings.Join(terms, " OR ")
+	rows, err := e.db.QueryContext(ctx,
+		`SELECT session_id, turn_key, role FROM session_transcript_fts WHERE session_transcript_fts MATCH ? ORDER BY bm25(session_transcript_fts) LIMIT ?`,
+		ftsQuery, limit*3)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	loaded := map[string]*sessions.Session{}
+	out := make([]transcriptHit, 0, limit)
+	for rows.Next() && len(out) < limit {
+		var sid, tkey, role string
+		if rows.Scan(&sid, &tkey, &role) != nil {
+			continue
+		}
+		sess, ok := loaded[sid]
+		if !ok {
+			if s, gerr := store.Get(sid); gerr == nil {
+				sess = s
+			}
+			loaded[sid] = sess
+		}
+		title := ""
+		body := ""
+		resolved := false
+		if sess != nil {
+			if security.ClassifySensitivity(sess.Title) == security.SensitivityS0 {
+				continue
+			}
+			title = security.Redact(sess.Title)
+			if idxStr := strings.TrimPrefix(tkey, sid+":"); idxStr != tkey {
+				var idx int
+				if _, serr := fmt.Sscanf(idxStr, "%d", &idx); serr == nil && idx >= 0 && idx < len(sess.Turns) {
+					ttext := sess.Turns[idx].Text
+					if security.ClassifySensitivity(ttext) == security.SensitivityS0 {
+						continue
+					}
+					body = security.Redact(ttext)
+					resolved = true
+				}
+			}
+		}
+		// Never leak raw pre-tokenized Han-bigram strings when the source
+		// session file could not be loaded.
+		if !resolved {
+			continue
+		}
+		out = append(out, transcriptHit{SessionID: sid, Title: title, Role: role, Snippet: cutRunes(body, 240)})
+	}
+	return out, true
 }
 
 // scoreTranscriptMatch scores one session turn against a query using the same

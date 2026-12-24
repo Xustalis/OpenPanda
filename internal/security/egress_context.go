@@ -85,7 +85,7 @@ func IsLocalModelURL(raw string) bool {
 	// too: a LAN or Tailscale Ollama must not be refused by a local_only source
 	// just because it is not on the same host.
 	switch {
-	case strings.HasPrefix(host, "panda-tailscale"):
+	case host == "panda-tailscale", strings.HasSuffix(host, ".panda-tailscale.ts.net"):
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {

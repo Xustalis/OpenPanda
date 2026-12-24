@@ -212,7 +212,7 @@ func ReadReport(ctx context.Context, db *sql.DB, path string) (Report, error) {
 			return out, err
 		}
 		var st Status
-		if json.Unmarshal([]byte(raw), &st) != nil || st.SeenAt < time.Now().Add(-5*Interval).Unix() {
+		if json.Unmarshal([]byte(raw), &st) != nil || st.SeenAt < time.Now().Add(-3*heartbeatInterval).Unix() {
 			continue
 		}
 		st.Applied = st.Applied && st.Revision == out.Revision

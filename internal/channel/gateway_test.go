@@ -14,10 +14,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -334,6 +336,8 @@ func TestWeComCryptoAndCallbackHandler(t *testing.T) {
 		Enabled: true, CorpID: corpID, AgentID: 10001, Secret: "sec",
 		Token: token, EncodingAESKey: encodingAESKey,
 	})
+	fixedNow := time.Unix(1700000000, 0)
+	drv.now = func() time.Time { return fixedNow }
 
 	// 1. GET URL verification.
 	echoEnc := encryptWeCom([]byte("verify_ok_123"))
@@ -345,6 +349,36 @@ func TestWeComCryptoAndCallbackHandler(t *testing.T) {
 	drv.CallbackHandler(nil)(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "verify_ok_123" {
 		t.Fatalf("GET verify failed: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("GET verify Content-Type = %q, want text/plain; charset=utf-8", ct)
+	}
+
+	// Replayed nonce must be rejected.
+	recReplay := httptest.NewRecorder()
+	drv.CallbackHandler(nil)(recReplay, req)
+	if recReplay.Code != http.StatusForbidden {
+		t.Fatalf("replayed GET verify code = %d, want 403", recReplay.Code)
+	}
+
+	// Stale timestamp must be rejected.
+	staleTS := strconv.FormatInt(fixedNow.Add(-wecomTimestampWindow-time.Minute).Unix(), 10)
+	staleSig := signWeCom(staleTS, "nonce-stale", echoEnc)
+	reqStale := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/hooks/wecom?msg_signature=%s&timestamp=%s&nonce=nonce-stale&echostr=%s",
+			url.QueryEscape(staleSig), staleTS, url.QueryEscape(echoEnc)), nil)
+	recStale := httptest.NewRecorder()
+	drv.CallbackHandler(nil)(recStale, reqStale)
+	if recStale.Code != http.StatusForbidden {
+		t.Fatalf("stale GET verify code = %d, want 403", recStale.Code)
+	}
+
+	// Signature comparison is case-insensitive and uses constant-time equality.
+	if !VerifyWeComSignature(token, "1700000000", "nonce1", echoEnc, strings.ToUpper(sig)) {
+		t.Fatal("VerifyWeComSignature should accept valid uppercase hex signature")
+	}
+	if VerifyWeComSignature(token, "1700000000", "nonce1", echoEnc, sig[:len(sig)-1]+"z") {
+		t.Fatal("VerifyWeComSignature accepted invalid signature")
 	}
 
 	// 2. POST encrypted text message.
@@ -541,5 +575,171 @@ func TestGatewayRunDriverLoopDoesNotMarkImmediateFailureConnected(t *testing.T) 
 		if st.Platform == PlatformQQ && st.Connected {
 			t.Fatalf("immediate-failure driver reported Connected=true: %+v", st)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestTelegramRedactsTokenAndDropsOversizedCallbackData(t *testing.T) {
+	const secretToken = "123456:ABCDEF-secret-token"
+	var sentPayload map[string]any
+	drv := NewTelegramDriver(config.TelegramConfig{
+		Enabled:    true,
+		BotToken:   secretToken,
+		APIBaseURL: "https://api.telegram.test",
+	})
+	drv.client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "getMe") {
+				return nil, fmt.Errorf("dial failed for %s", req.URL.String())
+			}
+			_ = json.NewDecoder(req.Body).Decode(&sentPayload)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":7}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	if _, err := drv.GetMe(context.Background()); err == nil || strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("Telegram error leaked BotToken: %v", err)
+	}
+	if _, err := drv.SendCard(context.Background(), "42", OutboundCard{
+		Title:  "Approve",
+		BodyMD: "body",
+		Actions: []CardAction{
+			{Label: "Huge", Action: "approve", TaskID: strings.Repeat("t", 80), Scope: "once"},
+			{Label: "OK", Action: "approve", TaskID: "t1", Scope: "once"},
+		},
+	}); err != nil {
+		t.Fatalf("SendCard: %v", err)
+	}
+	markup, ok := sentPayload["reply_markup"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected reply_markup with valid button, got %+v", sentPayload)
+	}
+	rows := markup["inline_keyboard"].([]any)
+	row := rows[0].([]any)
+	if len(row) != 1 {
+		t.Fatalf("expected oversized callback button omitted, got %+v", row)
+	}
+}
+
+func TestDingTalkWebhookSSRFAndWSValidation(t *testing.T) {
+	for _, bad := range []string{
+		"http://oapi.dingtalk.com/robot/send",
+		"https://user:pass@oapi.dingtalk.com/robot/send",
+		"https://127.0.0.1/robot/send",
+		"https://169.254.169.254/latest/meta-data",
+		"https://10.0.0.1/internal",
+	} {
+		if _, err := validateDingTalkWebhook(bad); err == nil {
+			t.Fatalf("expected DingTalk webhook %q to be refused", bad)
+		}
+	}
+	if _, err := validateDingTalkWebhook("https://oapi.dingtalk.com/robot/send?access_token=abc"); err != nil {
+		t.Fatalf("expected valid DingTalk webhook allowed, got %v", err)
+	}
+	if err := validateChannelWSURL("dingtalk", "ws://evil.example.com/stream"); err == nil {
+		t.Fatal("expected non-loopback ws:// URL to be refused")
+	}
+	if err := validateChannelWSURL("dingtalk", "wss://wss-open-connection.dingtalk.com/connect"); err != nil {
+		t.Fatalf("expected wss:// URL allowed, got %v", err)
+	}
+	client := newDingTalkWebhookClient(time.Second)
+	origReq, _ := http.NewRequest(http.MethodPost, "https://oapi.dingtalk.com/robot/send", nil)
+	crossHostReq, _ := http.NewRequest(http.MethodPost, "https://evil.example.com/hook", nil)
+	if err := client.CheckRedirect(crossHostReq, []*http.Request{origReq}); err == nil {
+		t.Fatal("expected cross-host webhook redirect to be refused")
+	}
+	downgradeReq, _ := http.NewRequest(http.MethodPost, "http://oapi.dingtalk.com/robot/send", nil)
+	if err := client.CheckRedirect(downgradeReq, []*http.Request{origReq}); err == nil {
+		t.Fatal("expected http downgrade webhook redirect to be refused")
+	}
+}
+
+func TestFeishuPBRejectsLengthOverflow(t *testing.T) {
+	// Field 8 (payload), wire type 2 (length-delimited): tag = (8<<3)|2 = 0x42.
+	// Length = 0xffffffffffffffff (max uint64, becomes -1 when cast to int).
+	var buf []byte
+	buf = append(buf, 0x42)
+	buf = binary.AppendUvarint(buf, ^uint64(0))
+	if _, err := unmarshalFeishuPBFrame(buf); err == nil {
+		t.Fatal("expected unmarshalFeishuPBFrame to reject uint64 length overflow")
+	}
+	hBuf := append([]byte{0x0a}, binary.AppendUvarint(nil, ^uint64(0))...)
+	if _, err := unmarshalFeishuPBHeader(hBuf); err == nil {
+		t.Fatal("expected unmarshalFeishuPBHeader to reject uint64 length overflow")
+	}
+}
+
+type panicDriver struct {
+	fakeDriver
+}
+
+func (p *panicDriver) Start(context.Context, func(InboundMessage), func(ApprovalCallback)) error {
+	panic("boom")
+}
+
+type secretReplySink struct {
+	fakeSink
+	calls int
+}
+
+func (s *secretReplySink) Ask(context.Context, string, string, []string, func(AskProgress)) (string, error) {
+	return "token sk-1234567890abcdefghijklmnop done", nil
+}
+func (s *secretReplySink) ResolveApproval(context.Context, string, string, string) (string, error) {
+	s.calls++
+	return "ok", nil
+}
+
+func TestGatewayPanicRecoveryOutboundRedactionAndApprovalDedup(t *testing.T) {
+	db := testdb.Open(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	if _, err := store.UpsertBinding(ctx, PlatformFeishu, "owner", "chat1", "Owner"); err != nil {
+		t.Fatal(err)
+	}
+	sink := &secretReplySink{}
+	gw := NewGateway(store, sink, nil)
+	drv := &fakeDriver{name: PlatformFeishu}
+	gw.Register(drv)
+
+	// Outbound reply redaction.
+	gw.HandleMessage(ctx, InboundMessage{
+		Platform: PlatformFeishu, MessageID: "m-redact", ChatID: "chat1", UserID: "owner", Text: "show key",
+	})
+	if len(drv.updated) == 0 || strings.Contains(drv.updated[len(drv.updated)-1].BodyMD, "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("outbound reply leaked secret: %+v", drv.updated)
+	}
+
+	// Duplicate approval callback runs once.
+	cb := ApprovalCallback{
+		Platform: PlatformFeishu, UserID: "owner", ChatID: "chat1",
+		TaskID: "t1", Action: "approve", Scope: "once", MessageID: "card-7",
+	}
+	gw.HandleApprovalCallback(ctx, cb)
+	gw.HandleApprovalCallback(ctx, cb)
+	if sink.calls != 1 {
+		t.Fatalf("duplicate approval callback executed %d times, want 1", sink.calls)
+	}
+
+	// Panic recovery in runDriverLoop records error instead of crashing.
+	pDrv := &panicDriver{fakeDriver: fakeDriver{name: PlatformQQ}}
+	gw.Register(pDrv)
+	pCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	gw.runDriverLoop(pCtx, pDrv)
+	foundPanic := false
+	for _, st := range gw.Statuses() {
+		if st.Platform == PlatformQQ && !st.Connected {
+			foundPanic = true
+		}
+	}
+	if !foundPanic {
+		t.Fatalf("expected panicked driver marked disconnected: %+v", gw.Statuses())
 	}
 }

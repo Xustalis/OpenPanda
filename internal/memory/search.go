@@ -49,9 +49,10 @@ const (
 	recallThrottle       = 60 * time.Second
 	mmrPoolLimit         = 50
 	// fullScanBelow is the lexical-candidate count under which the vector pass
-	// scans every row. A specific query (few lexical hits) gets full semantic
-	// recall; a broad one reranks only the lexical shortlist, which bounds the
-	// per-turn cost on a 10-year index.
+	// scans every row. Above that threshold, rerank stays bounded by
+	// ftsCandidateLimit and any remaining budget supplements with the newest
+	// non-lexical vectors (real embedders only), keeping synonym recall alive
+	// without breaking the two-stage Pi 3B comparison cap.
 	fullScanBelow = 20
 )
 
@@ -153,13 +154,18 @@ func (s *LongTermStore) Search(ctx context.Context, opts SearchOptions) ([]Searc
 			kwMax = r.score
 		}
 	}
-	// BM25 magnitudes shrink toward zero on tiny corpora (including the
-	// single-document tests) where IDF is non-positive. Fall back to a
-	// relative scale there so lexical evidence still counts; on a real index
-	// use the absolute kw / (kw + kwScale) mapping.
+	// BM25 magnitudes shrink toward zero on tiny corpora (<= 3 indexed docs)
+	// where IDF is non-positive. Only fall back to relative scaling on those
+	// tiny indices; on a real corpus keep the strict absolute kw / (kw + kwScale)
+	// mapping so weak keyword hits never inflate to 0.667 and suppress lane-two
+	// deep recall.
 	kwScaleEff := kwScale
 	if kwMax > 0 && kwMax < kwScaleEff {
-		kwScaleEff = kwMax * 0.5
+		var tinyCount int
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM memory_fts LIMIT 4)`).Scan(&tinyCount)
+		if tinyCount <= 3 {
+			kwScaleEff = kwMax * 0.5
+		}
 	}
 
 	if len(queryVec) > 0 {
@@ -543,13 +549,37 @@ func queryTokenCoverage(query, content string) float64 {
 	return float64(matched) / float64(len(q))
 }
 
+// bigramTokenSet returns normalized Han-bigram and Latin-word tokens with
+// stopwords dropped (unless the input contains only stopwords).
+func bigramTokenSet(s string) map[string]struct{} {
+	pre := PreTokenizeFTS(s)
+	if pre == "" {
+		return nil
+	}
+	raw := strings.Fields(pre)
+	out := make(map[string]struct{}, len(raw))
+	for _, tok := range raw {
+		if ftsTokenIsStopword(tok) {
+			continue
+		}
+		out[strings.ToLower(tok)] = struct{}{}
+	}
+	if len(out) == 0 {
+		for _, tok := range raw {
+			out[strings.ToLower(tok)] = struct{}{}
+		}
+	}
+	return out
+}
+
 // vectorRowsSQL builds the statement that reads the vector rows one search
 // compares against. Only rows of the query vector's dimension and model can
 // match it, and the rerank pass reads the lexical candidates alone: without
 // that bound every search pulls the whole vector table into memory only to
-// skip most of it.
+// skip most of it. Trigger vectors ("trig:*") are excluded because search only
+// resolves document rows.
 func vectorRowsSQL(fullScan bool, ids []string, dims int, tag string) (string, []any) {
-	sqlText := `SELECT doc_id, model_tag, dims, vec FROM memory_vectors WHERE dims = ? AND (? = '' OR model_tag = ?)`
+	sqlText := `SELECT doc_id, model_tag, dims, vec FROM memory_vectors WHERE dims = ? AND (? = '' OR model_tag = ?) AND doc_id NOT LIKE 'trig:%'`
 	args := []any{dims, tag, tag}
 	if fullScan {
 		return sqlText, args
@@ -588,39 +618,61 @@ func (s *LongTermStore) vectorRecall(ctx context.Context, queryVec []byte, cands
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, tag string
-		var dims int
-		var blob []byte
-		if err := rows.Scan(&id, &tag, &dims, &blob); err != nil {
-			return err
-		}
-		if dims != len(queryVec) || len(blob) != len(queryVec) {
-			continue
-		}
-		if wantTag != "" && tag != wantTag {
-			continue
-		}
-		c, known := cands[id]
-		if !known {
-			if !fullScan {
+	scanRows := func(rows *sql.Rows, allowNew bool) error {
+		defer rows.Close()
+		for rows.Next() {
+			var id, tag string
+			var dims int
+			var blob []byte
+			if err := rows.Scan(&id, &tag, &dims, &blob); err != nil {
+				return err
+			}
+			if dims != len(queryVec) || len(blob) != len(queryVec) {
 				continue
 			}
-			c = &searchCand{id: id}
-			cands[id] = c
-			*order = append(*order, id)
+			if wantTag != "" && tag != wantTag {
+				continue
+			}
+			c, known := cands[id]
+			if !known {
+				if !allowNew {
+					continue
+				}
+				c = &searchCand{id: id}
+				cands[id] = c
+				*order = append(*order, id)
+			}
+			s.vecCompares.Add(1)
+			c.semKnown = true
+			if cos := CosineInt8(queryVec, blob); cos > c.sem {
+				c.sem = cos
+				c.vec = blob
+			}
 		}
-		s.vecCompares.Add(1)
-		c.semKnown = true
-		cos := CosineInt8(queryVec, blob)
-		if cos > c.sem {
-			c.sem = cos
-			c.vec = blob
-		}
+		return rows.Err()
 	}
-	if err := rows.Err(); err != nil {
+	if err := scanRows(rows, fullScan); err != nil {
 		return err
+	}
+	// When the lexical shortlist sat between fullScanBelow and ftsCandidateLimit,
+	// spend only the remaining comparison budget on recent unseen vectors so
+	// pure semantic/synonym matches stay reachable while total comparisons
+	// never exceed ftsCandidateLimit.
+	if !fullScan && !isDegradedEmbedder(s.embedder) && len(ids) < ftsCandidateLimit {
+		budget := ftsCandidateLimit - len(ids)
+		suppSQL := `SELECT doc_id, model_tag, dims, vec FROM memory_vectors WHERE dims = ? AND (? = '' OR model_tag = ?) AND doc_id NOT LIKE 'trig:%'`
+		suppArgs := []any{len(queryVec), wantTag, wantTag}
+		if len(ids) > 0 {
+			suppSQL += ` AND doc_id NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
+			for _, id := range ids {
+				suppArgs = append(suppArgs, id)
+			}
+		}
+		suppSQL += ` ORDER BY updated_at DESC LIMIT ?`
+		suppArgs = append(suppArgs, budget)
+		if srows, serr := s.db.QueryContext(ctx, suppSQL, suppArgs...); serr == nil {
+			_ = scanRows(srows, true)
+		}
 	}
 	// A vector-only candidate must still clear the cosine floor, or a single
 	// shared character would make every document look related. The fallback

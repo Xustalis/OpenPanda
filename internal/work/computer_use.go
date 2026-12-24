@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 var (
@@ -127,8 +129,9 @@ func (c *ComputerUseController) WithEphemeralScreen(
 		args = append(args, "--display", strings.TrimSpace(display))
 	}
 	cmd := exec.CommandContext(runCtx, c.ScreenBin, args...)
+	cmd.Env = filteredSubprocessEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("work: panda-screen failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("work: panda-screen failed: %w (%s)", err, security.Redact(strings.TrimSpace(string(out))))
 	}
 	data, err := os.ReadFile(tmpPath)
 	if err != nil {
@@ -155,6 +158,9 @@ func (c *ComputerUseController) ExecuteInput(
 	if !allowedInputVerbs[verb] {
 		return "", fmt.Errorf("%w: %q", ErrInvalidInputVerb, verb)
 	}
+	if verb == "type" && security.ClassifySensitivity(strings.Join(args, " ")) == security.SensitivityS0 {
+		return "", security.ErrS0Blocked
+	}
 	if c == nil || strings.TrimSpace(c.InputBin) == "" {
 		return "", errors.New("work: panda-input driver not found")
 	}
@@ -167,9 +173,11 @@ func (c *ComputerUseController) ExecuteInput(
 
 	fullArgs := append([]string{verb}, args...)
 	cmd := exec.CommandContext(runCtx, c.InputBin, fullArgs...)
+	cmd.Env = filteredSubprocessEnv()
 	out, err := cmd.CombinedOutput()
+	redacted := security.Redact(strings.TrimSpace(string(out)))
 	if err != nil {
-		return strings.TrimSpace(string(out)), fmt.Errorf("work: panda-input %s failed: %w (%s)", verb, err, strings.TrimSpace(string(out)))
+		return redacted, fmt.Errorf("work: panda-input %s failed: %w (%s)", verb, err, redacted)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return redacted, nil
 }

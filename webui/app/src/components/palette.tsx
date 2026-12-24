@@ -248,6 +248,7 @@ export function buildCommands(onLogout: () => void): Command[] {
     memory: 'memory knowledge graph store brain dreams topics daily projects',
     circle: 'circle peer notes group panda companions shares',
     autonomy: 'autonomy proactive tempo grants budget guardrails schedule',
+    'inbox:commitments': 'commitments promises waiting reply overdue ledger',
     settings: 'settings preferences config',
   }
   // The tabs 队列·任务·项目 absorbed still answer to their old names. The alias
@@ -272,7 +273,8 @@ export function buildCommands(onLogout: () => void): Command[] {
     team: 'users',
     memory: 'orbit',
     circle: 'message',
-    autonomy: 'sparkles',
+    autonomy: 'target',
+    'inbox:commitments': 'check',
     profile: 'user',
     settings: 'gear',
   }
@@ -308,10 +310,9 @@ export function buildCommands(onLogout: () => void): Command[] {
     { tab: 'models', key: 'settings.model', icon: 'cpu', alias: 'models model llm config ai' },
     { tab: 'team', key: 'nav.team', icon: 'users', alias: 'experimental team tasks collaboration enable disable' },
     { tab: 'policy', key: 'settings.policy', icon: 'shield', alias: 'policy security rules permissions' },
-    { tab: 'autonomy', key: 'nav.autonomy', icon: 'sparkles', alias: 'autonomy proactive tempo grants budget guardrails' },
-    { tab: 'commitments', key: 'nav.commitments', icon: 'check', alias: 'commitments promises waiting reply overdue ledger' },
+    { tab: 'autonomy', key: 'nav.autonomy', icon: 'target', alias: 'autonomy proactive tempo grants budget guardrails' },
     { tab: 'agents', key: 'settings.group.agents', icon: 'bot', alias: 'agents subagents roles execution limits' },
-    { tab: 'channels', key: 'settings.channels', icon: 'plug', alias: 'channels mobile weixin wechat feishu telegram qq dingtalk' },
+    { tab: 'channels', key: 'settings.channels', icon: 'message', alias: 'channels mobile weixin wechat feishu telegram qq dingtalk' },
     { tab: 'mcp', key: 'settings.mcp', icon: 'plug', alias: 'mcp tools servers integrations' },
     { tab: 'skills', key: 'nav.skills', icon: 'sparkles', alias: 'skills capabilities plugins tools hub import' },
     { tab: 'system', key: 'nav.system', icon: 'activity', alias: 'system status health audit metrics telemetry' },

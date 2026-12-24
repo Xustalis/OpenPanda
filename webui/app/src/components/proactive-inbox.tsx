@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { api, type AssistantCardPreviewFile, type ProactiveDiagnosticsResponse } from '../api/client'
-import { busSubscribeChange, useLocaleRerender } from '../hooks'
+import {
+  api,
+  type AssistantCardPreviewFile,
+  type AssistantIntent,
+  type ColliderProposal,
+  type ProactiveDiagnosticsResponse,
+  type SubPlanProposal,
+} from '../api/client'
+import { useAssistantChange, useLocaleRerender } from '../hooks'
 import { t } from '../i18n'
-import { navigate } from '../nav'
+import { navigate, type InboxTab } from '../nav'
+import { CommitmentLedgerView } from '../views/commitments.tsx'
+import { Icon } from './icons'
 import { toast, toastError } from './toast'
 import { openNotifications } from './notifications'
 import { silenceReasonText } from './proactive-reasons'
@@ -18,8 +27,10 @@ import { createInboxActions, groupCards, inboxSilenceReasons, parseWhy, type Inb
  *  the place that answers "why is it quiet?" with the same gates the sweep
  *  applies. Each card can be previewed, edited, accepted or dismissed, and
  *  expands to why it exists. */
-export function ProactiveInbox() {
+export function ProactiveInbox(props: { tab?: InboxTab }) {
   useLocaleRerender()
+  const activeTab: InboxTab =
+    props.tab === 'commitments' ? 'commitments' : props.tab === 'proposals' ? 'proposals' : 'cards'
   const actions = useMemo(() => createInboxActions(api), [])
   const [cards, setCards] = useState<InboxCard[]>([])
   const [loading, setLoading] = useState(true)
@@ -37,55 +48,52 @@ export function ProactiveInbox() {
   const [preview, setPreview] = useState<{ cardId: string; files: AssistantCardPreviewFile[]; name: string; content: string; binary?: boolean } | null>(null)
   const [why, setWhy] = useState<string | null>(null)
   const [diag, setDiag] = useState<ProactiveDiagnosticsResponse | null>(null)
+  const [intents, setIntents] = useState<AssistantIntent[]>([])
+  const [colliderProps, setColliderProps] = useState<ColliderProposal[]>([])
+  const [subplans, setSubplans] = useState<SubPlanProposal[]>([])
+  const [newIntentTitle, setNewIntentTitle] = useState('')
+  const [intentBusy, setIntentBusy] = useState(false)
+  const [proposalBusy, setProposalBusy] = useState('')
   const captureRef = useRef<HTMLInputElement>(null)
-  const moreRef = useRef<HTMLDetailsElement>(null)
   const aliveRef = useRef(true)
+  const reqSeq = useRef(0)
 
   async function load() {
+    const seq = ++reqSeq.current
     try {
       const [pulse, diagnostics] = await Promise.all([
         api.assistantPulse(),
         api.assistantProactiveDiagnostics().catch(() => null),
       ])
-      if (!aliveRef.current) return
+      if (!aliveRef.current || seq !== reqSeq.current) return
       setLoadError('')
       setCards([...(pulse.cards ?? []), ...(pulse.resolved_cards ?? [])])
       setPaused(pulse.paused)
       setDiag(diagnostics)
+      setIntents(pulse.intents ?? [])
+      setColliderProps(pulse.collider_proposals ?? [])
+      setSubplans(pulse.subplans ?? [])
     } catch (err) {
-      if (aliveRef.current) {
+      if (aliveRef.current && seq === reqSeq.current) {
         setLoadError(err instanceof Error ? err.message : String(err))
         toastError(err)
       }
     } finally {
-      if (aliveRef.current) setLoading(false)
+      if (aliveRef.current && seq === reqSeq.current) setLoading(false)
     }
   }
 
   useEffect(() => {
     aliveRef.current = true
     void load()
-    let lastAsst: string | undefined
-    const stop = busSubscribeChange((ev) => {
-      if (ev.kinds.includes('reconnect')) {
-        lastAsst = ev.assistantFP
-        void load()
-        return
-      }
-      if (lastAsst === undefined) {
-        lastAsst = ev.assistantFP
-        return
-      }
-      if (ev.assistantFP !== lastAsst) {
-        lastAsst = ev.assistantFP
-        void load()
-      }
-    })
     return () => {
       aliveRef.current = false
-      stop()
     }
   }, [])
+
+  useAssistantChange(() => {
+    void load()
+  })
 
   const groups = groupCards(cards, Math.floor(Date.now() / 1000))
 
@@ -117,15 +125,237 @@ export function ProactiveInbox() {
   const blocking = inboxSilenceReasons(diag)
 
   return (
-    <section class="memory-page">
+    <section class="memory-page inbox-page">
       <header class="memory-head">
+        <Icon name="bell" size={16} class="memory-head-icon" />
         <h1 class="memory-head-title">{t('inbox.title')}</h1>
         <p class="memory-head-meta">{t('inbox.subtitle')}</p>
-        <button type="button" class="btn small ghost" onClick={() => navigate({ view: 'sessions', id: null })}>
-          {t('inbox.backToChat')}
-        </button>
+        <div class="memory-head-tools">
+          <button type="button" class="btn small ghost inbox-back-btn" onClick={() => navigate({ view: 'sessions', id: null })}>
+            <Icon name="arrow-left" size={14} />
+            {t('inbox.backToChat')}
+          </button>
+        </div>
       </header>
 
+      <div class="segmented inbox-tabs" role="tablist" aria-label={t('inbox.title')}>
+        <button
+          id="inbox-tab-cards"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'cards'}
+          aria-controls="inbox-panel"
+          class={`seg${activeTab === 'cards' ? ' on' : ''}`}
+          onClick={() => navigate({ view: 'inbox', tab: 'cards' }, true)}
+        >
+          <Icon name="sparkles" size={14} />
+          {t('inbox.tabCards')}
+        </button>
+        <button
+          id="inbox-tab-commitments"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'commitments'}
+          aria-controls="inbox-panel"
+          class={`seg${activeTab === 'commitments' ? ' on' : ''}`}
+          onClick={() => navigate({ view: 'inbox', tab: 'commitments' }, true)}
+        >
+          <Icon name="list-checks" size={14} />
+          {t('nav.commitments')}
+        </button>
+        <button
+          id="inbox-tab-proposals"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'proposals'}
+          aria-controls="inbox-panel"
+          class={`seg${activeTab === 'proposals' ? ' on' : ''}`}
+          onClick={() => navigate({ view: 'inbox', tab: 'proposals' }, true)}
+        >
+          <Icon name="orbit" size={14} />
+          {t('inbox.tabProposals')}
+        </button>
+      </div>
+
+      <div
+        id="inbox-panel"
+        class="inbox-panel"
+        key={activeTab}
+        role="tabpanel"
+        aria-labelledby={
+          activeTab === 'commitments'
+            ? 'inbox-tab-commitments'
+            : activeTab === 'proposals'
+              ? 'inbox-tab-proposals'
+              : 'inbox-tab-cards'
+        }
+      >
+      {activeTab === 'commitments' ? (
+        <CommitmentLedgerView />
+      ) : activeTab === 'proposals' ? (
+        <div class="memory-overview">
+          <div class="card memory-card">
+            <div class="memory-card-head">
+              <span class="memory-card-name">{t('inbox.intentsTitle', { n: intents.length })}</span>
+            </div>
+            <form
+              class="memory-search-bar"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const title = newIntentTitle.trim()
+                if (!title || intentBusy) return
+                setIntentBusy(true)
+                void run(
+                  () => api.assistantCreateIntent({ title, kind: 'concern', horizon: 'month' }),
+                  () => { setNewIntentTitle(''); toast(t('inbox.saved'), 'success') },
+                ).finally(() => { if (aliveRef.current) setIntentBusy(false) })
+              }}
+            >
+              <input
+                type="text"
+                class="input"
+                value={newIntentTitle}
+                disabled={intentBusy}
+                placeholder={t('inbox.intentPlaceholder')}
+                onInput={(e) => setNewIntentTitle((e.target as HTMLInputElement).value)}
+              />
+              <button type="submit" class="btn small primary" disabled={intentBusy || !newIntentTitle.trim()}>
+                {t('inbox.intentCreate')}
+              </button>
+            </form>
+            {intents.length === 0 ? (
+              <p class="dim memory-empty">{t('inbox.intentsEmpty')}</p>
+            ) : (
+              <ul class="memory-entries">
+                {intents.map((it) => (
+                  <li key={it.id} class="memory-entry">
+                    <div class="memory-entry-main">
+                      <span class="memory-entry-text">{it.title}</span>
+                      <div class="memory-org-meta">
+                        <span class="memory-fact-category">{t(`inbox.intentKind.${it.kind}`, it.kind)}</span>
+                        <span class="memory-fact-category">{t(`inbox.intentStatus.${it.status}`, it.status)}</span>
+                      </div>
+                    </div>
+                    <span class="memory-entry-actions">
+                      {it.kind === 'concern' && (
+                        <button
+                          type="button"
+                          class="btn small"
+                          disabled={proposalBusy !== ''}
+                          onClick={() => {
+                            setProposalBusy(it.id)
+                            void run(() => api.assistantUpdateIntent(it.id, { action: 'promote' }), () => toast(t('inbox.saved'), 'success'))
+                              .finally(() => { if (aliveRef.current) setProposalBusy('') })
+                          }}
+                        >
+                          {t('inbox.intentPromote')}
+                        </button>
+                      )}
+                      {it.status !== 'archived' && (
+                        <button
+                          type="button"
+                          class="btn small ghost"
+                          disabled={proposalBusy !== ''}
+                          onClick={() => {
+                            setProposalBusy(it.id)
+                            void run(() => api.assistantUpdateIntent(it.id, { action: 'archive' }), () => toast(t('inbox.saved'), 'success'))
+                              .finally(() => { if (aliveRef.current) setProposalBusy('') })
+                          }}
+                        >
+                          {t('inbox.intentArchive')}
+                        </button>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div class="card memory-card">
+            <div class="memory-card-head">
+              <span class="memory-card-name">{t('inbox.colliderTitle', { n: colliderProps.length })}</span>
+            </div>
+            {colliderProps.length === 0 ? (
+              <p class="dim memory-empty">{t('inbox.colliderEmpty')}</p>
+            ) : (
+              <ul class="memory-entries">
+                {colliderProps.map((cp) => (
+                  <li key={cp.proposal_id} class="memory-entry">
+                    <div class="memory-entry-main">
+                      <span class="memory-entry-text">{cp.insight_md}</span>
+                      <div class="memory-org-meta">
+                        <span class="memory-fact-category">{Math.round((cp.confidence || 0) * 100)}%</span>
+                        <span class="memory-fact-category">{t(`inbox.cardStatus.${cp.status}`, cp.status)}</span>
+                      </div>
+                    </div>
+                    {cp.status === 'pending' && (
+                      <span class="memory-entry-actions">
+                        <button
+                          type="button"
+                          class="btn small primary"
+                          disabled={proposalBusy !== ''}
+                          onClick={() => {
+                            setProposalBusy(cp.proposal_id)
+                            void run(() => api.resolveColliderProposal(cp.proposal_id, 'accept'), () => toast(t('inbox.saved'), 'success'))
+                              .finally(() => { if (aliveRef.current) setProposalBusy('') })
+                          }}
+                        >
+                          {t('inbox.accept')}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn small ghost"
+                          disabled={proposalBusy !== ''}
+                          onClick={() => {
+                            setProposalBusy(cp.proposal_id)
+                            void run(() => api.resolveColliderProposal(cp.proposal_id, 'dismiss'), () => toast(t('inbox.saved'), 'success'))
+                              .finally(() => { if (aliveRef.current) setProposalBusy('') })
+                          }}
+                        >
+                          {t('inbox.dismiss')}
+                        </button>
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {subplans.length > 0 && (
+            <div class="card memory-card">
+              <div class="memory-card-head">
+                <span class="memory-card-name">{t('inbox.subplansTitle', { n: subplans.length })}</span>
+              </div>
+              <ul class="memory-entries">
+                {subplans.map((sp) => (
+                  <li key={sp.proposal_id} class="memory-entry">
+                    <div class="memory-entry-main">
+                      <span class="memory-entry-text">{sp.sub_plan?.Goal || (sp.anchor_stage ? `${sp.parent_plan_id} · ${sp.anchor_stage}` : sp.parent_plan_id)}</span>
+                      {sp.rationale && <p class="inbox-card-summary dim">{sp.rationale}</p>}
+                    </div>
+                    <span class="memory-entry-actions">
+                      <button
+                        type="button"
+                        class="btn small ghost"
+                        disabled={proposalBusy !== ''}
+                        onClick={() => {
+                          setProposalBusy(sp.proposal_id)
+                          void run(() => api.rejectSubPlan(sp.proposal_id), () => toast(t('inbox.saved'), 'success'))
+                            .finally(() => { if (aliveRef.current) setProposalBusy('') })
+                        }}
+                      >
+                        {t('inbox.dismiss')}
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      ) : (
       <div class="memory-overview">
         <div class="card memory-card">
           <div class="memory-card-head">
@@ -151,7 +381,8 @@ export function ProactiveInbox() {
           <div class="inbox-status-body">
           {diag ? (
             <>
-              <p class={diag.diagnostics.can_speak ? 'inbox-status ready' : 'inbox-status'}>
+              <p class={`inbox-status${paused ? ' paused' : diag.diagnostics.can_speak ? ' ready' : ''}`}>
+                <span class="inbox-status-dot" aria-hidden="true" />
                 {diag.diagnostics.can_speak ? t('inbox.statusReady') : t('inbox.statusSilent')}
               </p>
               {blocking.length > 0 && (
@@ -169,7 +400,7 @@ export function ProactiveInbox() {
                   type="button"
                   class="btn small"
                   onClick={() => {
-                    if (moreRef.current) moreRef.current.open = true
+                    captureRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
                     captureRef.current?.focus()
                   }}
                 >
@@ -200,7 +431,12 @@ export function ProactiveInbox() {
               </button>
             </div>
           ) : groups.pending.length === 0 ? (
-            <p class="dim memory-empty">{t('inbox.empty')}</p>
+            <div class="inbox-empty">
+              <span class="inbox-empty-mark" aria-hidden="true">
+                <Icon name="sparkles" size={16} />
+              </span>
+              <p class="dim">{t('inbox.empty')}</p>
+            </div>
           ) : (
             <ul class="memory-entries">
               {groups.pending.map((card) => {
@@ -212,7 +448,7 @@ export function ProactiveInbox() {
                     <span class="memory-entry-text">{card.title}</span>
                     {card.summary && <p class="inbox-card-summary dim">{card.summary}</p>}
                     <div class="memory-org-meta">
-                      <span class="memory-fact-category">{card.kind}</span>
+                      <span class="memory-fact-category">{t(`inbox.cardKind.${card.kind}`, card.kind)}</span>
                     </div>
                   </div>
                   <span class="memory-entry-actions">
@@ -227,7 +463,35 @@ export function ProactiveInbox() {
                     <button
                       type="button"
                       class="btn small ghost"
-                      disabled={ratingBusy !== ''}
+                      disabled={busy || actionBusy !== ''}
+                      title={t('inbox.snooze1h')}
+                      onClick={() => {
+                        setActionBusy(card.card_id)
+                        void run(() => actions.snooze(card.card_id, 3600), () => {
+                          toast(t('inbox.snoozed'), 'success')
+                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
+                      }}
+                    >
+                      {t('inbox.snooze1h')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small ghost"
+                      disabled={busy || actionBusy !== ''}
+                      title={t('inbox.snooze1d')}
+                      onClick={() => {
+                        setActionBusy(card.card_id)
+                        void run(() => actions.snooze(card.card_id, 86400), () => {
+                          toast(t('inbox.snoozed'), 'success')
+                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
+                      }}
+                    >
+                      {t('inbox.snooze1d')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small ghost"
+                      disabled={ratingBusy !== '' || actionBusy !== ''}
                       onClick={() => {
                         setRatingBusy(card.card_id)
                         void run(() => actions.rateIdea(card.card_id, true), () => {
@@ -241,7 +505,7 @@ export function ProactiveInbox() {
                     <button
                       type="button"
                       class="btn small ghost"
-                      disabled={ratingBusy !== ''}
+                      disabled={ratingBusy !== '' || actionBusy !== ''}
                       onClick={() => {
                         setRatingBusy(card.card_id)
                         void run(() => actions.rateIdea(card.card_id, false), () => {
@@ -355,7 +619,7 @@ export function ProactiveInbox() {
                 <li key={card.card_id} class="memory-entry">
                   <div class="memory-entry-main">
                     <span class="memory-entry-text">{card.title}</span>
-                    <div class="memory-org-meta"><span class="memory-fact-category">{card.status}</span></div>
+                    <div class="memory-org-meta"><span class="memory-fact-category">{t(`inbox.cardStatus.${card.status}`, card.status)}</span></div>
                   </div>
                 </li>
               ))}
@@ -363,8 +627,10 @@ export function ProactiveInbox() {
           </div>
         )}
 
-        <details ref={moreRef} class="panel-card inbox-more">
-          <summary>{t('inbox.more')}</summary>
+        <div class="card memory-card">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('inbox.capture')}</span>
+          </div>
           <form
             class="memory-search-bar"
             onSubmit={(e) => {
@@ -393,6 +659,10 @@ export function ProactiveInbox() {
               {t('inbox.captureSend')}
             </button>
           </form>
+        </div>
+
+        <details class="panel-card inbox-more">
+          <summary>{t('inbox.more')}</summary>
           <form
             class="memory-search-bar"
             onSubmit={(e) => {
@@ -421,6 +691,8 @@ export function ProactiveInbox() {
             </button>
           </form>
         </details>
+      </div>
+      )}
       </div>
     </section>
   )

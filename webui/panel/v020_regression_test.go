@@ -160,3 +160,98 @@ func TestAssistantSensoryScanRejectsTempoOffAndGrantRejectsNegativeTTL(t *testin
 		t.Fatalf("negative ttl_hours grant: got %d, want 400 (%s)", grantRec.Code, grantRec.Body.String())
 	}
 }
+
+func TestAssistantMemoryCreateUpdateSearchAndVaultDocs(t *testing.T) {
+	db := testdb.Open(t)
+	tmp := t.TempDir()
+	cfg := &config.Config{}
+	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+	cfg.Storage.DBPath = filepath.Join(tmp, "openpanda.db")
+	h := &handler{db: db, cfg: cfg}
+
+	// Create two distinct entries in the same category and verify neither overwrites the other.
+	create := func(content, category, subject, vis string) string {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"content": content, "category": category, "subject": subject, "visibility": vis,
+		})
+		rec := httptest.NewRecorder()
+		h.assistantCreateFact(rec, httptest.NewRequest(http.MethodPost, "/api/assistant/memory/facts", bytes.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create %q failed: %d %s", content, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Fact struct {
+				FactID string `json:"fact_id"`
+			} `json:"fact"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Fact.FactID == "" {
+			t.Fatalf("decode created fact: %v %s", err, rec.Body.String())
+		}
+		return out.Fact.FactID
+	}
+
+	id1 := create("Prefer dark theme", "preferences", "user", "personal_circle")
+	_ = create("Prefer concise Chinese answers", "preferences", "user", "personal_circle")
+	_ = create("Project backend uses Go and SQLite", "projects", "project:openpanda", "personal_circle")
+
+	// Update keeps vector present (re-embedded instead of permanently deleted).
+	updBody, _ := json.Marshal(map[string]any{"content": "Prefer warm light theme", "visibility": "personal_circle"})
+	updReq := httptest.NewRequest(http.MethodPut, "/api/assistant/memory/facts/"+id1, bytes.NewReader(updBody))
+	updReq.SetPathValue("id", id1)
+	updRec := httptest.NewRecorder()
+	h.assistantUpdateFact(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	var vecCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_vectors WHERE doc_id = ?`, id1).Scan(&vecCnt); err != nil || vecCnt != 1 {
+		t.Fatalf("expected refreshed vector row after update, got %d err=%v", vecCnt, err)
+	}
+
+	// Search returns structured kind/subject/editable/deletable fields.
+	searchRec := httptest.NewRecorder()
+	h.assistantMemorySearch(searchRec, httptest.NewRequest(http.MethodGet, "/api/assistant/memory/search?q=SQLite", nil))
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("search failed: %d %s", searchRec.Code, searchRec.Body.String())
+	}
+	var searchOut struct {
+		Hits []struct {
+			Kind      string `json:"kind"`
+			Subject   string `json:"subject"`
+			Editable  bool   `json:"editable"`
+			Deletable bool   `json:"deletable"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(searchRec.Body.Bytes(), &searchOut); err != nil || len(searchOut.Hits) == 0 {
+		t.Fatalf("expected search hit, got err=%v body=%s", err, searchRec.Body.String())
+	}
+	if searchOut.Hits[0].Kind != "entry" || searchOut.Hits[0].Subject != "project:openpanda" || !searchOut.Hits[0].Editable || !searchOut.Hits[0].Deletable {
+		t.Fatalf("unexpected hit metadata: %+v", searchOut.Hits[0])
+	}
+
+	// Vault listing includes profile files, NARRATIVE.md, MEMORY.md, and project files.
+	vaultRec := httptest.NewRecorder()
+	h.assistantVault(vaultRec, httptest.NewRequest(http.MethodGet, "/api/assistant/vault", nil))
+	if vaultRec.Code != http.StatusOK {
+		t.Fatalf("vault failed: %d %s", vaultRec.Code, vaultRec.Body.String())
+	}
+	var vaultOut struct {
+		Docs []struct {
+			RelPath string `json:"rel_path"`
+			Group   string `json:"group"`
+		} `json:"docs"`
+	}
+	if err := json.Unmarshal(vaultRec.Body.Bytes(), &vaultOut); err != nil {
+		t.Fatalf("decode vault docs: %v", err)
+	}
+	have := map[string]bool{}
+	for _, d := range vaultOut.Docs {
+		have[d.RelPath] = true
+	}
+	for _, want := range []string{"profile/USER.md", "profile/NARRATIVE.md", "MEMORY.md", "projects/openpanda/MEMORY.md"} {
+		if !have[want] {
+			t.Fatalf("expected vault docs to include %s, got %+v", want, vaultOut.Docs)
+		}
+	}
+}

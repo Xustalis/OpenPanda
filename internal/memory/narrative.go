@@ -456,8 +456,15 @@ func (v *Vault) WriteNarrativeCAS(expectedSHA256, content, sourceHash, generated
 	if security.ClassifySensitivity(content) == security.SensitivityS0 {
 		return NarrativeDoc{}, security.ErrS0Blocked
 	}
-	if err := v.EnsureScaffold(); err != nil {
+	release, err := lockRoot(v.root)
+	if err != nil {
 		return NarrativeDoc{}, err
+	}
+	defer release()
+	if sym, serr := hasVaultSymlinkSegment(v.root, narrativeFileName); serr != nil {
+		return NarrativeDoc{}, serr
+	} else if sym {
+		return NarrativeDoc{}, ErrVaultSymlink
 	}
 	p := v.narrativePath()
 	existing, err := os.ReadFile(p)
@@ -470,26 +477,26 @@ func (v *Vault) WriteNarrativeCAS(expectedSHA256, content, sourceHash, generated
 	}
 	now := v.now().Unix()
 	rendered := renderNarrativeFile(content, sourceHash, generatedBy, userEdited, now)
-	if expectedSHA256 != "" && curHash != "" && expectedSHA256 != curHash {
+	if expectedSHA256 != "" && expectedSHA256 != curHash {
 		ts := v.now().UTC().Format("20060102T150405Z")
 		conflictPath := strings.TrimSuffix(p, ".md") + ".conflict-" + ts + ".md"
-		_ = os.WriteFile(conflictPath, []byte(rendered), 0o600)
-		return NarrativeDoc{
-			Path:        conflictPath,
+		doc := NarrativeDoc{
 			Content:     strings.TrimSpace(content),
 			SHA256:      sha256Hex([]byte(rendered)),
 			SourceHash:  sourceHash,
 			UserEdited:  userEdited,
 			GeneratedBy: generatedBy,
 			UpdatedAt:   now,
-		}, ErrVaultConflict
+		}
+		if werr := os.WriteFile(conflictPath, []byte(rendered), 0o600); werr == nil {
+			doc.Path = conflictPath
+		}
+		return doc, ErrVaultConflict
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, []byte(rendered), 0o600); err != nil {
+	if err := v.EnsureScaffold(); err != nil {
 		return NarrativeDoc{}, err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeFileUniqueTemp(p, []byte(rendered), 0o600); err != nil {
 		return NarrativeDoc{}, err
 	}
 	return NarrativeDoc{

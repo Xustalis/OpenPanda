@@ -232,18 +232,6 @@
   border-bottom: 0;
 }
 
-/* streaming cursor + status */
-
-
-
-@keyframes blink {
-  50% {
-    opacity: 0;
-  }
-}
-
-
-
 /* The .spinner primitive and @keyframes spin live in components.css. Views
    used to redefine both here; because components is imported first, the
    second definition silently won and the token-based one was dead code. */

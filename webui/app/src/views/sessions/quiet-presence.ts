@@ -50,7 +50,6 @@ export function resolvePartnerViewportMode(
   if (historyRevealed) return 'history_revealed'
   const unread = session.unread_count ?? 0
   if (unread <= 0) return 'quiet_presence'
-  if (unread === 1) return 'proactive_arrival'
   return 'proactive_arrival'
 }
 

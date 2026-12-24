@@ -9,6 +9,7 @@ package defense
 import (
 	"errors"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -144,14 +145,14 @@ func TierFromCommand(command string, args ...string) int {
 		// An encoded program cannot be read, so it is graded by what it could
 		// hold. Checked before codeArg because the value that would return is the
 		// base64 blob itself, which scans clean.
-		if hasEncodedCodeFlag(args) {
+		if (command == "powershell" || command == "pwsh") && hasEncodedCodeFlag(args) {
 			return TierIrreversible
 		}
 		if code := codeArg(flags, args); code != "" {
 			if codeEscalates(code) {
 				return TierIrreversible
 			}
-		} else if pos := firstPositional(args); pos != "" {
+		} else if pos := firstPositionalFor(command, args); pos != "" {
 			// No code flag, but a positional argument. For awk and friends that
 			// argument *is* the program, so scan it; for a shell it is a script
 			// path, which scans clean and stays Tier 1.
@@ -590,14 +591,15 @@ func codeSegments(lower string) []string {
 	return append(out, lower[start:])
 }
 
-// hasEncodedCodeFlag reports whether an interpreter was handed a base64-encoded
-// program (PowerShell's -EncodedCommand and its abbreviations). Matched
-// case-insensitively and by prefix, since -enc, -encod and -EncodedCommand are
-// all accepted by pwsh.
+// hasEncodedCodeFlag reports whether PowerShell was handed a base64-encoded
+// program (-e, -ec, -en, -enc, -EncodedCommand and its prefixes). Matched
+// case-insensitively and only called for powershell/pwsh so -e on perl/node/
+// ruby/mysql continues to scan as inline code.
 func hasEncodedCodeFlag(args []string) bool {
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") || strings.HasPrefix(a, "/") {
-			if strings.HasPrefix(strings.ToLower(strings.TrimLeft(a, "-/")), "enc") {
+			t := strings.ToLower(strings.TrimLeft(a, "-/"))
+			if t == "e" || t == "ec" || t == "en" || strings.HasPrefix(t, "enc") {
 				return true
 			}
 		}
@@ -805,101 +807,105 @@ var opaqueWrappers = map[string]bool{
 // those are gone: `npm install`, `npm run build` and `go run ./...` run
 // unattended. find -exec IS classified — but on the embedded payload, not the
 // find name (see TierFromCommand).
-var commandArgRisks = map[string]func(args []string) bool{
-	// sed -i rewrites the file in place; without a backup suffix the original
-	// content is gone. Plain sed only writes to stdout.
-	"sed": hasAnyShortFlagPrefix("-i", "--in-place"),
-	// rsync --delete makes the destination mirror the source, deleting whatever
-	// the source no longer has.
-	"rsync": hasAnyArg("--delete", "--delete-after", "--delete-before", "--delete-during", "--del"),
-	// git: only the forms that destroy work no reflog or remote still holds.
-	"git": func(args []string) bool { return gitArgsIrreversible(args) },
-	// curl/wget: a fetch to stdout is Tier 1 (a pipe into a shell is gated by
-	// the opacity patterns); a download saved to a path is Tier 2, because the
-	// bytes are opaque to this classifier and the next step is usually to run
-	// them. See downloadWritesFile for the flag forms.
-	"curl": downloadWritesFile,
-	"wget": downloadWritesFile,
+var commandArgRisks map[string]func(args []string) bool
 
-	// The next group is the "recoverable verb, unrecoverable form" set the
-	// policy comment warns about. cp/chmod/chown/mv/ln/tee/kill are routine and
-	// stay Tier 1 for ordinary arguments — a node that must ask before it can
-	// copy a file is useless. What is NOT routine is aiming them at the paths
-	// the operating system itself needs, or at init: overwriting /etc/passwd,
-	// chmod -R 000 /, or kill -9 1 leaves a machine no later command can fix,
-	// which is exactly the Tier 2 test. Each scanner below is written to fire on
-	// that form and only that form.
-	"cp":      writesSystemPath,
-	"mv":      moveTouchesSystemPath,
-	"install": installEscalates,
-	"ln":      linkOverwritesSystemPath,
-	"tee":     writesSystemPath,
-	"chmod":   chmodEscalates,
-	"chown":   recursiveOnSystemPath,
-	"chgrp":   recursiveOnSystemPath,
-	"kill":    killsInitOrEverything,
-	"killall": killsInitOrEverything,
-	"pkill":   killsInitOrEverything,
+func init() {
+	commandArgRisks = map[string]func(args []string) bool{
+		// sed -i rewrites the file in place; without a backup suffix the original
+		// content is gone. Plain sed only writes to stdout.
+		"sed": hasAnyShortFlagPrefix("-i", "--in-place"),
+		// rsync --delete makes the destination mirror the source, deleting whatever
+		// the source no longer has.
+		"rsync": hasAnyArg("--delete", "--delete-after", "--delete-before", "--delete-during", "--del"),
+		// git: only the forms that destroy work no reflog or remote still holds.
+		"git": func(args []string) bool { return gitArgsIrreversible(args) },
+		// curl/wget: a fetch to stdout is Tier 1 (a pipe into a shell is gated by
+		// the opacity patterns); a download saved to a path is Tier 2, because the
+		// bytes are opaque to this classifier and the next step is usually to run
+		// them. See downloadWritesFile for the flag forms.
+		"curl": downloadWritesFile,
+		"wget": downloadWritesFile,
 
-	// ssh's payload is a remote command line the positional scan never
-	// reaches, plus -o ProxyCommand which executes LOCALLY. Both get the
-	// code-level scan.
-	"ssh": sshArgsIrreversible,
-	// find: -delete removes with no copy; -exec/-execdir/-ok/-okdir embed a
-	// whole command — extracted and classified by findExecPayloads at the top
-	// of TierFromCommand; the residual risk here stays -delete.
-	"find": hasAnyArg("-delete"),
-	// crontab: -r wipes the table with no copy; -e execs $EDITOR through a
-	// shell (an injected EDITOR is arbitrary code); a positional operand
-	// replaces the installed table outright.
-	"crontab": crontabArgsIrreversible,
-	// Container CLIs: containers, images and volumes carry state no later
-	// command recreates — rm/rmi and the prune family are the irreversible
-	// forms. docker/podman/nerdctl share the subcommand shape.
-	"docker":    dockerArgsIrreversible,
-	"podman":    dockerArgsIrreversible,
-	"nerdctl":   dockerArgsIrreversible,
-	"kubectl":   kubectlArgsIrreversible,
-	"oc":        kubectlArgsIrreversible,
-	"helm":      helmArgsIrreversible,
-	"terraform": terraformArgsIrreversible,
-	"tofu":      terraformArgsIrreversible,
-	"pulumi":    pulumiArgsIrreversible,
-	// vagrant destroy deletes the VM and its disk image.
-	"vagrant": subcommandIn("destroy"),
-	// Filesystem/volume managers: destroying a zfs dataset, a zpool, a btrfs
-	// subvolume or an encrypted volume's header is disk-level data loss.
-	"zfs":        subcommandIn("destroy"),
-	"zpool":      subcommandIn("destroy", "labelclear"),
-	"btrfs":      btrfsArgsIrreversible,
-	"nvme":       subcommandIn("format", "sanitize"),
-	"cryptsetup": subcommandIn("luksFormat", "erase", "reencrypt"),
-	// launchctl bootout ends whole sessions/domains; reboot/shutdown are the
-	// launchd spellings of the same power verbs.
-	"launchctl": subcommandIn("bootout", "reboot", "shutdown"),
-	// pmset sleepnow drops the machine's availability; scheduled power-downs
-	// hide the same inside a second positional.
-	"pmset": pmsetArgsIrreversible,
-	// machinectl shell/login cross the container boundary into another
-	// context's privileges.
-	"machinectl": subcommandIn("shell"),
-	// Network plumbing: deleting or flushing links/addresses/routes/namespaces
-	// is an availability loss — the node stops answering its own peers.
-	"ip":        ipArgsIrreversible,
-	"ifconfig":  ifconfigArgsIrreversible,
-	"iptables":  hasAnyArg("-F", "-X", "--flush"),
-	"ip6tables": hasAnyArg("-F", "-X", "--flush"),
-	"nft":       subcommandIn("flush"),
-	"pfctl":     hasAnyArg("-F", "-a"),
-	// Database clients whose destructive statement arrives as positionals or
-	// an opaque input file rather than a -c/-e flag.
-	"sqlite3":   sqliteArgsIrreversible,
-	"sqlite":    sqliteArgsIrreversible,
-	"redis-cli": redisArgsIrreversible,
-	// tmux send-keys / screen -X stuff inject keystrokes into a live terminal
-	// — command execution inside a context this classifier cannot see at all.
-	"tmux":   tmuxArgsIrreversible,
-	"screen": screenArgsIrreversible,
+		// The next group is the "recoverable verb, unrecoverable form" set the
+		// policy comment warns about. cp/chmod/chown/mv/ln/tee/kill are routine and
+		// stay Tier 1 for ordinary arguments — a node that must ask before it can
+		// copy a file is useless. What is NOT routine is aiming them at the paths
+		// the operating system itself needs, or at init: overwriting /etc/passwd,
+		// chmod -R 000 /, or kill -9 1 leaves a machine no later command can fix,
+		// which is exactly the Tier 2 test. Each scanner below is written to fire on
+		// that form and only that form.
+		"cp":      writesSystemPath,
+		"mv":      moveTouchesSystemPath,
+		"install": installEscalates,
+		"ln":      linkOverwritesSystemPath,
+		"tee":     writesSystemPath,
+		"chmod":   chmodEscalates,
+		"chown":   recursiveOnSystemPath,
+		"chgrp":   recursiveOnSystemPath,
+		"kill":    killsInitOrEverything,
+		"killall": killsInitOrEverything,
+		"pkill":   killsInitOrEverything,
+
+		// ssh's payload is a remote command line the positional scan never
+		// reaches, plus -o ProxyCommand which executes LOCALLY. Both get the
+		// code-level scan.
+		"ssh": sshArgsIrreversible,
+		// find: -delete removes with no copy; -exec/-execdir/-ok/-okdir embed a
+		// whole command — extracted and classified by findExecPayloads at the top
+		// of TierFromCommand; the residual risk here stays -delete.
+		"find": hasAnyArg("-delete"),
+		// crontab: -r wipes the table with no copy; -e execs $EDITOR through a
+		// shell (an injected EDITOR is arbitrary code); a positional operand
+		// replaces the installed table outright.
+		"crontab": crontabArgsIrreversible,
+		// Container CLIs: containers, images and volumes carry state no later
+		// command recreates — rm/rmi and the prune family are the irreversible
+		// forms. docker/podman/nerdctl share the subcommand shape.
+		"docker":    dockerArgsIrreversible,
+		"podman":    dockerArgsIrreversible,
+		"nerdctl":   dockerArgsIrreversible,
+		"kubectl":   kubectlArgsIrreversible,
+		"oc":        kubectlArgsIrreversible,
+		"helm":      helmArgsIrreversible,
+		"terraform": terraformArgsIrreversible,
+		"tofu":      terraformArgsIrreversible,
+		"pulumi":    pulumiArgsIrreversible,
+		// vagrant destroy deletes the VM and its disk image.
+		"vagrant": subcommandIn("destroy"),
+		// Filesystem/volume managers: destroying a zfs dataset, a zpool, a btrfs
+		// subvolume or an encrypted volume's header is disk-level data loss.
+		"zfs":        subcommandIn("destroy"),
+		"zpool":      subcommandIn("destroy", "labelclear"),
+		"btrfs":      btrfsArgsIrreversible,
+		"nvme":       subcommandIn("format", "sanitize"),
+		"cryptsetup": subcommandIn("luksFormat", "erase", "reencrypt"),
+		// launchctl bootout ends whole sessions/domains; reboot/shutdown are the
+		// launchd spellings of the same power verbs.
+		"launchctl": subcommandIn("bootout", "reboot", "shutdown"),
+		// pmset sleepnow drops the machine's availability; scheduled power-downs
+		// hide the same inside a second positional.
+		"pmset": pmsetArgsIrreversible,
+		// machinectl shell/login cross the container boundary into another
+		// context's privileges.
+		"machinectl": subcommandIn("shell"),
+		// Network plumbing: deleting or flushing links/addresses/routes/namespaces
+		// is an availability loss — the node stops answering its own peers.
+		"ip":        ipArgsIrreversible,
+		"ifconfig":  ifconfigArgsIrreversible,
+		"iptables":  hasAnyArg("-F", "-X", "--flush"),
+		"ip6tables": hasAnyArg("-F", "-X", "--flush"),
+		"nft":       subcommandIn("flush"),
+		"pfctl":     hasAnyArg("-F", "-a"),
+		// Database clients whose destructive statement arrives as positionals or
+		// an opaque input file rather than a -c/-e flag.
+		"sqlite3":   sqliteArgsIrreversible,
+		"sqlite":    sqliteArgsIrreversible,
+		"redis-cli": redisArgsIrreversible,
+		// tmux send-keys / screen -X stuff inject keystrokes into a live terminal
+		// — command execution inside a context this classifier cannot see at all.
+		"tmux":   tmuxArgsIrreversible,
+		"screen": screenArgsIrreversible,
+	}
 }
 
 // gitArgsIrreversible reports whether a git invocation is one of the forms that
@@ -916,15 +922,24 @@ func gitArgsIrreversible(args []string) bool {
 	force := hasAnyArg("-f", "--force")(args)
 	switch sub {
 	case "push":
-		// A force push overwrites a branch other machines have; their commits are
-		// only in their own reflogs, if they still exist at all.
-		return force
+		// A force push (including --force-with-lease / +refspec) overwrites
+		// history other machines hold.
+		if hasShortFlag(args, "f") || hasAnyArg("--force", "--force-with-lease", "--force-if-includes")(args) {
+			return true
+		}
+		for _, p := range pos[1:] {
+			if strings.HasPrefix(p, "+") {
+				return true
+			}
+		}
+		return false
 	case "reset":
 		// --hard discards uncommitted work in the tree; nothing holds a copy.
 		return hasAnyArg("--hard")(args)
 	case "clean":
-		// -f/-x removes untracked files, which by definition are in no commit.
-		return force || hasAnyArg("-x", "-fd", "-fdx", "-ffd")(args)
+		// -f/-x (including any short-flag cluster like -df, -fdx, -xdf)
+		// removes untracked files, which by definition are in no commit.
+		return hasShortFlag(args, "f") || hasShortFlag(args, "x") || hasAnyArg("--force")(args)
 	case "checkout", "restore":
 		// Path forms ("git checkout -- .", "git restore src/") throw away
 		// uncommitted edits. Switching branches does not, and is the common case.
@@ -1405,8 +1420,11 @@ func isSystemPath(p string) bool {
 // prefix test misses. Long flags are matched exactly, with an optional "=value".
 func hasShortFlag(args []string, letter string) bool {
 	for _, a := range args {
-		if a == "" || a == "--" {
+		if a == "" {
 			continue
+		}
+		if a == "--" {
+			break
 		}
 		if strings.HasPrefix(a, "--") {
 			if a == "--"+letter {
@@ -1457,10 +1475,37 @@ func allPositional(args []string) []string {
 	return out
 }
 
+// targetDirectory extracts the destination passed via -t / --target-directory
+// (GNU cp, mv, install, ln). Without this, lastPositional mistakes a source
+// operand for the destination in `cp -t /etc file`.
+func targetDirectory(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "-t" || a == "--target-directory":
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+		case strings.HasPrefix(a, "--target-directory="):
+			return a[len("--target-directory="):]
+		case strings.HasPrefix(a, "-t") && len(a) > 2:
+			return a[2:]
+		}
+	}
+	return ""
+}
+
 // writesSystemPath is the cp/tee shape: the command only reads its sources, so
 // only the destination decides the tier.
 func writesSystemPath(args []string) bool {
-	return isSystemPath(lastPositional(args))
+	if td := targetDirectory(args); td != "" {
+		return isSystemPath(td)
+	}
+	dest := lastPositional(args)
+	return !isDiscardPath(dest) && isSystemPath(dest)
 }
 
 // moveTouchesSystemPath is the mv shape. mv differs from cp in that it removes
@@ -1468,6 +1513,9 @@ func writesSystemPath(args []string) bool {
 // one: `mv /etc/passwd /tmp/x` leaves the machine without an account database
 // just as surely as `mv x /etc/passwd` leaves it with a wrong one.
 func moveTouchesSystemPath(args []string) bool {
+	if td := targetDirectory(args); td != "" && isSystemPath(td) {
+		return true
+	}
 	for _, a := range allPositional(args) {
 		if isSystemPath(a) {
 			return true
@@ -1515,9 +1563,14 @@ func chmodEscalates(args []string) bool {
 	return recursiveOnSystemPath(args)
 }
 
+var (
+	chmodClauseRe    = regexp.MustCompile(`^[ugoa]*([+-=][rwxXstugo]+)+$`)
+	chmodPrivGrantRe = regexp.MustCompile(`[+=][rwxXstugo]*s`)
+)
+
 // modeSetsPrivilegeBits reports whether a chmod mode argument sets setuid,
 // setgid or sticky. Handles both spellings: octal ("4755", "04755", "2755")
-// and symbolic ("u+s", "g+s", "+s", "a=rwxs").
+// and symbolic ("u+s", "u+xs", "g+s", "+s", "a=rwxs", "u+x,g+xs").
 func modeSetsPrivilegeBits(mode string) bool {
 	if mode == "" {
 		return false
@@ -1526,8 +1579,12 @@ func modeSetsPrivilegeBits(mode string) bool {
 		// Only digits: 04000 setuid, 02000 setgid, 01000 sticky.
 		return v&0o7000 != 0
 	}
-	lower := strings.ToLower(mode)
-	return strings.Contains(lower, "+s") || strings.Contains(lower, "=s")
+	for _, clause := range strings.Split(mode, ",") {
+		if chmodClauseRe.MatchString(clause) && chmodPrivGrantRe.MatchString(clause) {
+			return true
+		}
+	}
+	return false
 }
 
 // installEscalates catches `install` creating a setuid/setgid binary — the
@@ -1564,6 +1621,9 @@ func installEscalates(args []string) bool {
 func linkOverwritesSystemPath(args []string) bool {
 	if !hasShortFlag(args, "f") && !hasAnyArg("--force")(args) {
 		return false
+	}
+	if td := targetDirectory(args); td != "" {
+		return isSystemPath(td)
 	}
 	return isSystemPath(lastPositional(args))
 }
@@ -1634,18 +1694,24 @@ func hasAnyArg(flags ...string) func(args []string) bool {
 	}
 }
 
-// firstPositional returns the first argument that is not a flag (and not a
-// value of git's global value-flags like -C/-c), which for git is the
-// subcommand.
-func firstPositional(args []string) string {
-	valueFlags := map[string]bool{"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--exec-path": true}
+var interpreterValueFlags = map[string][]string{
+	"awk":  {"-v", "-F", "--field-separator", "--assign", "-f", "--file", "-i", "--include", "-l", "--load", "-E", "--exec"},
+	"gawk": {"-v", "-F", "--field-separator", "--assign", "-f", "--file", "-i", "--include", "-l", "--load", "-E", "--exec"},
+	"mawk": {"-v", "-F", "--field-separator", "--assign", "-f", "--file", "-i", "--include", "-l", "--load", "-E", "--exec"},
+}
+
+// firstPositionalFor returns the first non-flag argument, skipping the values
+// of command-specific option flags (e.g. awk's -v and -F).
+func firstPositionalFor(command string, args []string) string {
+	extra := interpreterValueFlags[command]
+	gitFlags := map[string]bool{"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--exec-path": true}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "" {
 			continue
 		}
 		if a[0] == '-' {
-			if valueFlags[a] && i+1 < len(args) {
+			if (gitFlags[a] || takesValue(a, extra)) && i+1 < len(args) {
 				i++ // skip the flag's value
 			}
 			continue
@@ -1655,9 +1721,16 @@ func firstPositional(args []string) string {
 	return ""
 }
 
+// firstPositional returns the first argument that is not a flag (and not a
+// value of git's global value-flags like -C/-c), which for git is the
+// subcommand.
+func firstPositional(args []string) string {
+	return firstPositionalFor("", args)
+}
+
 // unwrapEnvSplitString handles `env -S "cmd args..."`: the flag's value is a
-// command line, so it is split on whitespace and the first word is returned as
-// the real command. ok is false when no -S flag with a value is present.
+// command line, so it is split on whitespace and unwrapped past leading env
+// flags and KEY=VALUE assignments to return the real command.
 func unwrapEnvSplitString(args []string) (string, []string, bool) {
 	for i, a := range args {
 		var v string
@@ -1675,6 +1748,9 @@ func unwrapEnvSplitString(args []string) (string, []string, bool) {
 		fields := strings.Fields(v)
 		if len(fields) == 0 {
 			return "", nil, false
+		}
+		if inner, innerArgs := unwrapPassThrough("env", fields); inner != "" {
+			return inner, innerArgs, true
 		}
 		return fields[0], fields[1:], true
 	}
@@ -1758,12 +1834,39 @@ func unwrapPassThrough(command string, args []string) (string, []string) {
 			}
 			continue
 		}
-		if strings.Contains(a, "=") || isNumeric(a) {
+		if strings.Contains(a, "=") || isNumeric(a) || (command == "timeout" && isDuration(a)) {
 			continue
 		}
 		return a, args[i+1:]
 	}
 	return "", nil
+}
+
+// isDuration reports whether s is a timeout duration literal such as "5",
+// "5s", "1.5m", "2h", or "1d".
+func isDuration(s string) bool {
+	if s == "" {
+		return false
+	}
+	switch s[len(s)-1] {
+	case 's', 'S', 'm', 'M', 'h', 'H', 'd', 'D':
+		s = s[:len(s)-1]
+	}
+	if s == "" {
+		return false
+	}
+	digits, dots := 0, 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' && dots == 0 {
+			dots++
+		} else {
+			return false
+		}
+	}
+	return digits > 0
 }
 
 // takesValue reports whether a is one of the wrapper's value-taking flags.
@@ -1833,6 +1936,9 @@ func codeArgFor(flag string, args []string) (string, bool) {
 	for i, a := range args {
 		if strings.EqualFold(a, flag) {
 			if i+1 < len(args) {
+				if args[i+1] == "--" && i+2 < len(args) {
+					return args[i+2], true
+				}
 				return args[i+1], true
 			}
 			return "", true
@@ -1932,7 +2038,110 @@ func codeEscalates(code string) bool {
 	if processSubstitutionFetch(lower) {
 		return true
 	}
-	return fetchWriteCombo(lower)
+	if fetchWriteCombo(lower) {
+		return true
+	}
+	// Run commandArgRisks against each statement in the shell snippet (with
+	// original casing preserved for flags like git branch -D / chown -R) so
+	// `bash -c "git push --force"` or `bash -c "git clean -df"` cannot bypass
+	// the top-level scanners.
+	for _, toks := range splitShellStatements(code) {
+		cmd, cmdArgs := toks[0], toks[1:]
+		for depth := 0; depth < 8 && len(cmd) > 0; depth++ {
+			norm := normalizeCommand(cmd)
+			if commandPrefixWords[norm] {
+				if len(cmdArgs) == 0 {
+					break
+				}
+				cmd, cmdArgs = cmdArgs[0], cmdArgs[1:]
+				continue
+			}
+			if passThroughVerbs[norm] {
+				next, nextArgs := unwrapPassThrough(norm, cmdArgs)
+				if next == "" {
+					break
+				}
+				cmd, cmdArgs = next, nextArgs
+				continue
+			}
+			if strings.Contains(cmd, "=") {
+				if len(cmdArgs) == 0 {
+					cmd = ""
+					break
+				}
+				cmd, cmdArgs = cmdArgs[0], cmdArgs[1:]
+				continue
+			}
+			if (norm == "powershell" || norm == "pwsh") && hasEncodedCodeFlag(cmdArgs) {
+				return true
+			}
+			if risk := commandArgRisks[norm]; risk != nil && risk(cmdArgs) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// splitShellStatements splits a shell snippet into argv slices per statement
+// while preserving quote grouping and original casing for flag scanners.
+func splitShellStatements(code string) [][]string {
+	var stmts [][]string
+	var cur []string
+	var tok strings.Builder
+	hasTok := false
+	quote := byte(0)
+	flushTok := func() {
+		if hasTok {
+			cur = append(cur, tok.String())
+			tok.Reset()
+			hasTok = false
+		}
+	}
+	flushStmt := func() {
+		flushTok()
+		if len(cur) > 0 {
+			stmts = append(stmts, cur)
+			cur = nil
+		}
+	}
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(code) {
+				i++
+				tok.WriteByte(code[i])
+				continue
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			tok.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			hasTok = true
+		case '\\':
+			if i+1 < len(code) {
+				i++
+				tok.WriteByte(code[i])
+				hasTok = true
+			}
+		case ' ', '\t':
+			flushTok()
+		case ';', '&', '|', '\n', '\r', '(', ')', '`':
+			flushStmt()
+		default:
+			tok.WriteByte(c)
+			hasTok = true
+		}
+	}
+	flushStmt()
+	return stmts
 }
 
 // codeTokens splits code into command-position candidates. It breaks on shell

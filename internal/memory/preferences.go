@@ -105,8 +105,11 @@ func (p *PreferenceEngine) Observe(ctx context.Context, projectID, attrKey, cont
 		return ObserveResult{}, err
 	}
 
-	// Count matching normalized observations for (scope, attr_key).
+	// Count matching normalized OR semantically similar (Han-bigram Jaccard
+	// >= 0.65) observations for (scope, attr_key) so paraphrased CN/EN
+	// preferences still cluster and promote.
 	normContent := normalizePrefText(content)
+	candTokens := bigramTokenSet(content)
 	rows, err := p.db.QueryContext(ctx,
 		`SELECT content FROM preference_observations WHERE scope = ? AND attr_key = ?`, scope, attrKey)
 	if err != nil {
@@ -115,7 +118,7 @@ func (p *PreferenceEngine) Observe(ctx context.Context, projectID, attrKey, cont
 	matchCount := 0
 	for rows.Next() {
 		var c string
-		if rows.Scan(&c) == nil && normalizePrefText(c) == normContent {
+		if rows.Scan(&c) == nil && prefTextsMatch(normContent, candTokens, c) {
 			matchCount++
 		}
 	}
@@ -137,7 +140,7 @@ func (p *PreferenceEngine) Observe(ctx context.Context, projectID, attrKey, cont
 	).Scan(&existingID, &existingContent)
 
 	if err == nil && existingID != "" {
-		if normalizePrefText(existingContent) == normContent {
+		if prefTextsMatch(normContent, candTokens, existingContent) {
 			return ObserveResult{
 				Status:           "unchanged",
 				ObservationCount: matchCount,
@@ -376,4 +379,67 @@ func (p *PreferenceEngine) RecordInterviewAnswer(ctx context.Context, attrKey, a
 
 func normalizePrefText(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+}
+
+// hasNegationPolarityMismatch rejects clustering two preferences whose
+// negation/polarity markers disagree (e.g. "always use tabs" vs "never use tabs",
+// "尽量结论先行" vs "不要结论先行"), even when their bigram Jaccard is high.
+func hasNegationPolarityMismatch(normA, normB string) bool {
+	return prefHasNegation(normA) != prefHasNegation(normB)
+}
+
+func prefHasNegation(norm string) bool {
+	cnMarkers := []string{"不要", "不能", "禁止", "切勿", "别再", "别用", "别加", "别写", "别输出", "先不", "不必", "不用", "不给", "不放", "不留", "不希望", "不喜欢", "不推荐", "避免", "勿", "不"}
+	for _, m := range cnMarkers {
+		if m == "不" {
+			// Skip benign compounds like "不同"/"不错" — match key directive verbs only.
+			for _, verb := range []string{"不输出", "不使用", "不显示", "不加", "不写", "不修改", "不先", "不采用", "不默认", "不自动", "不开启", "不主动", "不保留"} {
+				if strings.Contains(norm, verb) {
+					return true
+				}
+			}
+			continue
+		}
+		if strings.Contains(norm, m) {
+			return true
+		}
+	}
+	for _, tok := range strings.FieldsFunc(norm, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '\'')
+	}) {
+		switch tok {
+		case "no", "not", "never", "don't", "dont", "avoid", "without", "forbid", "forbidden", "stop", "disable", "disabled":
+			return true
+		}
+	}
+	return false
+}
+
+// prefTextsMatch treats two preference observations as the same rule when
+// their normalized strings match OR their Han-bigram Jaccard similarity is at
+// least 0.65 (allowing paraphrased Chinese/English expressions to cluster)
+// without disagreeing on negation polarity.
+func prefTextsMatch(normA string, tokensA map[string]struct{}, b string) bool {
+	normB := normalizePrefText(b)
+	if normB == normA {
+		return true
+	}
+	if hasNegationPolarityMismatch(normA, normB) {
+		return false
+	}
+	if len(tokensA) == 0 {
+		return false
+	}
+	tokensB := bigramTokenSet(b)
+	if len(tokensB) == 0 {
+		return false
+	}
+	inter := 0
+	for tok := range tokensA {
+		if _, ok := tokensB[tok]; ok {
+			inter++
+		}
+	}
+	union := len(tokensA) + len(tokensB) - inter
+	return union > 0 && float64(inter)/float64(union) >= 0.65
 }

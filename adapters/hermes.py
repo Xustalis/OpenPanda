@@ -74,7 +74,7 @@ def _injected_home(model):
     before, so a half-configured injection degrades to the agent's own model
     instead of failing on a config we could not write.
     """
-    base_url = (os.environ.get("OPENAI_BASE_URL") or "").strip()
+    base_url = (os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENPANDA_MODEL_BASE_URL") or "").strip()
     model = (model or "").strip()
     if not base_url or not model:
         return ""
@@ -83,7 +83,8 @@ def _injected_home(model):
     # Endpoint and key ride the child's environment; the config only
     # references them, so an injected run leaves no credential behind.
     os.environ["OPENPANDA_INJECT_BASE_URL"] = base_url
-    os.environ["OPENPANDA_INJECT_API_KEY"] = os.environ.get("OPENAI_API_KEY", "")
+    os.environ["OPENPANDA_INJECT_API_KEY"] = (
+        os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENPANDA_MODEL_API_KEY", ""))
     try:
         home = tempfile.mkdtemp(prefix="panda-hermes-home-")
     except OSError:
@@ -111,7 +112,7 @@ def main():
     prompt, timeout, cwd = harness.read_request()
 
     if os.environ.get("OPENPANDA_INJECTED_MODEL") == "1":
-        model = os.environ.get("OPENAI_MODEL", "")
+        model = os.environ.get("OPENAI_MODEL") or os.environ.get("OPENPANDA_MODEL_NAME", "")
         if _injected_home(model):
             harness.progress("using injected model %s via a temporary HERMES_HOME" % model)
 

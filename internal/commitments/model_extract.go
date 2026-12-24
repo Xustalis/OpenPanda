@@ -349,8 +349,12 @@ func parseModelDue(raw string, now time.Time) int64 {
 
 func boundedSourceText(text string) string {
 	text = strings.TrimSpace(text)
-	if len([]rune(text)) > maxSourceChars {
-		text = string([]rune(text)[:maxSourceChars])
+	runes := []rune(text)
+	if len(runes) > maxSourceChars {
+		// Retain the most recent tail so long-running threads (like the pinned
+		// partner chat) keep scanning new commitments instead of freezing on
+		// their first maxSourceChars runes forever.
+		text = string(runes[len(runes)-maxSourceChars:])
 	}
 	return text
 }

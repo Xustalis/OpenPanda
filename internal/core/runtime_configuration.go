@@ -295,6 +295,7 @@ func (c *Core) rebuildRouterLocked() {
 	c.router.SetSelfConfigPath(c.selfConfigPath)
 	if c.db != nil {
 		c.router.SetBriefCompiler(commander.NewBriefCompiler(memory.NewLongTermStore(c.db)).WithAuditDB(c.db))
+		c.router.SetAgentEmpirical(empiricalAgentMultiplier(c.db))
 	}
 }
 

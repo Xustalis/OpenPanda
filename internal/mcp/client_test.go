@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -161,6 +162,11 @@ func fakeServer() {
 					"content": []map[string]any{{"type": "text", "text": "boom: disk is full"}},
 					"isError": true,
 				})
+			case "failing_secret":
+				answer(req.ID, map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "boom: ANTHROPIC_API_KEY=sk-super-secret-value"}},
+					"isError": true,
+				})
 			case "image_only":
 				answer(req.ID, map[string]any{
 					"content": []map[string]any{{"type": "image", "data": "AAAA", "mimeType": "image/png"}},
@@ -250,6 +256,58 @@ func TestCallToolError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "boom: disk is full") {
 		t.Fatalf("isError text was dropped: %v", err)
+	}
+
+	_, err = client.CallTool(context.Background(), "failing_secret", nil)
+	if err == nil {
+		t.Fatal("call tool: expected error for failing_secret")
+	}
+	if strings.Contains(err.Error(), "sk-super-secret-value") {
+		t.Fatalf("secret leaked in CallTool error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("expected redacted marker in CallTool error: %v", err)
+	}
+}
+
+type blockingWriteCloser struct {
+	started chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingWriteCloser) Write([]byte) (int, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockingWriteCloser) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestCallWriteLineRespectsCallContextTimeout(t *testing.T) {
+	w := &blockingWriteCloser{
+		started: make(chan struct{}, 1),
+		closed:  make(chan struct{}),
+	}
+	c := &Client{
+		stdin:       w,
+		callTimeout: 100 * time.Millisecond,
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	start := time.Now()
+	err := c.call(context.Background(), "tools/list", map[string]any{}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded when write blocks, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("call hung past timeout: %v", time.Since(start))
 	}
 }
 

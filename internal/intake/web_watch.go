@@ -372,6 +372,20 @@ func readIMAPHeadersOverConnFolder(conn net.Conn, username, password, folder str
 		if dateStr != "" {
 			snippet += " | Date: " + dateStr
 		}
+		// Fetch a bounded read-only plain-text preview (2 KiB max) so implicit
+		// commitments and deadlines inside email bodies are visible while
+		// staying strictly tainted and S0-scrubbed.
+		bodyTag := fmt.Sprintf("B%d", i+1)
+		bodyCmd := fmt.Sprintf(`FETCH %s (BODY.PEEK[TEXT]<0.2048>)`, id)
+		if useUID {
+			bodyCmd = "UID " + bodyCmd
+		}
+		if bodyLines, berr := send(bodyTag, bodyCmd); berr == nil {
+			if preview := extractIMAPBodyPreview(bodyLines); preview != "" &&
+				security.ClassifySensitivity(preview) != security.SensitivityS0 {
+				snippet += " | Body: " + security.Redact(preview)
+			}
+		}
 		observed := now
 		if dateStr != "" {
 			if parsed, perr := mail.ParseDate(dateStr); perr == nil {
@@ -424,4 +438,82 @@ func unfoldIMAPHeaders(lines []string) []string {
 		}
 	}
 	return out
+}
+
+// extractIMAPBodyPreview strips IMAP response framing, MIME part headers,
+// base64/quoted-printable noise, and HTML tags from a bounded BODY.PEEK[TEXT]
+// fetch into a concise single-line preview.
+func extractIMAPBodyPreview(lines []string) string {
+	var b strings.Builder
+	inPartHeaders := false
+	skipEncodedPart := false
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == ")" || (strings.HasPrefix(t, "* ") && strings.Contains(t, "FETCH")) {
+			continue
+		}
+		if strings.HasPrefix(t, "--") {
+			inPartHeaders = true
+			skipEncodedPart = false
+			continue
+		}
+		if t == "" {
+			inPartHeaders = false
+			continue
+		}
+		lower := strings.ToLower(t)
+		if strings.HasPrefix(lower, "content-type:") ||
+			strings.HasPrefix(lower, "content-transfer-encoding:") ||
+			strings.HasPrefix(lower, "content-disposition:") ||
+			strings.HasPrefix(lower, "content-id:") {
+			inPartHeaders = true
+			if strings.Contains(lower, "base64") {
+				skipEncodedPart = true
+			}
+			continue
+		}
+		if inPartHeaders || skipEncodedPart {
+			// Skip folded header continuations or raw base64 chunks.
+			continue
+		}
+		// Skip standalone long base64-like blobs with no whitespace.
+		if len(t) >= 60 && isBase64Line(t) {
+			continue
+		}
+		cleaned := strings.TrimSpace(htmlTagRe.ReplaceAllString(t, " "))
+		if cleaned == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(cleaned)
+		if b.Len() >= 600 {
+			break
+		}
+	}
+	out := strings.Join(strings.Fields(b.String()), " ")
+	if r := []rune(out); len(r) > 400 {
+		out = string(r[:400])
+	}
+	return out
+}
+
+// isBase64Line reports whether s is a non-empty ASCII base64 line containing
+// only [A-Za-z0-9+/=] and zero whitespace.
+func isBase64Line(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '='
+		if !isB64 {
+			return false
+		}
+	}
+	return true
 }

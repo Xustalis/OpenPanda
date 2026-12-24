@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // ErrBrowserUnavailable is returned when no browser driver is installed or enabled.
@@ -104,9 +106,9 @@ type InteractiveBrowserDriver interface {
 	PerformAction(ctx context.Context, spaceID string, act BrowserAction) (PageSnapshot, error)
 }
 
-// ValidateAllowedURL enforces fail-closed scheme and domain allowlist checks.
-// Only http and https schemes are permitted; allowedDomains must be non-empty
-// and match either the exact hostname or a "*.example.com" suffix.
+// ValidateAllowedURL enforces fail-closed scheme, SSRF, and domain allowlist checks.
+// Only http and https schemes to public hosts are permitted; allowedDomains must be
+// non-empty and match either the exact hostname or a valid "*.example.com" suffix.
 func ValidateAllowedURL(rawURL string, allowedDomains []string) error {
 	if len(allowedDomains) == 0 {
 		return fmt.Errorf("%w: empty allowlist", ErrDomainNotAllowed)
@@ -119,18 +121,29 @@ func ValidateAllowedURL(rawURL string, allowedDomains []string) error {
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("%w: disallowed scheme %q", ErrDomainNotAllowed, u.Scheme)
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return fmt.Errorf("%w: empty hostname", ErrDomainNotAllowed)
+	host := cleanWebHost(u.Hostname())
+	if isLocalWebHostname(host) {
+		return fmt.Errorf("%w: %w: local host %q", ErrDomainNotAllowed, ErrUnsafeWebURL, host)
+	}
+	if security.MetadataHost(host) {
+		return fmt.Errorf("%w: %w: metadata host %q", ErrDomainNotAllowed, ErrUnsafeWebURL, host)
+	}
+	if addr, legacy, ok := parseFlexibleWebAddr(host); ok {
+		if legacy || !isPublicWebAddr(addr) {
+			return fmt.Errorf("%w: %w: non-public IP %s", ErrDomainNotAllowed, ErrUnsafeWebURL, host)
+		}
 	}
 	for _, pat := range allowedDomains {
-		p := strings.ToLower(strings.TrimSpace(pat))
+		p := strings.TrimRight(strings.ToLower(strings.TrimSpace(pat)), ".")
 		if p == "" {
 			continue
 		}
 		if strings.HasPrefix(p, "*.") {
 			suffix := p[1:] // ".example.com"
 			base := p[2:]   // "example.com"
+			if base == "" || strings.HasPrefix(base, ".") || !strings.Contains(base, ".") {
+				continue
+			}
 			if host == base || strings.HasSuffix(host, suffix) {
 				return nil
 			}

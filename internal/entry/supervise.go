@@ -147,6 +147,22 @@ func Supervise(ctx context.Context, c *Client, intent, result string, options ..
 		return SuperviseVerdict{Status: VerdictReview, Reason: "supervisor unavailable: result unverified, parked for review"}, err
 	}
 	v, err := parseSuperviseVerdict(text)
+	if err != nil && isMalformedJSONObject(text) && (opt.BeforeCall == nil || opt.BeforeCall() == nil) {
+		// Retry once only when the model attempted JSON but emitted syntactically
+		// malformed/truncated output; plain-prose refusals and explicit
+		// {"status":"review"} answers go straight to human review.
+		retryUser := user + "\n\n[格式纠正] 上一次回复不是合法 JSON（" + err.Error() + "）。请只返回严格 JSON 对象，不要包含 Markdown 代码围栏或额外说明。"
+		retryStart := time.Now()
+		rtext, rusage, rerr := c.CompleteUsage(ctx, system, retryUser)
+		if opt.AfterCall != nil {
+			opt.AfterCall(rusage, rerr, time.Since(retryStart))
+		}
+		if rerr == nil {
+			if rv, perr := parseSuperviseVerdict(rtext); perr == nil {
+				v, err = rv, nil
+			}
+		}
+	}
 	if err != nil {
 		// Unparsable verdict: the result is unverified, so it goes to a human
 		// instead of looping on a model that will not produce the expected
@@ -200,10 +216,11 @@ func SuperviseObjectives(ctx context.Context, c *Client, intent, result string, 
 		}
 		return nil
 	}
-	// One timeout covers both judgment and the optional correction.
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	v, err := Supervise(ctx, c, intent, result, opt)
+	// Allow up to 45s per judgment call rather than sharing one 45s budget
+	// across both initial verdict and evidence correction.
+	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	v, err := Supervise(callCtx, c, intent, result, opt)
+	cancel()
 	if err != nil || v.Status != VerdictDone || len(criteria) == 0 {
 		return v, err
 	}
@@ -217,7 +234,9 @@ func SuperviseObjectives(ctx context.Context, c *Client, intent, result string, 
 		"。请重新判断 status，允许 continue 或 blocked；不要编造 passed。请在 objective_assessments 为下列每一项写一条 " +
 		`{"dimension":"<维度>","criterion":<零起始索引>,"status":"passed|deferred|unmet|blocked","evidence":"<实际命令、文件或观察结果>"}` +
 		"；依据任务的 intermediate/final 责任说明如实给出证据，最终交付的每一项都必须 passed，不能以执行者的自我评价代替证据：\n" + strings.Join(criteria, "\n")
-	v, err = Supervise(ctx, c, intent, corrected, opt)
+	retryCtx, retryCancel := context.WithTimeout(ctx, 45*time.Second)
+	v, err = Supervise(retryCtx, c, intent, corrected, opt)
+	retryCancel()
 	if err == nil && v.Status == VerdictDone {
 		if invalid := opt.Validate(v); invalid != nil {
 			v.Status, v.Reason = VerdictReview, invalid.Error()
@@ -225,6 +244,19 @@ func SuperviseObjectives(ctx context.Context, c *Client, intent, result string, 
 		}
 	}
 	return v, err
+}
+
+func isMalformedJSONObject(raw string) bool {
+	start := strings.Index(raw, "{")
+	if start < 0 {
+		return false
+	}
+	end := strings.LastIndex(raw, "}")
+	if end <= start {
+		return true
+	}
+	var obj map[string]any
+	return json.Unmarshal([]byte(raw[start:end+1]), &obj) != nil
 }
 
 // parseSuperviseVerdict extracts a {status, reason, followup} object from the

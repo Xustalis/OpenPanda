@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import type { MemoryGraph, MemoryGraphEdge, MemoryGraphNode } from '../api/client'
+import { api, type MemoryGraph, type MemoryGraphEdge, type MemoryGraphNode } from '../api/client'
 import { t } from '../i18n'
+import { toast, toastError } from './toast'
 import {
   availableKinds,
   captionExtent,
@@ -57,9 +58,11 @@ const FILE_KIND_ORDER = ['core', 'topic', 'project', 'daily', 'skill'] as const
 export function MemoryGraphView({
   graph,
   onOpen,
+  onDeleted,
 }: {
   graph: MemoryGraph
   onOpen?(node: MemoryGraphNode): void
+  onDeleted?(): void
 }) {
   const wrap = useRef<HTMLDivElement>(null)
   const svgRef = useRef<SVGSVGElement>(null)
@@ -636,6 +639,18 @@ export function MemoryGraphView({
               {onOpen && sel.kind !== ENTITY_KIND && (
                 <button class="btn small" onClick={() => onOpen(sel)}>
                   {t('memory.graph.open')}
+                </button>
+              )}
+              {sel.kind === ENTITY_KIND && sel.id.includes(':entry:') && (
+                <button class="btn small" onClick={() => {
+                  const idx = sel.id.indexOf(':entry:')
+                  const id = idx >= 0 ? sel.id.slice(idx + ':entry:'.length) : ''
+                  if (!id) return
+                  api.assistantDeleteFact(id)
+                    .then(() => { setSelected(null); onDeleted?.(); toast(t('memory.deleted'), 'success') })
+                    .catch((err) => toastError(err))
+                }}>
+                  {t('memory.graph.forget')}
                 </button>
               )}
             </div>

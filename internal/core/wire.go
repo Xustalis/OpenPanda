@@ -415,6 +415,9 @@ func (c *Core) rerouteDeclined(ctx context.Context, taskID string) bool {
 	// this node is only relaying another origin's task (P2-8).
 	if t.Authorized {
 		payload.AuthHops = 1
+		if len(t.Chain) == 0 || scheduler.SameRuntimeIdentity(t.Chain[0], c.nodeID) {
+			payload.AuthMaxHops = 1
+		}
 		c.grantConsentFor(t, &payload)
 	}
 	if err := c.dispatchDelegated(ctx, taskID, decision.Target, payload, t.Chain, revival); err != nil {
@@ -749,7 +752,9 @@ func (c *Core) handleResult(ctx context.Context, env bus.Envelope) {
 
 	// Record delegation outcome for scheduling analysis (B2). Only record when
 	// this node actually delegated the task to the sender of the result.
-	if target, err := c.store.DispatchTarget(ctx, p.TaskID); err == nil && target == env.From {
+	if target, err := c.store.DispatchTarget(ctx, p.TaskID); err != nil {
+		c.logger.Warn("dispatch target lookup", "task", p.TaskID, "err", err)
+	} else if target == env.From {
 		delegateTs, err := c.store.LastDelegateTime(ctx, p.TaskID)
 		if err != nil {
 			c.logger.Warn("last delegate time", "task", p.TaskID, "err", err)
@@ -1280,7 +1285,10 @@ func (c *Core) resumeOutcomeFor(ctx context.Context, t Task) bus.TaskResultPaylo
 // because it can authorize delivery from an attempt-specific workspace.
 func (c *Core) handleAcceptWork(ctx context.Context, env bus.Envelope, t Task) {
 	parent := scheduler.Predecessor(t.Chain, c.nodeID)
-	target, _ := c.store.DispatchTarget(ctx, t.TaskID)
+	target, err := c.store.DispatchTarget(ctx, t.TaskID)
+	if err != nil {
+		c.logger.Warn("dispatch target lookup", "task", t.TaskID, "err", err)
+	}
 	fromParent := scheduler.SameRuntimeIdentity(env.From, parent)
 	fromTarget := target != "" && scheduler.SameRuntimeIdentity(env.From, target)
 	if !fromParent && !fromTarget {
@@ -1377,6 +1385,17 @@ func (c *Core) handleAcceptWork(ctx context.Context, env bus.Envelope, t Task) {
 		_ = json.Unmarshal([]byte(final.ResultJSON), &result)
 		result.TaskID, result.AttemptID, result.State, result.Chain = final.TaskID, final.AttemptID, final.State, final.Chain
 	}
+	if fromParent {
+		if target, terr := c.store.DispatchTarget(ctx, final.TaskID); terr != nil {
+			c.logger.Warn("dispatch target lookup", "task", final.TaskID, "err", terr)
+		} else if target == "" || scheduler.SameRuntimeIdentity(target, c.nodeID) {
+			c.logProjectTaskWithEvidence(final.Title, true, final.Project, TaskLessonEvidence{
+				Outcome:      "success",
+				FilesChanged: result.FilesChanged,
+			})
+			trackTask(c, final.Project, final.Requires, final.Title, true)
+		}
+	}
 	if mergeNote != "" {
 		if result.Stdout != "" {
 			result.Stdout += "\n"
@@ -1400,7 +1419,9 @@ func (c *Core) forwardAcceptDownstream(ctx context.Context, taskID, exclude stri
 		return
 	}
 	var targets []string
-	if target, err := c.store.DispatchTarget(ctx, taskID); err == nil && target != "" {
+	if target, err := c.store.DispatchTarget(ctx, taskID); err != nil {
+		c.logger.Warn("dispatch target lookup", "task", taskID, "err", err)
+	} else if target != "" {
 		targets = append(targets, target)
 	}
 	var attemptID string
@@ -1487,7 +1508,7 @@ func (c *Core) replyWithDelivery(_ context.Context, env bus.Envelope, typ string
 }
 
 // isOutputStagnant reports whether an agent's output across consecutive supervision rounds
-// has made no substantive progress (identical stdout or identical error/stdout).
+// has made no substantive progress (identical or near-identical normalized stdout/stderr).
 func isOutputStagnant(currOut, prevOut, currErr, prevErr string) bool {
 	cOut := strings.TrimSpace(currOut)
 	pOut := strings.TrimSpace(prevOut)
@@ -1501,7 +1522,107 @@ func isOutputStagnant(currOut, prevOut, currErr, prevErr string) bool {
 	if cOut != "" && cOut == pOut {
 		return true
 	}
+	if len([]rune(cOut)) >= 30 && len([]rune(pOut)) >= 30 {
+		ta := stagnantTokenSet(cOut)
+		tb := stagnantTokenSet(pOut)
+		if stagnantTokensCompatible(ta, tb) && tokenSetSimilarity(ta, tb) >= 0.92 {
+			return true
+		}
+	}
 	return false
+}
+
+var stagnantOutcomeKeywords = map[string]bool{
+	"pass":    true,
+	"passed":  true,
+	"fail":    true,
+	"failed":  true,
+	"error":   true,
+	"ok":      true,
+	"success": true,
+	"true":    true,
+	"false":   true,
+}
+
+func isNumericToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func stagnantTokensCompatible(a, b map[string]bool) bool {
+	for tok := range a {
+		if (isNumericToken(tok) || stagnantOutcomeKeywords[tok]) && !b[tok] {
+			return false
+		}
+	}
+	for tok := range b {
+		if (isNumericToken(tok) || stagnantOutcomeKeywords[tok]) && !a[tok] {
+			return false
+		}
+	}
+	return true
+}
+
+func tokenSetSimilarity(ta, tb map[string]bool) float64 {
+	if len(ta) == 0 || len(tb) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range ta {
+		if tb[k] {
+			inter++
+		}
+	}
+	union := len(ta) + len(tb) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func stagnantTokenSet(s string) map[string]bool {
+	out := make(map[string]bool)
+	var asciiBuf strings.Builder
+	var cjkRun []rune
+	flushASCII := func() {
+		tok := asciiBuf.String()
+		if len(tok) >= 2 || (len(tok) == 1 && tok[0] >= '0' && tok[0] <= '9') {
+			out[tok] = true
+		}
+		asciiBuf.Reset()
+	}
+	flushCJK := func() {
+		if len(cjkRun) == 1 {
+			out[string(cjkRun)] = true
+		} else {
+			for i := 0; i+1 < len(cjkRun); i++ {
+				out[string(cjkRun[i:i+2])] = true
+			}
+		}
+		cjkRun = cjkRun[:0]
+	}
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			flushCJK()
+			asciiBuf.WriteRune(r)
+		} else if r >= 0x4e00 && r <= 0x9fff {
+			flushASCII()
+			cjkRun = append(cjkRun, r)
+		} else {
+			flushASCII()
+			flushCJK()
+		}
+	}
+	flushASCII()
+	flushCJK()
+	return out
 }
 
 func (c *Core) handleAgentNegotiate(ctx context.Context, env bus.Envelope) {
