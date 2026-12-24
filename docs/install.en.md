@@ -208,7 +208,7 @@ make build            # → bin/panda, embedding that console
 make install-local    # ~/.local/bin/panda + adapters, voice helpers and drivers
 ```
 
-Installation uses atomic renames and preserves personal config/data; an existing release prefix keeps its PATH symlink. It does not edit shell startup files or restart processes. If needed, run `export PATH="$HOME/.local/bin:$PATH"`. The version number alone cannot distinguish two source builds; verify the installed bytes and restart an existing daemon when idle. See the [v0.1.6 test and release checklist](release-v0.1.6.en.md).
+Installation uses atomic renames and preserves personal config/data; an existing release prefix keeps its PATH symlink. It does not edit shell startup files or restart processes. If needed, run `export PATH="$HOME/.local/bin:$PATH"`. The version number alone cannot distinguish two source builds; verify the installed bytes and restart an existing daemon when idle. See the [v0.2.0 test and release checklist](release-v0.2.0.en.md).
 
 ## After install
 

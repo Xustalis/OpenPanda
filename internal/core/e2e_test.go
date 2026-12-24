@@ -892,10 +892,9 @@ func TestAcceptMirrorsToSiblingCopy(t *testing.T) {
 
 	entry := newCore(t, "entry-accept")
 	worker := newCore(t, "worker-accept")
-	startPair(t, ctx, entry, worker)
-
 	const taskID = "accept-task"
 	seedAcceptWorkPair(t, ctx, entry, worker, taskID)
+	startPair(t, ctx, entry, worker)
 
 	final, _, err := entry.ResumeApproved(ctx, taskID)
 	if err != nil {
@@ -928,10 +927,9 @@ func TestAcceptMirrorsFromExecutorSide(t *testing.T) {
 
 	entry := newCore(t, "entry-accept2")
 	worker := newCore(t, "worker-accept2")
-	startPair(t, ctx, entry, worker)
-
 	const taskID = "accept-task2"
 	seedAcceptWorkPair(t, ctx, entry, worker, taskID)
+	startPair(t, ctx, entry, worker)
 
 	final, _, err := worker.ResumeApproved(ctx, taskID)
 	if err != nil {

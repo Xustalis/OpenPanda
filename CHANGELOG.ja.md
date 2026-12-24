@@ -81,6 +81,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 - **ハードマッチ。** 意図マッチ、ターンごとの蒸留、記憶分類はキーワード表で判定しません。
 - **セキュリティ・ワイヤ・ルーティングの強化。** `XPub` と `Caps` を覆う `EdSigV2` hello 署名（ダウングレード防止と v0.1.7 互換付き）、DTN バンドルの認証／期限／信頼ゲート、`AuthMaxHops` ホップ上限、`memcrypt` チャンク境界、`MetadataHost` IPv6 zone-ID・CGNAT `PrivateHost`・`IsLocalModelURL` 強化、`defense.TierFromCommand` 回避修正、`auth.Store` の破損 JSON 保護と `fslock`、`web_research`/`browser`/`push` の SSRF・リダイレクト対策、`mcp`/`rpc` のプロジェクト分離とマスキング、Vault `lockRoot` とトランザクション化された事実編集、統合器の由来・ソース・プライベートガードを追加しました。
 - **チャネル・音声・インストーラー・アダプターの強化。** IM ドライバ（Telegram、Weixin、DingTalk、WeCom、Feishu、および protobuf オーバーフロー検査）を強化し、音声スクリプトのオーディオ API 呼び出しを修正し、Windows/Unix インストーラーおよびアダプターのエラー処理を引き締めました。
+- **リリース前 CI の安定化。** プール済みセッションで `evSink` を解除する前に結果エンベロープの `res.SessionID` を重複排除して配送し（高負荷や `-race` 下での `adapter_session_mint` 欠落を防止）、Windows で CalDAV 認証ファイルの POSIX 権限検査をスキップし、並行スキーマ移行時の `BEGIN IMMEDIATE` で `SQLITE_BUSY` を最大 30 秒再試行するようにしました。
 
 ## [0.1.7] - 2026-11-23 — "Constellation"
 

@@ -121,7 +121,7 @@ make build            # → bin/panda，嵌入刚生成的控制台
 make install-local    # ~/.local/bin/panda + 适配器、语音脚本和驱动
 ```
 
-安装使用原子重命名，保留个人配置和数据；已有发行目录会继续使用 PATH 软链。此命令不修改 shell 配置，也不重启现有进程。若命令找不到，先执行 `export PATH="$HOME/.local/bin:$PATH"`。同一个版本号可能对应不同源码，测试前应确认安装文件，运行中的 daemon 需要空闲后另行重启。详见 [v0.1.6 测试与发布清单](release-v0.1.6.md)。
+安装使用原子重命名，保留个人配置和数据；已有发行目录会继续使用 PATH 软链。此命令不修改 shell 配置，也不重启现有进程。若命令找不到，先执行 `export PATH="$HOME/.local/bin:$PATH"`。同一个版本号可能对应不同源码，测试前应确认安装文件，运行中的 daemon 需要空闲后另行重启。详见 [v0.2.0 测试与发布清单](release-v0.2.0.md)。
 
 ## 安装后
 

@@ -81,6 +81,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 - **硬匹配。** 意图匹配、每轮蒸馏与记忆分类不再靠关键词表判定。
 - **安全、协议与路由加固。** 新增覆盖 `XPub` 与 `Caps` 的 `EdSigV2` 握手签名（含降级防护与 v0.1.7 兼容）、DTN 包认证/过期/信任门禁、`AuthMaxHops` 跳数上限校验、`memcrypt` 分块边界校验、`MetadataHost` IPv6 zone-ID / CGNAT `PrivateHost` / `IsLocalModelURL` 加固、`defense.TierFromCommand` 绕过修复、`auth.Store` 损坏 JSON 防护与 `fslock`、`web_research`/`browser`/`push` 的 SSRF 与重定向防护、`mcp`/`rpc` 项目隔离与脱敏、Vault `lockRoot` 与事务化事实编辑，以及整合器的来源/信源/私有守卫。
 - **频道、语音、安装器与适配器加固。** 加固各 IM 驱动（Telegram、Weixin、DingTalk、WeCom、Feishu 及 protobuf 溢出检查），修复语音脚本音频 API 调用，并收紧 Windows/Unix 安装器与适配器错误处理。
+- **发布前 CI 稳定性加固。** 在池化会话清空 `evSink` 前按结果信封 `res.SessionID` 去重补投检查点（避免高负载或 `-race` 下丢失 `adapter_session_mint`），在 Windows 上跳过 CalDAV 凭据文件的 POSIX 权限位检查，并在并发 schema 迁移中对 `BEGIN IMMEDIATE` 的 `SQLITE_BUSY` 增加最长 30 秒重试。
 
 ## [0.1.7] - 2026-11-23 — "Constellation"
 

@@ -343,7 +343,6 @@ func TestRemoteIsolatedApprovalWaitsForDelivery(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			entry, worker := newCore(t, "approval-origin"), newCore(t, "approval-worker")
-			startPair(t, ctx, entry, worker)
 			id, err := newUUID()
 			if err != nil {
 				t.Fatal(err)
@@ -359,6 +358,7 @@ func TestRemoteIsolatedApprovalWaitsForDelivery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			startPair(t, ctx, entry, worker)
 			main := t.TempDir()
 			writeFile(t, filepath.Join(main, "a.txt"), "fork")
 			ps := projects.NewStore(worker.db)

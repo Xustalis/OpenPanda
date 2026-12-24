@@ -87,6 +87,7 @@ The memory, autonomy and living-partner release — codename **Cynosure**: curat
 - **Hard matching.** Intent matching, per-turn distillation and memory classification no longer decide on keyword tables.
 - **Security, wire and routing hardening.** Adds `EdSigV2` hello signatures covering `XPub` and `Caps` (with downgrade guard and v0.1.7 compatibility), DTN bundle auth/expiry/trust gating, `AuthMaxHops` hop-cap enforcement, `memcrypt` chunk bounds, `MetadataHost` IPv6 zone-ID / CGNAT `PrivateHost` / `IsLocalModelURL` hardening, `defense.TierFromCommand` bypass fixes, `auth.Store` corrupt-JSON protection and `fslock`, SSRF and redirect protection across `web_research`/`browser`/`push`, `mcp`/`rpc` project isolation and redaction, Vault `lockRoot` with transactional fact edits, and Consolidation origin/source/private guards.
 - **Channel, voice, installer and adapter hardening.** Hardens IM drivers (Telegram, Weixin, DingTalk, WeCom, Feishu, and protobuf overflow checks), fixes voice script audio API usage, and tightens Windows/Unix installer and adapter error handling.
+- **Pre-release CI hardening.** Delivers pooled-session `res.SessionID` checkpoints before `evSink` detach (avoiding dropped `adapter_session_mint` events under load or `-race`), skips POSIX mode checks for Windows CalDAV credential files, and retries `BEGIN IMMEDIATE` on `SQLITE_BUSY` for up to 30 seconds during concurrent schema migrations.
 
 ## [0.1.7] - 2026-11-23 — "Constellation"
 
