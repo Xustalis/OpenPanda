@@ -85,11 +85,7 @@ func (m *Manager) Status() Status {
 
 func (m *Manager) status(ctx context.Context) Status {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.statusLocked(ctx)
-}
-
-func (m *Manager) statusLocked(ctx context.Context) Status {
+	idleFn := m.opts.Idle
 	st := Status{
 		Stage:           m.stage,
 		Current:         m.opts.Current,
@@ -98,7 +94,6 @@ func (m *Manager) statusLocked(ctx context.Context) Status {
 		LatestCodename:  m.latestCodename,
 		Notes:           m.notes,
 		Error:           m.errMsg,
-		Idle:            m.opts.Idle(ctx),
 	}
 	if job := m.transfer; job != nil {
 		st.DownloadedBytes = job.received
@@ -108,6 +103,8 @@ func (m *Manager) statusLocked(ctx context.Context) Status {
 	case StageAvailable, StageDownloading, StageStaged, StageApplying:
 		st.Available = true
 	}
+	m.mu.Unlock()
+	st.Idle = idleFn(ctx)
 	return st
 }
 
@@ -137,8 +134,8 @@ func (m *Manager) Check(ctx context.Context) error {
 	rel, err := FindLatest(ctx, repo, includePre, current)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.stage != StageChecking || generation != m.checkGeneration {
+		m.mu.Unlock()
 		return nil
 	}
 	if err != nil {
@@ -157,24 +154,31 @@ func (m *Manager) Check(ctx context.Context) error {
 			m.errMsg = ""
 			m.notes = "暂无法检查更新：" + err.Error()
 			m.opts.Logger.Warn("updater: check degraded to idle", "err", err)
+			m.mu.Unlock()
 			return nil
 		default:
 			m.errMsg = err.Error()
 			m.stage = StageError
+			m.mu.Unlock()
 			return err
 		}
 	}
 	m.latest = rel.Version
 	m.latestCodename = rel.Codename
 	m.notes = summarizeNotes(rel.Notes)
+	var onAvail func(string, string)
 	if CompareVersion(rel.Version, m.opts.Current) > 0 {
 		m.stage = StageAvailable
 		if m.opts.OnAvailable != nil && m.notified != rel.Version {
 			m.notified = rel.Version
-			m.opts.OnAvailable(rel.Version, rel.Codename)
+			onAvail = m.opts.OnAvailable
 		}
 	} else {
 		m.stage = StageIdle
+	}
+	m.mu.Unlock()
+	if onAvail != nil {
+		onAvail(rel.Version, rel.Codename)
 	}
 	return nil
 }
@@ -320,8 +324,9 @@ func (m *Manager) StageLocal(root, version string) error {
 	return nil
 }
 
-// copyTree recursively copies src into dst (created fresh). Symlinks are
-// duplicated as symlinks; resource files keep their mode bits.
+// copyTree recursively copies src into dst (created fresh). Symlinks and
+// non-regular special files are rejected so a local stage tree cannot escape
+// its build root (matching untargz and unzip).
 func copyTree(src, dst string) error {
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -337,15 +342,12 @@ func copyTree(src, dst string) error {
 		case mode.IsDir():
 			return os.MkdirAll(to, 0o755)
 		case mode&os.ModeSymlink != 0:
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(target, to)
+			return fmt.Errorf("local stage tree contains a symlink (%s); refusing", rel)
 		case mode.IsRegular():
 			return copyFile(path, to, mode.Perm())
+		default:
+			return fmt.Errorf("local stage tree entry %s has unsupported file mode %s; refusing", rel, mode.Type())
 		}
-		return nil
 	})
 }
 
@@ -358,9 +360,17 @@ func (m *Manager) Apply(ctx context.Context) error {
 		m.mu.Unlock()
 		return fmt.Errorf("nothing staged to apply")
 	}
-	if !m.opts.Idle(ctx) {
-		m.mu.Unlock()
+	idleFn := m.opts.Idle
+	m.mu.Unlock()
+
+	if !idleFn(ctx) {
 		return fmt.Errorf("task queue is busy; apply once it is idle")
+	}
+
+	m.mu.Lock()
+	if m.transfer != nil || m.stage == StageApplying || m.staged == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("nothing staged to apply")
 	}
 	s := m.staged
 	m.stage = StageApplying

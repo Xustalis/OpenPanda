@@ -20,9 +20,11 @@ import {
 } from '../api/client'
 import { Icon } from '../components/icons'
 import { Dock, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH, type DockEnv, type DockTab } from '../components/dock'
+import { PartnerDockContext } from '../components/partner-dock-context'
 import { DockBrowser, type BrowserArtifact, type BrowserPageRequest } from '../components/dock-browser'
 import { DockFiles } from '../components/dock-files'
 import { DockChanges } from '../components/dock-changes'
+import { PersonaAsk } from '../components/persona-ask'
 import { SideChat } from '../components/side-chat'
 import { FileViewContext, type FileOpener, type FileRef } from '../components/file-link'
 import { ComposerContext } from '../components/composer-context'
@@ -69,7 +71,7 @@ import {
 } from '../components/permission-picker'
 import { NodePicker } from '../components/node-picker'
 import { RosterPicker } from '../components/team-picker'
-import { HeroLockup } from '../brand/panda'
+import { HeroLockup, PandaMark } from '../brand/panda'
 import { ComposerPet } from '../components/composer-pet'
 import { OrchestrateCard } from '../components/orchestrate'
 import { DirButton } from '../components/dir-picker'
@@ -100,7 +102,9 @@ import { PlanProposalDock, PlanRunningDock } from './sessions/plan-proposal-dock
 import { PlanPane } from './sessions/plan-pane'
 import { shortcutFor, useBindings } from '../shortcuts'
 import { projectForDir, waitDevReady } from './sessions/session-project'
-import { ChatEmpty, ChatSkeleton, ChatTurn, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
+import { ChatEmpty, ChatSkeleton, ChatTurn, QuietPresenceView, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
+import { openNotifications } from '../components/notifications'
+import { isProactiveTurn, latestInitiativeKey } from './sessions/quiet-presence'
 import { hydrateTurns, localMsgId, statusNote, type ChatMsg } from './sessions/transcript-state'
 
 export {
@@ -625,6 +629,49 @@ export function SessionsView({
     spec: ClarifySpec
   } | null>(null)
   const [loadError, setLoadError] = useState('')
+  const [partnerStart, setPartnerStart] = useState<number | null>(null)
+  const [partnerHistoryRevealed, setPartnerHistoryRevealed] = useState(false)
+  const [partnerName, setPartnerName] = useState('Panda')
+  const [partnerBio, setPartnerBio] = useState('')
+  useEffect(() => {
+    api.nodeProfile()
+      .then((res) => {
+        if (res.profile?.display_name) setPartnerName(res.profile.display_name)
+        if (res.profile?.bio) setPartnerBio(res.profile.bio)
+      })
+      .catch(() => {})
+  }, [])
+  // The pinned partner thread is the one the quiet-presence viewport protects,
+  // and nothing else ever marks a thread `primary_partner` — so the console
+  // asks for it once on load instead of waiting for a thread to appear by
+  // itself. Idempotent server-side: an existing thread is returned as is.
+  useEffect(() => {
+    let alive = true
+    api
+      .partnerSession()
+      .then((partner) => {
+        if (!alive || !partner?.id) return
+        setSessions((ls) => (ls.some((x) => x.id === partner.id) ? ls : [partner, ...ls]))
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+  // Engaging with the partner thread — revealing its history or replying in it
+  // — is what marks Panda's proactive message read. Merely opening the console
+  // must not: the arrival is a knock, and clearing it on display would make the
+  // message vanish on the next load before the user had read it.
+  const markPartnerRead = useCallback((id: string) => {
+    const key = latestInitiativeKey(msgsRef.current)
+    if (!key || sessionRef.current?.id !== id) return
+    api.markSessionRead(id, key).then(() => {
+      const clear = (s: Session) => s.id === id && s.unread_count && latestInitiativeKey(s.turns) === key
+        ? { ...s, unread_count: 0, last_read_turn_id: key } : s
+      setSession(s => s && clear(s))
+      setSessions(ls => ls.map(clear))
+    }).catch(toastError)
+  }, [])
   // Poll the pending queue only while there is something to watch: a live turn
   // produces notes, and a waiting note disappears the moment a round folds it.
   // An idle thread with an empty queue costs nothing.
@@ -1084,6 +1131,8 @@ export function SessionsView({
     // line because nothing ever cleared it.
     setLoadError('')
     setSession(null)
+    setPartnerHistoryRevealed(false)
+    setPartnerStart(null)
     setMsgs([])
     setTurnMs({})
     setLiveFrom(0)
@@ -1355,9 +1404,17 @@ export function SessionsView({
 
   // A completed operation can belong to an earlier mount of this view.
   const gitChange = lastGitChange?.id === activeId ? lastGitChange : null
+  // Partner and peer-group threads are conversations, not git worktrees. Wait
+  // until the matching session row is loaded as well: requesting a diff while
+  // `session` still belongs to the previous thread (or is still null) asks the
+  // panel for a worktree it can never have and logs a noisy 400 on every open.
+  const diffSessionID = session?.id === activeId &&
+    session.kind !== 'primary_partner' && session.kind !== 'peer_group'
+    ? activeId
+    : null
   useEffect(() => {
-    void refreshDiff(activeId)
-  }, [activeId, busy, gitChange])
+    void refreshDiff(diffSessionID)
+  }, [activeId, diffSessionID, busy, gitChange])
 
   function mergeChanges() {
     return changeWorktree('merge')
@@ -2042,6 +2099,10 @@ export function SessionsView({
       replyKey = localMsgId()
       function showTurn(operationId?: string) {
         if (!live() || announced) return
+        if (fromComposer && sessionRef.current?.kind === 'primary_partner') {
+          if (sessionRef.current.unread_count) markPartnerRead(sid)
+          setPartnerStart(start => start ?? msgs.length)
+        }
         setBusy(true)
         // A continuation has no composer draft behind it: the text came from
         // the parked notes, and whatever is in the editor now was typed after
@@ -2108,7 +2169,7 @@ export function SessionsView({
             })),
           onActivity: record => patch(m => ({ ...m, activities: upsertActivity(m.activities ?? [], record), lastActivity: Date.now() })),
           onStatus: (text, ev) =>
-            patch((m) => ({ ...m, status: statusNote(text, ev), lastActivity: Date.now() })),
+            patch((m) => ({ ...m, status: statusNote(text, ev), statusEv: ev, lastActivity: Date.now() })),
           // The note typed mid-turn reached a round. This is the upgrade from
           // "queued" to "delivered" — without it the user cannot tell a steer
           // the model read from one the turn ended before reaching.
@@ -2116,6 +2177,7 @@ export function SessionsView({
             patch((m) => ({
               ...m,
               status: t('sessions.steerDelivered', { n: String(round) }),
+              statusEv: { kind: 'steer', text: t('sessions.steerDelivered', { n: String(round) }) },
               lastActivity: Date.now(),
             })),
           // The entry model asked before it will create the task (or the
@@ -2581,6 +2643,32 @@ export function SessionsView({
         armMode('plan')
       } },
       { id: 'cmd:plans', group: grp, label: '/plans', hint: t('sessions.cmdPlans'), run: go('control:plans') },
+      { id: 'cmd:brief', group: grp, label: '/brief', hint: t('sessions.cmdBrief'), run: go('inbox') },
+      { id: 'cmd:commitments', group: grp, label: '/commit', hint: t('sessions.cmdCommitments'), run: go('inbox:commitments') },
+      { id: 'cmd:autonomy', group: grp, label: '/autonomy', hint: t('sessions.cmdAutonomy'), run: go('settings:autonomy') },
+      {
+        id: 'cmd:capture',
+        group: grp,
+        label: '/capture',
+        hint: t('sessions.cmdCapture'),
+        run: (arg) => {
+          const text = (arg ?? '').trim()
+          if (!text) { go('inbox')(); return }
+          api.assistantCapture(text).then(() => toast(t('inbox.saved'), 'success')).catch(toastError)
+        },
+      },
+      {
+        id: 'cmd:pause',
+        group: grp,
+        label: '/pause',
+        hint: t('sessions.cmdPause'),
+        run: () => {
+          api.assistantPulse()
+            .then((p) => api.assistantSetPaused(!p.paused))
+            .then((r) => toast(t(r.paused ? 'inbox.paused' : 'inbox.statusReady'), 'success'))
+            .catch(toastError)
+        },
+      },
       {
         id: 'cmd:read',
         group: grp,
@@ -3014,7 +3102,11 @@ export function SessionsView({
           <div class="chat-title-group">
             {/* The thread's directory mark. The header reads as one line —
                 mark, title, tools — rather than a title floating in a bar. */}
-            <Icon name="folder-closed" size={16} class="chat-head-icon" />
+            {session?.kind === 'primary_partner' ? (
+              <PandaMark size={18} />
+            ) : (
+              <Icon name="folder-closed" size={16} class="chat-head-icon" />
+            )}
             {isEditingTitle && session ? (
               <form
                 class="chat-title-form"
@@ -3124,20 +3216,51 @@ export function SessionsView({
           }}
         >
           {msgs.length === 0 && loading && <ChatSkeleton />}
-          {!newChatPage && msgs.length === 0 && !loading && !busy && (
-            <ChatEmpty
-              onPick={useStarter}
-              hasDraft={input.trim() !== '' || pending.length > 0}
+          {session && session.id !== activeId ? null : session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart === null ? (
+            <QuietPresenceView
+              partnerName={partnerName}
+              partnerBio={partnerBio}
+              hasHistory={msgs.length > 0}
+              proactiveMessage={
+                !loading && (session.unread_count ?? 0) > 0 && isProactiveTurn(msgs.at(-1))
+                  ? {
+                      id: msgs[msgs.length - 1]?.k ?? 'last',
+                      role: 'assistant',
+                      text: msgs[msgs.length - 1]?.text ?? '',
+                      idempotency_key: msgs.at(-1)?.idempotency_key,
+                      source_name: msgs[msgs.length - 1]?.source_name,
+                      ref: msgs[msgs.length - 1]?.ref,
+                    }
+                  : null
+              }
+              onRevealHistory={() => {
+                setPartnerHistoryRevealed(true)
+                markPartnerRead(session.id)
+              }}
+              onOpenBundles={() => openNotifications('reminder')}
+              onQuickReply={(text) => {
+                useStarter(text)
+              }}
             />
-          )}
-          {msgs.map((m, i) => (
-            <div class="session-chat-turn" key={m.k}>
-            {!projection.hidden.has(m.k) && (
-              <ChatTurn
-                msg={m}
-                tasksById={tasksById}
-                fallbackRef={reportRefs.get(m.k)}
-                session={activeId}
+          ) : (
+            <>
+              {!newChatPage && msgs.length === 0 && !loading && !busy && (
+                <ChatEmpty
+                  onPick={useStarter}
+                  hasDraft={input.trim() !== '' || pending.length > 0}
+                />
+              )}
+              {session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart !== null && partnerStart > 0 && (
+                <button type="button" class="qp-history-btn" onClick={() => setPartnerHistoryRevealed(true)}>{t('partner.revealHistory')}</button>
+              )}
+              {msgs.map((m, i) => session?.kind === 'primary_partner' && !partnerHistoryRevealed && i < (partnerStart ?? msgs.length) ? null : (
+                <div class="session-chat-turn" key={m.k}>
+                {!projection.hidden.has(m.k) && (
+                  <ChatTurn
+                    msg={m}
+                    tasksById={tasksById}
+                    fallbackRef={reportRefs.get(m.k)}
+                    session={activeId}
                 /* The local measurement wins while it is there (it is the only
                    one that exists between the reply landing and the transcript
                    being re-fetched); the panel's `duration_ms` is what survives
@@ -3152,11 +3275,26 @@ export function SessionsView({
             </div>
           ))}
           {roundRows(undefined)}
+          {!busy && msgs.length >= 2 && msgs.at(-1)?.role === 'assistant' && !msgs.at(-1)?.streaming && (() => {
+            const last = msgs.at(-1)!
+            const prevUser = [...msgs].reverse().find((m) => m.role === 'user')
+            return (
+              <PersonaAsk
+                replyKey={last.k}
+                userText={prevUser?.text ?? ''}
+                replyText={last.text ?? ''}
+                toolNames={last.activities?.map((a) => a.name)}
+                isError={last.kind === 'error'}
+              />
+            )
+          })()}
           {liveIds.filter(id => !projection.assigned.has(id)).map((id) => {
             const task = tasksById.get(id)
             return task ? <TaskProgress key={id} task={task} /> : null
           })}
           {runSummary && <RunSummaryRow key={`${session?.id}:${msgs.at(-1)?.k}`} run={runSummary} onOpenTask={openTaskInPlace} />}
+            </>
+          )}
         </div>
 
         {/* The prompt rail. A long thread scrolls past dozens of replies and
@@ -3500,6 +3638,7 @@ export function SessionsView({
         tab={dockTab === 'plan' && !planSelected ? '' : dockTab}
         width={dockW}
         env={dockEnv}
+        topSlot={session?.kind === 'primary_partner' ? <PartnerDockContext /> : undefined}
         badges={{ changes: shownDiff?.changes.length ?? 0 }}
         tools={
           <>

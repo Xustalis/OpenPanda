@@ -3,7 +3,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { blockDepth, extractThought, formatTaskEvent, imageRefOf, toolArgSummary, type AgentBlock } from './event-parser.ts'
-import { buildRows } from './event-rows.ts'
 import { setLocale } from '../i18n/index.ts'
 
 describe('event-parser', () => {
@@ -208,108 +207,7 @@ describe('lifecycle & result event formatting', () => {
   })
 })
 
-describe('buildRows pipeline grouping', () => {
-  it('folds consecutive lifecycle events into one pipeline row', async () => {
-    const events = [
-      { ts: 1, type: 'submit', data: '{"owner":"mac"}' },
-      { ts: 2, type: 'queue', data: 'null' },
-      { ts: 3, type: 'delegate', data: '{"target":"gpu"}' },
-      { ts: 4, type: 'accept', data: '{"owner":"gpu"}' },
-      { ts: 5, type: 'exec_agent_start', data: '{"agent":"codex"}' },
-      { ts: 6, type: 'session_summary', data: '{"session_id":"s1"}' },
-    ]
-    const rows = buildRows(events as never)
-    assert.equal(rows.length, 3)
-    const pipe = rows[0]
-    assert.equal(pipe?.kind, 'pipeline')
-    if (pipe?.kind === 'pipeline') {
-      assert.equal(pipe.steps.length, 4)
-      assert.equal(pipe.steps[0]?.node, 'mac')
-      assert.equal(pipe.steps[2]?.node, 'gpu')
-    }
-    const ev = rows[1]
-    assert.equal(ev?.kind, 'event')
-    if (ev?.kind === 'event') assert.equal(ev.event.type, 'exec_agent_start')
-  })
-
-  it('splits a pipeline around a non-lifecycle event', async () => {
-    const events = [
-      { ts: 1, type: 'submit', data: '{}' },
-      { ts: 2, type: 'exec_agent_start', data: '{}' },
-      { ts: 3, type: 'delegate', data: '{}' },
-    ]
-    const rows = buildRows(events as never)
-    assert.deepEqual(rows.map((r) => r.kind), ['pipeline', 'event', 'pipeline'])
-  })
-
-  it('folds a run of silence heartbeats into one counted quiet row', async () => {
-    const events = [
-      { ts: 1, type: 'agent_event', data: '{"ev":"tool_use","name":"dsh"}' },
-      { ts: 2, type: 'progress', data: '{"note":"no output for 56s — agent still running"}' },
-      { ts: 3, type: 'progress', data: '{"note":"no output for 1m41s — agent still running"}' },
-      { ts: 4, type: 'progress', data: '{"note":"no output for 2m26s — agent still running"}' },
-      { ts: 5, type: 'agent_event', data: '{"ev":"text","text":"awake"}' },
-    ]
-    const rows = buildRows(events as never)
-    assert.equal(rows.length, 3)
-    const quiet = rows[1]
-    assert.equal(quiet?.kind, 'event')
-    if (quiet?.kind === 'event') {
-      assert.equal(quiet.count, 3)
-      // The folded row shows the NEWEST silence note, not the first.
-      assert.match(quiet.formatted.label, /2m26s/)
-      assert.equal(quiet.formatted.quiet, true)
-    }
-  })
-
-  it('keeps non-silence progress notes as normal rows', async () => {
-    const events = [
-      { ts: 1, type: 'progress', data: '{"note":"bash: Inspect working directory"}' },
-      { ts: 2, type: 'progress', data: '{"note":"write: plans/snake.py"}' },
-    ]
-    const rows = buildRows(events as never)
-    assert.equal(rows.length, 2)
-    const r = rows[0]
-    if (r?.kind === 'event') assert.ok(!r.formatted.quiet)
-  })
-
-  it('folds a retry storm into one counted row, keeping the newest note', async () => {
-    const events = [
-      { ts: 1, type: 'progress', data: '{"note":"Claude: API retry 1 (429)…"}' },
-      { ts: 2, type: 'progress', data: '{"note":"Claude: API retry 2 (429)…"}' },
-      { ts: 3, type: 'progress', data: '{"note":"Claude: API retry 3 (429)…"}' },
-    ]
-    const rows = buildRows(events as never)
-    assert.equal(rows.length, 1)
-    const row = rows[0]
-    assert.equal(row?.kind, 'event')
-    if (row?.kind === 'event') {
-      assert.equal(row.count, 3)
-      assert.match(row.formatted.summary ?? '', /retry 3/)
-      // A folded row is still an ordinary row: it keeps its badge and its raw
-      // payload, unlike the thin quiet lines.
-      assert.ok(!row.formatted.quiet)
-    }
-  })
-
-  it('does not fold a retry across a pipeline run it actually follows', async () => {
-    // retry 1 → lifecycle strip → retry 2: folding retry 2 into the first
-    // row would render a newer event before the pipeline it postdates.
-    const events = [
-      { ts: 1, type: 'progress', data: '{"note":"Claude: API retry 1 (429)…"}' },
-      { ts: 2, type: 'submit', data: '{"owner":"mac"}' },
-      { ts: 3, type: 'queue', data: 'null' },
-      { ts: 4, type: 'progress', data: '{"note":"Claude: API retry 2 (429)…"}' },
-    ]
-    const rows = buildRows(events as never)
-    assert.equal(rows.length, 3)
-    assert.equal(rows[0]?.kind, 'event')
-    assert.equal(rows[1]?.kind, 'pipeline')
-    assert.equal(rows[2]?.kind, 'event')
-    if (rows[0]?.kind === 'event') assert.equal(rows[0].count ?? 1, 1)
-    if (rows[2]?.kind === 'event') assert.match(rows[2].formatted.summary ?? '', /retry 2/)
-  })
-
+describe('event formatting and image references', () => {
   it('renders a user message with its mode instead of the bare event name', async () => {
     // Before this case existed, once and inject landed on the unknown-event
     // fallback and the timeline printed the literal string "user_msg" — the
@@ -393,4 +291,32 @@ it('shows delivered skill resources and actual context size without treating mat
   const exec = formatTaskEvent('exec_agent_start', JSON.stringify({ agent: 'codex', matched_skills: ['suggested'], loaded_skills: [{ name: 'read-guide' }], prompt_bytes: 12000 }))
   assert.ok(exec.tags.some((tag) => tag.value === 'read-guide'))
   assert.ok(!exec.tags.some((tag) => tag.value.includes('suggested')))
+})
+
+it('formats adapter_execution_profile and localizes agent tag', async () => {
+  await setLocale('zh-CN')
+  const prof = formatTaskEvent('adapter_execution_profile', JSON.stringify({
+    executor_id: 'node-1',
+    profile: { agent: 'codex', adapter: 'stdio', model: 'gpt-5' },
+  }))
+  assert.equal(prof.label, '执行配置')
+  assert.ok(prof.tags.some((tag) => tag.value === 'codex'))
+  assert.ok(prof.tags.some((tag) => tag.value === 'gpt-5'))
+  const start = formatTaskEvent('exec_agent_start', JSON.stringify({ agent: 'codex' }))
+  assert.equal(start.tags[0]?.key, '代理')
+  await setLocale('en')
+  const overflow = formatTaskEvent('context_overflow', JSON.stringify({ action: 'compact_retry' }))
+  assert.equal(overflow.summary, 'compact retry')
+  await setLocale('zh-CN')
+  const overflowZh = formatTaskEvent('context_overflow', JSON.stringify({ action: 'compact_retry' }))
+  assert.equal(overflowZh.summary, '压缩上下文后重试')
+})
+
+it('includes status in verdict event label when present', async () => {
+  await setLocale('en')
+  const withStatus = formatTaskEvent('verdict', JSON.stringify({ status: 'pass', reason: 'checks green' }))
+  assert.equal(withStatus.label, `${formatTaskEvent('verdict', '{}').label} · pass`)
+  assert.equal(withStatus.summary, 'checks green')
+  const withoutStatus = formatTaskEvent('verdict', JSON.stringify({ reason: 'pending review' }))
+  assert.ok(!withoutStatus.label.includes('·'))
 })

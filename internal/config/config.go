@@ -36,6 +36,8 @@ type Config struct {
 	Injection InjectionConfig `yaml:"injection"`
 	Routing   RoutingConfig   `yaml:"routing"`
 	Memory    MemoryConfig    `yaml:"memory"`
+	// Journal is this node's independent diary and its retention policy.
+	Journal JournalConfig `yaml:"journal,omitempty"`
 	// Delegation bounds the sub-agent orchestration a running task may build:
 	// how many PANDA_DELEGATE children it may spawn, how many of them run at
 	// once, and how deep the causal tree may grow.
@@ -70,6 +72,9 @@ type Config struct {
 	// WeCom/WeChat, QQ Bot WS, DingTalk Stream, Telegram long-polling). Inert
 	// while enabled=false.
 	Channels ChannelsConfig `yaml:"channels"`
+	// Assistant configures v0.2.0 personal assistant sensory sources (web/IMAP
+	// watchers), optional local embeddings, semantic distillation, and brain peers.
+	Assistant AssistantConfig `yaml:"assistant,omitempty"`
 }
 
 // IntakeConfig configures the inbound webhook listener.
@@ -512,6 +517,17 @@ type MemoryConfig struct {
 	// Collider configures the opt-in minimal honest presence collider attached
 	// after the daily Dreaming consolidation cycle.
 	Collider ColliderConfig `yaml:"collider,omitempty"`
+}
+
+// JournalConfig is the node's own first-person diary (local journal retention). It
+// lives under data/journal, outside Open Vault, so one node's journal never
+// P2P-replicates onto another.
+type JournalConfig struct {
+	// Retention says what happens to the daily files once their month has been
+	// distilled into a monthly journal: compress (default — tar.gz the days
+	// and drop the originals), prune (keep only the monthly journal) or keep
+	// (leave every daily file in place).
+	Retention string `yaml:"retention,omitempty" json:"retention,omitempty"`
 }
 
 // ColliderConfig bounds the post-dream collision window (daily budget hard
@@ -989,6 +1005,38 @@ func (n NetworkConfig) DiscoveryAddrOrDefault() string {
 		return defaultDiscoveryAddr
 	}
 	return n.DiscoveryAddr
+}
+
+// DiscoveryEnabled reports whether LAN discovery is on for this node — the
+// one answer every surface that renders a discovered-device list asks. The
+// exposure modes that keep the node to itself force discovery_addr to "off"
+// while loading (applyExposure), so a config that merely LOOKS discovery-on
+// (the file `panda init` wrote for 0.1.5–0.1.7 pairs `exposure_mode:
+// loopback` with `listen_addr: 0.0.0.0:7836` and `discovery_auto_dial:
+// true`) is not. Testing the mode as well keeps a config that never went
+// through Load — Default(), a hand-built struct — from reporting a listener
+// its own exposure forbids.
+func (n NetworkConfig) DiscoveryEnabled() bool {
+	switch n.Exposure() {
+	case ExposureLoopback, ExposurePublic:
+		return false
+	}
+	return n.DiscoveryAddr != "off"
+}
+
+// DiscoveryOffCause names the setting that keeps LAN discovery off, spelled
+// the way the operator finds it in config.yaml — the remediation every
+// discovered-device list prints when it is empty for that reason. Empty while
+// discovery is on.
+func (n NetworkConfig) DiscoveryOffCause() string {
+	if n.DiscoveryEnabled() {
+		return ""
+	}
+	switch n.Exposure() {
+	case ExposureLoopback, ExposurePublic:
+		return "network.exposure_mode: " + n.Exposure()
+	}
+	return `network.discovery_addr: "off"`
 }
 
 // ContactConfig is one scheduled transmission window. start/end accept an
@@ -1590,6 +1638,9 @@ func hasEphemeralSuffix(s string) bool {
 // is not host:port. Reachability is NOT checked here — peers may come and go
 // at runtime; the daemon's MaintainPeer loop already warns on dial failures.
 func (c *Config) Validate() error {
+	if err := c.Assistant.Autonomy.Validate(); err != nil {
+		return err
+	}
 	if !validResourceClasses[c.Node.ResourceClass] {
 		return fmt.Errorf("config: node.resource_class %q is invalid (want Micro, Standard, or Full)", c.Node.ResourceClass)
 	}
@@ -1769,6 +1820,10 @@ func validateCleartextScope(entry string) error {
 // nil-checks. Load runs it after unmarshal; Default() already carries these
 // values, so this is a no-op for a fresh config.
 func (c *Config) normalize() {
+	// Simple mode is a runtime invariant, not a form-only hint: a node with
+	// at most one registered model stays at tempo=off even when an old config
+	// or a settings request asks for a higher tier.
+	c.Assistant.Autonomy.NormalizeForModels(c.Models)
 	if c.Node.Kind == "" {
 		c.Node.Kind = NodeKindPhysical
 	}
@@ -1902,20 +1957,21 @@ func Default() *Config {
 			Kind:          NodeKindPhysical,
 		},
 		Network: NetworkConfig{
-			// A node with no config file is loopback-only (see Load), so the
-			// value has to be written down: every writer that materialises
+			// The mode has to be written down: every writer that materialises
 			// Default() on disk — `panda init`, UpdateNetworkSection on a
 			// missing file — otherwise emits `listen_addr: 0.0.0.0:7836`
 			// with an empty exposure_mode, which resolveExposureMode reads
 			// back as LEGACY. That is how a brand-new install ended up
-			// flagged "legacy exposure" by doctor on its first run.
-			ExposureMode: ExposureLoopback,
-			// These are the pre-0.1.5 (legacy) binds. Load() resolves
-			// exposure_mode from the YAML and rewrites every one of them:
-			// a fresh install becomes loopback-only, an existing config that
-			// declared a bind keeps these values verbatim. Keeping the legacy
-			// values here is what makes decodeStrict preserve old behaviour
-			// for configs that omit discovery_addr / udp_listen.
+			// flagged "legacy exposure" by doctor on its first run. lan is
+			// the default — a node its own LAN cannot reach cannot be
+			// discovered or paired (see exposure.go).
+			ExposureMode: ExposureLAN,
+			// These are the pre-0.1.5 (legacy) binds, and what a lan node
+			// binds. Load() resolves exposure_mode from the YAML and rewrites
+			// every one of them for loopback; an existing config that declared
+			// a bind keeps these values verbatim. Keeping the legacy values
+			// here is what makes decodeStrict preserve old behaviour for
+			// configs that omit discovery_addr / udp_listen.
 			ListenAddr: "0.0.0.0:7836",
 			// Loopback by default (P1-24): the panel speaks plain HTTP, so a
 			// wildcard bind would expose the Bearer token and task contents to
@@ -2355,7 +2411,13 @@ func (c *Config) applyEnv() {
 		c.Network.UDPListen = v
 	}
 	if v := os.Getenv("OPENPANDA_STUN_SERVERS"); v != "" {
-		c.Network.STUNServers = strings.Split(v, ",")
+		var servers []string
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				servers = append(servers, s)
+			}
+		}
+		c.Network.STUNServers = servers
 	}
 	if v := os.Getenv("OPENPANDA_DB_PATH"); v != "" {
 		c.Storage.DBPath = v
@@ -2472,15 +2534,15 @@ func updateModelSections(path string, mc *ModelConfig, models *[]ModelConfig, al
 		doc := Default()
 		if mc != nil {
 			doc.Model = *mc
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				return err
-			}
 		}
 		if models != nil {
 			doc.Models = *models
 		}
 		out, err := yaml.Marshal(doc)
 		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
 		return writeConfigFile(path, out)
@@ -2649,6 +2711,9 @@ func UpdateMCPSection(path string, command string) error {
 		doc.MCP.Command = command
 		out, err := yaml.Marshal(doc)
 		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return err
 		}
 		return writeConfigFile(path, out)
@@ -2821,21 +2886,32 @@ func stringSeqNode(values []string) *yaml.Node {
 }
 
 // setPeerSeq is setMapFieldSeq for the structured peers list: each entry
-// writes as a bare scalar when it carries no trust tier (the legacy shape),
-// or as an {addr, trust} mapping when it does.
+// writes as a bare scalar only when it carries no structured fields (matching
+// PeerEntry.MarshalYAML), or as a mapping preserving trust and relay_priority.
 func setPeerSeq(m *yaml.Node, key string, entries []PeerEntry) {
 	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 	for _, e := range entries {
-		if e.Trust == "" {
+		if e.Trust == "" && e.RelayPriority == "" {
 			seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Addr})
 			continue
 		}
-		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{
+		fields := []*yaml.Node{
 			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "addr"},
 			{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Addr},
-			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "trust"},
-			{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Trust},
-		}})
+		}
+		if e.Trust != "" {
+			fields = append(fields,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "trust"},
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Trust},
+			)
+		}
+		if e.RelayPriority != "" {
+			fields = append(fields,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "relay_priority"},
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.RelayPriority},
+			)
+		}
+		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: fields})
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
 		if m.Content[i].Value == key {
@@ -3061,20 +3137,71 @@ func hardenSecretPerms(path string, data []byte) {
 			PanelToken   string `yaml:"panel_token"`
 		} `yaml:"network"`
 		Model struct {
-			APIKey string `yaml:"api_key"`
+			APIKey  string            `yaml:"api_key"`
+			Headers map[string]string `yaml:"headers"`
 		} `yaml:"model"`
 		Models []struct {
-			APIKey string `yaml:"api_key"`
+			APIKey  string            `yaml:"api_key"`
+			Headers map[string]string `yaml:"headers"`
 		} `yaml:"models"`
+		ASR struct {
+			APIKey string `yaml:"api_key"`
+		} `yaml:"asr"`
+		Search struct {
+			APIKey string `yaml:"api_key"`
+		} `yaml:"search"`
+		Intake struct {
+			GitHub struct {
+				Secret string `yaml:"secret"`
+			} `yaml:"github"`
+		} `yaml:"intake"`
+		Injection struct {
+			Agents map[string]struct {
+				APIKey  string            `yaml:"api_key"`
+				Headers map[string]string `yaml:"headers"`
+			} `yaml:"agents"`
+		} `yaml:"injection"`
+		Channels ChannelsConfig `yaml:"channels"`
 	}
 	if err := yaml.Unmarshal(data, &probe); err != nil {
 		return // the real unmarshal already reported any syntax error
 	}
-	hasKey := probe.Network.SharedSecret != "" || probe.Network.PanelToken != "" || probe.Model.APIKey != ""
-	for _, m := range probe.Models {
-		if m.APIKey != "" {
-			hasKey = true
-			break
+	hasAuthHeader := func(headers map[string]string) bool {
+		for k, v := range headers {
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			kl := strings.ToLower(k)
+			if strings.Contains(kl, "auth") || strings.Contains(kl, "key") ||
+				strings.Contains(kl, "token") || strings.Contains(kl, "secret") ||
+				strings.Contains(kl, "cookie") {
+				return true
+			}
+		}
+		return false
+	}
+	hasKey := probe.Network.SharedSecret != "" ||
+		probe.Network.PanelToken != "" ||
+		probe.Model.APIKey != "" ||
+		hasAuthHeader(probe.Model.Headers) ||
+		probe.ASR.APIKey != "" ||
+		probe.Search.APIKey != "" ||
+		probe.Intake.GitHub.Secret != "" ||
+		len(probe.Channels.Secrets()) > 0
+	if !hasKey {
+		for _, m := range probe.Models {
+			if m.APIKey != "" || hasAuthHeader(m.Headers) {
+				hasKey = true
+				break
+			}
+		}
+	}
+	if !hasKey {
+		for _, a := range probe.Injection.Agents {
+			if a.APIKey != "" || hasAuthHeader(a.Headers) {
+				hasKey = true
+				break
+			}
 		}
 	}
 	if !hasKey {

@@ -218,6 +218,11 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if isModifiedEnter(msg) {
+			if m.sideShowing() {
+				m.side.ta.InsertString("\n")
+				m.side.ta.SetHeight(min(6, max(1, m.side.ta.LineCount())))
+				return m, nil
+			}
 			switch m.mode {
 			case modeIdle, modeAsking:
 				m.insertNewline()
@@ -296,7 +301,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.side.tools = append(m.side.tools, label)
 				}
 			} else {
-				m.side.status = askengine.StatusText(msg.progress)
+				m.side.status = progressNote(m.loc, msg.progress)
 			}
 			return m, waitForActivity(msg.stream)
 		}
@@ -652,7 +657,7 @@ func (m tuiModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		if m.mode == modeAsking {
-			return m.interrupt()
+			return m.interrupt(false)
 		}
 		m.quitting = true
 		return m, tea.Quit
@@ -710,9 +715,9 @@ func (m tuiModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.ta.SetHeight(1)
 				return m, nil
 			}
-			// interrupt() drains the pending queue, so Esc on an empty box is
+			// interrupt(false) drains the pending queue, so Esc on an empty box is
 			// the harness-standard "stop, and run what I already queued".
-			return m.interrupt()
+			return m.interrupt(false)
 		}
 		if msg.Type == tea.KeyEnter {
 			if text := strings.TrimSpace(m.ta.Value()); text != "" {
@@ -824,19 +829,23 @@ func (m tuiModel) startFromSplash() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// interrupt answers Esc/Ctrl-C during a turn. It releases this front end from
-// the ask and signals cancellation.
+// interrupt answers Esc/Ctrl-C (preempt=false) or Ctrl+X preemption
+// (preempt=true) during a turn. It releases this front end from the ask and
+// signals cancellation.
 //
-// Pressing twice inside interruptWindow quits. That is the escape hatch for the
-// case where nothing can be released at all, and it is what keeps a wedged
-// turn from trapping the user in the program.
-func (m tuiModel) interrupt() (tea.Model, tea.Cmd) {
-	now := time.Now()
-	if !m.lastInterrupt.IsZero() && now.Sub(m.lastInterrupt) < interruptWindow {
-		m.quitting = true
-		return m, tea.Quit
+// Pressing Esc/Ctrl-C twice inside interruptWindow quits. That is the escape
+// hatch for the case where nothing can be released at all, and it is what
+// keeps a wedged turn from trapping the user in the program. Preemption never
+// triggers or arms the double-tap quit window.
+func (m tuiModel) interrupt(preempt bool) (tea.Model, tea.Cmd) {
+	if !preempt {
+		now := time.Now()
+		if !m.lastInterrupt.IsZero() && now.Sub(m.lastInterrupt) < interruptWindow {
+			m.quitting = true
+			return m, tea.Quit
+		}
+		m.lastInterrupt = now
 	}
-	m.lastInterrupt = now
 
 	if m.stream == nil {
 		note := block{kind: blockNote, body: i18n.T(m.loc, "tui.turn.busy")}
@@ -1008,14 +1017,19 @@ func (m tuiModel) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if hit := m.askingButtonHit(msg.X, msg.Y); hit >= 0 {
 			switch hit {
 			case 0: // Stop
-				return m.interrupt()
+				return m.interrupt(false)
 			case 1: // Steer / Inject
 				text := strings.TrimSpace(m.ta.Value())
 				if text != "" {
 					return m.sendTurnInput(text)
 				}
-			case 2: // Thought
-				m.expandThought = !m.expandThought
+			case 2: // Drop last queued (queue non-empty) or Inject (queue empty), matching hintKeys()
+				if len(m.pendingInputs) > 0 {
+					return m.dropLastQueued()
+				}
+				if text := strings.TrimSpace(m.ta.Value()); text != "" {
+					return m.injectQueued(text)
+				}
 				return m, nil
 			}
 		}
@@ -1033,9 +1047,10 @@ func (m tuiModel) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				boxed := m.th.menuBox.Width(max(1, m.textWidth()-2)).Render(menuOutput)
 				menuLines := strings.Split(boxed, "\n")
 				menuCount := len(menuLines)
-				// The popup renders directly above statusRow (which is at m.height - 1).
-				startRow := m.height - 1 - menuCount
-				if msg.Y >= startRow && msg.Y <= m.height-2 && msg.X >= 0 {
+				// The popup renders directly above statusRow (at m.frameRows() - 1).
+				bottomRow := m.frameRows() - 1
+				startRow := bottomRow - menuCount
+				if msg.Y >= startRow && msg.Y < bottomRow && msg.X >= 0 {
 					lineIdx := msg.Y - startRow
 					start := 0
 					rows := m.menuRows()
@@ -1249,8 +1264,9 @@ func (m tuiModel) sendTurnInput(text string) (tea.Model, tea.Cmd) {
 
 // injectQueued is the Ctrl+X gesture: lead with this line. It splices to the
 // head of the same queue rather than opening a side channel, so anything typed
-// after it keeps its place behind it, and then interrupts — interrupt() drains
-// the queue, so the line just spliced becomes the very next turn.
+// after it keeps its place behind it, and then interrupts — interrupt(true)
+// drains the queue without arming or firing double-tap quit, so the line just
+// spliced becomes the very next turn.
 //
 // With no turn in flight there is nothing to preempt: the line is simply
 // submitted, which is what the user meant.
@@ -1264,12 +1280,17 @@ func (m tuiModel) injectQueued(text string) (tea.Model, tea.Cmd) {
 	if m.stream == nil {
 		return m.submit(text)
 	}
+	if len(m.pendingInputs) >= pendingMax {
+		m.ta.SetValue(text)
+		blk := block{kind: blockError, body: i18n.Tf(m.loc, "tui.queue.full", "n", strconv.Itoa(pendingMax))}
+		return m, m.printBlock(blk)
+	}
 	m.pendingInputs = append([]string{text}, m.pendingInputs...)
 	blk := block{
 		kind: blockNote,
 		body: m.th.accent.Render("⚡ ") + i18n.Tf(m.loc, "tui.queue.injecting", "text", text),
 	}
-	nm, interruptCmd := m.interrupt()
+	nm, interruptCmd := m.interrupt(true)
 	return nm, tea.Batch(interruptCmd, m.printBlock(blk))
 }
 
@@ -1345,7 +1366,7 @@ func (m tuiModel) submitDuringTurn(text string) (tea.Model, tea.Cmd) {
 // long-lived stream no transcript commit could ever finish.
 func (m tuiModel) turnNeedsForeground(name, arg string) bool {
 	switch name {
-	case "new", "resume", "fork", "authorize", "project",
+	case "new", "resume", "fork", "authorize", "project", "pair", "team", "node",
 		"ask", "goal", "plan", "spec", "rewind", "edit":
 		return true
 	case "sessions", "projects", "model":

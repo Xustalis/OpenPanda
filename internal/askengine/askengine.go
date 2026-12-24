@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"github.com/Xustalis/OpenPanda/internal/activity"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
+	"github.com/Xustalis/OpenPanda/internal/browser"
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/carddetect"
 	"github.com/Xustalis/OpenPanda/internal/commander"
@@ -35,6 +37,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/contract"
 	"github.com/Xustalis/OpenPanda/internal/conversation"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/decision"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
@@ -45,6 +48,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodeidentity"
 	"github.com/Xustalis/OpenPanda/internal/plan"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/providers"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
@@ -56,6 +60,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/storage"
 	"github.com/Xustalis/OpenPanda/internal/taskflow"
 	"github.com/Xustalis/OpenPanda/internal/util"
+	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
 // Options tunes how the engine is built.
@@ -170,6 +175,25 @@ type Engine struct {
 	daily  *memory.Daily
 	remind *reminders.Store
 	skills *skills.Store
+	// browserDriver optionally overrides auto-discovered ego-browser in tests.
+	browserDriver work.BrowserDriver
+	// browserMu guards the lazily-started headless Chromium manager so CDP
+	// fallback reuses one process and Engine.Close cleans it up.
+	browserMu sync.Mutex
+	cdpMgr    *browser.Manager
+	// criticCompleter optionally overrides cross-model Devil's Advocate critic in tests.
+	criticCompleter decision.CritiqueCompleter
+	// semanticDistiller optionally overrides the LLM used for background semantic L1 distillation in tests.
+	semanticDistiller memory.PromptCompleter
+	// lightCompleter is the light model slot: the registry row named "light".
+	// Per-turn association calls (query expansion) run on it; without it they
+	// degrade to pure retrieval.
+	lightCompleter memory.PromptCompleter
+	// computerUseCtrl optionally overrides auto-resolved panda-screen/panda-input controller in tests.
+	computerUseCtrl *work.ComputerUseController
+	// webHTTPClient optionally overrides HTTP transport for web_fetch_extract in tests.
+	webHTTPClient      *http.Client
+	scheduleRecognizer proactive.ImageScheduleRecognizer
 
 	mcp        *mcp.Client
 	mcpCommand string
@@ -211,6 +235,12 @@ type Engine struct {
 	selfRowForeign atomic.Int64
 	selfRowWriteAt atomic.Int64
 
+	// transcriptFTSStamps caches the last indexed file Stamp per session ID so
+	// repeated deep-recall queries only stat session files instead of decoding
+	// unchanged JSON transcripts from disk.
+	transcriptFTSMu     sync.Mutex
+	transcriptFTSStamps map[string]sessions.Stamp
+
 	// cardPath mirrors Options.CardPath: the capabilities.yaml the engine
 	// loaded its scheduler from, reported by the system_status tool. Lazy
 	// writes (checkCardPath, card reload) happen off the init path, so cardMu
@@ -241,6 +271,12 @@ type Engine struct {
 	// reaching the user.
 	onReviewMu sync.RWMutex
 	onReview   func(core.Task)
+
+	// partnerRead is the embedder's "the user read a reminder on another
+	// device" hook. Like onReview it lives on the engine so it is re-attached
+	// whenever the scheduler core is rebuilt.
+	partnerReadMu sync.RWMutex
+	partnerRead   func(context.Context, []string)
 
 	// project is the ambient project: the one the user entered, which every task
 	// this engine submits belongs to unless the classifier named a different one.
@@ -473,6 +509,7 @@ func (e *Engine) buildFallbacks(primary config.ModelConfig, db *sql.DB) []*entry
 			if db != nil {
 				fc.SetDiskCache(entry.NewDiskCache(db))
 			}
+			e.attachEgressHooks(fc)
 			fallbacks = append(fallbacks, fc)
 		}
 	}
@@ -528,6 +565,7 @@ func (e *Engine) ApplyRuntimeConfig(cfg config.RuntimeConfig) error {
 	}
 	e.cfgMu.Lock()
 	defer e.cfgMu.Unlock()
+	e.attachEgressHooks(client)
 	e.client.Store(client)
 	e.cfg.Model, e.cfg.Injection, e.cfg.Routing, e.cfg.Delegation = cfg.Model, cfg.Injection, cfg.Routing, cfg.Delegation
 	e.appliedRuntime = cfg
@@ -820,6 +858,18 @@ func (e *Engine) SetOnReview(fn func(core.Task)) {
 	}
 }
 
+// SetPartnerReadHook installs the callback fired when a peer device reports
+// that the user already read a reminder. It is re-attached across scheduler
+// rebuilds. The callback must not block.
+func (e *Engine) SetPartnerReadHook(fn func(context.Context, []string)) {
+	e.partnerReadMu.Lock()
+	e.partnerRead = fn
+	e.partnerReadMu.Unlock()
+	if sched := e.sched.Load(); sched != nil {
+		sched.SetPartnerReadHook(fn)
+	}
+}
+
 // SetLocale updates the active user locale for this engine.
 func (e *Engine) SetLocale(loc i18n.Locale) {
 	if loc == "" {
@@ -933,6 +983,9 @@ type Result struct {
 	// user sees a human-readable summary instead of raw stdout/stderr. A
 	// model failure leaves it empty, and the caller falls back to raw output.
 	Report string
+	// Intelligence holds compact, privacy-safe, display-only attribution for
+	// an assistant reply (recalled memories, context counts, route rationale).
+	Intelligence *sessions.TurnIntelligence
 
 	// Plan fields, valid when Kind == "plan". A plan is asynchronous by nature —
 	// its stages run on other machines, in waves — so the call returns as soon as
@@ -1090,6 +1143,25 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 	hermes := memory.NewHermesWithLimits(cfg.Storage.MemoryPath, limits)
 	projects := memory.NewProjectsWithLimits(cfg.Storage.ProjectsPath, limits)
 	injector := memory.NewInjector(hermes, projects)
+	// The curated Vault replaces the Hermes files as the long-term tier. The
+	// migration is idempotent and never overwrites, so running it at every
+	// start only picks up Hermes lines that have not been indexed yet.
+	if strings.TrimSpace(cfg.Storage.MemoryPath) != "" {
+		vault := memory.NewVault(filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault"))
+		if n, merr := memory.MigrateHermesToVault(ctx, memory.NewLongTermStore(db), vault, cfg.Storage.MemoryPath); merr != nil {
+			logger.Warn("migrate hermes memory into the vault", "err", merr)
+		} else if n > 0 {
+			logger.Info("migrated hermes memory into the vault", "entries", n)
+		}
+	}
+	// The V92 migration empties the lexical index to add the kind column.
+	// Refill it once per database, so what was indexed before the migration
+	// stays searchable.
+	if n, ferr := memory.NewLongTermStore(db).EnsureFTSIndex(ctx); ferr != nil {
+		logger.Warn("rebuild the lexical memory index", "err", ferr)
+	} else if n > 0 {
+		logger.Info("rebuilt the lexical memory index", "rows", n)
+	}
 	remind := reminders.NewStore(db)
 
 	client, err := entry.NewClient(cfg.Model)
@@ -1168,7 +1240,45 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Engine, error)
 	if e.skills != nil {
 		registerSkillTools(e.registry, e)
 	}
+	e.attachEgressHooks(client)
 	e.client.Store(client)
+
+	// The light slot for foreground association (query expansion, in-turn
+	// collision, Lane 2 deep recall): prefer ModelPools["fast"], then
+	// ModelPools["background"], then a models: row named "light". Query
+	// expansion and collision stay off without a dedicated light model (each
+	// would add a foreground model call every turn); deep recall falls back to
+	// the primary client in deepRecallCompleter.
+	var lightCandidates []string
+	if cfg != nil {
+		for _, slotName := range []string{"fast", "background"} {
+			if pool, ok := cfg.Assistant.Autonomy.ModelPools[slotName]; ok {
+				for _, mem := range pool.Members {
+					if m := strings.TrimSpace(mem.Model); m != "" {
+						lightCandidates = append(lightCandidates, m)
+					}
+				}
+			}
+		}
+	}
+	lightCandidates = append(lightCandidates, "light")
+	for _, want := range lightCandidates {
+		if e.lightCompleter != nil {
+			break
+		}
+		for _, m := range cfg.Models {
+			name := strings.TrimSpace(m.Name)
+			modelID := strings.TrimSpace(m.Model)
+			if name != want && modelID != want {
+				continue
+			}
+			if lc, err := entry.NewClient(m); err == nil {
+				e.attachEgressHooks(lc)
+				e.lightCompleter = lc
+				break
+			}
+		}
+	}
 
 	mcpCmd := opts.MCPCommand
 	if mcpCmd == "" {
@@ -1414,6 +1524,22 @@ func (e *Engine) initSchedulerLocked(cardPath string) error {
 		sched.SetMemoryStores(e.injector, e.daily, e.skills)
 	}
 	sched.SetProjectStores(projectstore.NewStore(e.db), e.cfg.Storage.ProjectsPath)
+	vaultDir := ""
+	if mp := strings.TrimSpace(e.cfg.Storage.MemoryPath); mp != "" {
+		vaultDir = filepath.Join(filepath.Dir(mp), "vault")
+	}
+	var syncMounts []memory.VaultMount
+	for _, vm := range e.cfg.Assistant.VaultMounts {
+		if strings.TrimSpace(vm.Path) != "" {
+			syncMounts = append(syncMounts, memory.VaultMount{
+				Path:  vm.Path,
+				Mode:  vm.Mode,
+				Label: vm.Label,
+				Sync:  vm.Sync,
+			})
+		}
+	}
+	sched.SetVaultSyncConfig(vaultDir, syncMounts)
 	sched.SetWorkDir(e.cfg.Storage.WorkPath)
 	// Same workspace-scratch rule as daemon wiring: a work path that is not
 	// the node data dir is a user-visible workspace, so runtime scratch
@@ -1551,6 +1677,10 @@ func (e *Engine) initSchedulerLocked(cardPath string) error {
 	if fn != nil && sched.TaskStore() != nil {
 		sched.TaskStore().SetOnReview(fn)
 	}
+	e.partnerReadMu.RLock()
+	readFn := e.partnerRead
+	e.partnerReadMu.RUnlock()
+	sched.SetPartnerReadHook(readFn)
 
 	// Clean up stale leases from interrupted runs so tasks aren't stranded in
 	// running: with retry budget left they re-queue for another execution
@@ -2251,6 +2381,27 @@ func (t *usageTracker) final(in, out int64) {
 	t.publish(true)
 }
 
+// discoveryEssentialTool is the initial tool face of an ask. It mirrors the
+// operations coreRules tells the model to use directly, plus the task dispatch
+// bridge; everything else stays discoverable through tool_search.
+func discoveryEssentialTool(name string) bool {
+	switch name {
+	case entry.ToolNameTaskSubmit, "tsync_task_search", "tsync_task_detail", "tsync_work_overview",
+		"task_budget", "skill_search", "skill_show", "propose_plan", "tool_search",
+		"memory_add", "memory_read", "memory_replace", "memory_remove", "memory_search_10y", "vault_read",
+		"time_now", "system_status", "model_list", "weather_get",
+		"taskq_list", "reminder_list", "reminder_set", "reminder_delete",
+		"todo_list", "todo_add", "todo_update",
+		"web_search", "web_fetch", "web_fetch_extract",
+		"assistant_manage", "intent_manage", "commitment_manage", "decision_evaluate",
+		"cognitive_proxy_plan", "computer_use", "obsidian_vault", "deliverable_pack",
+		"document_read", "workspace_workbench", "skill_manage", "ego_browser_inspect",
+		"calendar_manage", "project_list":
+		return true
+	}
+	return name == "workspace_read" || name == "workspace_list" || name == "workspace_search" || strings.HasSuffix(name, "_goal")
+}
+
 // AskTurnsScoped is the session-aware ask with request-scoped project/workspace.
 func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, prompt string, scope AskScope, authorize bool, cb StreamCallbacks) (res *Result, err error) {
 	background := scope.confirmedImplementation || scope.goalRound
@@ -2432,13 +2583,23 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 		scope.PermissionMode = defense.ModePlan
 	}
 	client, fallbackUsed := e.healthyClient()
+	initialModelName := ""
+	if fallbackUsed != "" {
+		if p := e.client.Load(); p != nil {
+			initialModelName = p.ModelName()
+		}
+	} else if client != nil {
+		initialModelName = client.ModelName()
+	}
+	turnIntel := newTurnIntelligence()
+	localActionUsed := false
 	if client == nil {
 		return nil, entry.ErrNoModel
 	}
 	if fallbackUsed != "" {
-		primaryName := "<none>"
-		if p := e.client.Load(); p != nil {
-			primaryName = p.ModelName()
+		primaryName := initialModelName
+		if primaryName == "" {
+			primaryName = "<none>"
 		}
 		e.logger.Info("askengine: primary model unavailable or in circuit breaker cooldown, routing directly to fallback", "primary", primaryName, "fallback", fallbackUsed)
 		cb.progress(Progress{Kind: ProgressRoute, Name: fallbackUsed})
@@ -2519,7 +2680,35 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			onReasoning(text)
 		}
 	}
+	// sessionTainted tracks whether untrusted external content (web pages, emails,
+	// fenced external text) has entered this ask, enforcing v0.2.0 dual-domain
+	// anti-hijacking across tools, protected stores, L3 self-mod, and write-back.
+	sessionTainted := promptOrHistoryTainted(prompt, history)
+	var (
+		collideCh     chan CollisionNote
+		collideCancel context.CancelFunc
+	)
+	if scope.PersonalMemory && !sessionTainted {
+		if cc := e.associationCompleter(); cc != nil {
+			collideCh = make(chan CollisionNote, 1)
+			cBase := security.WithEgressSourceIfAbsent(context.WithoutCancel(ctx), security.EgressSource{Kind: "chat", ID: "collision"})
+			var cCtx context.Context
+			cCtx, collideCancel = context.WithTimeout(cBase, collisionTimeout)
+			cPrompt := prompt
+			e.goBG("ask-collision", func() {
+				if note, ok := e.maybeCollide(cCtx, cc, cPrompt, time.Now()); ok {
+					select {
+					case collideCh <- note:
+					default:
+					}
+				}
+			})
+		}
+	}
 	defer func() {
+		if collideCancel != nil {
+			collideCancel()
+		}
 		// A panic anywhere in the pipeline — a tool adapter, a stream
 		// callback, a malformed parsed payload — ends this one ask with a
 		// readable error and its stack in the log, instead of taking down the
@@ -2566,6 +2755,44 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			tracker.publish(true)
 		}
 		e.recordEntryUsage(context.WithoutCancel(ctx), res, client, requestUsage(), time.Since(askStart))
+		if scope.PersonalMemory && !sessionTainted && res != nil && err == nil && res.Kind == "answer" && !res.EmptyResponse && strings.TrimSpace(res.Answer) != "" {
+			bgCtx := context.WithoutCancel(ctx)
+			e.distillOwnerTurn(bgCtx, prompt, res.Answer)
+			e.maybeDistillOwnerTurnSemanticAsync(bgCtx, client, prompt, res.Answer)
+			// One sentence at the end of the answer, when the concurrent light
+			// model collision finished in time with a strong connection.
+			if collideCh != nil {
+				select {
+				case note := <-collideCh:
+					if security.ClassifySensitivity(note.Text) != security.SensitivityS0 {
+						suffix := "\n\n" + i18n.Tf(effectiveLocale, "ask.collision.note", "text", note.Text)
+						res.Answer += suffix
+						if turnIntel != nil {
+							turnIntel.CollisionNote = &sessions.CollisionRef{
+								Text: note.Text,
+							}
+						}
+						if cb.OnDelta != nil {
+							cb.OnDelta(suffix)
+						}
+					}
+				default:
+					collideCancel()
+				}
+			}
+		}
+		if res != nil && turnIntel != nil {
+			if !localActionUsed {
+				if turnIntel.RouteRationale.Model == "" && client != nil {
+					turnIntel.RouteRationale.Model = client.ModelName()
+				}
+				if fallbackUsed != "" && turnIntel.RouteRationale.FallbackFrom == "" {
+					turnIntel.RouteRationale.FallbackFrom = initialModelName
+					turnIntel.RouteRationale.Reason = "fallback"
+				}
+			}
+			res.Intelligence = normalizeTurnIntelligence(turnIntel)
+		}
 		if scope.RoundID != "" {
 			_ = e.Conversations(nil).store.Finish(context.WithoutCancel(ctx), scope.RoundID, requestUsage().Total())
 		}
@@ -2635,12 +2862,30 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// trusted entry grants it explicitly; workers and remote delegates never
 	// acquire that capability by selecting a project or naming a directory.
 	// Project execution still loads only its own selective memory manifest.
+	// Resolve and pin the project before assembling the memory block: the
+	// bootstrap reads ScopeProject from this context, so pinning it later left
+	// project:<id> entries out of every project conversation.
+	scopeProj, _ := e.scopeProject(scope)
+	// Pin the turn's project on the context before any tool runs. The memory
+	// and skill tools receive the model's "project" argument, and without this
+	// pin a project conversation could name another project and read or edit
+	// its memory (or load its skills). An empty pin is intentional: a
+	// project-free conversation must refuse project-targeted calls, not fall
+	// back to whatever name the model supplied.
+	ctx = memory.WithScopeProject(ctx, scopeProj)
+	if scope.PersonalMemory {
+		ctx = memory.WithPersonalMemory(ctx)
+	} else {
+		ctx = memory.WithoutPersonalMemory(ctx)
+	}
 	conversationMemory := ""
-	if scope.PersonalMemory && e.injector != nil {
-		var merr error
-		conversationMemory, merr = e.injector.Conversation(prompt)
-		if merr != nil {
-			e.logger.Warn("load memory", "err", merr)
+	lane1Strong := false
+	deepRecallDone := false
+	if scope.PersonalMemory {
+		var intel *sessions.TurnIntelligence
+		conversationMemory, lane1Strong, intel = e.personalMemoryBlockWithIntel(ctx, prompt)
+		if intel != nil {
+			turnIntel = intel
 		}
 	}
 
@@ -2656,6 +2901,7 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	if len(history) == 0 && !scope.Side {
 		if act, ok := entry.MatchLocalAction(prompt); ok && (scope.PermissionMode != defense.ModePlan || act.ReadOnly) {
 			if text, done := e.RunLocalAction(ctx, act, effectiveLocale); done {
+				localActionUsed = true
 				if cb.OnDelta != nil && text != "" {
 					cb.OnDelta(text)
 				}
@@ -2702,7 +2948,9 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 				return nil, ctx.Err()
 			}
 			if rerr == nil && resp.Text != "" && !entry.ContainsDSMLToolCall(resp.Text) {
-				return &Result{Kind: "answer", Answer: resp.Text}, nil
+				turnIntel.RouteRationale.FastPath = true
+				turnIntel.RouteRationale.Reason = "fast_path"
+				return &Result{Kind: "answer", Answer: resp.Text, Intelligence: normalizeTurnIntelligence(turnIntel)}, nil
 			}
 			if streamedAny {
 				if rerr != nil {
@@ -2728,21 +2976,8 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// / the panel's authorize field) satisfies on-request, and "always"
 	// withholds consent no matter the grant — every tier-2 operation is
 	// decided per-action in the foreground.
-	scopeProj, _ := e.scopeProject(scope)
-	// Pin the turn's project on the context before any tool runs. The memory
-	// and skill tools receive the model's "project" argument, and without this
-	// pin a project conversation could name another project and read or edit
-	// its memory (or load its skills). An empty pin is intentional: a
-	// project-free conversation must refuse project-targeted calls, not fall
-	// back to whatever name the model supplied.
-	ctx = memory.WithScopeProject(ctx, scopeProj)
 	if scope.PermissionMode == defense.ModePlan {
 		ctx = withReadOnlyEntryTools(ctx)
-	}
-	if scope.PersonalMemory {
-		ctx = memory.WithPersonalMemory(ctx)
-	} else {
-		ctx = memory.WithoutPersonalMemory(ctx)
 	}
 	verdict := e.approvalFor(scope.SessionID, scopeProj).withPermission(scope.PermissionMode)
 	toolAuthorized, toolDenied := verdict.gate(authorize)
@@ -2907,10 +3142,11 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 				return planningToolAllowed(tool)
 			})
 		}
-		reg.EnableDiscovery(func(name string) bool {
-			return name == entry.ToolNameTaskSubmit || name == "tsync_task_search" || name == "task_budget" || name == "skill_search" || name == "skill_show" || strings.HasPrefix(name, "workspace_") || strings.HasSuffix(name, "_goal") || name == "propose_plan"
-		})
+		reg.EnableDiscovery(discoveryEssentialTool)
 	}
+
+	seenToolCalls := make(map[string]int)
+	seenMutating := make(map[string]bool)
 
 rounds:
 	for round := 0; round < maxRounds; round++ {
@@ -2953,9 +3189,10 @@ rounds:
 			// accepted it. The delegated harness still streams its own progress.
 			if streaming {
 				delta := cb.OnDelta
-				if ((deepRepositoryAsk || repositoryQuestion && !sourceRead) && lastTask == nil) || incompleteTaskOutcome(lastTask) {
-					// Hold unverified prose, not provider reasoning or usage. A
-					// non-streaming guard hid all activity for an entire model call.
+				recallPending := entry.RecallIntentLikely(prompt) && !deepRecallDone && !lane1Strong && scope.PersonalMemory && !sessionTainted && e.db != nil && e.deepRecallCompleter() != nil
+				if ((deepRepositoryAsk || repositoryQuestion && !sourceRead) && lastTask == nil) || incompleteTaskOutcome(lastTask) || recallPending {
+					// Hold unverified prose or answers that may re-run after
+					// lane-two deep recall, preventing double-streamed replies.
 					delta = nil
 				}
 				// A directive the model wrote as text must not be painted: the
@@ -2990,7 +3227,10 @@ rounds:
 			if entry.IsFatalModelError(err) {
 				e.recordModelFailure(client.Key())
 				run := func(c *entry.Client) (entry.Output, error) {
-					return classify(c, turns)
+					fbOut, _, fbErr := e.classifyBounded(ctx, c, turns, func(ts []entry.Turn) (entry.Output, error) {
+						return classify(c, ts)
+					})
+					return fbOut, fbErr
 				}
 				fb, fbOut, ok := e.tryFallbackModels(ctx, client, run, func(name string) {
 					cb.progress(Progress{Kind: ProgressRoute, Name: name})
@@ -3009,8 +3249,25 @@ rounds:
 			e.recordModelSuccess(client.Key())
 		}
 
+		// Lane two: the classifier says this message asks about the past and
+		// lane one found nothing strong. One bounded deep recall per turn; its
+		// summary joins the memory and re-runs synthesis if this round produced
+		// a direct answer without having seen the recalled context.
+		deepRecallAdded := false
+		if wantsDeepRecall(out, prompt) && !deepRecallDone && !lane1Strong && scope.PersonalMemory && !sessionTainted {
+			deepRecallDone = true
+			if res, ok := e.maybeDeepRecall(withRecallIntent(withAskTaint(ctx, sessionTainted), true), e.deepRecallCompleter(), prompt, lane1Strong, time.Now()); ok {
+				conversationMemory += "\n\n" + renderDeepRecall(res)
+				deepRecallAdded = true
+				turnIntel.DeepRecallUsed = true
+			}
+		}
+
 		switch out.Kind {
 		case entry.KindAnswer:
+			if deepRecallAdded {
+				continue
+			}
 			if repositoryQuestion && !deepRepositoryAsk && !sourceRead && lastTask == nil {
 				if answerWithoutInvestigation == 0 {
 					answerWithoutInvestigation++
@@ -3043,6 +3300,9 @@ rounds:
 			}
 			return budgetAdvisory(&Result{Kind: "answer", Answer: out.Answer, Thought: accumulatedReasoning.String()}), nil
 		case entry.KindTask:
+			if deepRecallAdded {
+				continue
+			}
 			if out.Task == nil {
 				e.logWarn("askengine: task intent without a task spec, converging without a dispatch", "round", round)
 				break rounds
@@ -3077,34 +3337,23 @@ rounds:
 			// The read-only choice must hold even when the thread has an
 			// explicit permission mode: the user just picked it in the card,
 			// so it outranks the conversation default for this task.
+			if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, out.Task.Title, out.Task.Spec.Target, prompt); blockMsg != "" {
+				return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
+			}
 			submitScope := scope
 			if !confirmedPlan && clarifyRounds > 0 {
 				confirmedPlan = true
 			}
 			if !confirmedPlan && cb.OnQuestion != nil && planConfirmNeeded(out.Task) {
 				confirmedPlan = true
-				spec, execLabel, readOnlyLabel, cancelLabel := planConfirmSpec(out.Task, effectiveLocale)
-				cb.progress(Progress{Kind: ProgressClarify, Name: spec.Questions[0].Header})
-				answers, ok := cb.OnQuestion(spec)
-				if !ok {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
+				var cancelled bool
+				var qerr error
+				submitScope, cancelled, qerr = confirmTaskPlan(ctx, out.Task, submitScope, cb, effectiveLocale)
+				if qerr != nil {
+					return nil, qerr
 				}
-				choice := clarifyChoice(answers, "go")
-				switch {
-				case choice == cancelLabel:
+				if cancelled {
 					return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
-				case choice == readOnlyLabel:
-					out.Task.Spec.PermissionMode = defense.ModePlan
-					out.Task.Spec.Constraints = append(out.Task.Spec.Constraints, i18n.T(effectiveLocale, "confirm.readonlyConstraint"))
-					submitScope.PermissionMode = defense.ModePlan
-				case choice != "" && choice != execLabel:
-					// Free-form "Other": the user wants an adjustment. Without a
-					// model round to re-plan, the text rides the task as a
-					// constraint so the executing agent honors it.
-					out.Task.Spec.Constraints = append(out.Task.Spec.Constraints, choice)
 				}
 			}
 			cb.progress(Progress{Kind: ProgressTask, Name: out.Task.Title})
@@ -3145,9 +3394,22 @@ rounds:
 				entry.Turn{Role: "user", Content: taskObservation(res, effectiveLocale)},
 			)
 		case entry.KindPlan:
+			if deepRecallAdded {
+				continue
+			}
 			if out.Plan == nil {
 				e.logWarn("askengine: plan intent without a plan spec, converging without a plan", "round", round)
 				break rounds
+			}
+			if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, out.Plan.Goal, planTaintTarget(out.Plan), prompt); blockMsg != "" {
+				return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
+			}
+			if budget.exhausted() {
+				budget.refuse(out.Plan.Goal)
+				return budgetAdvisory(&Result{Kind: "answer", Answer: budgetRefusalNote(budget, out.Plan.Goal, effectiveLocale)}), nil
+			}
+			if e.sched.Load() == nil {
+				e.tryAutoInitScheduler()
 			}
 			cb.progress(Progress{Kind: ProgressPlan, Name: out.Plan.Goal})
 			return e.startClassifiedPlan(ctx, out.Plan, scope, authorize, cb)
@@ -3217,6 +3479,21 @@ rounds:
 				if call.Tool != "tool_search" {
 					discoveryOnly = false
 				}
+				if call.Tool != entry.ToolNameTaskSubmit {
+					fp := toolCallFingerprint(call)
+					if seenToolCalls[fp] >= 2 {
+						note := "Loop guard: this exact tool call was already executed twice in this turn with the same arguments. Use the earlier result above or choose a different action / answer directly."
+						if effectiveLocale == i18n.ChineseSimp {
+							note = "防循环提示：本轮已用完全相同的参数调用该工具两次，请直接复用上方已有结果、更换参数或直接作答。"
+						}
+						currentActivity := startToolActivity(cb, call, round, i)
+						currentActivity.Status = "refused"
+						finishToolActivity(cb, currentActivity, note, nil)
+						results[i] = note
+						toolDigest = append(toolDigest, call.Tool+": "+boundToolResult(note, toolDigestCap))
+						continue
+					}
+				}
 				// Detail is the one-line subject of the call (a path, a search
 				// pattern, a task id): a side channel that shows only the tool
 				// name still leaves the reader guessing what was checked.
@@ -3253,9 +3530,46 @@ rounds:
 				// Execute against the same registry snapshot classification
 				// saw: a mid-ask SetMCPCommand swap would otherwise make the
 				// model's tool call hit a registry that no longer knows it.
-				toolCtx := context.WithValue(ctx, toolActivityStatusKey{}, &currentActivity.Status)
-				result, runErr := executeToolChecked(toolCtx, reg, call, toolAuthorized, toolDenied, approvalMode, effectiveLocale)
+				toolCtx := withAskTaint(context.WithValue(ctx, toolActivityStatusKey{}, &currentActivity.Status), sessionTainted)
+				var result string
+				var runErr error
+				if allowed, blockMsg := e.checkRuntimeToolGuard(toolCtx, sessionTainted, call, reg); !allowed {
+					result = blockMsg
+					runErr = errors.New(blockMsg)
+					currentActivity.Status = "refused"
+				} else {
+					result, runErr = executeToolChecked(toolCtx, reg, call, toolAuthorized, toolDenied, approvalMode, effectiveLocale)
+				}
+				if call.Tool != entry.ToolNameTaskSubmit {
+					fp := toolCallFingerprint(call)
+					isMutating := false
+					if reg != nil {
+						if t, ok := reg.Lookup(call.Tool); ok && !t.ReadOnly {
+							isMutating = true
+						}
+					}
+					if runErr == nil && isMutating {
+						// A mutating tool changed state: clear other read-only
+						// entries so post-mutation re-reads still work, while
+						// keeping mutating fingerprints so a stuck model cannot
+						// repeat the same mutating call every round.
+						for k := range seenToolCalls {
+							if k != fp && !seenMutating[k] {
+								delete(seenToolCalls, k)
+							}
+						}
+					}
+					if isMutating {
+						seenMutating[fp] = true
+					}
+					// Count both successful and failing/refused calls so
+					// identical failing loops also hit the guard.
+					seenToolCalls[fp]++
+				}
 				finishToolActivity(cb, currentActivity, result, runErr)
+				if toolCallIntroducesTaint(call, result) {
+					sessionTainted = true
+				}
 				if runErr != nil {
 					var pe *toolPanicError
 					if errors.As(runErr, &pe) {
@@ -3296,6 +3610,7 @@ rounds:
 				// dispatch in parallel above. Follow each row to settle —
 				// concurrently — and feed all outcomes back so the next round
 				// reports real results instead of a bare "queued".
+				var incompleteSibling *Result
 				for _, d := range e.awaitDispatched(ctx, e.sched.Load(), dispatched, cb) {
 					if d == nil {
 						continue
@@ -3303,8 +3618,14 @@ rounds:
 					if d.NeedsApproval {
 						return d, nil
 					}
+					if incompleteTaskOutcome(d) && incompleteSibling == nil {
+						incompleteSibling = d
+					}
 					lastTask = d
 					turns = append(turns, entry.Turn{Role: "user", Content: taskObservation(d, effectiveLocale)})
+				}
+				if incompleteSibling != nil {
+					lastTask = incompleteSibling
 				}
 				break
 			}
@@ -3410,7 +3731,10 @@ rounds:
 		if entry.IsFatalModelError(ferr) {
 			e.recordModelFailure(client.Key())
 			run := func(c *entry.Client) (entry.Output, error) {
-				return finalClassify(c, turns)
+				fbOut, _, fbErr := e.classifyBounded(ctx, c, turns, func(ts []entry.Turn) (entry.Output, error) {
+					return finalClassify(c, ts)
+				})
+				return fbOut, fbErr
 			}
 			fb, fbOut, ok := e.tryFallbackModels(ctx, client, run, func(name string) {
 				cb.progress(Progress{Kind: ProgressRoute, Name: name})
@@ -3449,32 +3773,61 @@ rounds:
 		e.recordModelSuccess(client.Key())
 	}
 	if final.Kind == entry.KindTask && final.Task != nil {
+		if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, final.Task.Title, final.Task.Spec.Target, prompt); blockMsg != "" {
+			return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
+		}
+		if budget.exhausted() {
+			// The loop exhausted the task budget and the model still wants
+			// another delegation: surface what ran instead of exceeding it.
+			budget.refuse(final.Task.Title)
+			if lastTask != nil {
+				return budgetAdvisory(finalizeLastTask(lastTask)), nil
+			}
+			return budgetAdvisory(&Result{Kind: "answer", Answer: budgetRefusalNote(budget, final.Task.Title, effectiveLocale)}), nil
+		}
 		if e.sched.Load() == nil {
 			e.tryAutoInitScheduler()
 		}
 		if e.sched.Load() == nil {
 			return &Result{Kind: "answer", Answer: i18n.Tf(effectiveLocale, "ask.loop.noConvergeTask", "n", strconv.Itoa(maxRounds), "title", final.Task.Title)}, nil
 		}
-		if lastTask != nil && budget.exhausted() {
-			// The loop exhausted the task budget and the model still wants
-			// another delegation: surface what ran instead of exceeding it.
-			budget.refuse(final.Task.Title)
-			return budgetAdvisory(finalizeLastTask(lastTask)), nil
+		submitScope := scope
+		if !confirmedPlan && clarifyRounds > 0 {
+			confirmedPlan = true
+		}
+		if !confirmedPlan && cb.OnQuestion != nil && planConfirmNeeded(final.Task) {
+			confirmedPlan = true
+			var cancelled bool
+			var qerr error
+			submitScope, cancelled, qerr = confirmTaskPlan(ctx, final.Task, submitScope, cb, effectiveLocale)
+			if qerr != nil {
+				return nil, qerr
+			}
+			if cancelled {
+				return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
+			}
 		}
 		cb.progress(Progress{Kind: ProgressTask, Name: final.Task.Title})
-		res := e.submitTask(ctx, final.Task, prompt, authorize, scope, accumulatedReasoning.String(), cb, e.awaitQueued)
+		res := e.submitTask(ctx, final.Task, prompt, authorize, submitScope, accumulatedReasoning.String(), cb, e.awaitQueued, effectiveLocale)
 		if !res.NeedsApproval && (!e.queueTasks || e.awaitQueued) && !incompleteTaskOutcome(res) {
 			// No rounds left to converge through, so produce the report in
 			// one shot rather than returning raw output.
 			if report, rerr := e.reportTaskOutcome(ctx, client, turns, devices, conversationMemory, classifyOpts, final.Task, res); rerr == nil {
 				res.Answer = report
 			} else {
-				e.logger.Warn("askengine: task report degraded", "task", res.TaskID, "err", rerr)
+				e.logWarn("askengine: task report degraded", "task", res.TaskID, "err", rerr)
 			}
 		}
 		return budgetAdvisory(res), nil
 	}
 	if final.Kind == entry.KindPlan && final.Plan != nil {
+		if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, final.Plan.Goal, planTaintTarget(final.Plan), prompt); blockMsg != "" {
+			return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
+		}
+		if budget.exhausted() {
+			budget.refuse(final.Plan.Goal)
+			return budgetAdvisory(&Result{Kind: "answer", Answer: budgetRefusalNote(budget, final.Plan.Goal, effectiveLocale)}), nil
+		}
 		if e.sched.Load() == nil {
 			e.tryAutoInitScheduler()
 		}
@@ -4642,32 +4995,24 @@ func (e *Engine) noteTaskDailyObservation(ctx context.Context, taskID, text stri
 	e.noteDailyObservation(memory.WithScopeProject(ctx, task.Project), text)
 }
 
-// noteDailyObservation records redacted operational history. A model-generated
-// summary is not an independent observation of a lasting user fact and must
-// never open the Dreamer's trusted-provenance gate.
+// noteDailyObservation records redacted operational history in the episodic
+// event log. A model-generated summary is not an independent observation of a
+// lasting user fact: it is agent-derived, and a tainted turn makes it untrusted.
 func (e *Engine) noteDailyObservation(ctx context.Context, text string) {
-	if strings.TrimSpace(text) == "" {
+	if strings.TrimSpace(text) == "" || e.db == nil {
 		return
 	}
-	daily := e.daily
-	if project, _ := memory.ScopeProject(ctx); project != "" {
-		if e.projects == nil {
-			return
-		}
-		var err error
-		daily, err = e.projects.Daily(project)
-		if err != nil {
-			if e.logger != nil {
-				e.logger.Warn("project daily log", "err", err)
-			}
-			return
-		}
+	project, _ := memory.ScopeProject(ctx)
+	origin := memory.OriginAgent
+	if askTaintedFromContext(ctx) {
+		origin = memory.OriginUntrusted
 	}
-	if daily == nil {
-		return
-	}
-	text = security.Redact(text)
-	if err := daily.AppendExternal(time.Now(), text); err != nil && e.logger != nil {
+	if _, err := memory.NewLongTermStore(e.db).AppendWorkObservation(ctx, memory.WorkObservation{
+		Project: project,
+		Text:    security.Redact(text),
+		Origin:  origin,
+		Session: memory.SessionInteractive,
+	}); err != nil && e.logger != nil {
 		e.logger.Warn("append daily observation", "err", err)
 	}
 }
@@ -4709,6 +5054,83 @@ func (e *Engine) goBG(name string, fn func()) {
 	})
 }
 
+// confirmTaskPlan runs the interactive pre-dispatch confirmation card for a
+// large task and applies the user's choice (cancel, read-only, or free-form
+// adjustment constraint) to task and submitScope.
+func confirmTaskPlan(ctx context.Context, task *entry.TaskSpec, scope AskScope, cb StreamCallbacks, loc i18n.Locale) (AskScope, bool, error) {
+	spec, execLabel, readOnlyLabel, cancelLabel := planConfirmSpec(task, loc)
+	cb.progress(Progress{Kind: ProgressClarify, Name: spec.Questions[0].Header})
+	answers, ok := cb.OnQuestion(spec)
+	if !ok {
+		if ctx.Err() != nil {
+			return scope, false, ctx.Err()
+		}
+		return scope, true, nil
+	}
+	choice := clarifyChoice(answers, "go")
+	switch {
+	case choice == cancelLabel:
+		return scope, true, nil
+	case choice == readOnlyLabel:
+		task.Spec.PermissionMode = defense.ModePlan
+		task.Spec.Constraints = append(task.Spec.Constraints, i18n.T(loc, "confirm.readonlyConstraint"))
+		scope.PermissionMode = defense.ModePlan
+	case choice != "" && choice != execLabel:
+		task.Spec.Constraints = append(task.Spec.Constraints, choice)
+	}
+	return scope, false, nil
+}
+
+// guardTaskSubmission applies the same taint & grant checks to KindTask and
+// KindPlan JSON directives as tool-call task_submit. Returns a non-empty
+// localized refusal message when blocked.
+func (e *Engine) guardTaskSubmission(ctx context.Context, reg *entry.Registry, tainted bool, title, target, prompt string) string {
+	if err := checkTaskSpecTaintGuard(tainted, title, target+" "+prompt); err != nil {
+		return fmt.Sprintf("已由安全内核拦截：%v", err)
+	}
+	if allowed, blockMsg := e.checkRuntimeToolGuard(withAskTaint(ctx, tainted), tainted, &entry.ToolCall{
+		Tool: entry.ToolNameTaskSubmit,
+		Arguments: map[string]any{
+			"title":  title,
+			"target": target,
+		},
+	}, reg); !allowed {
+		return fmt.Sprintf("已由安全内核拦截：%s", blockMsg)
+	}
+	return ""
+}
+
+func planTaintTarget(p *entry.PlanSpec) string {
+	if p == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, st := range p.Stages {
+		b.WriteString(st.Title)
+		b.WriteByte(' ')
+		b.WriteString(st.Intent)
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
+// toolCallFingerprint returns a canonical key for duplicate tool-call loop
+// detection within one ask turn.
+func toolCallFingerprint(call *entry.ToolCall) string {
+	if call == nil {
+		return ""
+	}
+	args := call.Arguments
+	if args == nil {
+		args = map[string]any{}
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return call.Tool
+	}
+	return call.Tool + ":" + string(b)
+}
+
 func (e *Engine) Close() {
 	e.conversationMu.Lock()
 	conversation := e.conversation
@@ -4718,6 +5140,13 @@ func (e *Engine) Close() {
 	}
 	if e.modelSyncCancel != nil {
 		e.modelSyncCancel()
+	}
+	e.browserMu.Lock()
+	cdp := e.cdpMgr
+	e.cdpMgr = nil
+	e.browserMu.Unlock()
+	if cdp != nil {
+		cdp.Close()
 	}
 	e.schedMu.Lock()
 	cancel := e.schedCancel

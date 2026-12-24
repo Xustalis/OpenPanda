@@ -218,9 +218,9 @@ func ValidateWorkDir(abs string) error {
 	if parent := filepath.Dir(clean); parent == clean {
 		return fmt.Errorf("%w: %s is a filesystem root", ErrWorkDirTooBroad, clean)
 	}
-	real, err := filepath.EvalSymlinks(clean)
+	real, err := evalSymlinksDeepestAncestor(clean)
 	if err != nil {
-		real = clean
+		return fmt.Errorf("projects: resolve work dir %q: %w", abs, err)
 	}
 	// The same breadth rule on the resolved path: a symlink whose target is a
 	// volume root passes the check above (its own parent is an ordinary
@@ -255,6 +255,40 @@ func ValidateWorkDir(abs string) error {
 		}
 	}
 	return nil
+}
+
+// evalSymlinksDeepestAncestor resolves symlinks for clean by walking upward
+// until an existing ancestor is found, resolving that ancestor with
+// filepath.EvalSymlinks, and re-appending the remaining path segments. A
+// dangling symlink fails closed instead of walking past it.
+func evalSymlinksDeepestAncestor(clean string) (string, error) {
+	if clean == "" {
+		return "", os.ErrInvalid
+	}
+	cur := clean
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		// If cur exists as a broken symlink, walking past it would hide its target.
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // withinTree reports whether path is root itself or lives under it, comparing
@@ -513,6 +547,7 @@ func (s *Store) SetApprovalDecision(name, decision string) error {
 // The caller is responsible for the project's memory file and for any tasks that
 // reference the old name — renaming is metadata here, and the CLI wires the rest.
 func (s *Store) Rename(oldName, newName string) (Project, error) {
+	newName = strings.TrimSpace(newName)
 	if err := ValidateName(newName); err != nil {
 		return Project{}, err
 	}
@@ -521,6 +556,14 @@ func (s *Store) Rename(oldName, newName string) (Project, error) {
 		return Project{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var clash string
+	if err := tx.QueryRow(`SELECT name FROM projects WHERE name = ? COLLATE NOCASE AND name != ?`,
+		newName, oldName).Scan(&clash); err == nil {
+		return Project{}, fmt.Errorf("%w: %s (conflicts with %s)", ErrExists, newName, clash)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Project{}, err
+	}
 
 	res, err := tx.Exec(`UPDATE projects SET name = ?, updated_at = ? WHERE name = ?`,
 		newName, s.now(), oldName)

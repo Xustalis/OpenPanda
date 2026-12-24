@@ -3,6 +3,7 @@
 package push
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -71,13 +72,48 @@ func TestEncryptRejectsBadAuth(t *testing.T) {
 	}
 }
 
+func TestEncryptMultiRecordRoundTrip(t *testing.T) {
+	uaPriv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uaPublic := uaPriv.PublicKey().Bytes()
+	authSecret := make([]byte, 16)
+	if _, err := rand.Read(authSecret); err != nil {
+		t.Fatal(err)
+	}
+	maxPlain := recordSize - 16 - 1
+	for _, size := range []int{0, maxPlain, maxPlain + 1, 10000} {
+		payload := make([]byte, size)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatal(err)
+		}
+		body, err := encrypt(uaPublic, authSecret, payload)
+		if err != nil {
+			t.Fatalf("size %d encrypt: %v", size, err)
+		}
+		got, err := decryptForTest(body, uaPriv, uaPublic, authSecret)
+		if err != nil {
+			t.Fatalf("size %d decrypt: %v", size, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("size %d round trip mismatch (got %d bytes, want %d)", size, len(got), len(payload))
+		}
+	}
+}
+
 // decryptForTest is an independent reference decryption written directly from
-// RFC 8291/8188, deliberately not sharing the encrypt path under test.
+// RFC 8291/8188 (including multi-record splitting), deliberately not sharing
+// the encrypt path under test.
 func decryptForTest(body []byte, uaPriv *ecdh.PrivateKey, uaPublic, authSecret []byte) ([]byte, error) {
 	if len(body) < 21 {
 		return nil, errors.New("body too short")
 	}
 	salt := body[:16]
+	rs := int(binary.BigEndian.Uint32(body[16:20]))
+	if rs < 18 {
+		return nil, errors.New("invalid record size")
+	}
 	idlen := int(body[20])
 	if len(body) < 21+idlen {
 		return nil, errors.New("truncated header")
@@ -107,7 +143,7 @@ func decryptForTest(body []byte, uaPriv *ecdh.PrivateKey, uaPublic, authSecret [
 	if err != nil {
 		return nil, err
 	}
-	nonce, err := hkdf.Expand(sha256.New, prk, "Content-Encoding: nonce\x00", 12)
+	baseNonce, err := hkdf.Expand(sha256.New, prk, "Content-Encoding: nonce\x00", 12)
 	if err != nil {
 		return nil, err
 	}
@@ -120,12 +156,43 @@ func decryptForTest(body []byte, uaPriv *ecdh.PrivateKey, uaPublic, authSecret [
 	if err != nil {
 		return nil, err
 	}
-	pt, err := gcm.Open(nil, nonce, ct, nil)
-	if err != nil {
-		return nil, err
+	var out []byte
+	for seq := uint64(0); ; seq++ {
+		if len(ct) == 0 {
+			return nil, errors.New("missing final record")
+		}
+		chunkLen := rs
+		if len(ct) < chunkLen {
+			chunkLen = len(ct)
+		}
+		chunk := ct[:chunkLen]
+		ct = ct[chunkLen:]
+		recNonce := append([]byte(nil), baseNonce...)
+		for i := range 8 {
+			recNonce[len(recNonce)-1-i] ^= byte(seq >> (8 * i))
+		}
+		pt, err := gcm.Open(nil, recNonce, chunk, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(pt) == 0 {
+			return nil, errors.New("empty plaintext record")
+		}
+		delim := pt[len(pt)-1]
+		switch delim {
+		case 0x01:
+			if len(ct) == 0 {
+				return nil, errors.New("non-final delimiter on last record")
+			}
+			out = append(out, pt[:len(pt)-1]...)
+		case 0x02:
+			if len(ct) != 0 {
+				return nil, errors.New("trailing data after final record")
+			}
+			out = append(out, pt[:len(pt)-1]...)
+			return out, nil
+		default:
+			return nil, errors.New("invalid padding delimiter")
+		}
 	}
-	if len(pt) == 0 || pt[len(pt)-1] != 0x02 {
-		return nil, errors.New("missing 0x02 padding delimiter")
-	}
-	return pt[:len(pt)-1], nil
 }

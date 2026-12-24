@@ -505,3 +505,14 @@ func TestIncompleteTaskOutcomeStates(t *testing.T) {
 		t.Fatal("nil task has a separate missing-dispatch guard")
 	}
 }
+
+func TestSourceReadEvidenceExcludesMarkdownAndText(t *testing.T) {
+	for _, p := range []string{"README.md", "docs/notes.MD", "summary.txt", "notes.TXT"} {
+		if sourceReadEvidence(&entry.ToolCall{Tool: "workspace_read", Arguments: map[string]any{"path": p}}, "1\thello", nil) {
+			t.Errorf("%s must not satisfy concrete implementation evidence", p)
+		}
+	}
+	if !sourceReadEvidence(&entry.ToolCall{Tool: "workspace_read", Arguments: map[string]any{"path": "main.go"}}, "1\tpackage main", nil) {
+		t.Error("main.go must satisfy concrete implementation evidence")
+	}
+}

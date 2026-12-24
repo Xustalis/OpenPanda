@@ -125,7 +125,7 @@ func unmarshalFeishuPBFrame(raw []byte) (feishuPBFrame, error) {
 			}
 		case 2: // length-delimited
 			ln, lnN := binary.Uvarint(raw[i:])
-			if lnN <= 0 || int(ln) > len(raw)-(i+lnN) {
+			if lnN <= 0 || ln > uint64(len(raw)-(i+lnN)) {
 				return f, fmt.Errorf("feishu pb: invalid length at %d", i)
 			}
 			i += lnN
@@ -178,7 +178,7 @@ func unmarshalFeishuPBHeader(raw []byte) (feishuPBHeader, error) {
 			return h, fmt.Errorf("feishu pb header: unexpected wire type %d", wireType)
 		}
 		ln, lnN := binary.Uvarint(raw[i:])
-		if lnN <= 0 || int(ln) > len(raw)-(i+lnN) {
+		if lnN <= 0 || ln > uint64(len(raw)-(i+lnN)) {
 			return h, fmt.Errorf("feishu pb header: bad len")
 		}
 		i += lnN

@@ -92,7 +92,11 @@ var helpPage = []HelpSection{
 		{"connection connect|list|status|sync|disconnect", "cli.help.d.connection"},
 	}},
 	{Group: GroupMemory, Col: helpColWide, Rows: []HelpRow{
-		{"memory list|get|set|rm [name]", "cli.help.d.memory"},
+		{"memory list|get|set|rm|export|import|forget|verify", "cli.help.d.memory"},
+		{"intent list|add|promote|match|status", "cli.help.d.intent"},
+		{"grant list|create|revoke", "cli.help.d.grant"},
+		{"brain status|promote|mode <auto|manual>", "cli.help.d.brain"},
+		{"tray [start|capture [text]|install]", "cli.help.d.tray"},
 	}},
 	{Group: GroupSettings, Col: helpColWide, Rows: []HelpRow{
 		{"model [status|list|add|rm|switch|test]", "cli.help.d.model"},
@@ -112,6 +116,7 @@ var helpPage = []HelpSection{
 		{"status", "cli.help.d.status"},
 		{"metrics [--csv|--runtime]", "cli.help.d.metrics"},
 		{"heatmap [--weeks N]", "cli.help.d.heatmap"},
+		{"eval [summary|selftest] [--days N]", "cli.help.d.eval"},
 		{"audit verify [--task id]", "cli.help.d.audit_verify"},
 		{"audit entries [--task id]", "cli.help.d.audit_entries"},
 	}},
@@ -149,6 +154,7 @@ func GroupHeadingKey(g Group) string { return groupHelpKey[g] }
 var completionVerbs = map[string][]string{
 	"work":       {"inbox", "list", "show", "add", "edit", "run", "history", "policy", "runs", "result", "export", "research", "approve", "reject", "accept", "return", "pause"},
 	"connection": {"connect", "list", "status", "sync", "disconnect"},
+	"eval":       {"summary", "selftest"},
 	"nodes":      {"add", "disconnect", "invite", "remove", "prune", "verify", "admit", "drain", "trust"},
 	"task":       {"add", "priority", "move", "approve", "reject", "cancel", "delete", "revert", "followup", "continue", "send", "board", "artifact", "logs", "show"},
 	"plan":       {"run", "show", "example"},
@@ -156,15 +162,21 @@ var completionVerbs = map[string][]string{
 	"skill":      {"list", "approve", "reject", "reset", "find", "import", "hub", "install"},
 	"model":      {"status", "list", "add", "remove", "switch", "fetch", "test", "discover"},
 	"config":     {"get", "set", "test"},
-	"memory":     {"list", "get", "set", "rm"},
+	"memory":     {"list", "get", "set", "rm", "export", "import", "forget", "verify"},
 	"project":    {"list", "new", "show", "enter", "exit", "rename", "rm", "approval"},
 	"reminder":   {"list", "add", "rm"},
 	"todo":       {"list", "add", "edit", "show", "done", "reopen", "pause", "running", "rm", "move", "start"},
 	"card":       {"show", "rescan", "edit", "set", "native", "agent", "manual", "invoke", "path"},
 	"agents":     {"test", "install"},
 	"auth":       {"login", "logout", "status"},
+	"channel":    {"status", "login", "pair", "unbind"},
 	"hooks":      {"list", "test"},
 	"service":    {"install", "status", "restart", "uninstall"},
+	"self":       {"mint", "propose", "status"},
+	"intent":     {"list", "add", "promote", "match", "status"},
+	"grant":      {"list", "create", "revoke"},
+	"brain":      {"status", "promote", "mode", "sync", "orphans"},
+	"tray":       {"start", "capture", "install"},
 }
 
 // CompletionVerbs returns the completion vocabulary. The map is a copy: a

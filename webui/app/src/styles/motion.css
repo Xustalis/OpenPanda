@@ -22,7 +22,7 @@
   .settings-dialog[open], .notif-dialog[open], .palette, .modal {
     animation-timing-function: var(--ease-enter);
   }
-  :is(.settings-dialog, .notif-dialog, .confirm-dialog)[open]::backdrop {
+  :is(.settings-dialog, .notif-dialog)[open]::backdrop {
     animation: fade-in var(--dur-fast) var(--ease);
   }
 }
@@ -30,26 +30,47 @@
 .history-disclosure { display: grid; grid-template-rows: 0fr; opacity: 0; }
 .history-disclosure[data-open='true'] { grid-template-rows: 1fr; opacity: 1; }
 .history-disclosure > div { min-height: 0; overflow: hidden; }
-.click-feedback { display: none; }
+.exec-disclosure { display: grid; grid-template-rows: 0fr; opacity: 0; }
+.exec-disclosure[data-open='true'] { grid-template-rows: 1fr; opacity: 1; }
+.exec-disclosure > .exec-disclosure-inner { min-height: 0; overflow: hidden; }
+/* Suppress decorative violet click bloom to preserve the restrained paper aesthetic. */
+.click-feedback { display: none !important; }
 @media (prefers-reduced-motion: no-preference) {
-  .click-feedback {
-    display: block; position: fixed; z-index: 2147483647; pointer-events: none;
-    width: 17px; height: 17px; border-radius: 50%; margin: -8.5px 0 0 -8.5px;
-    color: var(--task-violet); border: 1px solid currentColor;
-    background: color-mix(in srgb, currentColor 13%, transparent);
-    animation: click-bloom 260ms var(--ease-enter) both;
-  }
-  .click-feedback.control { width: 26px; height: 26px; margin: -13px 0 0 -13px; }
-  .click-feedback.sidebar-click { color: var(--text-secondary); }
-  @keyframes click-bloom { from { opacity: .68; transform: scale(.35); } to { opacity: 0; transform: scale(1.22); } }
   .sidebar-gear svg { transition: transform var(--dur-med) var(--ease-enter); }
-  .history-disclosure { transition: grid-template-rows 200ms var(--ease-enter), opacity 160ms var(--ease); }
+  .history-disclosure, .exec-disclosure { transition: grid-template-rows 200ms var(--ease-enter), opacity 160ms var(--ease); }
   .sidebar.mobile-open .sidebar-panel { animation: sidebar-reveal 200ms var(--ease-enter) both; }
   @keyframes sidebar-reveal { from { opacity: 0; translate: 0 -6px; } }
-  :where(button, a[href], summary, [role='button'], [role='option'], [role='tab']):not(:disabled, [aria-disabled='true'], [draggable='true']):active { scale: .975; }
   .thread-item, .thread-pin, .thread-del, .thread-group-menu, .thread-group-new { transition: scale var(--dur-fast) var(--ease), background-color var(--dur-fast), opacity var(--dur-fast); }
   .queue-empty-art { animation: queue-art-in 320ms var(--ease-enter) both; }
   @keyframes queue-art-in { from { opacity: 0; translate: 0 8px; } }
+  .execution-fold-caret { transition: transform var(--dur-fast) var(--ease-enter); }
+  .status-line-text { animation: status-step-in 160ms var(--ease-enter) both; }
+  @keyframes status-step-in { from { opacity: 0; translate: 0 3px; } to { opacity: 1; translate: 0 0; } }
+  .status-line[data-kind='retry']::after {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: 0;
+    height: 2px;
+    background: var(--warn);
+    transform-origin: left center;
+    opacity: 0.6;
+    animation: retry-drain var(--retry-ms, 3000ms) linear forwards;
+  }
+  @keyframes retry-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+  .session-round-live-step { animation: status-step-in 180ms var(--ease-enter) both; }
+  .session-task-round[data-settled='true'] .session-round-receipt,
+  .session-task-round[data-settled='true'] .session-round-document {
+    animation: round-settle 260ms var(--ease-enter) both;
+  }
+  @keyframes round-settle {
+    from { opacity: 0; translate: 0 4px; border-color: var(--accent-2-border); }
+    to { opacity: 1; translate: 0 0; }
+  }
+  .inbox-panel, .commitments-list {
+    animation: panel-swap 180ms var(--ease-enter) both;
+  }
+  @keyframes panel-swap { from { opacity: 0; translate: 0 3px; } to { opacity: 1; translate: 0 0; } }
 }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .sidebar-gear:hover svg { transform: rotate(22deg); }

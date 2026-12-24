@@ -246,6 +246,9 @@ export function buildCommands(onLogout: () => void): Command[] {
     workspace: 'workspace map topology devices graph network fleet wiring',
     team: 'team people members collaborators',
     memory: 'memory knowledge graph store brain dreams topics daily projects',
+    circle: 'circle peer notes group panda companions shares',
+    autonomy: 'autonomy proactive tempo grants budget guardrails schedule',
+    'inbox:commitments': 'commitments promises waiting reply overdue ledger',
     settings: 'settings preferences config',
   }
   // The tabs 队列·任务·项目 absorbed still answer to their old names. The alias
@@ -269,6 +272,9 @@ export function buildCommands(onLogout: () => void): Command[] {
     'control:projects': 'folder',
     team: 'users',
     memory: 'orbit',
+    circle: 'message',
+    autonomy: 'target',
+    'inbox:commitments': 'check',
     profile: 'user',
     settings: 'gear',
   }
@@ -299,10 +305,14 @@ export function buildCommands(onLogout: () => void): Command[] {
   })
 
   const settingsTabs: Array<{ tab: string; key: string; icon: IconName; alias: string }> = [
+    { tab: 'general', key: 'settings.group.general', icon: 'gear', alias: 'general language theme appearance session logout terms' },
+    { tab: 'shortcuts', key: 'settings.shortcuts', icon: 'keyboard', alias: 'shortcuts hotkeys keybindings keyboard' },
     { tab: 'models', key: 'settings.model', icon: 'cpu', alias: 'models model llm config ai' },
-    { tab: 'team', key: 'settings.teamFeature', icon: 'users', alias: 'experimental team tasks collaboration enable disable' },
+    { tab: 'team', key: 'nav.team', icon: 'users', alias: 'experimental team tasks collaboration enable disable' },
     { tab: 'policy', key: 'settings.policy', icon: 'shield', alias: 'policy security rules permissions' },
-    { tab: 'agents', key: 'settings.group.agents', icon: 'bot', alias: 'agents subagents roles' },
+    { tab: 'autonomy', key: 'nav.autonomy', icon: 'target', alias: 'autonomy proactive tempo grants budget guardrails' },
+    { tab: 'agents', key: 'settings.group.agents', icon: 'bot', alias: 'agents subagents roles execution limits' },
+    { tab: 'channels', key: 'settings.channels', icon: 'message', alias: 'channels mobile weixin wechat feishu telegram qq dingtalk' },
     { tab: 'mcp', key: 'settings.mcp', icon: 'plug', alias: 'mcp tools servers integrations' },
     { tab: 'skills', key: 'nav.skills', icon: 'sparkles', alias: 'skills capabilities plugins tools hub import' },
     { tab: 'system', key: 'nav.system', icon: 'activity', alias: 'system status health audit metrics telemetry' },

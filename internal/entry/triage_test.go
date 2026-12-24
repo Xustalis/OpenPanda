@@ -46,6 +46,15 @@ func TestFastTriage(t *testing.T) {
 		{prompt: "明天天气怎么样？", wantFast: false, wantReason: "needs built-in tools"},
 		{prompt: "今天是几号？", wantFast: false, wantReason: "needs built-in tools"},
 		{prompt: "What time is it now?", wantFast: false, wantReason: "needs built-in tools"},
+
+		// Recall questions and questions about live node state need lane two
+		// and/or tools, so they must not take the tool-less fast path.
+		{prompt: "上周我们决定了什么？", wantFast: false, wantReason: "recall intent"},
+		{prompt: "还记得去年那个部署方案吗？", wantFast: false, wantReason: "recall intent"},
+		{prompt: "队列里还有多少任务？", wantFast: false, wantReason: "stateful question"},
+		{prompt: "任务队列怎么样？", wantFast: false, wantReason: "stateful question"},
+		{prompt: "我的服务为什么起不来？", wantFast: false, wantReason: "stateful question"},
+		{prompt: "how many tasks are in my queue?", wantFast: false, wantReason: "stateful question"},
 	}
 
 	for _, c := range cases {

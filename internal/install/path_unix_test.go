@@ -67,3 +67,22 @@ func TestAddRemovePATHIdempotent(t *testing.T) {
 		t.Fatal("user content lost on removal")
 	}
 }
+
+func TestAddToPATHPOSIXSingleQuotesSpecialChars(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", "")
+	rc := filepath.Join(home, ".zshrc")
+	if err := os.WriteFile(rc, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := `/tmp/panda's $HOME dir`
+	if _, err := AddToPATH(dir); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(rc)
+	want := `export PATH='/tmp/panda'\''s $HOME dir':$PATH`
+	if !strings.Contains(string(data), want) {
+		t.Fatalf("rc = %q, want %q", string(data), want)
+	}
+}

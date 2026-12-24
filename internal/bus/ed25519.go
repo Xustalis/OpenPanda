@@ -5,7 +5,9 @@ package bus
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
+	"slices"
 	"strconv"
 )
 
@@ -53,6 +55,53 @@ func VerifyHelloEdB(pubKey ed25519.PublicKey, nodeID, to string, ts int64, nonce
 		return false
 	}
 	return ed25519.Verify(pubKey, helloBindBytes(nodeID, to, ts, nonce), sig)
+}
+
+const helloV2Domain = "panda-hello-v2"
+
+func appendLenPrefixed(dst []byte, s string) []byte {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+	dst = append(dst, lenBuf[:]...)
+	return append(dst, s...)
+}
+
+// HelloMsgBytesV2 constructs the canonical length-prefixed byte slice for a
+// v2 Ed25519 hello signature covering NodeID, To, Ts, Nonce, XPub, and sorted
+// Caps so transit keys and advertised capabilities cannot be swapped or
+// stripped in transit.
+func HelloMsgBytesV2(nodeID, to string, ts int64, nonce, xPub string, caps []string) []byte {
+	sorted := slices.Clone(caps)
+	slices.Sort(sorted)
+	var out []byte
+	out = appendLenPrefixed(out, helloV2Domain)
+	out = appendLenPrefixed(out, nodeID)
+	out = appendLenPrefixed(out, to)
+	out = appendLenPrefixed(out, strconv.FormatInt(ts, 10))
+	out = appendLenPrefixed(out, nonce)
+	out = appendLenPrefixed(out, xPub)
+	var cnt [4]byte
+	binary.BigEndian.PutUint32(cnt[:], uint32(len(sorted)))
+	out = append(out, cnt[:]...)
+	for _, c := range sorted {
+		out = appendLenPrefixed(out, c)
+	}
+	return out
+}
+
+// SignHelloEdV2 signs the canonical v2 hello payload with privKey.
+func SignHelloEdV2(privKey ed25519.PrivateKey, nodeID, to string, ts int64, nonce, xPub string, caps []string) string {
+	sig := ed25519.Sign(privKey, HelloMsgBytesV2(nodeID, to, ts, nonce, xPub, caps))
+	return hex.EncodeToString(sig)
+}
+
+// VerifyHelloEdV2 checks a canonical v2 Ed25519 hello signature.
+func VerifyHelloEdV2(pubKey ed25519.PublicKey, nodeID, to string, ts int64, nonce, xPub string, caps []string, sigHex string) bool {
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(pubKey, HelloMsgBytesV2(nodeID, to, ts, nonce, xPub, caps), sig)
 }
 
 // AuthMsgBytes constructs the canonical byte slice for a signed Tier-2

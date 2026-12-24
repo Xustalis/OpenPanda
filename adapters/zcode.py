@@ -71,6 +71,9 @@ API_TYPES = {
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]*$")
 
+# Emit periodic progress notes so the silence watchdog sees silent runs as live.
+HEARTBEAT_S = 20
+
 
 def _personal_config(model, base_url, api_type, api_key):
     """The personal provider config for one injected run.
@@ -174,10 +177,16 @@ def main():
                 if os.path.exists(source):
                     with open(source, encoding="utf-8") as fh:
                         doc = json.load(fh)
-                config = doc.setdefault("config", {})
+                if not isinstance(doc, dict):
+                    doc = {}
+                config = doc.get("config")
+                if not isinstance(config, dict):
+                    config = {}
+                    doc["config"] = config
                 provider, sep, model_id = model.partition("/")
                 if not sep:
-                    provider = config.get("defaultModelSelection", {}).get("providerId", "")
+                    sel = config.get("defaultModelSelection")
+                    provider = sel.get("providerId", "") if isinstance(sel, dict) else ""
                     model_id = model
                 if not provider:
                     raise ValueError("native model requires provider/model or an existing provider selection")
@@ -193,7 +202,7 @@ def main():
                 harness.emit(False, "cannot select zcode native model: %s" % ex, 2)
                 return
         harness.run_simple(["zcode", "--prompt", prompt],
-                           cwd=cwd, timeout=timeout)
+                           cwd=cwd, timeout=timeout, heartbeat_s=HEARTBEAT_S)
         return
 
     model = os.environ.get("ZCODE_MODEL", "")
@@ -205,7 +214,7 @@ def main():
         # fall back to whatever model the operator already selected.
         harness.progress("injection carried no usable endpoint; using the agent's own model")
         harness.run_simple(["zcode", "--prompt", prompt],
-                           cwd=cwd, timeout=timeout)
+                           cwd=cwd, timeout=timeout, heartbeat_s=HEARTBEAT_S)
         return
 
     os.environ[CONFIG_ENV] = cfg
@@ -215,16 +224,28 @@ def main():
     harness.emit_event("tool_use", id=label, name=label,
                        input={"argc": max(0, len(cmd) - 1)}, phase="spawn")
     try:
-        rc, out, err = harness.run_plain(cmd, cwd=cwd, timeout=timeout)
+        rc, out, err = harness.run_plain(cmd, cwd=cwd, timeout=timeout,
+                                         heartbeat_s=HEARTBEAT_S)
     except subprocess.TimeoutExpired:
         harness.emit_event("tool_result", tool_use_id=label, is_error=True,
                            content="zcode timed out")
         harness.emit(False, "zcode timed out", 124)
         return
+    except harness.UnsafeShimCommand as ex:
+        harness.emit_event("tool_result", tool_use_id=label, is_error=True,
+                           content=str(ex))
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit_event("tool_result", tool_use_id=label, is_error=True,
                            content="zcode binary not found")
         harness.emit(False, "zcode binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, label, cmd)
+        harness.emit_event("tool_result", tool_use_id=label, is_error=True,
+                           content=diag)
+        harness.emit(False, diag, code)
         return
 
     doc = _reduce(out) if out else None

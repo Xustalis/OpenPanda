@@ -11,10 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/security"
@@ -108,9 +110,15 @@ func NewService(keys *VAPIDKeys, store *Store, logger *slog.Logger) *Service {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	return &Service{
-		keys:   keys,
-		store:  store,
-		client: &http.Client{Timeout: 10 * time.Second, Transport: metadataGuardTransport()},
+		keys:  keys,
+		store: store,
+		client: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: metadataGuardTransport(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		logger: logger,
 	}
 }
@@ -120,11 +128,13 @@ func NewService(keys *VAPIDKeys, store *Store, logger *slog.Logger) *Service {
 //
 // The name check in validateEndpoint reads the hostname as written; a public
 // name whose DNS answer is 169.254.169.254 passes it. Checking at connect
-// time closes that gap, and because every redirect hop shares the transport,
-// a 302 to a metadata address fails the same way instead of following. The
-// same guard protects the model clients — see security.GuardedDialContext.
+// time closes that gap, and because every redirect hop shares the transport
+// (and CheckRedirect refuses redirects outright), a 302 to a metadata address
+// fails instead of following. The same guard protects the model clients — see
+// security.GuardedDialContext.
 func metadataGuardTransport() http.RoundTripper {
 	return &http.Transport{
+		Proxy:       security.ProxyForRequest,
 		DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
 	}
 }
@@ -156,19 +166,46 @@ func (s *Service) Unsubscribe(ctx context.Context, endpoint string) error {
 	return s.store.Remove(ctx, endpoint)
 }
 
-// Notify broadcasts one notification to every subscription. Per-device failures
-// are logged, not propagated: a single dead endpoint must not suppress pushes
-// to healthy devices.
+const (
+	notifyConcurrency = 8
+	notifySendTimeout = 6 * time.Second
+)
+
+// Notify broadcasts one notification to every subscription with bounded
+// concurrency and a per-subscription timeout so one slow endpoint cannot
+// starve healthy devices. Per-device failures are logged, not propagated.
 func (s *Service) Notify(ctx context.Context, n Notification) error {
 	subs, err := s.store.All(ctx)
 	if err != nil {
 		return err
 	}
-	for _, sub := range subs {
-		if err := s.send(ctx, sub, n); err != nil {
-			s.logger.Warn("push send failed", "endpoint", redactEndpoint(sub.Endpoint), "err", err)
-		}
+	if len(subs) == 0 {
+		return nil
 	}
+	sem := make(chan struct{}, min(notifyConcurrency, len(subs)))
+	var wg sync.WaitGroup
+	for _, sub := range subs {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return nil
+		}
+		wg.Add(1)
+		go func(sub Subscription) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sctx, cancel := context.WithTimeout(ctx, notifySendTimeout)
+			defer cancel()
+			if err := s.send(sctx, sub, n); err != nil {
+				s.logger.Warn("push send failed", "endpoint", redactEndpoint(sub.Endpoint), "err", err)
+			}
+		}(sub)
+	}
+	wg.Wait()
 	return nil
 }
 
@@ -207,9 +244,16 @@ func (s *Service) send(ctx context.Context, sub Subscription, n Notification) er
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return fmt.Errorf("%s %s: %w", ue.Op, redactEndpoint(ue.URL), ue.Err)
+		}
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	switch {
 	case resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK:
 		return nil

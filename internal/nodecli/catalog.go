@@ -196,8 +196,20 @@ var catalog = []Command{
 
 	// — memory —
 	{Names: []string{"memory"},
-		Usage:   "panda memory list|get|set|rm [name]",
+		Usage:   "panda memory list|get|set|rm|export|import|forget|verify [name]",
 		HelpKey: "cli.help.d.memory", Group: GroupMemory},
+	{Names: []string{"intent"},
+		Usage:   "panda intent list|add|promote|match|status",
+		HelpKey: "cli.help.d.intent", Group: GroupMemory},
+	{Names: []string{"grant"},
+		Usage:   "panda grant list|create|revoke",
+		HelpKey: "cli.help.d.grant", Group: GroupSettings},
+	{Names: []string{"brain"},
+		Usage:   "panda brain status|promote|mode <auto|manual>",
+		HelpKey: "cli.help.d.brain", Group: GroupRuntime},
+	{Names: []string{"tray"},
+		Usage:   "panda tray [start|capture [text]|install]",
+		HelpKey: "cli.help.d.tray", Group: GroupRuntime},
 
 	// — settings —
 	{Names: []string{"model", "models"},
@@ -238,6 +250,9 @@ var catalog = []Command{
 	{Names: []string{"heatmap"},
 		Usage:   "panda heatmap [--weeks N]",
 		HelpKey: "cli.help.d.heatmap", Group: GroupObservability},
+	{Names: []string{"eval"},
+		Usage:   "panda eval [summary|selftest] [--days N] [--cleanup]",
+		HelpKey: "cli.help.d.eval", Group: GroupObservability},
 	{Names: []string{"audit"},
 		Usage:   "panda audit verify|entries [--task ID]",
 		HelpKey: "cli.help.d.audit_verify", Group: GroupObservability},

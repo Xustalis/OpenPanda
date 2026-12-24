@@ -17,7 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // memoryHermes builds the Hermes store backing the memory console with the
@@ -51,6 +53,10 @@ type topicJSON struct {
 const maxDailyView = 31
 
 func listDaily(dir string) ([]topicJSON, error) {
+	return listDailyFor(dir, i18n.English)
+}
+
+func listDailyFor(dir string, loc i18n.Locale) ([]topicJSON, error) {
 	entries, err := memory.ReadDirOrAbsent(dir)
 	if err != nil {
 		return nil, err
@@ -84,7 +90,7 @@ func listDaily(dir string) ([]topicJSON, error) {
 	}
 	out := make([]topicJSON, 0, len(names))
 	for _, name := range names {
-		content, err := readDailyCapped(filepath.Join(dir, name+".md"))
+		content, err := readDailyCappedFor(filepath.Join(dir, name+".md"), loc)
 		if os.IsNotExist(err) { // concurrent delete/archive
 			continue
 		}
@@ -140,12 +146,24 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	dreams := readDreams(filepath.Join(root, "DREAMS.md"))
-	daily, err := listDaily(hermes.WarmDir())
+	dreams := readDreams(dreamsDiaryPath(root))
+	daily, err := listDailyFor(hermes.WarmDir(), h.requestLocale(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	curated := []factResponse{}
+	if h.db != nil {
+		if entries, eerr := memory.NewLongTermStore(h.db).ListEntries(r.Context(), memory.EntryFilter{Limit: 200}); eerr == nil {
+			for _, e := range entries {
+				if e.Visibility == memory.VisibilityPrivate {
+					continue
+				}
+				curated = append(curated, entryToFactResponse(e))
+			}
+		}
+	}
+	legacyHasContent := strings.TrimSpace(user) != "" || strings.TrimSpace(mem) != "" || len(topics) > 0 || len(daily) > 0
 	resp := map[string]any{
 		"user":             user,
 		"memory":           mem,
@@ -156,12 +174,14 @@ func (h *handler) getMemory(w http.ResponseWriter, r *http.Request) {
 			"memory": memVersion,
 			"dreams": dreams.Version,
 		},
-		"time":          time.Now().Format(time.RFC3339),
-		"user_limit":    limits.User,
-		"mem_limit":     limits.Memory,
-		"project_limit": limits.Project,
-		"topics":        topics,
-		"daily":         daily,
+		"time":               time.Now().Format(time.RFC3339),
+		"user_limit":         limits.User,
+		"mem_limit":          limits.Memory,
+		"project_limit":      limits.Project,
+		"topics":             topics,
+		"daily":              daily,
+		"curated_entries":    curated,
+		"legacy_has_content": legacyHasContent,
 	}
 	writeJSON(w, resp)
 }
@@ -214,7 +234,10 @@ func (h *handler) putMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
+		return
+	}
 	if name == "dreams" {
 		if err := h.saveDreams(content, version); err != nil {
 			writeMemoryError(w, err)
@@ -265,7 +288,7 @@ func (h *handler) saveDreams(content, version string) error {
 	}
 	var root string
 	h.readCfg(func(c *config.Config) { root = c.Storage.MemoryPath })
-	return memory.NewDreamDiary(filepath.Join(root, "DREAMS.md")).Replace([]byte(content), version)
+	return memory.NewDreamDiary(dreamsDiaryPath(root)).Replace([]byte(content), version)
 }
 
 // checkMemoryVersion treats a missing version as create-only. Older callers
@@ -310,6 +333,10 @@ func (h *handler) putMemoryTopic(w http.ResponseWriter, r *http.Request) {
 	content, version, err := decodeMemoryBody(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
 		return
 	}
 	var limit int
@@ -433,6 +460,10 @@ func (h *handler) putProjectMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if security.ClassifySensitivity(content) == security.SensitivityS0 {
+		writeErr(w, http.StatusUnprocessableEntity, security.ErrS0Blocked)
+		return
+	}
 	mf := memory.ParseMem([]byte(content))
 	mf.Limit = h.projects.Limit()
 	if err := h.projects.Update(name, func(current *memory.MemFile) error {
@@ -511,11 +542,11 @@ func readDreams(path string) dreamsView {
 }
 
 func readFileCapped(path string) string {
-	content, _ := readDailyCapped(path)
+	content, _ := readDailyCappedFor(path, i18n.English)
 	return content
 }
 
-func readDailyCapped(path string) (string, error) {
+func readDailyCappedFor(path string, loc i18n.Locale) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -535,7 +566,7 @@ func readDailyCapped(path string) (string, error) {
 		for cut > 0 && !utf8.RuneStart(data[cut]) {
 			cut--
 		}
-		return string(data[:cut]) + "\n…（已截断）", nil
+		return string(data[:cut]) + "\n…" + i18n.T(loc, "web.memory.truncated"), nil
 	}
 	return string(data), nil
 }

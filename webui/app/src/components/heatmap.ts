@@ -37,12 +37,6 @@ export interface HeatCell {
   future: boolean
 }
 
-/** A day that actually saw activity, as the API reports it. */
-export interface HeatDay {
-  date: string
-  count: number
-}
-
 /** Local calendar day as YYYY-MM-DD — the key every comparison here uses.
  *  Built from local getters, never `toISOString()`, which would shift the
  *  day for anyone east or west of UTC. */

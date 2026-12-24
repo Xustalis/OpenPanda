@@ -143,6 +143,9 @@ func Run(configPath string) []Check {
 			for _, c := range checkRelayFallback(cfg) {
 				add(c)
 			}
+			for _, c := range checkV020Assistant(cfg) {
+				add(c)
+			}
 			// Discovery is checked last among the network rows: its verdict
 			// ("nobody is listening for beacons") only makes sense once the
 			// mesh and database states above are known.
@@ -162,7 +165,12 @@ func Run(configPath string) []Check {
 		}
 		p, ok := providers.Lookup(cfg.Model.Provider)
 		noAuth := cfg.Model.NoAuth || (ok && p.NoAuth)
-		if cfg.Model.APIKey != "" || noAuth {
+		hasKey := cfg.Model.APIKey != "" ||
+			strings.TrimSpace(cfg.Model.KeyEnv) != "" ||
+			strings.TrimSpace(cfg.Model.KeyRef) != "" ||
+			strings.TrimSpace(cfg.Model.Auth) != "" ||
+			hasAuthHeader(cfg.Model.Headers)
+		if hasKey || noAuth {
 			add(pass("doctor.modelkey.ok"))
 		} else {
 			add(fail("doctor.modelkey.no"))
@@ -548,6 +556,21 @@ func AdaptersDir() string {
 }
 
 func joinPaths(ps []string) string { return strings.Join(ps, ", ") }
+
+func hasAuthHeader(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		kl := strings.ToLower(k)
+		if strings.Contains(kl, "auth") || strings.Contains(kl, "key") ||
+			strings.Contains(kl, "token") || strings.Contains(kl, "secret") ||
+			strings.Contains(kl, "cookie") {
+			return true
+		}
+	}
+	return false
+}
 
 // doctorSettledWarn is the settled-history row count where "retention off"
 // stops being a preference and becomes a scaling problem: at tens of

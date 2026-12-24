@@ -9,9 +9,9 @@ directory with no root required.
 
 | Platform | Method                        |
 | -------- | ----------------------------- |
-| macOS    | `curl … \| sh` (or Homebrew)  |
+| macOS    | `curl … \| sh`, Homebrew, or `.dmg` (`.app` bundle) |
 | Linux    | `curl … \| sh`                |
-| Windows  | PowerShell one-liner          |
+| Windows  | PowerShell one-liner or Inno Setup installer (`.exe`) |
 
 The installer does five things: **download** the release archive for
 your platform/architecture → **SHA-256 verify** → **verify the release
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/ins
 Equivalent explicit invocations:
 
 ```bash
-sh scripts/install.sh --version 0.1.7           # install a specific version (default `latest` = newest stable; pre-releases must be pinned)
+sh scripts/install.sh --version 0.2.0           # install a specific version (default `latest` = newest stable; pre-releases must be pinned)
 sh scripts/install.sh --prefix /opt/openpanda  # custom install directory
 sh scripts/install.sh --lite                   # lite build: no embedded Web console/TUI (Linux only)
 sh scripts/install.sh --yes                    # also register auto-start (no prompt)
@@ -37,7 +37,7 @@ sh scripts/install.sh --no-service             # do not touch auto-start
 sh scripts/install.sh --force                  # force a version older than the data directory's schema
 ```
 
-The current stable is `0.1.7`; the previous stable, `0.1.6`, is still installable by naming it (`--version 0.1.6`), as is any pre-release — `latest` only ever resolves the newest stable.
+The target release is `0.2.0` (Cynosure); the previous stable, `0.1.7`, is still installable by naming it (`--version 0.1.7`), as is any pre-release — `latest` only ever resolves the newest stable.
 
 Default prefix (aligned with Go's XDG/user-directory convention):
 
@@ -46,6 +46,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 ├── bin/panda            # the real binary
 ├── adapters/*.py        # agent adapters (required for daemon-delegated tasks)
 ├── drivers/panda-*      # reference actuator drivers (servo/mic/camera/serial/screen/GUI input)
+├── extensions/voice/    # voice extension scripts (stt.py / tts.py / wake.py)
 ├── config.example.yaml
 └── capabilities.example-*.yaml
 ```
@@ -95,7 +96,7 @@ differently, and are unblocked differently.
   value is the full URL up to and including the version directory:
 
   ```powershell
-  $env:OPENPANDA_UPDATE_BASE = "https://<mirror>/Xustalis/OpenPanda/releases/download/v0.1.7"
+  $env:OPENPANDA_UPDATE_BASE = "https://<mirror>/Xustalis/OpenPanda/releases/download/v0.2.0"
   panda upgrade
   ```
 
@@ -164,6 +165,10 @@ The formula `deploy/homebrew/openpanda.rb` pulls the binary and adapters
 from the GitHub Release and adapts to Apple Silicon (arm64) and Intel
 (amd64).
 
+Desktop installer: macOS also ships an `OpenPanda.app` bundle and `.dmg`
+(built by `scripts/build-macos-app.sh`; ad-hoc signed when release signing and
+notarization credentials are not configured).
+
 ## 3. Windows one-line install
 
 In **PowerShell (5.1+)**:
@@ -176,7 +181,7 @@ irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps
 Or download first and run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.7 -Yes
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -Yes
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # deliberate downgrade (skips the schema guard)
 ```
 
@@ -187,10 +192,15 @@ a **logon scheduled task** (`schtasks /SC ONLOGON`) running
 option for option: `-Version` / `-Prefix` / `-Yes` / `-NoService` /
 `-Force`, with the same `OPENPANDA_*` environment variables.
 
+Desktop installer: Windows also ships an Inno Setup installer
+(`deploy/windows/openpanda.iss`, built by `scripts/build-windows-installer.ps1`,
+bundling `panda.exe`, `adapters/`, `drivers/` and `extensions/`; unsigned when
+signing credentials are not configured).
+
 ## 4. From source / Go
 
 ```bash
-# Source build (Go 1.26.11+, Node.js/npm and Python 3)
+# Source build (Go 1.26.12+, Node.js/npm and Python 3)
 make web              # generate the current Web console
 make build            # → bin/panda, embedding that console
 
@@ -198,7 +208,7 @@ make build            # → bin/panda, embedding that console
 make install-local    # ~/.local/bin/panda + adapters, voice helpers and drivers
 ```
 
-Installation uses atomic renames and preserves personal config/data; an existing release prefix keeps its PATH symlink. It does not edit shell startup files or restart processes. If needed, run `export PATH="$HOME/.local/bin:$PATH"`. The version number alone cannot distinguish two source builds; verify the installed bytes and restart an existing daemon when idle. See the [v0.1.6 test and release checklist](release-v0.1.6.en.md).
+Installation uses atomic renames and preserves personal config/data; an existing release prefix keeps its PATH symlink. It does not edit shell startup files or restart processes. If needed, run `export PATH="$HOME/.local/bin:$PATH"`. The version number alone cannot distinguish two source builds; verify the installed bytes and restart an existing daemon when idle. See the [v0.2.0 test and release checklist](release-v0.2.0.en.md).
 
 ## After install
 
@@ -226,6 +236,17 @@ panda doctor --fix   # also repair what can be repaired: PATH persistence, share
 > capability card is looked up next to the working directory and the
 > config. So run `panda init` first, otherwise the daemon starts with
 > default config and no capability card (and cannot execute tasks).
+
+> A new node is reachable from its LAN by default (`network.exposure_mode:
+> lan`): the bus listens on every interface, so devices on the same network
+> show up under "Add a device" in the workspace, ready to pair, while the web
+> console stays on this machine. On the first run the macOS / Windows firewall
+> asks whether panda may accept incoming connections — choose Allow, or other
+> devices can see this node but cannot connect to it. A config generated by
+> 0.1.5–0.1.7 says `loopback`: to make such a node reachable, change
+> `exposure_mode` to `lan` in `config.yaml` and restart (and to keep a node to
+> its own machine, change it to `loopback`). On a host with a public IP read
+> "Deployment on a cloud host / public IP" below.
 
 ## Auto-start: manual control
 
@@ -312,13 +333,20 @@ from "manual control" once more.
 ## Deployment on a cloud host / public IP
 
 `network.exposure_mode` decides what faces outward: a fresh install defaults to
-`loopback`, where the bus and console both bind `127.0.0.1` (`7836` / `7840`)
-and the UDP plane binds loopback on the bus port (unless `udp_listen: "off"`), while LAN discovery stays off. `lan` defaults the bus to
-`0.0.0.0:7836` and discovery to `:7837` with the console still on loopback;
-`public` additionally requires a stable `shared_secret` and `panel_token`,
-disables discovery and refuses cleartext dials. A config that already declares
-`listen_addr` / `panel_addr` / `udp_listen` is treated as `legacy` and keeps
-its pre-0.1.5 binds, so upgrading never moves a port.
+`lan`, where the bus binds `0.0.0.0:7836` (every interface), the UDP plane
+follows on the bus port (unless `udp_listen: "off"`) and LAN discovery binds
+`:7837` — devices on the same network can discover and pair with the node out
+of the box — while the console stays on `127.0.0.1:7840`. `loopback` pulls the
+bus, console and UDP plane back to `127.0.0.1` and turns discovery off, leaving
+a node only this machine can use; `public` additionally requires a stable
+`shared_secret` and `panel_token`, disables discovery and refuses cleartext
+dials. Existing configs are left alone: one that states an `exposure_mode` —
+including the `loopback` `panda init` wrote for 0.1.5–0.1.7 — keeps it, and one
+that only declares `listen_addr` / `panel_addr` / `udp_listen` is treated as
+`legacy` and keeps its pre-0.1.5 binds, so upgrading never moves a port.
+**On a host with a public IP `0.0.0.0` is a public bind**: there, follow the
+order below and switch to `public`, or bind `listen_addr` to the overlay or to
+loopback.
 
 A daemon generates and persists a `shared_secret` at boot and listens on the configured bus address. Whether an unknown device can connect depends on the bind and network policy; even if it connects, it cannot pass the HMAC membership check or submit a task. Holding
 the shared secret is `mesh` membership, which accepts delegated tasks
@@ -336,15 +364,16 @@ Configuration order:
    network only), then bind `network.listen_addr` to the Tailscale / WireGuard
    overlay interface; set `udp_listen: "off"`, `discovery_addr: "off"` and
    `discovery_auto_dial: false`.
-2. Allow only the overlay subnet and port inbound in the security group. The
-   table distinguishes fresh installs from explicit networking; none should be open to
-   `0.0.0.0/0`.
+2. Allow only the overlay subnet and port inbound in the security group. A
+   fresh install listens on every interface, so until the mode is changed do
+   not open port 7836 to `0.0.0.0/0`. The table distinguishes fresh installs
+   from explicit networking.
 
-   | Port | Purpose | Fresh loopback install | Explicit networking |
+   | Port | Purpose | Fresh install (lan) | Explicit networking |
    | --- | --- | --- | --- |
-   | 7836/TCP | inter-node WebSocket bus | `127.0.0.1` | lan/public use `listen_addr`, default `0.0.0.0` |
-   | 7836/UDP | datagram plane (same port as bus by default) | loopback, or off | `udp_listen`; empty follows the bus, or off |
-   | 7837/UDP | LAN discovery | off | lan defaults to `:7837`; public disables it |
+   | 7836/TCP | inter-node WebSocket bus | `0.0.0.0` | loopback pulls it back to `127.0.0.1`; public / overlay use `listen_addr` |
+   | 7836/UDP | datagram plane (same port as bus by default) | follows the bus, every interface | `udp_listen`; empty follows the bus, or off |
+   | 7837/UDP | LAN discovery | `:7837` | same for lan; off for loopback and public |
    | 7840/TCP | web console | `127.0.0.1` | `0.0.0.0` with `--lan` |
    | dynamic | artifact preview and project devservers | loopback | `0.0.0.0` with `--lan` |
 
@@ -367,7 +396,7 @@ existing node; per-node authorization and verifiable admission are outside
 ## Publishing a new release
 
 1. Merge the change into `main`, confirm that commit's **Gate is green**,
-   then tag: `git tag v0.1.7 && git push origin v0.1.7` (two caveats:
+   then tag: `git tag v0.2.0 && git push origin v0.2.0` (two caveats:
    the CHANGELOG must already contain a section for that version or the
    release pipeline refuses to publish; the release pipeline checks the
    Gate conclusion for **the same commit** — if there is no push-triggered

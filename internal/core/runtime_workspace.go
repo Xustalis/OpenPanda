@@ -19,7 +19,11 @@ func (c *Core) SetMemoryStores(inj *memory.Injector, daily *memory.Daily, sk *sk
 	c.daily = daily
 	c.skills = sk
 	if sk != nil {
-		c.tracker = skills.NewTracker(sk)
+		tr := skills.NewTracker(sk)
+		if c.db != nil {
+			tr.WithDB(c.db)
+		}
+		c.tracker = tr
 	}
 }
 

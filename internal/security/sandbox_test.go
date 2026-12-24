@@ -121,3 +121,20 @@ func TestBackendMissingFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestBasePolicyClonesSlices(t *testing.T) {
+	before := BasePolicy()
+	t.Cleanup(func() { SetBasePolicy(before) })
+
+	wp := make([]string, 1, 4)
+	wp[0] = "/a"
+	SetBasePolicy(Policy{Mode: ModeStandard, AllowNetwork: true, WritablePaths: wp})
+	wp[0] = "/mutated"
+
+	p1 := BasePolicy()
+	p1.WritablePaths = append(p1.WritablePaths, "/b")
+	p2 := BasePolicy()
+	if len(p2.WritablePaths) != 1 || p2.WritablePaths[0] != "/a" {
+		t.Fatalf("BasePolicy shared slice backing array: got %v, want [/a]", p2.WritablePaths)
+	}
+}

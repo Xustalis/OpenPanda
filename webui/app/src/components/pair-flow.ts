@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type { PairView } from '../api/client'
+
 /** The pairing panel's list arithmetic, kept out of the component so it can be
  *  tested without a DOM.
  *
@@ -25,6 +27,12 @@ export interface ScanCandidate {
  *  beacon *and* a reachable port, so identity and reachability are separately
  *  confirmed. */
 export type CandidateSource = 'beacon' | 'scan' | 'both'
+
+/** What the pairing list says when it has nothing to offer. `hidden` is not
+ *  an empty state at all: a candidate is on screen. The other three are
+ *  ordered by how much they explain — devices already connected, then this
+ *  node not looking for any, then a LAN that is simply silent. */
+export type EmptyState = 'hidden' | 'linked' | 'discovery-off' | 'none'
 
 export interface PairCandidate {
   /** Dial target: the beacon's name when one spoke, else the address. */
@@ -127,6 +135,26 @@ export function mergeCandidates(
     if (ip !== 0) return ip
     return a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0
   })
+}
+
+/** Decide what an empty pairing list is an empty list OF.
+ *
+ *  "No devices found" is the right verdict for exactly one cause — a LAN that
+ *  stayed silent — and it used to be the verdict for all of them. A loopback
+ *  node neither broadcasts nor listens for beacons, so its list can never
+ *  fill, and the generic advice (check the other daemon, the Wi-Fi, the
+ *  router) sent the operator to fix machines that were fine. `discovery:
+ *  "off"` comes from the server, which reads the effective config — the file
+ *  `panda init` wrote for 0.1.5–0.1.7 pairs loopback with a LAN-shaped listen
+ *  address, so the browser must not try to derive it. */
+export function emptyState(
+  view: Pick<PairView, 'linked' | 'discovery'> | null | undefined,
+  candidateCount: number,
+): EmptyState {
+  if (candidateCount > 0) return 'hidden'
+  if ((view?.linked ?? 0) > 0) return 'linked'
+  if (view?.discovery === 'off') return 'discovery-off'
+  return 'none'
 }
 
 /** mm:ss left before a pairing request expires, or '' when there is no

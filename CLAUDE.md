@@ -55,6 +55,13 @@ file; each row is self-contained so a retrieved fragment is enough to act on.
 - **Memory graph, graph layout, label overlap** →
   `webui/panel/graph.go`, `webui/app/src/components/graph-layout.ts`,
   `webui/app/src/components/memory-graph.tsx`.
+- **Memory tiers, origin gate, consolidator, hybrid retrieval** →
+  `docs/design/v0.2.0/memory-and-autonomy-redesign.md`,
+  `internal/memory/entries.go`, `consolidate.go`, `search.go`,
+  `provenance.go`.
+- **Autonomous work, model schedule, work brief, grants** →
+  `internal/proactive/brief.go`, `planner.go`, `executor.go`,
+  `modelrouter.go`, `internal/config/autonomy.go`, `internal/eval/guard.go`.
 - **"Model configured but nothing runs", injection rejected, endpoint** →
   `internal/commander/inject.go` (`EffectiveBaseURL`), `internal/doctor/`.
 - **Localized docs, `CHANGELOG.md`, version examples, release list** →
@@ -73,13 +80,24 @@ file; each row is self-contained so a retrieved fragment is enough to act on.
 
 OpenPanda (Open Personal Adaptive Node-based Distributed Assistant) is a
 peer-to-peer orchestrator that runs on heterogeneous machines and farms
-work out to whichever node is best suited. It is not itself an agent —
-it coordinates the agent CLIs already on each device (Claude Code,
-Codex, and friends) plus direct shell execution and human-approved
-tasks.
+work out to whichever node is best suited. It is not a model and not an
+agent CLI itself: it coordinates the agent CLIs already on each device
+(Claude Code, Codex, and friends) plus direct shell execution and
+human-approved tasks, and it brings its own memory — a curated tier it
+consolidates on its own, hybrid retrieval over the event log, and a
+schedule of autonomous work it may draft, enqueue or execute inside the
+existing authorization kernel (design:
+`docs/design/v0.2.0/memory-and-autonomy-redesign.md`). `DiscoveryRunner`
+(`internal/proactive/discovery.go`) feeds that schedule from due commitments,
+collider insights, and pending proactive cards behind `TempoGate` (default
+`tempo: light`; zero registered models clamp to `off` and a single registered
+model clamps `balanced`/`abundant` to `light` via `NormalizeForModels`; explicit
+`off` keeps zero background work), `PolicyWeight` feedback, and the single-brain
+lease.
 
-Requires Go 1.26.11+ (the security floor in go.mod includes the
-GO-2026-6809 crypto/x509 fix and GO-2026-6859 HTTP fix). The build deliberately
+Requires Go 1.26.12+ (the security floor in go.mod includes the
+GO-2026-6809 crypto/x509 fix, the GO-2026-6859 HTTP fix and the five
+net/http and mime/multipart advisories fixed in 1.26.12). The build deliberately
 avoids CGO: even SQLite comes from
 `modernc.org/sqlite`, so cross-compilation is just `GOOS/GOARCH`.
 
@@ -192,18 +210,30 @@ packages by subsystem.
   `model`/`mcp`/`limits`/`routing`/`injection`/`approval`/`sandbox`/
   `delegation`/`self_evolution`, comments preserved; `routing set` also edits the
   per-agent model and concurrency maps — see `docs/agent-execution.md`),
-  `agents`, `project`, `mcp` (exposes
+  `agents`, `project`, `channel`, `join`, `work`, `connection`, `browser`,
+  `hooks`, `mcp` (exposes
   the node's self-tools as an MCP stdio server), `rpc` (NDJSON-over-stdio
   embedding surface, experimental), `auth` (subscription OAuth,
   experimental), `self` (`status`/`queue`/`doctor`/`mint`/`propose`/
   `rebase`/`rollback`/`reset` — the opt-in self-evolution patch-set
-  pipeline), `read` (markdown viewer; aliases
+  pipeline), `intent` (`list`/`add`/`promote`/`match`/`status` — concerns,
+  campaigns and opportunity matching), `grant` (`list`/`create`/`revoke` —
+  user-confirmed action-class grants), `brain` (`status`/`promote`/`mode` —
+  single-brain lease), `tray` (`start`/`capture`/`install` — desktop tray
+  and quick capture), `read` (markdown viewer; aliases
   `view`/`cat`/`md`/`markdown`), `version`,
   `completion` (bash/zsh/fish script generation). Global flags:
   `--config`, `--card`, `--mcp`, `--json`.
+  `memory` also carries `export`/`import`/`forget`/`verify` over the
+  ten-year store, and `assistant.autonomy` in `config.yaml` is the model
+  schedule of autonomous work (`internal/config/autonomy.go`; edited in
+  Settings / `#/autonomy`, inbox at `#/inbox`). With `tempo != off`,
+  `DiscoveryRunner` feeds configured slots from commitments, collider insights,
+  and pending proactive cards under `TempoGate` and `PolicyWeight` restraint.
 - `internal/` — all runtime code (see below).
 - `adapters/` — Python scripts, one per agent CLI (claude_code, codex,
-  opencode, generic, hermes, pi, antigravity, deepseek, grok, openclaw…),
+  opencode, generic, hermes, pi, antigravity, deepseek_harness, grok_build,
+  openclaw, zcode),
   plus `_harness.py` (the shared stdin/stdout JSON protocol they all
   speak). Installed next to the binary; pure stdlib, no pip deps.
 - `extensions/voice/` — the voice extension scripts (`stt.py`, `tts.py`,
@@ -272,11 +302,26 @@ packages by subsystem.
 - **Memory & skills**: `memory` (USER.md/MEMORY.md layers, isolation
   wall, daily logs, Dreaming consolidation engine, context injector),
   `skills` (SKILL.md progressive loading + self-evolution).
-- **Data & platform**: `storage` (SQLite WAL + migrations; schema 77 adds
+- **Data & platform**: `storage` (SQLite WAL + migrations; V76 adds
   `conversation_plan_goal` for durable goals, goal rounds and plan runs, and
-  `detach_cleared_goal_rounds` for the detach that survives a cleared goal, on
-  top of attempt-scoped child waits, artifact merge baselines and durable
-  coordination requests), `ctxstore`,
+  V77 adds `detach_cleared_goal_rounds` for the detach that survives a cleared
+  goal, on top of attempt-scoped child waits, artifact merge baselines and
+  durable coordination requests; V78–V87 cover note sequence, peer offline
+  episodes, ask round dispatch/settlement/evidence, user-note handoff fencing,
+  side ask rounds, channel bindings/sessions, subplan and collider proposals;
+  V88–V91 add v0.2.0 cognitive actions, intents/brain lease, verification
+  hardening, and cross-subnet memory/vault sync; V92 adds `memory_entries`,
+  the event origin columns and the FTS `kind` column; V93–V98 add
+  living-partner profiles, peer notes, peer groups, calendar origin/revision,
+  partner push queue, and delivery receipts; V99 adds hot-path indexes on
+  `tasks`, `task_events`, `memory_vectors`, and `memory_entries`; V100 adds
+  hot-path indexes on `peer_consents`, `partner_push`, `partner_jobs`,
+  `delivery_ledger`, `peer_notes`, and `curiosity_threads`; V101 adds egress
+  pauses and per-source privacy tiers; V102 adds device sessions; V103 adds
+  adoption events and blind-eval columns; V104 adds direction, provenance,
+  waiting and follow-up columns to the commitment ledger; V105
+  (`intelligence_upgrade`) adds `proactive_cards.snoozed_until`,
+  `skill_task_history`, and `session_transcript_fts`), `ctxstore`,
   `sessions`, `projects`, `config` (plus `execution.go` for per-agent
   model and concurrency defaults), `configsync` (polls the shared config
   and database so a model change in one process reaches the others —
@@ -329,14 +374,34 @@ delivery path, the `go` directive or a doctor check. These values are
 duplicated deliberately; changing one copy alone breaks a runtime path that
 a unit test may not cover.
 
-- `OpenPandaNode` — the Windows logon task name, shared by
-  `scripts/install.ps1`, `internal/install/services_windows.go`
-  (`nodeTaskName`) and `docs/install.md`.
+- `OpenPandaNode` — the Windows logon task name, defined as `NodeTaskName`
+  in `internal/install/webservice.go` (re-exported as `nodeTaskName` in
+  `internal/install/services_windows.go`) and shared by
+  `scripts/install.ps1`, `deploy/windows/openpanda.iss` (the installer's AppId
+  and the `Run` value name of its auto-start entry) and `docs/install.md`.
 - The PATH marker block `# >>> openpanda path >>>` /
   `# <<< openpanda path <<<` is written and stripped by the Unix installer
   and `internal/install/path_unix.go`.
 - Auto-start unit names: `com.openpanda.node` (macOS launchd label) and
   `openpanda.service` (systemd user unit).
+- `memory_entries.subject` — the closed set is `user`, `self`, `world` and
+  `project:<id>` (`memory.ValidSubject`). The memory tools map their targets
+  onto it (`user` → `user`, `memory` → `world`, `project` → `project:<name>`),
+  and start-of-conversation injection, trigger injection, the agent brief and
+  the relation graph all select by it. A new subject means teaching every
+  one of them.
+- Event provenance — `origin_class`, `session_kind` and `subject` are written
+  into `memory_events.payload_json`, so the HMAC payload hash and the hash
+  chain cover them; `VerifyChain` accepts rows written before they existed.
+  The promotion gate reads the columns, never the payload.
+- One curated writer — `Consolidator.Sweep` is the only regular writer of the
+  Vault curated files. On a node that is not the primary brain
+  `AppendEntryToVault` and `Sweep` return `ErrNotPrimaryBrain`, and every
+  episodic write goes to `memory_sync_outbox` (`op_kind='event'`, key
+  `ev:<event_id>`) for the primary to apply. `SetDefaultPrimaryFunc` /
+  `SetPrimaryFunc` decide the role; the daemon sets it from the brain lease.
+  A test that seeds entries directly must seed through the Vault, or the
+  engine's sync retires them.
 - `config.TermsVersionCurrent` — the PTY fixtures must be at least this
   version. Derive it from `config.go` instead of hard-coding a number: a
   stale fixture makes the re-authorization card swallow keystrokes, which
@@ -345,8 +410,9 @@ a unit test may not cover.
   kind means checking its rendering in `cmd/panda/ui.go` (`progressNote`,
   plus five locale strings), `cmd/panda/tui_turn.go` (`onProgress`),
   `webui/panel/sessions.go` (`statusEventOf`, SSE) and
-  `webui/app/src/views/sessions.tsx` (`statusNote`, plus web locale strings
-  for kinds the console phrases locally instead of passing through).
+  `webui/app/src/views/sessions/transcript-state.ts` (`statusNote`, plus web
+  locale strings for kinds the console phrases locally instead of passing
+  through).
 - Delivering a user message is a three-sided contract:
   `task_messages.consumed_at` (migration 58); `EvUserMsg` /
   `EvUserMsgConsumed` from `internal/core/trace.go` in **both**

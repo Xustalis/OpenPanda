@@ -140,10 +140,21 @@ def main():
         harness.emit(False, "agy timed out", 124,
                      session_id=req.resume or None)
         return
+    except harness.UnsafeShimCommand as ex:
+        harness.emit_event("tool_result", tool_use_id="agy", is_error=True,
+                           content=str(ex))
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit_event("tool_result", tool_use_id="agy", is_error=True,
                            content="agy binary not found")
         harness.emit(False, "agy binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, "agy", cmd)
+        harness.emit_event("tool_result", tool_use_id="agy", is_error=True,
+                           content=diag)
+        harness.emit(False, diag, code)
         return
 
     # The envelope is one JSON object on stdout; diagnostics stay on stderr.

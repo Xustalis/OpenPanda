@@ -2,6 +2,8 @@
 
 [English](memory-lifecycle.en.md)
 
+> **v0.2.0 架构说明**：自 v0.2.0 起，策展长期记忆已从旧版 Hermes（`USER.md` / `MEMORY.md` / `topics/*.md`）与旧版 Dreamer（原 `internal/memory/dream.go`）迁至 **Vault**（`vault/profile/*.md`、`vault/MEMORY.md`、`vault/projects/<name>/MEMORY.md`）、SQLite **`memory_entries`** 索引（schema V92+）与 **`Consolidator`**（`internal/memory/consolidate.go`，`Consolidator.Sweep` 为策展文件唯一常规写手）。`MigrateHermesToVault`（`internal/memory/hermes_migrate.go`）保留一个发布周期用于幂等迁移与旧文件导入；下文保留 v0.1.x Hermes/Dreamer 语义与历史迁移背景。
+
 记忆图谱只展示已保存、符合长期保留标准的事实，以及保存这些事实的文件。姓名等事实只出现一次也可以入图。每日历史、任务输出、技能描述和梦境报告中的普通文字不会生成知识节点。
 
 ## 准入与分类
@@ -38,6 +40,8 @@ memory_add 按稳定键更新或新增，键描述属性，不包含当前值。
 Web 和 CLI 的文件编辑功能仍可维护旧文本；图谱只投影能通过准入校验的条目，不会为清理图谱而删除用户原始文件。不明确的旧条目需要补充分类和键后才显示。事实节点的 ID 来自所属文件和属性键，内容变化时更新原节点。图谱不通过词频或共现猜测人与内容之间的关系。
 
 ## 每日记忆、梦境与项目记忆
+
+> **v0.2.0 更新**：情节层真相存放在 `memory_events`（受 HMAC 与哈希链保护），`vault/episodes/YYYY-MM-DD.md` 是由事件渲染出的可读视图（保留 10 年，不再套用下文旧版 `memory/daily/` 的 30 天归档 / 90 天删除窗口）；旧版 `memory/daily/` 冻结为只读。策展文件的常规整合由 `Consolidator.Sweep` 取代旧版 Dreamer 执行。
 
 每日历史记录任务与会话过程。同一天相同内容会去重，空内容不生成文件，外部来源标记保留。任务标题和模型生成的任务摘要均为外部来源；摘要经过模型改写也不能成为可信长期事实证据。
 

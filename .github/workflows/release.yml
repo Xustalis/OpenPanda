@@ -68,8 +68,136 @@ jobs:
             sleep 20
           done
 
-  release:
+  # The desktop bundle needs macOS tools (codesign, hdiutil), so it is built
+  # on a macOS runner and handed to the release job as an artifact. Without
+  # signing credentials in the environment the bundle is ad-hoc signed: it is
+  # still produced, checked and attached, and the build log says it cannot be
+  # distributed.
+  macos-app:
     needs: preflight
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: webui/app/package-lock.json
+
+      - name: Build web console (embedded into binary)
+        run: make web
+
+      - name: Build the app bundle and dmg
+        env:
+          OPENPANDA_RELEASE_KEY: ${{ secrets.OPENPANDA_RELEASE_KEY }}
+          OPENPANDA_CODESIGN_IDENTITY: ${{ secrets.OPENPANDA_CODESIGN_IDENTITY }}
+        run: make package-macos-app VERSION="${GITHUB_REF_NAME#v}"
+
+      - name: Check the bundle
+        run: bash scripts/check-macos-app.sh dist/OpenPanda.app --allow-unsigned
+
+      - name: Notarize and staple the dmg (when configured)
+        env:
+          OPENPANDA_NOTARY_PROFILE: ${{ secrets.OPENPANDA_NOTARY_PROFILE }}
+        run: |
+          if [ -n "${OPENPANDA_NOTARY_PROFILE:-}" ]; then
+            dmg="$(ls dist/panda-${GITHUB_REF_NAME#v}-darwin-*.dmg | head -1)"
+            xcrun notarytool submit "$dmg" --keychain-profile "$OPENPANDA_NOTARY_PROFILE" --wait
+            xcrun stapler staple "$dmg"
+            echo "notarized and stapled $dmg"
+          else
+            echo "OPENPANDA_NOTARY_PROFILE not configured — skipping notarization"
+          fi
+
+      - name: Upload the dmg
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-dmg
+          path: dist/panda-*-darwin-*.dmg
+          if-no-files-found: error
+
+  # The Windows installer needs Windows tools (Inno Setup, signtool), so it
+  # is built on a Windows runner and handed to the release job as an artifact.
+  # Without a certificate in the environment the installer is built unsigned
+  # and the build log says SmartScreen will block it.
+  windows-installer:
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: webui/app/package-lock.json
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build web console (embedded into binary)
+        shell: pwsh
+        run: |
+          Push-Location webui/app
+          npm ci --no-fund --no-audit
+          npm run typecheck
+          npm run build
+          Pop-Location
+          if (-not (Test-Path webui/panel/dist/app/index.html)) { throw 'make web: dist/app/index.html missing' }
+
+      - name: Build the release binary
+        shell: pwsh
+        env:
+          OPENPANDA_RELEASE_KEY: ${{ secrets.OPENPANDA_RELEASE_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $ldflags = "-s -w -X github.com/Xustalis/OpenPanda/internal/version.Version=$ver -X github.com/Xustalis/OpenPanda/internal/version.Provenance=release"
+          if (-not [string]::IsNullOrWhiteSpace($env:OPENPANDA_RELEASE_KEY)) {
+            $pub = (go run ./scripts/sign-release -pub).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pub)) { throw 'failed to derive ReleasePubKey from OPENPANDA_RELEASE_KEY' }
+            $ldflags = "$ldflags -X github.com/Xustalis/OpenPanda/internal/version.ReleasePubKey=$pub"
+            Write-Host "release key pinned: $($pub.Substring(0, [Math]::Min(32, $pub.Length)))..."
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -ldflags $ldflags -o "dist/panda-$ver-windows-amd64.exe" ./cmd/panda
+          if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
+
+      - name: Build and sign the installer
+        shell: pwsh
+        env:
+          OPENPANDA_WIN_CERT_PFX: ${{ secrets.OPENPANDA_WIN_CERT_PFX }}
+          OPENPANDA_WIN_CERT_PASSWORD: ${{ secrets.OPENPANDA_WIN_CERT_PASSWORD }}
+        run: pwsh -File scripts/build-windows-installer.ps1 -Version "${{ github.ref_name }}" -Arch amd64
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-installer
+          path: dist/panda-*-windows-amd64-setup.exe
+          if-no-files-found: error
+
+  release:
+    needs: [preflight, macos-app, windows-installer]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -105,6 +233,34 @@ jobs:
 
       - name: Package releases (cross-compile + archive + checksums)
         run: make package VERSION="${GITHUB_REF_NAME#v}"
+
+      - name: Download the macOS dmg
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-dmg
+          path: dist
+
+      - name: Download the Windows installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-installer
+          path: dist
+
+      - name: Include desktop installers in checksums and sign
+        run: |
+          set -eu
+          cd dist
+          for f in panda-*.dmg panda-*-setup.exe; do
+            [ -f "$f" ] || continue
+            if ! awk -v name="$f" '$2==name { found=1 } END { exit(found ? 0 : 1) }' checksums.txt; then
+              printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "$f" >> checksums.txt
+            fi
+          done
+          cd ..
+          if [ -n "${OPENPANDA_RELEASE_KEY:-}" ]; then
+            go run ./scripts/sign-release dist/checksums.txt > dist/checksums.txt.sig
+            echo "→ re-signed checksums.txt.sig with desktop installers"
+          fi
 
       - name: Verify checksums
         run: ./scripts/verify-release.sh "${GITHUB_REF_NAME#v}"
@@ -233,6 +389,8 @@ jobs:
           files: |
             dist/panda-*.tar.gz
             dist/panda-*.zip
+            dist/panda-*.dmg
+            dist/panda-*-setup.exe
             dist/checksums.txt
             dist/checksums.txt.sig
             dist/openpanda.rb

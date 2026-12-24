@@ -44,6 +44,7 @@ This module never prints secrets.
 """
 import atexit
 from collections import deque
+import errno
 import hashlib
 import json
 import os
@@ -943,6 +944,35 @@ def _clamp_field(key, value):
     return value
 
 
+MAX_EVENT_LINE_BYTES = 24 * 1024
+
+
+def _fit_event_line(payload):
+    """Serialize payload to a UTF-8 NDJSON line within Go's maxProgressLine cap."""
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    if len(line.encode("utf-8")) <= MAX_EVENT_LINE_BYTES:
+        return line
+    shrink_keys = ("text", "thinking", "content", "input", "note")
+    for _ in range(8):
+        oversize = [k for k in shrink_keys if isinstance(payload.get(k), str) and len(payload[k]) > 64]
+        if not oversize:
+            oversize = [k for k, v in payload.items()
+                        if k not in ("type", "ev", "phase", "id", "tool_use_id", "name", "parent", "is_error")
+                        and isinstance(v, str) and len(v) > 64]
+        if not oversize:
+            break
+        key = max(oversize, key=lambda k: len(payload[k].encode("utf-8")))
+        half = max(32, len(payload[key].encode("utf-8")) // 2)
+        payload[key] = _clamp_str(payload[key], half)
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        if len(line.encode("utf-8")) <= MAX_EVENT_LINE_BYTES:
+            return line
+    minimal = {k: payload[k] for k in ("type", "ev", "phase", "id", "tool_use_id", "name", "parent", "is_error")
+               if k in payload}
+    minimal["truncated"] = True
+    return json.dumps(minimal, ensure_ascii=False) + "\n"
+
+
 def emit_event(ev, phase=None, **fields):
     """Emit one typed agent-activity event as NDJSON on stderr.
 
@@ -971,7 +1001,7 @@ def emit_event(ev, phase=None, **fields):
         payload["phase"] = phase
     for k, v in fields.items():
         payload[k] = _clamp_field(k, v)
-    sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stderr.write(_fit_event_line(payload))
     sys.stderr.flush()
 
 
@@ -1344,6 +1374,63 @@ def prompt_argv(prompt):
     return [prompt]
 
 
+def _exists_on_path(name):
+    """Return True if any searchable PATH entry contains `name` (even non-executable)."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, name)
+        try:
+            if os.path.exists(candidate):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def run_probe(cmd, timeout=15):
+    """Run a short CLI probe with process-tree cleanup on timeout.
+
+    Unlike raw subprocess.run, this spawns in its own process group via _popen
+    and tears down the entire tree via kill_tree if the launcher hangs after
+    spawning helper subprocesses. Returns (returncode, stdout_bytes, stderr_bytes).
+    """
+    proc = _popen(
+        resolve_argv(cmd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=os.environ.copy(),
+        **GROUP_KW,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or b"", err or b""
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        proc.communicate()
+        raise
+
+
+def spawn_error(ex, label, cmd=None):
+    """Map a subprocess spawn/wait exception to (diagnostic, exit_code)."""
+    if isinstance(ex, subprocess.TimeoutExpired):
+        return label + " timed out", 124
+    if isinstance(ex, UnsafeShimCommand):
+        return str(ex), 126
+    if isinstance(ex, FileNotFoundError):
+        return label + " binary not found", 127
+    if isinstance(ex, PermissionError):
+        if cmd and not os.path.isabs(cmd[0]) and os.sep not in cmd[0] and not _exists_on_path(cmd[0]):
+            return label + " binary not found", 127
+        return label + " is not executable", 126
+    if isinstance(ex, OSError) and (
+            getattr(ex, "errno", None) == errno.E2BIG
+            or getattr(ex, "winerror", None) == 206):
+        return f"{label} argument list too large (prompt exceeded OS argv limit)", 1
+    return f"{label} spawn failed: {ex}", 1
+
+
 def run_simple(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, label=None, input=None,
                heartbeat_s=0):
     """Full plain-adapter main loop: run cmd and emit the unified result.
@@ -1370,16 +1457,7 @@ def run_simple(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, label=None, input=None,
                                          heartbeat_s=heartbeat_s)
     except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError,
             ValueError, OSError) as ex:
-        if isinstance(ex, subprocess.TimeoutExpired):
-            diag, code = label + " timed out", 124
-        elif isinstance(ex, UnsafeShimCommand):
-            diag, code = str(ex), 126
-        elif isinstance(ex, FileNotFoundError):
-            diag, code = label + " binary not found", 127
-        elif isinstance(ex, PermissionError):
-            diag, code = label + " is not executable", 126
-        else:
-            diag, code = f"{label} spawn failed: {ex}", 1
+        diag, code = spawn_error(ex, label, cmd)
         # The invocation node never ran — pair it with an error result so
         # the transcript does not show a tool call that hangs open.
         emit_event("tool_result", tool_use_id=label, is_error=True,

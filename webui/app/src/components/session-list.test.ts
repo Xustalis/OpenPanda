@@ -8,6 +8,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Session, SessionTurn } from '../api/client.ts'
 import {
+  findPartnerSession,
+  groupSessions,
   pruneSelection,
   sortSessions,
   threadMark,
@@ -173,4 +175,30 @@ test('threadMarkKey separates runs of the same length', () => {
     { role: 'assistant', text: '[failed] bad' },
   ])
   assert.notEqual(threadMarkKey(a), threadMarkKey(b))
+})
+
+test('groupSessions excludes primary_partner so it never lands under 未归属项目', () => {
+  const partner: Session = {
+    ...sess('partner-1', '2024-01-05T00:00:00Z', true),
+    kind: 'primary_partner',
+    project: '',
+  }
+  const unassigned: Session = {
+    ...sess('work-1', '2024-01-04T00:00:00Z'),
+    project: '',
+  }
+  const proj: Session = {
+    ...sess('work-2', '2024-01-03T00:00:00Z'),
+    project: 'OpenPanda',
+  }
+  const list = [partner, unassigned, proj]
+  assert.equal(findPartnerSession(list)?.id, 'partner-1')
+  const grouped = groupSessions(list)
+  assert.deepEqual(
+    grouped.map(([k, items]) => [k, items.map((s) => s.id)]),
+    [
+      ['', ['work-1']],
+      ['OpenPanda', ['work-2']],
+    ],
+  )
 })

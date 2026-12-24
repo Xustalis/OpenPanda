@@ -90,7 +90,7 @@ Pair a second machine on your network:
 panda pair <peer-address>   # confirm the short code on device B with `panda pair confirm`
 ```
 
-From source: `git clone` then `make build` (Go ≥ 1.26.11, no CGO). Upgrade in place: `panda update`.
+From source: `git clone` then `make build` (Go ≥ 1.26.12, no CGO). Upgrade in place: `panda update`.
 
 ---
 
@@ -111,6 +111,10 @@ From source: `git clone` then `make build` (Go ≥ 1.26.11, no CGO). Upgrade in 
 
 ### Memory, Skills & Interfaces
 - **Dual-layer memory & self-evolving skills** — separates user preferences (`USER.md`) from project facts (`MEMORY.md`), with session trees (`/fork`), auto-compaction, and reusable `SKILL.md` playbooks (`panda skill hub`).
+- **Curated memory tiers** — what Panda knows about you, about itself, about the world and about each project lives as readable Markdown in a Vault; a consolidator is its only regular writer, and the event log is the truth under it.
+- **Hybrid retrieval** — vectors plus BM25 with time decay, importance and diversity, query expansion and one hop of a relation graph; no keyword table decides anything.
+- **Autonomous work in three levels** — draft, enqueue or execute per purpose, with its own model schedule, budget and hours; a tainted source is capped at sandboxed execution, and every action passes the same authorization kernel as a conversation.
+- **Living Partner, causal calendar and peer circle** — every node has a name and one-line bio; quiet partner chat, bundle-bound schedules with conflict checks and 24-hour undo, consent-first sharing, delivery deduplication and direct multi-Panda group chat run over the encrypted mesh, with a mobile voice-first view.
 - **Multiple entry points** — Bubble Tea TUI, zero-config Web Console (SSE live traces, workspace topology, kanban, Web Push), scriptable CLI (`panda ask`), `panda mcp` stdio server, experimental `panda rpc`, and `panda voice`.
 
 ---
@@ -181,7 +185,8 @@ Newest first. Full release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 | Version | Theme |
 |---|---|
-| **v0.1.7** (current) — "Constellation" | Durable goals resume across rounds; plans require confirmation before execution; TaskSync adds device authorization and signed delivery (schema 77). |
+| **v0.2.0** — "Cynosure" | Curated memory tiers with origin gate, autonomous work schedule (`tempo: light` default) & quiet inbox, Living Partner presence, Peer Circle & peer groups, unified console UI (schema 105). |
+| **v0.1.7** — "Constellation" | Durable goals resume across rounds; plans require confirmation before execution; TaskSync adds device authorization and signed delivery (schema 77). |
 | **v0.1.6** — "Constellation" | Honest completion and recovery integrity, stage acceptance contracts, critical-path scheduling, Claude Code relay discovery, hard device pins, unified console surface, Go 1.26.11 floor. |
 | **v0.1.5** — "Constellation" | Single `network.exposure_mode` switch (loopback by default), explicit `verification: unverified` labelling, local fast-path imperatives, live agent execution config, bounded tool loops, nine-page site. |
 | **v0.1.4** — "Constellation" | Deterministic workspace scout, evidence-based completion judging, structured pre-dispatch/mid-run clarification, docked console side surfaces, user-level auto-start service, lifecycle hooks. |

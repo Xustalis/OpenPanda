@@ -32,24 +32,29 @@ const pruneInterval = 24 * time.Hour
 // each tick additionally enforces the daily-log retention windows at most once
 // per day — the production wiring of daily.Prune (A4).
 type Scheduler struct {
-	dreamer  *Dreamer
-	diary    *DreamDiary
-	daily    *Daily
-	projects *Projects
-	idle     func() bool
-	every    time.Duration
+	consolidator *Consolidator
+	diary        *DreamDiary
+	daily        *Daily
+	projects     *Projects
+	idle         func() bool
+	every        time.Duration
 	// OnError, when set, receives sweep failures so the daemon can log them
 	// rather than have them swallowed silently.
 	OnError func(error)
-	// OnDream, when set, runs after a successful Deep consolidation cycle
+	// OnDream, when set, runs after a successful consolidation cycle
 	// completes — the clean attachment point for the post-dream Collider.
-	OnDream func(Report)
+	OnDream func(ConsolidationReport)
+	// tempoAllow, when set, gates the model-backed Deep sweep: a false return
+	// for "dream" skips the sweep so a node whose autonomy tempo forbids it
+	// makes zero background LLM calls. Retention pruning and pending-receipt
+	// repair stay ungated — neither calls a model.
+	tempoAllow func(purpose string) bool
 }
 
 // NewScheduler builds a scheduler. idle may be nil (treat as always idle);
 // every is the tick interval.
-func NewScheduler(dreamer *Dreamer, diary *DreamDiary, idle func() bool, every time.Duration) *Scheduler {
-	return &Scheduler{dreamer: dreamer, diary: diary, idle: idle, every: every}
+func NewScheduler(consolidator *Consolidator, diary *DreamDiary, idle func() bool, every time.Duration) *Scheduler {
+	return &Scheduler{consolidator: consolidator, diary: diary, idle: idle, every: every}
 }
 
 // WithDaily attaches the warm-layer daily store so each tick enforces the
@@ -57,6 +62,13 @@ func NewScheduler(dreamer *Dreamer, diary *DreamDiary, idle func() bool, every t
 // Chainable; nil disables the sweep.
 func (s *Scheduler) WithDaily(d *Daily) *Scheduler {
 	s.daily = d
+	return s
+}
+
+// WithTempoAllow attaches the autonomy tempo predicate gating the model-backed
+// dream sweep. Chainable; nil leaves the sweep ungated (tests, one-shot CLI).
+func (s *Scheduler) WithTempoAllow(fn func(purpose string) bool) *Scheduler {
+	s.tempoAllow = fn
 	return s
 }
 
@@ -88,7 +100,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 // due. It reports whether a dream sweep ran.
 func (s *Scheduler) tick(now time.Time) (bool, error) {
 	// Serialize both stamps and pending receipts across daemon processes.
-	release, err := lockRoot(s.dreamer.hermes.ColdDir())
+	release, err := lockRoot(s.consolidator.StateDir())
 	if err != nil {
 		return false, fmt.Errorf("memory: lock dream schedule: %w", err)
 	}
@@ -118,7 +130,10 @@ func (s *Scheduler) tick(now time.Time) (bool, error) {
 	if now.Sub(last) < dreamInterval {
 		return false, nil
 	}
-	report, err := s.dreamer.Dream()
+	if s.tempoAllow != nil && !s.tempoAllow("dream") {
+		return false, nil
+	}
+	report, err := s.consolidator.Sweep(context.Background())
 	if err != nil {
 		return false, err
 	}
@@ -138,8 +153,8 @@ func (s *Scheduler) tick(now time.Time) (bool, error) {
 }
 
 type pendingDream struct {
-	At     time.Time `json:"at"`
-	Report Report    `json:"report"`
+	At     time.Time           `json:"at"`
+	Report ConsolidationReport `json:"report"`
 }
 
 func (s *Scheduler) readPending() (*pendingDream, error) {
@@ -174,7 +189,7 @@ func (s *Scheduler) writePending(pending pendingDream) error {
 	if err != nil {
 		return fmt.Errorf("memory: encode pending dream: %w", err)
 	}
-	if err := os.MkdirAll(s.dreamer.hermes.ColdDir(), 0o700); err != nil {
+	if err := os.MkdirAll(s.consolidator.StateDir(), 0o700); err != nil {
 		return fmt.Errorf("memory: create .dreams dir: %w", err)
 	}
 	if err := util.WriteFileAtomic(s.statePath("pending-deep.json"), data, 0o600); err != nil {
@@ -248,7 +263,7 @@ func (s *Scheduler) pruneIfDue(now time.Time) error {
 // statePath is a .dreams/ timestamp file (OpenClaw's machine-state directory):
 // "last-deep" for promotions, "last-prune" for retention sweeps.
 func (s *Scheduler) statePath(name string) string {
-	return filepath.Join(s.dreamer.hermes.ColdDir(), name)
+	return filepath.Join(s.consolidator.StateDir(), name)
 }
 
 // readState reads a stored timestamp, or a zero time on first run. A stamp
@@ -273,7 +288,7 @@ func (s *Scheduler) readState(name string) (time.Time, error) {
 
 // writeState records now under the named timestamp file.
 func (s *Scheduler) writeState(name string, now time.Time) error {
-	if err := os.MkdirAll(s.dreamer.hermes.ColdDir(), 0o700); err != nil {
+	if err := os.MkdirAll(s.consolidator.StateDir(), 0o700); err != nil {
 		return fmt.Errorf("memory: create .dreams dir: %w", err)
 	}
 	if err := util.WriteFileAtomic(s.statePath(name), []byte(strconv.FormatInt(now.Unix(), 10)), 0o600); err != nil {

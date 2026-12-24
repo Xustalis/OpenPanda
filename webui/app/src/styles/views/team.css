@@ -308,3 +308,10 @@
 .work-attention-list ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
 .work-attention-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; }
 .work-attention-item > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.work-card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-block-start: 10px; padding-block-start: 8px; border-top: 1px solid var(--border-soft); }
+.work-attention-item { flex-direction: column; align-items: stretch; }
+.work-attention-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.work-attention-row > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.work-attention-inline { margin-block-start: 10px; padding-block-start: 10px; border-top: 1px solid var(--border-soft); }
+.work-attention-inline > summary { cursor: pointer; font-size: var(--text-sm); font-weight: 600; color: var(--text-secondary); margin-block-end: 8px; }
+.work-sync-compact > summary { cursor: pointer; font-size: var(--text-xs); color: var(--text-secondary); }

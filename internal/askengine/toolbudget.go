@@ -95,11 +95,16 @@ func boundToolResult(text string, limit int) string {
 	return string(runes[:head]) + toolOmissionMarker + string(runes[len(runes)-tail:])
 }
 
-// toolResultPrefixLen reports the prefix of a plain-text tool-result turn the
-// id-less appendToolCalls path writes. Both locales are recognized because a
-// turn may be replayed into a later ask with a different reply locale.
+// toolResultPrefixLen reports the prefix of a plain-text tool-result or
+// subagent-observation turn the id-less appendToolCalls / taskObservation path
+// writes. All five locales are recognized because a turn may be replayed into
+// a later ask with a different reply locale.
 func toolResultPrefixLen(s string) (int, bool) {
-	for _, p := range []string{"工具结果：", "Tool result: "} {
+	for _, p := range []string{
+		"工具结果：", "Tool result: ",
+		"[Subagent Result] ", "[子代理任务结果] ", "[サブエージェント結果] ",
+		"[Resultado de subagente] ", "[Subagenten-Ergebnis] ",
+	} {
 		if strings.HasPrefix(s, p) {
 			return len(p), true
 		}

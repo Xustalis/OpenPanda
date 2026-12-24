@@ -14,12 +14,17 @@ import { teamFeatureEnabled } from './features.ts'
  *  as three unrelated destinations. */
 export type ControlTab = 'queue' | 'plans' | 'projects'
 
+export type InboxTab = 'cards' | 'commitments' | 'proposals'
+
 export type Route =
   | { view: 'sessions'; id: string | null; project?: string | null; ws?: string | null }
   | { view: 'control'; tab?: ControlTab; project?: string | null; review?: boolean }
   | { view: 'team'; tab?: 'mine' | 'spaces' | 'review' }
   | { view: 'work'; key: string; connection?: string }
   | { view: 'memory' }
+  | { view: 'inbox'; tab?: InboxTab }
+  | { view: 'autonomy' }
+  | { view: 'circle' }
   | { view: 'workspace' }
   | { view: 'profile' }
   | { view: 'settings'; tab?: string | null }
@@ -52,10 +57,18 @@ export const navViews: Array<[view: string, key: string]> = [
   // you go and read, not a knob you turn, so it left 设置 when the sheet was
   // rebuilt. 技能 stayed behind — it is configuration.
   ['memory', 'nav.memory'],
+  ['circle', 'partner.circleTitle'],
+  // The quiet inbox (#/inbox) stays a deep-link fallback reached from the
+  // notification window, the conversation, and ⌘K (without adding a desktop
+  // sidebar row); Peer Circle (#/circle) is a full destination.
+  ['inbox', 'inbox.title'],
+  //
   // The two boards that are tabs rather than rows.
   ['control:plans', 'nav.plans'],
   ['control:projects', 'nav.projects'],
   ['profile', 'nav.profile'],
+  ['autonomy', 'nav.autonomy'],
+  ['inbox:commitments', 'nav.commitments'],
   ['settings', 'nav.settings'],
 ]
 
@@ -72,6 +85,10 @@ export function isTeamRoute(route: Route): boolean {
  *  falls back to the kanban, which is the page's default board. */
 function parseControlTab(raw: string | null): ControlTab {
   return raw === 'plans' || raw === 'projects' ? raw : 'queue'
+}
+
+function parseInboxTab(raw: string | null): InboxTab {
+  return raw === 'commitments' || raw === 'proposals' ? raw : 'cards'
 }
 
 export function parseHash(): Route {
@@ -131,6 +148,12 @@ export function parseHash(): Route {
   // memory page; `#/skills` still opens the settings sheet on its tab, and a
   // `#/settings?tab=memory` bookmark is answered by the redirect below.
   if (path === 'memory' || path.startsWith('memory/')) return { view: 'memory' }
+  if (path === 'inbox') return { view: 'inbox', tab: parseInboxTab(tabParam) }
+  // Legacy bookmark / deep link: commitments live inside the quiet inbox
+  // instead of occupying a Settings tab or an extra rail row.
+  if (path === 'commitments') return { view: 'inbox', tab: 'commitments' }
+  if (path === 'autonomy') return { view: 'settings', tab: 'autonomy' }
+  if (path === 'circle') return { view: 'circle' }
   if (path === 'skills') return { view: 'settings', tab: 'skills' }
   // The identity chip's destination. It is not a rail row: the chip in the
   // footer is the only way in, which is the point — "who am I / what am I
@@ -141,6 +164,7 @@ export function parseHash(): Route {
     // 记忆 used to be a tab of the sheet; a bookmark to it is a bookmark to
     // the page, so answer with the page instead of a sheet on a dead tab.
     if (tab === 'memory') return { view: 'memory' }
+    if (tab === 'commitments') return { view: 'inbox', tab: 'commitments' }
     return { view: 'settings', tab }
   }
 
@@ -191,6 +215,8 @@ export function navigate(route: Route, replace = false): void {
     if (route.project) params.push(`project=${encodeURIComponent(route.project)}`)
     if (route.review) params.push('review=1')
     commit(params.length ? `#/control?${params.join('&')}` : '#/control')
+  } else if (route.view === 'inbox') {
+    commit(route.tab && route.tab !== 'cards' ? `#/inbox?tab=${route.tab}` : '#/inbox')
   } else if (route.view === 'settings') {
     commit(route.tab ? `#/settings?tab=${encodeURIComponent(route.tab)}` : '#/settings')
   } else {
@@ -205,6 +231,8 @@ export function navigateView(view: string): void {
     navigate({ view: 'settings', tab: view.slice(9) })
   } else if (view.startsWith('control:')) {
     navigate({ view: 'control', tab: view.slice(8) as ControlTab })
+  } else if (view.startsWith('inbox:')) {
+    navigate({ view: 'inbox', tab: view.slice(6) as InboxTab })
   } else if (view === 'sessions') {
     navigate({ view: 'sessions', id: null })
   } else {

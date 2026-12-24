@@ -1368,10 +1368,25 @@ type sessionAskRequest struct {
 // used to look like.
 func statusEventOf(p askengine.Progress) map[string]any {
 	ev := map[string]any{"text": askengine.StatusText(p), "kind": string(p.Kind)}
-	if p.Kind == askengine.ProgressModel {
-		ev["name"], ev["round"] = p.Name, p.Round
+	if p.Name != "" {
+		ev["name"] = p.Name
 	}
-	if p.Kind == askengine.ProgressRetry {
+	if p.Model != "" {
+		ev["model"] = p.Model
+	}
+	if p.Detail != "" {
+		ev["detail"] = p.Detail
+	}
+	if p.Round > 0 {
+		ev["round"] = p.Round
+	}
+	if p.Budget > 0 {
+		ev["budget"] = p.Budget
+	}
+	switch p.Kind {
+	case askengine.ProgressModel:
+		ev["name"], ev["round"] = p.Name, p.Round
+	case askengine.ProgressRetry:
 		ev["attempt"] = p.Attempt
 		ev["max"] = p.MaxAttempt
 		ev["delay_ms"] = p.Delay.Milliseconds()
@@ -1381,32 +1396,27 @@ func statusEventOf(p askengine.Progress) map[string]any {
 		if p.Reason != "" {
 			ev["reason"] = p.Reason
 		}
-	}
-	if p.Kind == askengine.ProgressTool {
+	case askengine.ProgressTool:
 		// A tool call's subject (workspace_search's pattern, workspace_read's
 		// path) lets the console show what was checked instead of only which
 		// tool ran. Detail is already bounded by the engine.
 		ev["name"] = p.Name
-		if p.Detail != "" {
-			ev["detail"] = p.Detail
-		}
-	}
-	if p.Kind == askengine.ProgressSpawn {
+	case askengine.ProgressSpawn:
 		// The fan-out milestone carries its subject and mode descriptor so
 		// the console can phrase "spawning sub-agent X (isolated)…" in the
 		// browser's own language instead of echoing the English fallback.
 		ev["name"] = p.Name
-		if p.Detail != "" {
-			ev["detail"] = p.Detail
-		}
-	}
-	if p.Kind == askengine.ProgressOffline {
+	case askengine.ProgressOffline:
 		// An outage milestone: the console needs the phase ("waiting" or
 		// "resumed") and how long it lasted to say it in its own language —
 		// the wire text is only the fallback.
 		ev["name"] = p.Name
 		ev["detail"] = p.Detail
 		ev["waited_ms"] = p.Delay.Milliseconds()
+	case askengine.ProgressUsage:
+		ev["input_tokens"] = p.InputTokens
+		ev["output_tokens"] = p.OutputTokens
+		ev["estimated"] = p.Estimated
 	}
 	return ev
 }
@@ -2110,7 +2120,7 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		msg := err.Error()
 		status := core.StateFailed
 		if errors.Is(err, context.Canceled) || execCtx.Err() != nil {
-			msg = "任务已被用户取消"
+			msg = i18n.T(h.locale(), "web.session.cancelled")
 			status = core.StateCancelled
 		}
 		// A model-config failure (dead/absent key, bad endpoint, retired
@@ -2261,8 +2271,9 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		// The model that answered, filed with the turn: the console prints it
 		// beside the reply's copy button, and `out` only exists for the live
 		// stream — a reloaded thread reads this instead.
-		Model:  out.EntryModel,
-		Tokens: out.Tokens(),
+		Model:        out.EntryModel,
+		Tokens:       out.Tokens(),
+		Intelligence: out.Intelligence,
 		// An interrupted tool loop tells the user the real model error is in
 		// the warning. Persist it so a reloaded thread still has the promise's
 		// other half; replay ignores this field (sessionTurnEntries).
@@ -2275,9 +2286,8 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		// A bare task id used to be the text — unreadable in the thread and
 		// meaningless noise when the next ask replays the history to the
 		// model.
-		turn.Text = "已派发任务：" + out.TaskTitle + "（" + out.TaskID + "）"
+		turn.Text = i18n.Tf(h.locale(), "web.session.dispatched", "title", out.TaskTitle, "id", out.TaskID)
 		if side {
-			turn.Text = i18n.Tf(h.locale(), "web.session.dispatched", "title", out.TaskTitle, "id", out.TaskID)
 			// A side turn has no per-task cards; a batch reads as one list of
 			// receipts, each naming its own id.
 			if len(out.Dispatched) > 1 && out.Answer == "" {
@@ -2290,12 +2300,12 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		}
 		if out.TaskID == "" {
 			// Submission failed before a row existed — the id/title are
-			// empty and the bare template above renders as "已派发任务：（）",
-			// hiding the actual reason. Surface the failure instead.
+			// empty and the bare template above hides the actual reason.
+			// Surface the failure instead.
 			turn.Kind = "error"
 			turn.Text = "⚠ " + out.Stderr
 			if turn.Text == "⚠ " {
-				turn.Text = "⚠ 任务提交失败"
+				turn.Text = "⚠ " + i18n.T(h.locale(), "web.session.submitFailed")
 			}
 		}
 		if out.Answer != "" {
@@ -2307,7 +2317,11 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		// started, how many stages it was cut into, and the id the plan board
 		// answers to. Each stage's own answer arrives as its employee finishes
 		// (the session finalizer, one compact turn per stage).
-		turn.Text = fmt.Sprintf("已启动多阶段计划：%s（%d 个阶段，%s）", out.PlanGoal, len(out.PlanStages), out.PlanID)
+		turn.Text = i18n.Tf(h.locale(), "web.session.planStarted",
+			"goal", out.PlanGoal,
+			"count", strconv.Itoa(len(out.PlanStages)),
+			"id", out.PlanID,
+		)
 		if out.Answer != "" {
 			turn.Text = out.Answer
 		}

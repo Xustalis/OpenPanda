@@ -134,10 +134,10 @@ func ensureBindFile(p string) bool {
 	if _, err := os.Stat(p); err == nil {
 		return true
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return false
 	}
-	f, err := os.OpenFile(p, os.O_CREATE, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE, 0o600)
 	if err != nil {
 		return false
 	}

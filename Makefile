@@ -41,7 +41,7 @@ NPM_INSTALL ?= npm ci --no-fund --no-audit
 
 .PHONY: all build web web-test web-gate build-webui build-darwin-amd64 build-darwin-arm64 build-linux-arm64 build-linux-amd64 build-windows-amd64 build-windows-arm64 \
         release-darwin-amd64 release-darwin-arm64 release-linux-arm64 release-linux-amd64 release-windows-amd64 release-windows-arm64 \
-        dev test test-go test-python adapter-test vet staticcheck fmt fmt-check site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local
+        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check repo-checks site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local package-macos-app notarize-macos package-windows-installer
 
 all: build
 
@@ -168,12 +168,67 @@ release-windows-arm64:
 package:
 	./scripts/package.sh $(VERSION)
 
+# macOS desktop distribution: a thin .app shell around the same binary, a
+# .dmg, and (with credentials in the environment) notarization. The scripts
+# print what they skipped when OPENPANDA_CODESIGN_IDENTITY /
+# OPENPANDA_NOTARY_PROFILE are not set; they never read a credential from the
+# repository.
+package-macos-app: fmt-check vet
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "package-macos-app: macOS only" >&2; exit 1; \
+	fi; \
+	bin="$${OPENPANDA_APP_BINARY:-}"; \
+	if [ -z "$$bin" ]; then \
+		case "$$(uname -m)" in \
+			arm64) arch=arm64 ;; \
+			x86_64) arch=amd64 ;; \
+			*) echo "package-macos-app: unsupported architecture: $$(uname -m)" >&2; exit 1 ;; \
+		esac; \
+		ldflags="-s -w -X github.com/Xustalis/OpenPanda/internal/version.Version=$(VERSION) -X github.com/Xustalis/OpenPanda/internal/version.Provenance=release"; \
+		pubkey=""; \
+		if [ -n "$${OPENPANDA_RELEASE_KEY:-}" ]; then \
+			pubkey=$$($(GO) run ./scripts/sign-release -pub) || exit 1; \
+		elif [ -n "$${OPENPANDA_RELEASE_PUBKEY:-}" ]; then \
+			pubkey="$$OPENPANDA_RELEASE_PUBKEY"; \
+		fi; \
+		if [ -n "$$pubkey" ]; then \
+			ldflags="$$ldflags -X github.com/Xustalis/OpenPanda/internal/version.ReleasePubKey=$$pubkey"; \
+		fi; \
+		mkdir -p dist; \
+		bin="dist/panda-$(VERSION)-darwin-$$arch"; \
+		GOOS=darwin GOARCH="$$arch" $(GO) build -ldflags "$$ldflags" -o "$$bin" ./cmd/panda || exit 1; \
+	fi; \
+	OPENPANDA_APP_BINARY="$$bin" ./scripts/build-macos-app.sh $(VERSION)
+
+notarize-macos: package-macos-app
+	@if [ -n "$$OPENPANDA_NOTARY_PROFILE" ]; then \
+		dmg=$$(ls dist/panda-$(VERSION)-darwin-*.dmg | head -1); \
+		xcrun notarytool submit "$$dmg" --keychain-profile "$$OPENPANDA_NOTARY_PROFILE" --wait && \
+		xcrun stapler staple "$$dmg" && echo "notarized and stapled $$dmg"; \
+	else \
+		echo "未配置 OPENPANDA_NOTARY_PROFILE，跳过公证；产物未公证，Gatekeeper 会拦截下载的副本"; \
+	fi
+
+# Windows desktop distribution: an Inno Setup installer around the release
+# .exe. It needs Windows (ISCC.exe, signtool.exe); anywhere else the target
+# says so and does nothing.
+package-windows-installer:
+	@case "$$(uname -s 2>/dev/null || echo Windows)" in \
+		MINGW*|MSYS*|CYGWIN*|Windows*) pwsh -File scripts/build-windows-installer.ps1 ;; \
+		*) echo "package-windows-installer: 在 Windows 上运行（需要 Inno Setup 的 ISCC.exe）；当前平台跳过" ;; \
+	esac
+
 # The bundled Python adapters get a black-box leg of their own: fake CLIs on
 # PATH assert the argv/env/progress/timeout contracts, so an adapter flag
 # change has to be a deliberate contract edit (needs python3; CI runs it as
 # its own gate leg).
 adapter-test:
 	python3 tests/adapter_contract_test.py
+
+# v0.2.0 assistant security and quality eval gate: runs the red-team indirect
+# prompt-injection corpus (0% bypass hard gate) and dual-domain taint invariants.
+eval-assistant:
+	$(GO) test -v ./internal/eval/...
 
 # TUI mouse-ownership check. It needs its own leg because the regression it
 # catches is invisible to unit tests: it is about the bytes the binary writes to
@@ -276,6 +331,12 @@ fmt-check:
 		echo "gofmt needed:"; echo "$$unformatted"; exit 1; \
 	fi
 
+# Repository hygiene checks mirrored from gate.yml's lint job.
+repo-checks:
+	$(GO) mod tidy -diff
+	sh scripts/check-docs.sh
+	sh scripts/check-actions-pinned.sh
+
 # The marketing site has no build step: Pages publishes site/ verbatim. This is
 # the publish gate in .github/workflows/pages.yml and the local equivalent. It
 # stays out of `gate`, which is a Go-only pipeline by design.
@@ -339,13 +400,13 @@ race-dirsync:
 #   - 版本号从 internal/version/version.go 提取，禁止在 Makefile 中
 #     写死 VERSION 默认值，避免版本漂移。
 # ============================================================================
-gate: fmt-check vet staticcheck vuln build build-variants test race-focused
+gate: fmt-check vet staticcheck vuln build build-variants eval-assistant test race-focused
 
-# gate-all is gate + the web pipeline (one install, then typecheck + ui build +
-# web tests) + the TUI pty check. CI runs these as separate jobs (see
-# .github/workflows/gate.yml); gate-all is the local equivalent for a pre-merge
-# pass.
-gate-all: gate web-gate tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
+# gate-all is gate + repo-checks + the web pipeline (one install, then
+# typecheck + ui build + web tests) + the TUI pty checks. CI runs these as
+# separate jobs (see .github/workflows/gate.yml); gate-all is the local
+# equivalent for a pre-merge pass.
+gate-all: gate repo-checks web-gate tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
 
 # Regenerate the PWA icon set (webui/app/public/icons/) from the stdlib-only generator.
 icons:

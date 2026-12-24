@@ -3,6 +3,7 @@
 package bus
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -163,10 +164,9 @@ func TestBundleV2Seal(t *testing.T) {
 	}
 }
 
-// TestBundleV1Compat verifies a legacy plaintext-payload bundle still
-// verifies and opens — a mixed-version mesh keeps delivering while nodes
-// upgrade. Constructed by hand since NewBundle only mints v2.
-func TestBundleV1Compat(t *testing.T) {
+// TestBundleV1RejectedByDefault verifies unencrypted version-1 bundles are
+// refused by Open by default.
+func TestBundleV1RejectedByDefault(t *testing.T) {
 	secret := []byte("mesh-secret")
 	b := &Bundle{
 		BundleID: "b1", Version: 1, SourceEID: EID("a"), DestEID: EID("b"),
@@ -181,11 +181,66 @@ func TestBundleV1Compat(t *testing.T) {
 	if err := got.Verify(secret, time.Now().Unix()); err != nil {
 		t.Fatal("v1 bundle failed verify:", err)
 	}
-	opened, err := got.Open(secret)
+	if _, err := got.Open(secret); err == nil {
+		t.Fatal("unencrypted v1 bundle opened by default, want error")
+	}
+}
+
+func TestBundleSecurityRejections(t *testing.T) {
+	secret := []byte("mesh-secret")
+	now := time.Now().Unix()
+
+	b, err := NewBundle("sec-1", EID("a"), EID("b"), MsgTaskDelegate, 3600, []byte(`{"task_id":"t1"}`), secret)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(opened) != `{"task_id":"t1"}` {
-		t.Fatalf("v1 opened payload = %q", opened)
+	if err := b.Verify(nil, now); err == nil {
+		t.Fatal("Verify accepted empty secret")
+	}
+	if _, err := b.Open(nil); err == nil {
+		t.Fatal("Open accepted empty secret")
+	}
+
+	negCreated := &Bundle{
+		BundleID: "neg-c", Version: 3, SourceEID: EID("a"), DestEID: EID("b"),
+		CreatedUnix: -1, LifetimeSec: 10, Kind: MsgTaskDelegate, Payload: []byte("x"),
+	}
+	negCreated.Signature = negCreated.sign(secret)
+	if err := negCreated.Verify(secret, now); err == nil {
+		t.Fatal("Verify accepted negative CreatedUnix")
+	}
+
+	negLife := &Bundle{
+		BundleID: "neg-l", Version: 3, SourceEID: EID("a"), DestEID: EID("b"),
+		CreatedUnix: now, LifetimeSec: -1, Kind: MsgTaskDelegate, Payload: []byte("x"),
+	}
+	negLife.Signature = negLife.sign(secret)
+	if err := negLife.Verify(secret, now); err == nil {
+		t.Fatal("Verify accepted negative LifetimeSec")
+	}
+
+	overflow := &Bundle{
+		BundleID: "ovf", Version: 3, SourceEID: EID("a"), DestEID: EID("b"),
+		CreatedUnix: math.MaxInt64 - 5, LifetimeSec: 100, Kind: MsgTaskDelegate, Payload: []byte("x"),
+	}
+	overflow.Signature = overflow.sign(secret)
+	if err := overflow.Verify(secret, now); err == nil {
+		t.Fatal("Verify accepted CreatedUnix+LifetimeSec overflow")
+	}
+
+	// UnmarshalBundle must reject uint64 > math.MaxInt64 in CreatedUnix/LifetimeSec.
+	var raw []byte
+	raw = cborHead(raw, 4, bundleFields)
+	raw = cborText(raw, "ovf-wire")
+	raw = cborUint(raw, 3)
+	raw = cborText(raw, EID("a"))
+	raw = cborText(raw, EID("b"))
+	raw = cborUint(raw, uint64(math.MaxInt64)+1)
+	raw = cborUint(raw, 10)
+	raw = cborText(raw, MsgTaskDelegate)
+	raw = cborBytes(raw, []byte("x"))
+	raw = cborBytes(raw, make([]byte, 32))
+	if _, err := UnmarshalBundle(raw); err == nil {
+		t.Fatal("UnmarshalBundle accepted CreatedUnix > math.MaxInt64")
 	}
 }

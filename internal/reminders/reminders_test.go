@@ -584,3 +584,61 @@ func TestScanner_SleepForAdaptive(t *testing.T) {
 		t.Fatalf("expected ~5s sleep for near reminder, got %v", d)
 	}
 }
+
+func TestAddEveryRejectsSubSecondInterval(t *testing.T) {
+	db := testDB(t)
+	defer db.Close()
+	s := NewStore(db)
+	ctx := context.Background()
+
+	if _, err := s.AddEvery(ctx, "too fast", time.Now().Add(time.Minute), 500*time.Millisecond, "cli"); err == nil {
+		t.Fatal("expected error for 500ms repeat interval")
+	}
+	r, err := s.AddEvery(ctx, "one second", time.Now().Add(time.Minute), time.Second, "cli")
+	if err != nil || r.RepeatSeconds != 1 {
+		t.Fatalf("1s repeat failed: r=%+v err=%v", r, err)
+	}
+	oneShot, err := s.AddEvery(ctx, "once", time.Now().Add(time.Minute), 0, "cli")
+	if err != nil || oneShot.RepeatSeconds != 0 {
+		t.Fatalf("0 repeat failed: r=%+v err=%v", oneShot, err)
+	}
+}
+
+func TestNextDueIncludesEpochAndNegativeDueAt(t *testing.T) {
+	for _, ts := range []int64{0, -100} {
+		db := testDB(t)
+		s := NewStore(db)
+		ctx := context.Background()
+		if _, err := s.Add(ctx, "overdue", time.Unix(ts, 0), "cli"); err != nil {
+			db.Close()
+			t.Fatalf("add ts=%d: %v", ts, err)
+		}
+		got, ok := s.NextDue(ctx)
+		db.Close()
+		if !ok || !got.Equal(time.Unix(ts, 0)) {
+			t.Fatalf("NextDue(ts=%d) = (%v, %v), want (%v, true)", ts, got, ok, time.Unix(ts, 0))
+		}
+	}
+}
+
+func TestScanOnceDrainsBacklogWithoutSleeping(t *testing.T) {
+	db := testDB(t)
+	defer db.Close()
+	s := NewStore(db)
+	ctx := context.Background()
+
+	past := time.Now().Add(-time.Minute)
+	const total = 120
+	for i := range total {
+		if _, err := s.Add(ctx, "backlog-"+string(rune('a'+(i%26))), past, "cli"); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+
+	fired := 0
+	sc := NewScanner(s, time.Minute, func(Reminder) { fired++ }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sc.scanOnce(ctx)
+	if fired != total {
+		t.Fatalf("scanOnce fired %d rows, want all %d drained in one scan", fired, total)
+	}
+}

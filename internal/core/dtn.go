@@ -12,6 +12,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/ledger"
 	"github.com/Xustalis/OpenPanda/internal/scheduler"
 	"github.com/Xustalis/OpenPanda/internal/storage"
+	"github.com/Xustalis/OpenPanda/internal/trust"
 )
 
 // dtn.go is the receiving half of the DTN plane (docs/protocol.md): a
@@ -95,6 +96,37 @@ func (c *Core) handleDTNBundle(ctx context.Context, env bus.Envelope) {
 // the signature is the origin's, so a relay must not re-wrap. When no route
 // exists the bundle is parked under its destination, recording via so the
 // later flush never echoes it back the way it came.
+// dtnDelegateAllowed checks whether a task_delegate DTN bundle may be handed
+// to peerID under this node's local trust assertions. A relay cannot clamp a
+// signed bundle in place, so any sub-mesh peer whose send ceiling forbids
+// delegation or would strip any field of the bundle is refused.
+func (c *Core) dtnDelegateAllowed(ctx context.Context, peerID string, bnd *bus.Bundle) bool {
+	if bnd == nil || bnd.Kind != bus.MsgTaskDelegate {
+		return true
+	}
+	level := c.peerTrustOf(ctx, peerID)
+	if level == trust.Mesh {
+		return true
+	}
+	pol := c.sendPolicyFor(level)
+	if !pol.Delegate {
+		return false
+	}
+	payload, err := bnd.Open([]byte(c.sharedSecretValue()))
+	if err != nil {
+		return false
+	}
+	var p bus.TaskDelegatePayload
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return false
+	}
+	if !pol.ExecutorOK(trust.NeedsOf(p)) {
+		return false
+	}
+	probe := p
+	return !pol.Apply(&probe).Any()
+}
+
 func (c *Core) relayBundle(ctx context.Context, via, dest string, bnd *bus.Bundle, blob []byte) {
 	if dest == "" || dest == c.nodeID || dest == c.selfStableID() {
 		return
@@ -102,14 +134,32 @@ func (c *Core) relayBundle(ctx context.Context, via, dest string, bnd *bus.Bundl
 	// dest is a stable key for new bundles, an instance id for legacy ones —
 	// delivery and routing need the current instance either way.
 	destInst := c.instanceForStable(ctx, dest)
-	if destInst != "" && c.sendableTo(destInst) && c.deliverBundle(ctx, destInst, blob) {
-		c.logger.Info("dtn_bundle: relayed direct", "bundle", bnd.BundleID, "via", via, "dest", dest)
-		return
+	if destInst != "" && c.sendableTo(destInst) {
+		if !c.dtnDelegateAllowed(ctx, destInst, bnd) {
+			c.logger.Warn("dtn_bundle: refusing direct relay to restricted peer",
+				"bundle", bnd.BundleID, "via", via, "dest", destInst)
+			return
+		}
+		if c.deliverBundle(ctx, destInst, blob) {
+			c.logger.Info("dtn_bundle: relayed direct", "bundle", bnd.BundleID, "via", via, "dest", dest)
+			return
+		}
 	}
 	now := time.Now().Unix()
 	expiresAt := bnd.LocalExpiry(now)
-	if hop, _ := c.dtnNextHop(ctx, dest, map[string]bool{via: true}, int64(len(blob)), expiresAt); hop != "" &&
-		c.sendableTo(hop) && c.relayForwardOK(ctx, bnd.BundleID, expiresAt) {
+	exclude := map[string]bool{via: true}
+	if bnd.Kind == bus.MsgTaskDelegate && c.db != nil {
+		if _, nodes, err := c.dtnDirectory(); err == nil {
+			for _, n := range nodes {
+				if n.ID != "" && !c.dtnDelegateAllowed(ctx, n.ID, bnd) {
+					exclude[n.ID] = true
+				}
+			}
+		}
+	}
+	if hop, _ := c.dtnNextHop(ctx, dest, exclude, int64(len(blob)), expiresAt); hop != "" &&
+		c.sendableTo(hop) && c.dtnDelegateAllowed(ctx, hop, bnd) &&
+		c.relayForwardOK(ctx, bnd.BundleID, expiresAt) {
 		if c.deliverBundle(ctx, hop, blob) {
 			c.logger.Info("dtn_bundle: relayed toward", "bundle", bnd.BundleID,
 				"via", via, "hop", hop, "dest", dest)
@@ -183,15 +233,25 @@ func (c *Core) dtnNextHop(ctx context.Context, dest string, exclude map[string]b
 		c.logger.Warn("dtn: query directory", "err", err)
 		return "", 0
 	}
+	// Exclude peers whose send policy bars delegation outright (e.g. open).
+	filteredExclude := make(map[string]bool, len(exclude))
+	for k, v := range exclude {
+		filteredExclude[k] = v
+	}
+	for _, n := range nodes {
+		if !scheduler.IsSelfRow(n.ID, c.nodeID) && !c.sendPolicyFor(c.peerTrustOf(ctx, n.ID)).Delegate {
+			filteredExclude[n.ID] = true
+		}
+	}
 	if !c.dtnPlanActive(nodes) {
-		return scheduler.DTNNextHop(self, nodes, dest, exclude), 0
+		return scheduler.DTNNextHop(self, nodes, dest, filteredExclude), 0
 	}
 	// The local config is authoritative for this node's own windows — the
 	// directory row lags until refreshSelfNeighbors lands it.
 	if len(c.contacts) > 0 {
 		self.Contacts = c.contacts
 	}
-	return scheduler.ContactNextHop(self, nodes, dest, exclude, time.Now().Unix(), sizeBytes, expiresAt)
+	return scheduler.ContactNextHop(self, nodes, dest, filteredExclude, time.Now().Unix(), sizeBytes, expiresAt)
 }
 
 // dtnPlanActive reports whether the contact graph has any plan to route by:

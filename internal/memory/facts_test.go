@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
 
 func TestFactAdmissionAndCategories(t *testing.T) {
@@ -181,62 +183,7 @@ func TestDailyDropsEmptyAndDeduplicatesWithoutLosingProvenance(t *testing.T) {
 	}
 }
 
-func TestDreamRejectsRecurringNoiseFutureDatesAndConflictingOldHistory(t *testing.T) {
-	h := NewHermes(t.TempDir())
-	d := NewDaily(h.WarmDir())
-	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
-	for day := 1; day <= 3; day++ {
-		at := now.AddDate(0, 0, -day)
-		for _, text := range []string{"今天临时喜欢深色主题", "任务总结：构建成功", "user prefers dark mode"} {
-			if err := d.Append(at, text); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := d.Append(now.AddDate(0, 0, day), "user prefers coffee"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := h.SaveUser(MemFile{Entries: []string{"user prefers light mode"}}); err != nil {
-		t.Fatal(err)
-	}
-	dream := NewDreamer(h)
-	dream.now = func() time.Time { return now }
-	candidates, err := dream.light()
-	if err != nil || len(candidates) != 1 {
-		t.Fatalf("candidates: %+v %v", candidates, err)
-	}
-	report, err := dream.Dream()
-	if err != nil || len(report.Promoted) != 0 {
-		t.Fatalf("report: %+v %v", report, err)
-	}
-	m, _ := h.LoadUser()
-	if len(m.Entries) != 1 || m.Entries[0] != "user prefers light mode" {
-		t.Fatal(m)
-	}
-}
-
-func TestDreamDoesNotPromoteOlderFrequentPreference(t *testing.T) {
-	h := NewHermes(t.TempDir())
-	d := NewDaily(h.WarmDir())
-	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
-	for _, day := range []int{6, 5, 4} {
-		if err := d.Append(now.AddDate(0, 0, -day), "user prefers dark mode"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := d.Append(now.AddDate(0, 0, -1), "user prefers light mode"); err != nil {
-		t.Fatal(err)
-	}
-	dream := NewDreamer(h)
-	dream.now = func() time.Time { return now }
-	report, err := dream.Dream()
-	if err != nil || len(report.Promoted) != 0 {
-		t.Fatalf("old frequent assertion won: %+v %v", report, err)
-	}
-}
-
 func TestSchedulerPrunesIsolatedProjectDaily(t *testing.T) {
-	h := NewHermes(t.TempDir())
 	p := NewProjects(t.TempDir())
 	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
 	daily, err := p.Daily("alpha")
@@ -246,7 +193,9 @@ func TestSchedulerPrunesIsolatedProjectDaily(t *testing.T) {
 	if err := daily.AppendExternal(now.AddDate(0, 0, -120), "old history"); err != nil {
 		t.Fatal(err)
 	}
-	s := NewScheduler(NewDreamer(h), nil, func() bool { return false }, time.Hour).WithProjects(p)
+	consolidator := NewConsolidator(testdb.Open(t), NewVault(t.TempDir()), nil, "test")
+	consolidator.now = func() time.Time { return now }
+	s := NewScheduler(consolidator, nil, func() bool { return false }, time.Hour).WithProjects(p)
 	if _, err := s.tick(now); err != nil {
 		t.Fatal(err)
 	}
@@ -365,13 +314,5 @@ func TestForgetRemovesLegacyDuplicates(t *testing.T) {
 	topic, _ := h.LoadTopic("prefs")
 	if len(topic.Entries) != 0 {
 		t.Fatalf("stale duplicate resurfaces after removal: %v", topic)
-	}
-}
-
-func TestDreamTrustedDaysFollowLocalCalendar(t *testing.T) {
-	now := time.Date(2026, 11, 14, 1, 0, 0, 0, time.FixedZone("east", 14*3600))
-	c := &Candidate{Sources: []Source{{Path: "2026-11-12.md", Trusted: true}, {Path: "2026-11-13.md", Trusted: true}, {Path: "2026-11-14.md", Trusted: true}, {Path: "2026-11-15.md", Trusted: true}}}
-	if n := trustedDaysWithin(c, now, 7*24*time.Hour); n != 3 {
-		t.Fatalf("trusted days=%d, want 3 local calendar days", n)
 	}
 }

@@ -10,6 +10,11 @@ import { locale } from '../i18n/index.ts'
 
 const TOKEN_KEY = 'openpanda.token'
 
+// Per-device session token minted by POST /api/devices/pair/claim on a
+// LAN-exposed panel (RequireDeviceAuth). Separate from the shared panel
+// Bearer token: both travel on every request; a loopback console ignores it.
+const DEVICE_TOKEN_KEY = 'openpanda.device_token'
+
 /** A provider's fetched catalogue: the ids it returned, plus the vendor each
  *  one is attributed to when the endpoint reports an `owned_by`. Kept as one
  *  value so a picker never shows an id list from one fetch next to a vendor
@@ -154,9 +159,12 @@ export class ApiError extends Error {
   readonly status: number
   /** Machine-readable refusal code (X-OpenPanda-Error), when the server sent one. */
   readonly code?: string
-  constructor(status: number, message: string, code?: string) {
+  /** True when a 401 came from the per-device LAN gate rather than a bad panel token. */
+  readonly deviceAuthRequired: boolean
+  constructor(status: number, message: string, code?: string, deviceAuthRequired = false) {
     super(message)
     this.status = status
+    this.deviceAuthRequired = deviceAuthRequired
     this.code = code
   }
 }
@@ -206,11 +214,50 @@ export function clearToken(): void {
   }
 }
 
+export function getDeviceToken(): string {
+  try {
+    return localStorage.getItem(DEVICE_TOKEN_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function setDeviceToken(token: string): void {
+  if (!isHeaderSafeToken(token)) return
+  try {
+    localStorage.setItem(DEVICE_TOKEN_KEY, token)
+  } catch {
+    // storage unavailable — the token lasts only for this page session
+  }
+  sessionDeviceToken = token
+}
+
+export function clearDeviceToken(): void {
+  sessionDeviceToken = ''
+  try {
+    localStorage.removeItem(DEVICE_TOKEN_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+let sessionDeviceToken = ''
+
+/** Device session token for a LAN-exposed panel, sent as X-Device-Token. */
+export function currentDeviceToken(): string {
+  const token = getDeviceToken() || sessionDeviceToken
+  if (token && !isHeaderSafeToken(token)) {
+    clearDeviceToken()
+    return ''
+  }
+  return token
+}
+
 // Session fallback when localStorage is unavailable (private mode).
 let sessionToken = ''
 
 /** The token for the current session — localStorage or the session fallback.
- *  Used by both header-based fetches and the ?token= EventSource URL. */
+ *  Sent in the `Authorization: Bearer <token>` header by fetches and SSE. */
 export function currentToken(): string {
   const token = getToken() || sessionToken
   if (token && !isHeaderSafeToken(token)) {
@@ -241,23 +288,60 @@ if (typeof location !== 'undefined') {
   }
 }
 
+/** A 401 from the per-device LAN gate carries X-OpenPanda-Device-Auth:
+ *  required and must NOT evict the panel token: the console keeps the panel
+ *  credential and asks for a device pairing instead. */
+function unauthorizedFailure(res: Response, text: string): { clear: boolean; err: ApiError } {
+  const deviceAuth = res.status === 401 && res.headers.get('X-OpenPanda-Device-Auth') === 'required'
+  return {
+    clear: res.status === 401 && !deviceAuth,
+    err: new ApiError(res.status, text || res.statusText, res.headers.get('X-OpenPanda-Error') || undefined, deviceAuth),
+  }
+}
+
 const unauthorizedListeners = new Set<() => void>()
+
+function isAbortOrTimeout(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const name = (err as { name?: unknown }).name
+  return name === 'AbortError' || name === 'TimeoutError'
+}
+
+function combineSignals(timeoutMs: number, caller?: AbortSignal): AbortSignal | undefined {
+  if (timeoutMs <= 0) return caller
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (!caller) return timeout
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([caller, timeout])
+  return caller.aborted ? caller : timeout
+}
 
 /** Multipart variant of request(): the browser sets the boundary, so no
  *  Content-Type is set by hand. No retry — a streamed body cannot be re-read. */
-async function upload<T>(method: string, path: string, body: FormData): Promise<T> {
+async function upload<T>(
+  method: string,
+  path: string,
+  body: FormData,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<T> {
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
 
-  const res = await fetch(path, { method, headers, body })
+  const res = await fetch(path, {
+    method,
+    headers,
+    body,
+    signal: combineSignals(opts?.timeoutMs ?? 120_000, opts?.signal),
+  })
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   return (await res.json()) as T
 }
@@ -285,11 +369,13 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
-  opts?: { timeoutMs?: number; headers?: Record<string, string> },
+  opts?: { timeoutMs?: number; headers?: Record<string, string>; signal?: AbortSignal },
 ): Promise<T> {
   const headers: Record<string, string> = { ...opts?.headers }
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   if (body !== undefined) headers['Content-Type'] = 'application/json'
 
   const isGet = method.toUpperCase() === 'GET'
@@ -305,21 +391,21 @@ async function request<T>(
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+        signal: combineSignals(timeoutMs, opts?.signal),
       })
       if (!res.ok) {
-        if (res.status === 401) {
+        const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+        if (failure.clear) {
           clearToken()
           unauthorizedListeners.forEach((fn) => fn())
         }
-        const text = await res.text().catch(() => '')
-        throw new ApiError(res.status, text || res.statusText, res.headers.get('X-OpenPanda-Error') || undefined)
+        throw failure.err
       }
       return (await res.json()) as T
     } catch (err) {
       lastErr = err
-      // Fail fast on client errors (4xx) or non-retryable requests
-      if (err instanceof ApiError && err.status < 500) {
+      // Fail fast on client errors (4xx), timeouts, caller aborts, or non-retryable requests
+      if ((err instanceof ApiError && err.status < 500) || isAbortOrTimeout(err) || opts?.signal?.aborted) {
         throw err
       }
       if (attempt < maxAttempts) {
@@ -337,14 +423,16 @@ async function requestText(method: string, path: string): Promise<string> {
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   const res = await fetch(path, { method, headers, signal: AbortSignal.timeout(60_000) })
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   return res.text()
 }
@@ -771,6 +859,8 @@ export interface AskResult {
   executor?: string
   /** The entry model that served the ask's own classify/answer calls. */
   entry_model?: string
+  /** Compact, privacy-safe attribution for why this answer was produced. */
+  intelligence?: TurnIntelligence
   /** LLM-generated summary of the task outcome. Filled by SummarizeResult
    *  after every inline task so the UI shows a human-readable summary
    *  instead of raw stdout/stderr. */
@@ -1117,15 +1207,26 @@ export interface PairView {
    *  pairing candidate, so an empty discover list with linked > 0 means
    *  "already connected", not "nothing on the network". */
   linked: number
-  /** This machine's own name and LAN address, printed above the list so the
-   *  operator can find it on the other screen — and type it there when the
-   *  beacon never arrives. Empty when the host has no non-loopback IPv4. */
+  /** This machine's own name and, where the mesh listener accepts connections
+   *  from other machines, its LAN address — printed above the list so the
+   *  operator can find it on the other screen and type it there when the
+   *  beacon never arrives. Empty when the host has no non-loopback IPv4, or
+   *  when the listener is loopback-bound and the address could not be dialed. */
   self_name: string
   self_addr: string
   /** Bare hosts of fleet nodes already online. A joined node still answers the
    *  sweep, so its row is labelled instead of offering a pairing it cannot
    *  complete. */
   linked_hosts: string[]
+  /** Whether this node listens for LAN beacons: "on" | "off". A loopback node
+   *  switches discovery off entirely — such a node can never fill
+   *  `discovered`, and the list has to say so rather than report an empty
+   *  LAN. */
+  discovery?: string
+  /** The config key that keeps discovery off, as the server spells it
+   *  (`network.exposure_mode: loopback` for a loopback node). Absent while
+   *  discovery is on. */
+  discovery_cause?: string
 }
 
 /** One address an active LAN sweep found accepting TCP on the mesh port. */
@@ -1177,6 +1278,19 @@ export interface OutgoingPair {
 }
 
 /** POST /api/pair/initiate — the session + code to show while waiting. */
+export interface DeviceSession {
+  session_id: string
+  label: string
+  peer_addr: string
+  user_agent: string
+  created_at: number
+  last_seen_at: number
+  expires_at: number
+  revoked_at: number
+  revoked_reason: string
+  revoked: boolean
+}
+
 export interface PairInitiated {
   session: string
   code: string
@@ -1387,6 +1501,269 @@ export const api = {
   },
   health(): Promise<HealthStatus> {
     return request('GET', '/api/healthz')
+  },
+  assistantPulse(): Promise<AssistantPulse> {
+    return request('GET', '/api/assistant/pulse')
+  },
+  assistantCapture(text: string): Promise<{ ok: boolean; event_id: string; matched_intents?: AssistantIntent[] }> {
+    return request('POST', '/api/assistant/capture', { text })
+  },
+  assistantCreateIntent(body: { title: string; kind?: string; horizon?: string; opportunity_patterns?: string[] }): Promise<AssistantIntent> {
+    return request('POST', '/api/assistant/intents', body)
+  },
+  assistantSearchMemory(q: string): Promise<{ query: string; hits: AssistantMemorySearchHit[] }> {
+    return request('GET', `/api/assistant/memory/search?q=${encodeURIComponent(q)}`)
+  },
+  assistantMemoryFacts(): Promise<{ facts: AssistantMemoryFact[]; episodes: AssistantMemoryEpisode[] }> {
+    return request('GET', '/api/assistant/memory/facts')
+  },
+  assistantCreateFact(
+    content: string,
+    category: AssistantMemoryCategory,
+    opts?: { subject?: string; visibility?: string },
+  ): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
+    return request('POST', '/api/assistant/memory/facts', {
+      content,
+      category,
+      ...(opts?.subject ? { subject: opts.subject } : {}),
+      ...(opts?.visibility ? { visibility: opts.visibility } : {}),
+    })
+  },
+  assistantUpdateFact(id: string, content: string, visibility?: string): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
+    return request('PUT', `/api/assistant/memory/facts/${encodeURIComponent(id)}`, {
+      content,
+      ...(visibility ? { visibility } : {}),
+    })
+  },
+  assistantDeleteFact(id: string): Promise<{ ok: boolean; deleted: string }> {
+    return request('DELETE', `/api/assistant/memory/facts/${encodeURIComponent(id)}`)
+  },
+  assistantDeleteEpisode(id: string): Promise<{ ok: boolean; deleted: string }> {
+    return request('DELETE', `/api/assistant/memory/episodes/${encodeURIComponent(id)}`)
+  },
+  assistantMemoryNarrative(loc?: string): Promise<{ narrative: AssistantMemoryNarrative; has_material: boolean }> {
+    const q = loc ? `?locale=${encodeURIComponent(loc)}` : ''
+    return request('GET', `/api/assistant/memory/narrative${q}`)
+  },
+  assistantSaveNarrative(content: string, expectedSha256?: string): Promise<{ ok: boolean; narrative: AssistantMemoryNarrative }> {
+    return request('PUT', '/api/assistant/memory/narrative', { content, expected_sha256: expectedSha256 ?? '' })
+  },
+  assistantSynthesizeNarrative(loc?: string): Promise<{ ok: boolean; narrative: AssistantMemoryNarrative }> {
+    return request('POST', '/api/assistant/memory/narrative/synthesize', { locale: loc ?? '' })
+  },
+  assistantVault(): Promise<{ root: string; profiles: AssistantVaultDoc[]; docs?: AssistantVaultBrowseDoc[] }> {
+    return request('GET', '/api/assistant/vault')
+  },
+  assistantSaveVaultDoc(relPath: string, expectedSha256: string, content: string): Promise<{ ok: boolean; doc?: AssistantVaultBrowseDoc }> {
+    return request('PUT', '/api/assistant/vault-doc', { rel_path: relPath, expected_sha256: expectedSha256, content })
+  },
+  assistantSaveVaultProfile(name: string, expectedSha256: string, content: string): Promise<{ ok: boolean; profile?: AssistantVaultDoc }> {
+    return request('POST', `/api/assistant/vault/${encodeURIComponent(name)}`, { expected_sha256: expectedSha256, content })
+  },
+  assistantToggleInnerLife(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+    return request('POST', '/api/assistant/innerlife/toggle', { enabled })
+  },
+  assistantPersonality(): Promise<{ ok: boolean; personality: AssistantPersonalitySliders }> {
+    return request('GET', '/api/assistant/personality')
+  },
+  assistantSavePersonality(sliders: AssistantPersonalitySliders): Promise<{ ok: boolean; personality: AssistantPersonalitySliders }> {
+    return request('POST', '/api/assistant/personality', sliders)
+  },
+  assistantSensoryScan(): Promise<{ ok: boolean; cards_created: number }> {
+    return request('POST', '/api/assistant/sensory/scan')
+  },
+  assistantSetPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
+    return request('POST', '/api/assistant/proactive/pause', { paused })
+  },
+  assistantAutonomy(): Promise<AssistantAutonomy> {
+    return request('GET', '/api/assistant/autonomy')
+  },
+  assistantGrants(): Promise<{ ok: boolean; grants: AssistantGrant[]; action_classes: Record<string, unknown> }> {
+    return request('GET', '/api/assistant/grants')
+  },
+  assistantCreateGrant(action_class: string, scope_json: string, ttl_hours: number): Promise<{ ok: boolean; grant: AssistantGrant }> {
+    return request('POST', '/api/assistant/grants', { action_class, scope_json, ttl_hours })
+  },
+  assistantDeleteGrant(id: string): Promise<{ ok: boolean; revoked: string }> {
+    return request('DELETE', `/api/assistant/grants/${encodeURIComponent(id)}`)
+  },
+  assistantSaveAutonomy(body: AssistantAutonomyRequest): Promise<AssistantAutonomy> {
+    return request('PUT', '/api/assistant/autonomy', body)
+  },
+  assistantInterpretAutonomy(text: string): Promise<AutonomyInterpretResponse> {
+    return request('POST', '/api/assistant/autonomy/interpret', { text })
+  },
+  assistantModelPools(): Promise<AssistantModelPoolsResponse> {
+    return request('GET', '/api/assistant/model-pools')
+  },
+  assistantSaveModelPools(body: { tempo?: string; model_pools?: Record<string, AssistantModelPool> }): Promise<AssistantModelPoolsResponse> {
+    return request('PUT', '/api/assistant/model-pools', body)
+  },
+  assistantCommitments(status?: string): Promise<AssistantCommitmentsResponse> {
+    const q = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : ''
+    return request('GET', `/api/assistant/commitments${q}`)
+  },
+  assistantCreateCommitment(body: { counterparty?: string; summary: string; direction?: 'i_owe' | 'they_owe'; due_at?: number; source_ref?: string }): Promise<{ ok: boolean; commitment: AssistantCommitment }> {
+    return request('POST', '/api/assistant/commitments', body)
+  },
+  assistantCommitmentAction(id: string, action: string, opts?: { confirm_and_grant?: boolean }): Promise<{ ok: boolean; commitment: AssistantCommitment }> {
+    return request('POST', `/api/assistant/commitments/${encodeURIComponent(id)}/action`, {
+      action,
+      ...(opts?.confirm_and_grant ? { confirm_and_grant: true } : {}),
+    })
+  },
+  assistantProactiveDiagnostics(): Promise<ProactiveDiagnosticsResponse> {
+    return request('GET', '/api/assistant/proactive/diagnostics')
+  },
+  assistantProactiveReachNow(): Promise<{ ok: boolean; session_id: string }> {
+    return request('POST', '/api/assistant/proactive/reach-now')
+  },
+  nodeProfile(): Promise<{ ok: boolean; profile: NodeProfileData }> {
+    return request('GET', '/api/node/profile')
+  },
+  saveNodeProfile(body: { display_name: string; bio: string }): Promise<{ ok: boolean; profile: NodeProfileData }> {
+    return request('PUT', '/api/node/profile', body)
+  },
+  generateNodeBio(): Promise<{ ok: boolean; bio: string }> {
+    return request('POST', '/api/node/profile/generate-bio', {})
+  },
+  assistantCalendar(): Promise<{ ok: boolean; events: CalendarEventItem[]; undo_tokens: CalendarUndoToken[] }> {
+    return request('GET', '/api/assistant/calendar')
+  },
+  assistantParseCalendarImage(body: { image_base64: string; visibility: 'private' | 'personal_circle' }): Promise<{ ok: boolean; bundle_id: string; events: CalendarEventItem[]; conflicts: CalendarEventItem[] }> {
+    return request('POST', '/api/assistant/calendar/parse-image', body)
+  },
+  assistantParseCalendar(body: { text: string; visibility?: 'private' | 'personal_circle'; bundle_id?: string; owner_peer_id?: string }): Promise<{ ok: boolean; bundle_id: string; events: CalendarEventItem[]; conflicts: CalendarEventItem[] }> {
+    return request('POST', '/api/assistant/calendar/parse', body)
+  },
+  assistantMutateBundle(bundleId: string, action: 'reschedule' | 'cancel', deltaSeconds?: number, event_id?: string, delivery_key?: string): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
+    return request('POST', `/api/assistant/bundles/${encodeURIComponent(bundleId)}/mutate`, { action, delta_seconds: deltaSeconds, event_id: action === 'reschedule' ? event_id : undefined, delivery_key })
+  },
+  assistantUndoBundle(undoId: string): Promise<{ ok: boolean; receipt: BundleMutationReceipt }> {
+    return request('POST', '/api/assistant/bundles/undo', { undo_id: undoId })
+  },
+  assistantJournal(): Promise<AssistantJournalResponse> {
+    return request('GET', '/api/assistant/journal')
+  },
+  assistantUpdateJournal(body: { granularity: 'daily' | 'monthly' | 'yearly'; period_key: string; content: string }): Promise<{ ok: boolean }> {
+    return request('PUT', '/api/assistant/journal', body)
+  },
+  assistantDeleteJournal(body: { granularity: 'daily' | 'monthly' | 'yearly'; period_key: string }): Promise<{ ok: boolean }> {
+    return request('DELETE', '/api/assistant/journal', body)
+  },
+  assistantPromoteJournal(body: { entry_id?: string; content?: string; subject?: string }): Promise<{ ok: boolean; entry_id: string }> {
+    return request('POST', '/api/assistant/journal/promote', body)
+  },
+  assistantRevokeJournalPromotion(entryId: string): Promise<{ ok: boolean }> {
+    return request('POST', '/api/assistant/journal/revoke', { entry_id: entryId })
+  },
+  assistantPersuadePropose(body: { entry_id: string; peer_id: string; peer_name?: string }): Promise<{ ok: boolean; proposal: { persuasion_id: string; digest: string; peer_id: string; proposed_summary: string } }> {
+    return request('POST', '/api/assistant/persuade/propose', body)
+  },
+  pendingShares(): Promise<{ persuasion_id: string; digest: string; peer_id: string; proposed_summary: string }[]> {
+    return request('GET', '/api/assistant/persuade/pending')
+  },
+  reviewShare(persuasion_id: string, digest: string, approve: boolean): Promise<{ sent?: boolean }> {
+    return request('POST', approve ? '/api/assistant/persuade/confirm' : '/api/assistant/persuade/reject', { persuasion_id, digest })
+  },
+  assistantPeerCircle(): Promise<AssistantPeerCircleResponse> {
+    return request('GET', '/api/assistant/peers/circle')
+  },
+  assistantSendPeerNote(body: { summary: string; visibility?: string; importance?: number; to_peer_id?: string }): Promise<{ ok: boolean; queued?: boolean; note_id: string; sent_peers: number }> {
+    return request('POST', '/api/assistant/peers/note', body)
+  },
+  assistantCreatePeerGroup(body: { title?: string; peer_ids?: string[] }): Promise<{ ok: boolean; group_id: string; session: Session; sent_peers: string[]; pending_peers: string[] }> {
+    return request('POST', '/api/assistant/peers/group', body)
+  },
+  assistantSendPeerGroupMessage(body: { group_id: string; text: string }): Promise<{ ok: boolean; group_id: string; message_id: string; sent_peers: string[]; pending_peers: string[] }> {
+    return request('POST', '/api/assistant/peers/group/message', body)
+  },
+  assistantCorrect(text: string): Promise<{ ok: boolean; message: string }> {
+    return request('POST', '/api/assistant/proactive/correct', { text })
+  },
+  assistantPreviewCard(cardId: string): Promise<{ ok: boolean; card: AssistantCard; files: AssistantCardPreviewFile[] }> {
+    return request('GET', `/api/assistant/cards/${encodeURIComponent(cardId)}/preview`)
+  },
+  assistantEditCardDraft(cardId: string, filename: string, content: string): Promise<{ ok: boolean; filename: string; feedback: { edit_ratio: number; classification: string; episode_recorded: boolean } }> {
+    return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/edit`, { filename, content })
+  },
+  assistantResolveCard(cardId: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean; applied_path?: string; applied_files?: string[] }> {
+    return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/${action}`)
+  },
+  assistantSnoozeCard(cardId: string, seconds: number): Promise<{ ok: boolean; card_id: string; snoozed_until: number }> {
+    return request('POST', `/api/assistant/cards/${encodeURIComponent(cardId)}/snooze`, { seconds })
+  },
+  assistantResolveTension(key: string): Promise<{ ok: boolean; key: string }> {
+    return request('POST', `/api/assistant/tensions/${encodeURIComponent(key)}/resolve`, {})
+  },
+  assistantRoutingInsights(): Promise<{
+    ok: boolean
+    agents: AgentRoutingStat[]
+    brief_prefs?: Array<{ fact_id: string; applied: number; done: number; failed: number; success_rate: number }>
+    decision_calibration?: { samples: number; min_samples: number; learned_active: boolean }
+  }> {
+    return request('GET', '/api/assistant/routing-insights')
+  },
+  colliderProposals(): Promise<ColliderProposal[]> {
+    return request('GET', '/api/collider/proposals')
+  },
+  resolveColliderProposal(id: string, action: 'accept' | 'dismiss'): Promise<{ ok: boolean; proposal_id: string; status: string }> {
+    return request('POST', `/api/collider/proposals/${encodeURIComponent(id)}/${action}`, {})
+  },
+  subplansPending(planId?: string): Promise<SubPlanProposal[]> {
+    const q = planId ? `?plan_id=${encodeURIComponent(planId)}` : ''
+    return request('GET', `/api/subplans/pending${q}`)
+  },
+  rejectSubPlan(id: string): Promise<{ ok: boolean; proposal_id: string }> {
+    return request('POST', `/api/subplans/${encodeURIComponent(id)}/reject`, {})
+  },
+  assistantUpdateIntent(id: string, body: { action: 'promote' | 'status' | 'archive' | 'block'; status?: string; horizon?: string; north_star_md?: string }): Promise<{ ok: boolean; intent_id: string }> {
+    return request('POST', `/api/assistant/intents/${encodeURIComponent(id)}`, body)
+  },
+  assistantDecisionOutcome(body: { chosen: Record<string, unknown>; rejected: Record<string, unknown>; tainted?: boolean }): Promise<{ ok: boolean; weights: Record<string, number> }> {
+    return request('POST', '/api/assistant/decision/outcome', body)
+  },
+  assistantMind(verify?: boolean): Promise<AssistantMindResponse> {
+    return request('GET', verify ? '/api/assistant/mind?verify=1' : '/api/assistant/mind')
+  },
+  assistantFractalCompact(): Promise<{ ok: boolean; report: AssistantFractalReport }> {
+    return request('POST', '/api/assistant/fractal/compact')
+  },
+  assistantVaultSync(): Promise<{ ok: boolean; synced: number; notes: string[] }> {
+    return request('POST', '/api/assistant/vault/sync')
+  },
+  assistantBrainStatus(): Promise<AssistantBrainStatus> {
+    return request('GET', '/api/assistant/brain')
+  },
+  assistantBrainOrphans(): Promise<{ ok: boolean; orphans: AssistantOrphanSegment[] }> {
+    return request('GET', '/api/assistant/brain/orphans')
+  },
+  assistantProtectedRelationships(): Promise<{ ok: boolean; relationships: AssistantProtectedRelationship[] }> {
+    return request('GET', '/api/assistant/relationships')
+  },
+  assistantConfirmProtectedRelationship(personId: string): Promise<{ ok: boolean; person_id: string }> {
+    return request('POST', `/api/assistant/relationships/${encodeURIComponent(personId)}/confirm`)
+  },
+  assistantBrainSyncNow(peerUrl?: string): Promise<AssistantBrainSyncNowResponse> {
+    return request('POST', '/api/assistant/brain/sync-now', peerUrl ? { peer_url: peerUrl } : {})
+  },
+  assistantPrefConflicts(): Promise<{ ok: boolean; conflicts: AssistantPrefConflict[] }> {
+    return request('GET', '/api/assistant/preferences/conflicts')
+  },
+  assistantResolvePrefConflict(id: string, acceptProposed: boolean): Promise<{ ok: boolean; conflict_id: string }> {
+    return request('POST', `/api/assistant/preferences/conflicts/${encodeURIComponent(id)}/resolve`, { accept_proposed: acceptProposed })
+  },
+  assistantRateIdea(body: { card_id: string; valuable: boolean; novelty_rating?: number; week_key?: string }): Promise<{ ok: boolean; expression_bar: number }> {
+    return request('POST', '/api/assistant/ideas/rate', body)
+  },
+  assistantBlindEvalSummary(): Promise<{ ok: boolean; summary: AssistantBlindEvalSummary }> {
+    return request('GET', '/api/assistant/eval/blind')
+  },
+  assistantRecordBlindEval(body: { task_summary: string; winner: 'engine' | 'direct' | 'tie'; notes?: string }): Promise<{ ok: boolean }> {
+    return request('POST', '/api/assistant/eval/blind', body)
+  },
+  assistantAdoptionSummary(): Promise<{ ok: boolean; summary: AssistantAdoptionSummary }> {
+    return request('GET', '/api/assistant/eval/adoption')
   },
 
   tasks(params?: {
@@ -1760,6 +2137,30 @@ export const api = {
     return request('POST', '/api/pair/answer', { id, confirm })
   },
 
+  /** POST /api/devices/pair — loopback-only mint of a 6-digit console device
+   *  pairing code. The local browser shows the code; a LAN terminal redeems it
+   *  through the claim endpoint without being paired before. */
+  createDevicePair(): Promise<{ code: string; platform_hint: string; expires_at: number }> {
+    return request('POST', '/api/devices/pair', {})
+  },
+
+  /** POST /api/devices/pair/claim — exchange a one-time pairing code for a
+   *  live X-Device-Token. Sent without a device token (the gate exempts it);
+   *  the panel Bearer token still authenticates the request. */
+  claimDevicePair(code: string, label?: string): Promise<{ session_id: string; token: string; label: string; expires_at: number }> {
+    return request('POST', '/api/devices/pair/claim', { code, label })
+  },
+
+  /** GET /api/devices — every paired console terminal, revoked included. */
+  listDevices(): Promise<{ devices: DeviceSession[] }> {
+    return request('GET', '/api/devices')
+  },
+
+  /** POST /api/devices/{id}/revoke — retire one paired terminal immediately. */
+  revokeDevice(id: string, reason?: string): Promise<{ session_id: string; revoked: boolean }> {
+    return request('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, { reason })
+  },
+
   /** Sweep the node's own IPv4 /24 for a listening mesh port. This is what
    *  "rescan" falls back to when the access point filters broadcast beacons —
    *  the case where every device on the LAN is present and invisible. */
@@ -2006,6 +2407,16 @@ export const api = {
     return request('GET', `/api/sessions/${encodeURIComponent(id)}`)
   },
 
+  /** This node's pinned partner thread — created on first use, idempotent. */
+  partnerSession(): Promise<Session> {
+    return request('POST', '/api/sessions/partner', {})
+  },
+
+  /** Clear a thread's unread badge once the user has engaged with it. */
+  markSessionRead(id: string, turnId?: string): Promise<{ ok: boolean }> {
+    return request('POST', `/api/sessions/${encodeURIComponent(id)}/read`, turnId ? { turn_id: turnId } : {})
+  },
+
   deleteSession(id: string): Promise<void> {
     return request('DELETE', `/api/sessions/${encodeURIComponent(id)}`)
   },
@@ -2226,12 +2637,19 @@ export const api = {
 
   // ---- Web Push (approval notifications) ----
 
+  pushStatus(): Promise<{ enabled: boolean }> {
+    return request('GET', '/api/push/status')
+  },
   pushKey(): Promise<{ key: string }> {
     return request('GET', '/api/push/key')
   },
 
   pushSubscribe(sub: PushSubscriptionJSON): Promise<{ status: string }> {
     return request('POST', '/api/push/subscribe', sub)
+  },
+
+  pushUnsubscribe(endpoint: string): Promise<{ status: string }> {
+    return request('POST', '/api/push/unsubscribe', { endpoint })
   },
 
   // ---- System (version / metrics / audit / skills) ----
@@ -2532,6 +2950,47 @@ export const api = {
     body.append('audio', clip, `dictation.${ext}`)
     return upload('POST', '/api/voice/transcribe', body)
   },
+  /** 30-day egress summary plus live pauses and per-source privacy tiers. */
+  privacyEgress(): Promise<PrivacyEgressView> {
+    return request('GET', '/api/privacy/egress')
+  },
+  /** One-click pause/resume by source, provider, or the global switch. */
+  privacySetPause(body: { scope_kind: string; scope_value?: string; paused: boolean; reason?: string }): Promise<{ scope_kind: string; scope_value: string; paused: boolean; reason: string }> {
+    return request('POST', '/api/privacy/pause', body)
+  },
+  /** Raise or lower one source's privacy tier (standard | strict | local_only). */
+  privacySetTier(source: string, tier: string): Promise<{ source: string; tier: string; note: { key: string; text: string } }> {
+    return request('POST', '/api/privacy/tier', { source, tier })
+  },
+}
+
+/** GET /api/privacy/egress — a source- or provider-keyed 30-day egress view. */
+export interface EgressScopeRow {
+  name: string
+  rows: number
+  tokens: number
+  redacted_rows: number
+  redaction_applied: boolean
+}
+
+export interface PrivacyPause {
+  scope_kind: string
+  scope_value: string
+  paused: boolean
+  reason: string
+  created_at: number
+  updated_at: number
+}
+
+export interface PrivacyEgressView {
+  days: number
+  since: number
+  providers: EgressScopeRow[]
+  sources: EgressScopeRow[]
+  pauses: PrivacyPause[]
+  tiers: Record<string, string>
+  tier_values: string[]
+  global_paused: boolean
 }
 
 // ---- Multi-model registry wire types ----
@@ -2795,14 +3254,16 @@ export async function fetchBlob(path: string): Promise<Blob> {
   const headers: Record<string, string> = {}
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   const res = await fetch(path, { headers, signal: AbortSignal.timeout(120_000) })
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   return res.blob()
 }
@@ -3087,6 +3548,7 @@ export interface MemoryFiles {
   project_limit: number
   topics: TopicFile[] // topics/*.md — selective-load memory files
   daily: TopicFile[] // warm-layer diary (read-only, newest first)
+  legacy_has_content?: boolean // true when Hermes USER/MEMORY/topics/daily hold data
 }
 
 /** GET /api/memory/graph — admitted long-term facts and their owning files.
@@ -3162,6 +3624,8 @@ export interface SessionTurn {
    *  into. */
   kind?: 'answer' | 'task' | 'plan' | 'error' | 'plan_confirmation'
   ref?: string
+  /** Peer attribution (e.g. "阿墨") when a proactive turn relays a peer note. */
+  source_name?: string
   /** Machine reason on an error-kind turn (e.g. "model_config") — the panel
    *  stamps it so a replayed transcript keeps the matching fix-it CTA. */
   code?: string
@@ -3188,6 +3652,9 @@ export interface SessionTurn {
    *  long thread can be read against the clock. Absent on transcripts written
    *  before the field existed. */
   ts?: number
+  /** Compact, privacy-safe, display-only attribution for why this answer was
+   *  produced (recalled memories, active context counts, routing rationale). */
+  intelligence?: TurnIntelligence
 }
 
 export interface SessionOperation {
@@ -3242,6 +3709,12 @@ export interface Session {
   /** The thread's permission policy (auto/manual/edits/plan/bypass). Absent
    *  reads as auto. Saved with the thread so it follows it across devices. */
   permission_mode?: string
+  kind?: 'primary_partner' | 'work_thread' | 'peer_group'
+  /** Mesh-wide id shared by every Panda participating in a peer group. */
+  peer_group_id?: string
+  initiated_by?: 'user' | 'panda'
+  unread_count?: number
+  last_read_turn_id?: string
 }
 
 export interface SessionBulkDeleteResult {
@@ -3359,6 +3832,8 @@ export async function openSSE(url: string, opts: OpenSSEOptions): Promise<void> 
   const headers: Record<string, string> = { Accept: 'text/event-stream' }
   const token = currentToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const devToken = currentDeviceToken()
+  if (devToken) headers['X-Device-Token'] = devToken
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
 
   let res: Response
@@ -3376,12 +3851,12 @@ export async function openSSE(url: string, opts: OpenSSEOptions): Promise<void> 
     throw err
   }
   if (!res.ok) {
-    if (res.status === 401) {
+    const failure = unauthorizedFailure(res, await res.text().catch(() => ''))
+    if (failure.clear) {
       clearToken()
       unauthorizedListeners.forEach((fn) => fn())
     }
-    const text = await res.text().catch(() => '')
-    throw new ApiError(res.status, text || res.statusText)
+    throw failure.err
   }
   if (!res.body) throw new ApiError(0, 'no response body')
   const reader = res.body.getReader()
@@ -3572,12 +4047,14 @@ export async function askSessionStream(
  *  vocabulary — a side ask is the same engine with a different scope — so the
  *  decode lives once, next to neither caller. */
 function dispatchAskEvent(event: string, data: string, h: AskStreamHandlers): void {
-  let payload: any
+  let raw: unknown
   try {
-    payload = JSON.parse(data)
+    raw = JSON.parse(data)
   } catch {
     return
   }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+  const payload = raw as Record<string, any>
   if (event === 'reasoning') h.onReasoning(payload.text ?? '')
   else if (event === 'activity') h.onActivity?.(payload as OperationActivity)
   else if (event === 'delta') h.onDelta(payload.text ?? '')
@@ -3685,15 +4162,18 @@ export function isAbort(err: unknown): boolean {
 // ---- SSE live subscriptions -----------------------------------------------
 
 /** Change payload delivered on `event: change` — the "what changed" portion of
- *  the SSE line: `kinds taskFP/nodeFP/reminderFP/sessionFP/todoFP/pairFP`. Old
- *  servers that only send `init` or a single task fingerprint still deserialize
- *  safely (missing slots read as undefined). */
+ *  the SSE line: `kinds taskFP/nodeFP/reminderFP/sessionFP/todoFP/pairFP/asstFP`.
+ *  Old servers that only send `init` or fewer slots still deserialize safely
+ *  (missing slots read as undefined). */
 export interface ChangeEvent {
   kinds: string[]
   taskFP?: string
   nodeFP?: string
   reminderFP?: string
   sessionFP?: string
+  todoFP?: string
+  pairFP?: string
+  assistantFP?: string
   raw: string
 }
 
@@ -3727,9 +4207,8 @@ export interface SubscribeEventsOptions {
  * happened while the link was down — the same "refetch after reconnect"
  * semantics the old EventSource path had.
  *
- * Authentication rides in an Authorization header via openSSE; the URL stays
- * token-free (the server still accepts ?token= for legacy clients, but this
- * client never puts the secret in a URL).
+ * Authentication rides in an Authorization: Bearer header via openSSE; the URL
+ * stays token-free.
  */
 export function subscribeEvents(opts: SubscribeEventsOptions): Promise<void> {
   const params = new URLSearchParams()
@@ -3793,6 +4272,9 @@ export function subscribeEvents(opts: SubscribeEventsOptions): Promise<void> {
           nodeFP: fps[1],
           reminderFP: fps[2],
           sessionFP: fps[3],
+          todoFP: fps[4],
+          pairFP: fps[5],
+          assistantFP: fps[6],
           raw: data,
         })
       } else if (event === 'trace') {
@@ -3932,4 +4414,661 @@ export interface SkillRead {
  next_offset: number
  truncated: boolean
  resources?: string[]
+}
+
+/** One row of the autonomy schedule, with what the server says it will run
+ *  at given the Grants in force. */
+export interface AssistantAutonomySlot {
+  pool?: AssistantModelPool
+  purpose: string
+  model: string
+  level: string
+  allowed_actions: string[]
+  bucket: string
+  daily_limit_tokens: number
+  active_hours: string
+  effective_level: string
+  missing_grants: string[]
+}
+
+export interface AutonomyCapabilities {
+  sensing: boolean
+  thinking: boolean
+  sandbox: boolean
+  research: boolean
+}
+
+export interface AutonomyPolicy {
+  tempo: AssistantModelPoolsResponse['tempo']
+  capabilities: AutonomyCapabilities
+  active_hours: string
+  daily_budget_tier: 'low' | 'standard' | 'high' | 'custom' | string
+  daily_budget: number
+  model_strategy: string
+  external_actions: boolean
+  auto_enqueue?: boolean
+}
+
+export interface AutonomyInterpretResponse {
+  ok: boolean
+  policy: AutonomyPolicy
+  changes: string[]
+  summary: string[]
+  slot_count: number
+}
+
+export interface AssistantGrant {
+  grant_id: string
+  action_class: string
+  scope_json: string
+  expires_at: number
+  revoked_at: number
+  source: string
+  epoch?: number
+  created_at: number
+}
+
+export interface AssistantAutonomy {
+  simple_mode?: boolean
+  tempo: AssistantModelPoolsResponse['tempo']
+  ok: boolean
+  enabled: boolean
+  paused?: boolean
+  slots: AssistantAutonomySlot[]
+  purposes: string[]
+  levels: string[]
+  buckets: string[]
+  action_classes: string[]
+  models: string[]
+  grants: string[]
+  grants_detail?: AssistantGrant[]
+  policy?: AutonomyPolicy
+  summary?: string[]
+  recommended_model?: string
+  local_model?: string
+  registered_models?: RegisteredModelView[]
+  effective_models?: Record<string, string>
+  model_pools?: Record<string, AssistantModelPool>
+}
+
+export interface AssistantAutonomyRequest {
+  enabled?: boolean
+  policy?: AutonomyPolicy
+  slots?: Array<{
+    pool?: AssistantModelPool
+    purpose: string
+    model: string
+    level: string
+    allowed_actions: string[]
+    bucket: string
+    daily_limit_tokens: number
+    active_hours: string
+  }>
+}
+
+export interface AssistantCard {
+  card_id: string
+  kind: string
+  title: string
+  summary: string
+  artifact_path?: string
+  handoff_space_id?: string
+  why_json?: string
+  status: string
+  expires_at?: number
+  created_at?: number
+  updated_at?: number
+}
+
+export interface AssistantScheduleBlock {
+  start: string
+  end: string
+  kind: string
+  title: string
+  source: string
+}
+
+export interface AssistantIntent {
+  id: string
+  kind: string
+  horizon: string
+  title: string
+  status: string
+  domain_safety: string
+  opportunity_patterns?: string[]
+}
+
+export interface AssistantMemorySearchHit {
+  doc_id: string
+  scope: string
+  content: string
+  score: number
+  kind?: string
+  subject?: string
+  category?: string
+  importance?: number
+  age_days?: number
+  rel?: number
+  sem?: number
+  kw?: number
+  visibility?: string
+  editable?: boolean
+  deletable?: boolean
+}
+
+export interface AssistantVaultDoc {
+  name: string
+  path: string
+  sha256: string
+  content: string
+}
+
+export interface AssistantVaultBrowseDoc extends AssistantVaultDoc {
+  rel_path: string
+  group: 'profile' | 'world' | 'projects'
+}
+
+export interface AssistantWeeklyReview {
+  accepted_cards: number
+  dismissed_cards: number
+  expired_cards: number
+  egress_calls: number
+  egress_tokens: number
+  active_grants: number
+  due_drift_count: number
+  suggestions: string[]
+}
+
+export interface AssistantCardPreviewFile {
+  name: string
+  content: string
+  size: number
+  binary?: boolean
+}
+
+export interface AssistantMindResponse {
+  ok: boolean
+  mind: {
+    stage: string
+    turn_count: number
+    worldview?: string[]
+    taste?: string[]
+    milestones?: string[]
+  }
+  fractal_counts: Record<string, number>
+  chain_ok: boolean
+  events_verified: number
+  twin?: {
+    tensions?: Array<{ key: string; stated: string; revealed: string; observations?: number }>
+  }
+  weekly_review?: AssistantWeeklyReview
+  egress_summary?: Array<{ provider: string; calls: number; total_tokens: number; redacted_calls: number }>
+}
+
+export interface AssistantFractalReport {
+  daily_created: number
+  weekly_created: number
+  monthly_created: number
+  yearly_created: number
+  archived_files: number
+}
+
+export interface AssistantPrefConflict {
+  conflict_id: string
+  scope: string
+  attr_key: string
+  existing_fact_id: string
+  existing_content: string
+  proposed_content: string
+  status: string
+  created_at: number
+}
+
+export interface AssistantBlindEvalSummary {
+  total_runs: number
+  engine_wins: number
+  direct_wins: number
+  ties: number
+  engine_win_rate: number
+  meets_gate: boolean
+  threshold: number
+}
+
+/** The 14-day adoption rate over user decisions on proactive cards. */
+export interface AssistantAdoptionSummary {
+  adopted: number
+  edited: number
+  dismissed: number
+  undone: number
+  missed: number
+  synthetic_rows: number
+  denominator: number
+  rate: number
+  measured: boolean
+  meets_gate: boolean
+  threshold: number
+  gate: string
+}
+
+export interface AssistantBrainSyncSummary {
+  local_seq: number
+  local_chain_hash: string
+  vault_digest: string
+  vault_file_count: number
+  pending_outbox: number
+  orphan_count: number
+}
+
+export interface AssistantBrainStatus {
+  ok: boolean
+  initialized: boolean
+  local_node: string
+  is_primary: boolean
+  configured_peers: number
+  lease: {
+    owner_node: string
+    epoch: number
+    failover_mode: string
+    last_heartbeat_at: number
+    last_sync_seq: number
+  }
+  sync_summary?: AssistantBrainSyncSummary
+}
+
+export interface AssistantBrainSyncNowResponse {
+  ok: boolean
+  error?: string
+  mesh_peers_triggered: number
+  results: Array<{
+    peer_key: string
+    events_applied: number
+    facts_applied: number
+    episodes_applied: number
+    vault_files_applied: number
+    vault_conflicts?: string[]
+    lag: number
+  }>
+  sync_summary?: AssistantBrainSyncSummary
+}
+
+export interface AssistantCommitment {
+  commitment_id: string
+  counterparty: string
+  summary: string
+  action_class: string
+  status: string
+  due_at?: number
+  direction?: string
+  direction_label?: string
+  source_kind?: string
+  source_ref?: string
+  confidence?: number
+  waiting_since?: number
+  last_followup_at?: number
+  waiting?: boolean
+  waiting_days?: number
+  overdue?: boolean
+  created_at?: number
+  updated_at?: number
+}
+
+export interface AssistantCommitmentsResponse {
+  ok: boolean
+  commitments: AssistantCommitment[]
+  counts?: Record<string, number>
+  statuses?: string[]
+  actions?: string[]
+  server_time?: number
+}
+
+export type AssistantMemoryCategory = 'about' | 'preferences' | 'projects' | 'events'
+
+export interface AssistantMemoryFact {
+  fact_id: string
+  scope: string
+  subject?: string
+  visibility?: string
+  attr_key: string
+  category: AssistantMemoryCategory
+  content: string
+  confidence: number
+  provenance_tier: string
+  shareable_to_agents: boolean
+  updated_at: number
+}
+
+export interface AssistantMemoryEpisode {
+  episode_id: string
+  granularity: string
+  period_key: string
+  summary: string
+  created_at: number
+}
+
+export interface AssistantMemoryNarrative {
+  path?: string
+  content: string
+  sha256: string
+  source_hash?: string
+  user_edited: boolean
+  generated_by: string
+  updated_at: number
+  stale: boolean
+}
+
+export interface AssistantPersonalitySliders {
+  directness: number
+  warmth: number
+  humor: number
+  taste_strictness: number
+  proactive_freq: number
+}
+
+export interface AssistantPulse {
+  paused: boolean
+  cards: AssistantCard[]
+  resolved_cards?: AssistantCard[]
+  intents: AssistantIntent[]
+  commitments?: AssistantCommitment[]
+  schedule: AssistantScheduleBlock[]
+  recent_captures: Array<{ episode_id: string; summary: string; period_key: string }>
+  budgets: Array<{ bucket: string; daily_limit_tokens: number; used_today_tokens: number; paused_until: number }>
+  egress_summary: Array<{ provider: string; calls: number; total_tokens: number; redacted_calls: number }>
+  innerlife: Array<{ emotion: string; level: number; enabled: boolean }>
+  personality?: AssistantPersonalitySliders
+  weekly_review: AssistantWeeklyReview
+  weekly_notice?: string
+  brain_lease?: { owner_node: string; epoch: number; failover_mode: string }
+  brain_initialized?: boolean
+  preference_conflicts?: AssistantPrefConflict[]
+  collider_proposals?: ColliderProposal[]
+  subplans?: SubPlanProposal[]
+  reminders?: Array<{ id: string; text: string; fire_at: number }>
+  todos?: Array<{ id: string; title: string; status: string; due_at: number }>
+  relationship_stage?: string
+  turn_count?: number
+  decision_calibration?: { samples: number; learned_active: boolean; min_samples: number }
+  agent_routing_stats?: AgentRoutingStat[]
+}
+
+export interface RecalledRef {
+  id: string
+  title: string
+  subject?: string
+  score?: number
+  source?: string
+  kind?: string
+  private?: boolean
+}
+
+export interface TurnIntelligence {
+  recalled_memories?: RecalledRef[]
+  active_context?: { commitments?: number; intents?: number; calendar?: number; pending_cards?: number; todos?: number; reminders?: number }
+  route_rationale?: { model?: string; pool?: string; fast_path?: boolean; fallback_from?: string; reason?: string }
+  skills_loaded?: string[]
+  deep_recall_used?: boolean
+  memory_tokens?: number
+  collision_note?: { trigger?: string; confidence?: number; text?: string; proposal_id?: string }
+}
+
+export interface AgentRoutingStat {
+  agent: string
+  runs: number
+  success_rate: number
+  avg_latency_ms: number
+}
+
+export interface ColliderProposal {
+  proposal_id: string
+  unresolved_id?: string
+  trigger_fragment?: string
+  insight_md?: string
+  confidence: number
+  status: string
+  pushed_at?: number
+  created_at: number
+}
+
+export interface SubPlanProposal {
+  proposal_id: string
+  parent_plan_id: string
+  anchor_stage: string
+  source_task_id?: string
+  proposer_node?: string
+  sub_plan?: { Goal?: string }
+  rationale?: string
+  status: string
+  created_at: number
+  resolved_at?: number
+}
+
+export interface NodeProfileData {
+  node_id: string
+  display_name: string
+  bio: string
+  updated_at?: string
+}
+
+export interface AssistantPoolMember {
+  model: string
+  weight?: number
+  capabilities?: string[]
+}
+
+export interface AssistantModelPool {
+  members: AssistantPoolMember[]
+  strategy?: 'priority' | 'weighted' | 'quota_aware' | 'capability_match'
+  daily_limit_tokens?: number
+}
+
+export interface RegisteredModelView {
+  id: string
+  alias: string
+  name?: string
+  model: string
+  provider?: string
+  local: boolean
+  active: boolean
+}
+
+export interface AssistantModelPoolsResponse {
+  ok: boolean
+  tempo: 'off' | 'light' | 'balanced' | 'abundant'
+  simple_mode?: boolean
+  model_slots: string[]
+  model_pools: Record<string, AssistantModelPool>
+  registered_models?: RegisteredModelView[]
+  effective_models?: Record<string, string>
+}
+
+export interface ProactiveSilenceReason {
+  code: string
+  blocking: boolean
+  params?: Record<string, unknown>
+}
+
+export interface ProactiveDiagnostics {
+  paused: boolean
+  tempo: 'off' | 'light' | 'balanced' | 'abundant'
+  can_speak: boolean
+  reasons: ProactiveSilenceReason[]
+  material: {
+    calendar_upcoming: number
+    commitments_due: number
+    ephemeral_due: number
+    peer_notes: number
+    pending_cards: number
+    curiosity_ready: boolean
+    candidate_ready: boolean
+  }
+  relationship_stage: string
+  relationship_turns: number
+  rhythm: {
+    late_night_last_night: boolean
+    unanswered_streak: number
+    budget_remaining: number
+    quiet_hours: boolean
+  }
+  quiet_start_hour: number
+  quiet_end_hour: number
+  last_proactive_at?: number
+  has_curiosity_topic: boolean
+  curiosity_allowed: boolean
+}
+
+export interface AutonomyDiscoveryBlocker {
+  code: string
+  kind?: string
+  purpose?: string
+  detail?: string
+  fix?: string
+}
+
+export interface AutonomyDiscoveryKindStatus {
+  kind: string
+  purpose: string
+  tempo_ok: boolean
+  scheduled: boolean
+  policy_ok: boolean
+  router_ok: boolean
+  candidates: number
+  blockers?: AutonomyDiscoveryBlocker[]
+}
+
+export interface AutonomyDiscoveryExplanation {
+  tempo: string
+  effective_tempo: string
+  enabled: boolean
+  paused: boolean
+  primary: boolean
+  kinds: AutonomyDiscoveryKindStatus[]
+  blockers?: AutonomyDiscoveryBlocker[]
+  last_tick_at: number
+  last_proposal_at: number
+}
+
+export interface ProactiveDiagnosticsResponse {
+  ok: boolean
+  diagnostics: ProactiveDiagnostics
+  autonomy?: AutonomyDiscoveryExplanation
+  delivery: {
+    os_notify: boolean
+    push_enabled: boolean
+    push_subscriptions: number
+    runner_active?: boolean
+  }
+}
+
+export interface CalendarEventItem {
+  delivery_key?: string
+  event_id: string
+  title: string
+  start_at: string
+  end_at: string
+  kind: 'human_block' | 'agent_block'
+  bundle_id: string
+  node_kind: 'event' | 'reminder' | 'prep_task' | 'ephemeral_watch' | 'knowledge_artifact'
+  owner_peer_id: string
+  status: 'active' | 'cancelled' | 'completed'
+  prep_summary?: string
+  prep_state: string
+}
+
+export interface BundleMutationReceipt {
+  bundle_id: string
+  action: string
+  undo_id?: string
+  affected_events: number
+  affected_entries: number
+  preserved_artifacts: number
+  conflicts?: CalendarEventItem[]
+}
+
+/** Snapshot-free Soft-Undo capability returned with the calendar. The server
+ *  never includes the undo snapshot: titles and preparation summaries stay
+ *  private while the console still regains its Undo entry after a reopen. */
+export interface CalendarUndoToken {
+  undo_id: string
+  bundle_id: string
+  created_at?: string
+  expires_at?: string
+}
+
+export interface AssistantOrphanSegment {
+  orphan_id: string
+  epoch: number
+  node_name: string
+  start_seq: number
+  end_seq: number
+  chain_hash: string
+  summary: string
+  recorded_at: number
+}
+
+export interface AssistantProtectedRelationship {
+  person_id: string
+  name: string
+  relation: string
+  status: string
+  note?: string
+  updated_at: number
+}
+
+export interface LocalJournalItem {
+  granularity: 'daily' | 'monthly' | 'yearly'
+  period_key: string
+  path: string
+  content: string
+  mod_time: number
+}
+
+export interface AssistantJournalResponse {
+  ok: boolean
+  retention: string
+  daily: LocalJournalItem[]
+  monthly: LocalJournalItem[]
+  yearly: LocalJournalItem[]
+  promoted: Array<{ entry_id: string; subject: string; content: string; visibility?: string; origin_class?: string }>
+}
+
+export interface PeerCircleCard {
+  node_id: string
+  display_name: string
+  bio: string
+  status_line: string
+  online: boolean
+  unread_count: number
+  is_self?: boolean
+}
+
+export interface PeerCircleGroup {
+  group_id: string
+  title: string
+  member_ids: string[]
+  members: PeerCircleCard[]
+  last_at: number
+}
+
+export interface PeerCircleGroupMessage {
+  group_id: string
+  message_id: string
+  from_peer_id: string
+  from_name: string
+  text: string
+  sent_at: number
+}
+
+export interface AssistantPeerCircleResponse {
+  ok: boolean
+  peers: PeerCircleCard[]
+  notes: Array<{
+    note_id: string
+    from_peer_id: string
+    from_name: string
+    summary: string
+    importance: number
+    received_at: number
+  }>
+  groups: PeerCircleGroup[]
+  group_messages: PeerCircleGroupMessage[]
 }

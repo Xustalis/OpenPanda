@@ -22,11 +22,11 @@
 }
 .settings-nav-group-title {
   padding: 0 10px 6px;
-  font-size: 10px;
+  font-size: var(--text-xs);
   font-weight: 600;
-  letter-spacing: 0.09em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
 }
 .settings-nav-item {
   position: relative;
@@ -47,6 +47,16 @@
   width: 2px;
   border-radius: 2px;
   background: var(--border-strong);
+}
+@media (max-width: 720px) {
+  .settings-nav-item.active::before {
+    left: 10px;
+    right: 10px;
+    top: auto;
+    bottom: 2px;
+    width: auto;
+    height: 2px;
+  }
 }
 /* An opaque head keeps scrolled content from ever reading as a clipped line
    immediately under the title. */

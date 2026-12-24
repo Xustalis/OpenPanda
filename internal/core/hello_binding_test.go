@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -124,5 +125,50 @@ func TestRejectDowngradedBoundHello(t *testing.T) {
 	}
 	if reason := expectHelloReject(t, ws); reason != "binding" {
 		t.Fatalf("downgraded hello reject reason = %q, want binding", reason)
+	}
+}
+
+// TestBoundOnlyHelloRecordsPubKey verifies a bound hello with EdSigB and no
+// legacy EdSig verifies cleanly and records pub_key (and x_pub), and that
+// v2 hello downgrade state persists in settings.
+func TestBoundOnlyHelloRecordsPubKey(t *testing.T) {
+	ctx := context.Background()
+	worker := newCoreWithNative(t, "worker-bound-only", ledger.NativeAbility{ID: "sys:info", Command: "uname"})
+	peer := newCore(t, "peer-bound-only")
+	pub, priv, ok := peer.nodeKeyPair()
+	if !ok {
+		t.Fatal("missing peer keypair")
+	}
+	_, xpub, ok := peer.nodeXKey()
+	if !ok {
+		t.Fatal("missing peer x25519 key")
+	}
+	ts := time.Now().Unix()
+	nonce := "n-bound-only"
+	p := bus.HelloPayload{
+		NodeID: peer.nodeID,
+		To:     worker.nodeID,
+		Ts:     ts,
+		Nonce:  nonce,
+		SigB:   bus.HelloSigB(testSharedSecret, peer.nodeID, worker.nodeID, ts, nonce),
+		PubKey: hex.EncodeToString(pub),
+		XPub:   hex.EncodeToString(xpub.Bytes()),
+		EdSigB: bus.SignHelloEdB(priv, peer.nodeID, worker.nodeID, ts, nonce),
+	}
+	if !bus.VerifyHelloP(testSharedSecret, worker.nodeID, p, time.Now()) {
+		t.Fatal("bound-only hello did not verify")
+	}
+	if err := recordHelloV2(worker.db, peer.nodeID); err != nil {
+		t.Fatalf("recordHelloV2: %v", err)
+	}
+	if !helloV2Known(worker.db, peer.nodeID) {
+		t.Fatal("helloV2Known returned false after recordHelloV2")
+	}
+	if p.PubKey != "" && p.To != "" && p.EdSigB != "" {
+		worker.recordPeerPubKey(ctx, p.NodeID, p.PubKey, p.XPub)
+	}
+	gotPub, gotOK := worker.peerPubKey(peer.nodeID)
+	if !gotOK || hex.EncodeToString(gotPub) != p.PubKey {
+		t.Fatalf("peerPubKey = (%x, %v), want %s", gotPub, gotOK, p.PubKey)
 	}
 }

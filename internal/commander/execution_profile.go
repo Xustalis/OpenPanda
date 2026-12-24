@@ -70,6 +70,7 @@ type harnessOutcomeKey struct{}
 type HarnessOutcome struct {
 	ID, Agent, Adapter, Reason string
 	OK                         bool
+	Cancelled                  bool
 	ExitCode                   int
 }
 
@@ -88,7 +89,7 @@ func (r *Router) runHarnessAttempt(ctx context.Context, adapter, prompt, cwd str
 	}
 	res := r.runProcess(ctx, adapter, prompt, cwd, env)
 	if sink, _ := ctx.Value(harnessOutcomeKey{}).(func(HarnessOutcome)); sink != nil {
-		out := HarnessOutcome{ID: id, Agent: AgentName(ctx), Adapter: adapter, OK: res.OK, ExitCode: res.ExitCode}
+		out := HarnessOutcome{ID: id, Agent: AgentName(ctx), Adapter: adapter, OK: res.OK, Cancelled: ctx.Err() != nil, ExitCode: res.ExitCode}
 		if !res.OK {
 			reason := []rune(security.Redact(describeAgentFailure(res)))
 			out.Reason = string(reason[:min(len(reason), 1000)])

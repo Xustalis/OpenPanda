@@ -144,7 +144,7 @@ func (l *windowsSandboxACLLease) prepare(req windowsSandboxRequest) error {
 			return err
 		}
 		mask := uint32(sandboxWriteMask)
-		if p.Mode == ModeStrict && slices.ContainsFunc(p.DenyReadPaths, func(d string) bool { return sandboxPathWithin(d, target) }) {
+		if p.Mode == ModeStrict && slices.ContainsFunc(readHoles, func(d string) bool { return sandboxPathWithin(d, target) }) {
 			mask = sandboxFileAllAccess
 		}
 		if err := l.change(target, l.deny, mask, windows.DENY_ACCESS, st.IsDir()); err != nil {

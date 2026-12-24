@@ -34,6 +34,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/ledger"
 	"github.com/Xustalis/OpenPanda/internal/mcpserve"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/skills"
 )
 
@@ -79,7 +80,7 @@ func runMCP(args []string) {
 	}
 	self.browser = browser.NewClient(
 		browser.StateDirFor(filepath.Dir(cfg.Storage.DBPath)), self.exe)
-	tools := selfTools(&self)
+	tools := scrubMCPToolsOutput(selfTools(&self))
 	if *compact {
 		tools = mcpserve.Compact(tools, func(name string) bool {
 			return name == "panda_skill_search" || name == "panda_skill_read" || name == "panda_subtask_spawn" || name == "panda_subtask_await" || name == "panda_subtask_cancel"
@@ -111,6 +112,30 @@ type selfToolsDeps struct {
 	exe        string
 	browser    *browser.Client
 	submits    atomic.Int64
+}
+
+// scrubMCPToolsOutput wraps every `panda mcp` tool handler so S0 credentials
+// and S1 private PII never leak out over the external MCP stdio boundary
+// (security-brain-and-clients.md, section 1.4).
+func scrubMCPToolsOutput(in []mcpserve.Tool) []mcpserve.Tool {
+	out := make([]mcpserve.Tool, len(in))
+	for i, tool := range in {
+		orig := tool.Handle
+		if orig != nil {
+			tool.Handle = func(ctx context.Context, args map[string]any) (string, error) {
+				res, err := orig(ctx, args)
+				if res != "" {
+					res = security.NewRedactionSession().SanitizeOutbound(res)
+				}
+				if err != nil {
+					err = errors.New(security.NewRedactionSession().SanitizeOutbound(err.Error()))
+				}
+				return res, err
+			}
+		}
+		out[i] = tool
+	}
+	return out
 }
 
 // selfTools builds the advertised tool set. The set is deliberately
@@ -471,6 +496,9 @@ func (d *selfToolsDeps) toolStatus(ctx context.Context, _ map[string]any) (strin
 		}
 		counts[state] = n
 	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("count tasks: %w", err)
+	}
 	out := map[string]any{
 		"version":     version,
 		"node":        d.cfg.Node.Name,
@@ -504,6 +532,10 @@ func (d *selfToolsDeps) toolNodes(ctx context.Context, _ map[string]any) (string
 }
 
 func (d *selfToolsDeps) toolQueue(ctx context.Context, _ map[string]any) (string, error) {
+	project, err := d.workProject(ctx)
+	if err != nil {
+		return "", err
+	}
 	type item struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`
@@ -513,21 +545,49 @@ func (d *selfToolsDeps) toolQueue(ctx context.Context, _ map[string]any) (string
 	var items []item
 	counts := map[string]int{}
 	for _, state := range []string{"submitted", "queued", "dispatched", "running", "waiting_context", "review"} {
-		cnt, err := d.tasks.CountByState(ctx, state)
-		if err != nil {
+		if project == "" {
+			cnt, err := d.tasks.CountByState(ctx, state)
+			if err != nil {
+				return "", fmt.Errorf("count %s: %w", state, err)
+			}
+			counts[state] = cnt
+			if len(items) >= 25 {
+				continue
+			}
+			tasks, err := d.tasks.ListByStateLimit(ctx, state, 25-len(items))
+			if err != nil {
+				return "", fmt.Errorf("list %s: %w", state, err)
+			}
+			for _, t := range tasks {
+				items = append(items, item{ID: t.TaskID, Title: t.Title, State: t.State, Owner: t.OwnerNode})
+			}
+			continue
+		}
+		var cnt int
+		if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE project = ? AND state = ?`, project, state).Scan(&cnt); err != nil {
 			return "", fmt.Errorf("count %s: %w", state, err)
 		}
 		counts[state] = cnt
 		if len(items) >= 25 {
 			continue
 		}
-		tasks, err := d.tasks.ListByStateLimit(ctx, state, 25-len(items))
+		rows, err := d.db.QueryContext(ctx, `SELECT task_id, title, state, owner_node FROM tasks WHERE project = ? AND state = ? ORDER BY created_at DESC LIMIT ?`, project, state, 25-len(items))
 		if err != nil {
 			return "", fmt.Errorf("list %s: %w", state, err)
 		}
-		for _, t := range tasks {
-			items = append(items, item{ID: t.TaskID, Title: t.Title, State: t.State, Owner: t.OwnerNode})
+		for rows.Next() {
+			var it item
+			if err := rows.Scan(&it.ID, &it.Title, &it.State, &it.Owner); err != nil {
+				rows.Close()
+				return "", fmt.Errorf("scan %s: %w", state, err)
+			}
+			items = append(items, it)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return "", fmt.Errorf("list %s: %w", state, err)
+		}
+		rows.Close()
 	}
 	out := map[string]any{"counts": counts, "active": items}
 	b, _ := json.Marshal(out)
@@ -535,6 +595,10 @@ func (d *selfToolsDeps) toolQueue(ctx context.Context, _ map[string]any) (string
 }
 
 func (d *selfToolsDeps) toolTaskStatus(ctx context.Context, args map[string]any) (string, error) {
+	project, err := d.workProject(ctx)
+	if err != nil {
+		return "", err
+	}
 	id := strings.TrimSpace(mcpserve.Arg(args, "task_id"))
 	if id == "" {
 		return "", fmt.Errorf("task_id required")
@@ -542,6 +606,9 @@ func (d *selfToolsDeps) toolTaskStatus(ctx context.Context, args map[string]any)
 	t, err := d.tasks.Get(ctx, id)
 	if err != nil {
 		return "", fmt.Errorf("task %s: %w", id, err)
+	}
+	if project != "" && t.Project != project {
+		return "", fmt.Errorf("task %s unavailable in this project", id)
 	}
 	result := t.ResultJSON
 	if len(result) > 2048 {
@@ -667,8 +734,23 @@ func (d *selfToolsDeps) toolSkillImport(ctx context.Context, args map[string]any
 	return fmt.Sprintf("imported skill %q as pending (scope %s) — awaiting user approval via `panda skill approve` or the web skills page", sk.Name, sk.Scope), nil
 }
 
+func cardPathForDeps(cfg *config.Config, configPath string) string {
+	if cfg != nil {
+		if p := strings.TrimSpace(cfg.EffectiveCardPath()); p != "" {
+			if !filepath.IsAbs(p) && strings.TrimSpace(configPath) != "" {
+				return filepath.Join(filepath.Dir(configPath), p)
+			}
+			return p
+		}
+	}
+	if strings.TrimSpace(configPath) != "" {
+		return filepath.Join(filepath.Dir(configPath), "capabilities.yaml")
+	}
+	return defaultCardPath()
+}
+
 func (d *selfToolsDeps) toolCard(ctx context.Context, _ map[string]any) (string, error) {
-	path := defaultCardPath()
+	path := cardPathForDeps(d.cfg, d.configPath)
 	card, err := ledger.LoadCard(path)
 	if err != nil {
 		return "", fmt.Errorf("load card %s: %w", path, err)

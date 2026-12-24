@@ -135,6 +135,26 @@ else
     bad "adapters/ empty or missing"
 fi
 
+if [ -n "$(ls -A "$PREFIX/drivers" 2>/dev/null)" ]; then
+    ok "drivers/ extracted"
+else
+    bad "drivers/ empty or missing"
+fi
+
+if [ -n "$(ls -A "$PREFIX/extensions/voice" 2>/dev/null)" ]; then
+    ok "extensions/voice/ extracted"
+else
+    bad "extensions/voice/ empty or missing"
+fi
+
+for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md COMMERCIAL.md LICENSING.md; do
+    if [ -f "$PREFIX/$f" ]; then
+        ok "$f extracted"
+    else
+        bad "$f missing"
+    fi
+done
+
 if [ -L "$HOME_DIR/.local/bin/panda" ]; then
     ok "PATH symlink created"
 else
@@ -248,7 +268,7 @@ if [ "$HOST_OS" = darwin ]; then
     want="$SERVICE_PREFIX/bin/panda</string>"
 else
     unit="$HOME_DIR/.config/systemd/user/openpanda.service"
-    want="$SERVICE_PREFIX/bin/panda daemon"
+    want="\"$SERVICE_PREFIX/bin/panda\" daemon"
 fi
 if [ -f "$unit" ]; then
     ok "service definition written to $(basename "$unit")"

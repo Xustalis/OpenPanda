@@ -88,7 +88,7 @@
       <p class="mono-label pg-kicker">SECURITY & TRUST</p>
       <h1 class="pg-title" data-i18n="sc.h1">安全与信任</h1>
       <p class="pg-lede" data-i18n="sc.lede">Panda 把任务交给你管理的设备。配对前请先确认谁有权执行、哪些数据会离开本机、哪些动作需要你批准。</p>
-      <p class="pg-meta">CURRENT v0.1.7 · SECURITY.MD · 5 LANGUAGES</p>
+      <p class="pg-meta">CURRENT v0.2.0 · SECURITY.MD · 5 LANGUAGES</p>
     </div>
   </header>
   <div class="wrap pg-layout">
@@ -105,7 +105,7 @@
         </nav>
         <div class="pg-toc-foot">
           <span class="mono-label">STABLE</span>
-          <b>v0.1.7</b>
+          <b>v0.2.0</b>
           <a href="download.html" data-i18n="pg.toc.dl">下载 →</a>
         </div>
       </aside>
@@ -166,7 +166,7 @@
       <li data-i18n="sc.s4.b2">密钥只经环境变量注入。shared_secret 只用 OPENPANDA_SHARED_SECRET 提供，不写进 config.yaml，不进任何公共仓库；生成用 openssl rand -hex 32。</li>
       <li data-i18n="sc.s4.b3">不给未知远端声明 tier-2 能力。capabilities.yaml 里的不可逆能力只授予你完全信任的节点。</li>
       <li data-i18n="sc.s4.b4">面板保持回环。panel_addr 只绑 127.0.0.1；非回环绑定且未配 panel_token 时会生成一次性令牌并大声告警。不要把带 token 的自动登录 URL 粘进聊天或工单。</li>
-      <li data-i18n="sc.s4.b5">默认回环监听。总线默认只听回环；未配置 shared_secret 时监听器根本不启动，节点仅本地运行。</li>
+      <li data-i18n="sc.s4.b5">把密钥当作边界，而不是端口。新装默认 lan：总线监听所有网卡，同网段设备可直接发现并配对；陌生设备过不了 HMAC 成员校验，但端口确实开着。云主机改 public，仅限本机改 loopback。</li>
       </ul>
       </section>
       <section class="pg-section" id="hooks">
@@ -211,7 +211,7 @@
         <span>Open<b>Panda</b></span>
       </a>
       <p class="footer-tag" data-i18n="foot.tag">Local-first, forever.</p>
-      <p class="footer-version"><b>v0.1.7 Constellation</b> <span data-i18n="foot.channel">· 稳定版</span></p>
+      <p class="footer-version"><b>v0.2.0 Cynosure</b> <span data-i18n="foot.channel">· 稳定版</span></p>
     </div>
     <div class="footer-col">
       <h4 data-i18n="foot.product">产品</h4>
@@ -248,7 +248,7 @@
     <span class="status-pill"><i aria-hidden="true"></i><span data-i18n="foot.green">main 分支全绿才允许合并</span></span>
     <span class="status-sep" aria-hidden="true">·</span>
     <span data-i18n="foot.checks">10 项必过检查 · 6 个发布目标 · 每周安全扫描</span>
-    <a class="status-link" href="download.html" data-i18n="foot.latest">v0.1.7 稳定版 <span aria-hidden="true">→</span></a>
+    <a class="status-link" href="download.html" data-i18n="foot.latest">v0.2.0 稳定版 <span aria-hidden="true">→</span></a>
   </div>
   <div class="wrap footer-bottom">
     <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布；闭源嵌入与托管修改可另行授权。</p>

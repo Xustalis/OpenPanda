@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // FeishuDriver connects to Feishu / Lark via official outbound WebSocket long
@@ -76,13 +77,17 @@ func (d *FeishuDriver) tenantAccessToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+		return "", fmt.Errorf("feishu auth HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		Code              int    `json:"code"`
 		Msg               string `json:"msg"`
 		TenantAccessToken string `json:"tenant_access_token"`
 		Expire            int    `json:"expire"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 	if res.Code != 0 || res.TenantAccessToken == "" {
@@ -113,6 +118,10 @@ func (d *FeishuDriver) wsEndpoint(ctx context.Context) (string, time.Duration, e
 		return "", 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+		return "", 0, fmt.Errorf("feishu ws endpoint HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
@@ -123,7 +132,7 @@ func (d *FeishuDriver) wsEndpoint(ctx context.Context) (string, time.Duration, e
 			} `json:"ClientConfig"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", 0, err
 	}
 	if res.Code != 0 || res.Data.URL == "" {
@@ -151,24 +160,54 @@ func (d *FeishuDriver) Start(ctx context.Context, onMsg func(InboundMessage), on
 		}
 	}
 
+	if err := validateChannelWSURL("feishu", wsURL); err != nil {
+		return err
+	}
 	dialer := websocket.Dialer{
-		Proxy:            http.ProxyFromEnvironment,
+		Proxy:            security.ProxyForRequest,
 		HandshakeTimeout: 15 * time.Second,
 	}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return fmt.Errorf("feishu ws dial: %w", err)
 	}
+	conn.SetReadLimit(channelMaxWSReadBytes)
 	defer conn.Close()
 
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 	go func() {
-		<-ctx.Done()
+		<-connCtx.Done()
 		_ = conn.Close()
 	}()
 
 	var writeMu sync.Mutex
 	pingDone := make(chan struct{})
 	defer close(pingDone)
+	eventQueue := make(chan func(), 64)
+	for i := 0; i < channelMaxMsgWorkers; i++ {
+		go func() {
+			for {
+				select {
+				case <-connCtx.Done():
+					return
+				case fn := <-eventQueue:
+					func() {
+						defer func() { _ = recover() }()
+						fn()
+					}()
+				}
+			}
+		}()
+	}
+	enqueueEvent := func(fn func()) {
+		select {
+		case eventQueue <- fn:
+		default:
+			// Never block the WS read loop when all workers and the burst
+			// queue are full, so Feishu's 3s ACK deadline is never stalled.
+		}
+	}
 	go func() {
 		t := time.NewTicker(pingEvery)
 		defer t.Stop()
@@ -176,7 +215,7 @@ func (d *FeishuDriver) Start(ctx context.Context, onMsg func(InboundMessage), on
 			select {
 			case <-pingDone:
 				return
-			case <-ctx.Done():
+			case <-connCtx.Done():
 				return
 			case <-t.C:
 				pingFrame := feishuPBFrame{
@@ -185,6 +224,7 @@ func (d *FeishuDriver) Start(ctx context.Context, onMsg func(InboundMessage), on
 					Headers: []feishuPBHeader{{Key: "type", Value: "ping"}},
 				}
 				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				_ = conn.WriteMessage(websocket.BinaryMessage, pingFrame.Marshal())
 				writeMu.Unlock()
 			}
@@ -200,7 +240,7 @@ func (d *FeishuDriver) Start(ctx context.Context, onMsg func(InboundMessage), on
 			return fmt.Errorf("feishu ws read: %w", err)
 		}
 		if msgType == websocket.TextMessage {
-			d.dispatchEventPayload(data, onMsg, onAction)
+			enqueueEvent(func() { d.dispatchEventPayload(data, onMsg, onAction) })
 			continue
 		}
 		if msgType != websocket.BinaryMessage {
@@ -217,22 +257,32 @@ func (d *FeishuDriver) Start(ctx context.Context, onMsg func(InboundMessage), on
 		if frame.Method == 1 {
 			started := time.Now()
 			payload := frame.Payload
-			if frame.PayloadEncoding == "gzip" && len(payload) > 0 {
-				if zr, err := gzip.NewReader(bytes.NewReader(payload)); err == nil {
-					if raw, err := io.ReadAll(io.LimitReader(zr, 4<<20)); err == nil {
-						payload = raw
-					}
-					_ = zr.Close()
+			if frame.PayloadEncoding == "gzip" {
+				if len(payload) == 0 {
+					continue
 				}
+				zr, zerr := gzip.NewReader(bytes.NewReader(payload))
+				if zerr != nil {
+					continue
+				}
+				raw, rerr := io.ReadAll(io.LimitReader(zr, channelMaxWSReadBytes+1))
+				_ = zr.Close()
+				if rerr != nil || len(raw) > channelMaxWSReadBytes {
+					continue
+				}
+				payload = raw
 			}
-			// Dispatch asynchronously so ACK always lands well within Feishu's 3s deadline.
-			go d.dispatchEventPayload(payload, onMsg, onAction)
+			// Dispatch asynchronously without blocking the read loop so ACK
+			// always lands well within Feishu's 3s deadline.
+			dispatchPayload := payload
+			enqueueEvent(func() { d.dispatchEventPayload(dispatchPayload, onMsg, onAction) })
 
 			ack := frame
 			ack.Headers = append(append([]feishuPBHeader(nil), frame.Headers...),
 				feishuPBHeader{Key: "biz_rt", Value: strconv.FormatInt(time.Since(started).Milliseconds(), 10)})
 			ack.Payload = []byte(`{"code":200}`)
 			writeMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			_ = conn.WriteMessage(websocket.BinaryMessage, ack.Marshal())
 			writeMu.Unlock()
 		}
@@ -348,7 +398,7 @@ func (d *FeishuDriver) UpdateCard(ctx context.Context, _ string, msgID string, c
 	}
 	body, _ := json.Marshal(map[string]string{"content": buildFeishuCardJSON(card)})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch,
-		d.baseURL()+"/open-apis/im/v1/messages/"+msgID, bytes.NewReader(body))
+		d.baseURL()+"/open-apis/im/v1/messages/"+url.PathEscape(msgID), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -377,7 +427,7 @@ func (d *FeishuDriver) sendMessage(ctx context.Context, chatID, msgType, content
 		"content":    content,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		d.baseURL()+"/open-apis/im/v1/messages?receive_id_type=chat_id", bytes.NewReader(body))
+		d.baseURL()+"/open-apis/im/v1/messages?receive_id_type="+url.QueryEscape("chat_id"), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -388,6 +438,10 @@ func (d *FeishuDriver) sendMessage(ctx context.Context, chatID, msgType, content
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+		return "", fmt.Errorf("feishu send HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
@@ -395,7 +449,7 @@ func (d *FeishuDriver) sendMessage(ctx context.Context, chatID, msgType, content
 			MessageID string `json:"message_id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 	if res.Code != 0 {

@@ -5,10 +5,13 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/askengine"
@@ -16,6 +19,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/guard"
+	"github.com/Xustalis/OpenPanda/internal/ledger"
 	"github.com/Xustalis/OpenPanda/internal/storage"
 )
 
@@ -27,9 +31,12 @@ func startChannels(ctx context.Context, logger *slog.Logger, node *core.Core, db
 	}
 	store := channel.NewStore(db)
 	sink := &daemonChannelSink{
-		cfg:  cfg,
-		node: node,
-		db:   db,
+		baseCtx:    ctx,
+		cfg:        cfg,
+		configPath: config.ResolvePath(cliConfigPath),
+		mcpCmd:     cliMCP,
+		node:       node,
+		db:         db,
 	}
 	gw := channel.NewGateway(store, sink, logger)
 	n := channel.RegisterFromConfig(gw, cfg.Channels)
@@ -41,6 +48,7 @@ func startChannels(ctx context.Context, logger *slog.Logger, node *core.Core, db
 		"platforms", strings.Join(cfg.Channels.ActivePlatforms(), ","),
 		"drivers", n)
 	guard.Go(logger, "channel gateway", nil, func() {
+		defer sink.Close()
 		if err := gw.Start(ctx); err != nil {
 			logger.Error("channel gateway stopped", "err", err)
 		}
@@ -51,19 +59,61 @@ func startChannels(ctx context.Context, logger *slog.Logger, node *core.Core, db
 // daemonChannelSink bridges mobile IM commands to OpenPanda's askengine and
 // core task store.
 type daemonChannelSink struct {
-	cfg  *config.Config
-	node *core.Core
-	db   *sql.DB
+	baseCtx    context.Context
+	cfg        *config.Config
+	configPath string
+	mcpCmd     string
+	node       *core.Core
+	db         *sql.DB
+
+	mu     sync.Mutex
+	eng    *askengine.Engine
+	closed bool
+}
+
+func (s *daemonChannelSink) ensureEngine() (*askengine.Engine, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, fmt.Errorf("channel runtime sink is closed")
+	}
+	if s.eng != nil {
+		return s.eng, nil
+	}
+	baseCtx := s.baseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	eng, err := askengine.New(baseCtx, s.cfg, askengine.Options{
+		CardPath:   defaultCardPath(),
+		ConfigPath: s.configPath,
+		MCPCommand: s.mcpCmd,
+		QueueTasks: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.eng = eng
+	return eng, nil
+}
+
+// Close releases the long-lived askengine held by this sink.
+func (s *daemonChannelSink) Close() {
+	s.mu.Lock()
+	s.closed = true
+	eng := s.eng
+	s.eng = nil
+	s.mu.Unlock()
+	if eng != nil {
+		eng.Close()
+	}
 }
 
 func (s *daemonChannelSink) Ask(ctx context.Context, sessionID, text string, _ []string, onProgress func(channel.AskProgress)) (string, error) {
-	eng, err := askengine.New(ctx, s.cfg, askengine.Options{
-		CardPath: defaultCardPath(),
-	})
+	eng, err := s.ensureEngine()
 	if err != nil {
 		return "", err
 	}
-	defer eng.Close()
 
 	res, err := eng.AskTurnsScoped(ctx, nil, text, askengine.AskScope{SessionID: sessionID}, false, askengine.StreamCallbacks{
 		OnProgress: func(ev askengine.Progress) {
@@ -87,24 +137,50 @@ func (s *daemonChannelSink) Ask(ctx context.Context, sessionID, text string, _ [
 	return "已完成。", nil
 }
 
-func (s *daemonChannelSink) ResolveApproval(ctx context.Context, taskID, action, _ string) (string, error) {
+func (s *daemonChannelSink) ResolveApproval(ctx context.Context, taskID, action, scope string) (string, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return "", fmt.Errorf("missing task_id")
 	}
-	switch strings.ToLower(action) {
+	if s.node == nil {
+		return "", fmt.Errorf("task runtime unavailable")
+	}
+	action = strings.ToLower(strings.TrimSpace(action))
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	if scope != "" && scope != "once" {
+		return "", fmt.Errorf("unsupported approval scope %q: mobile channel supports \"once\" only", scope)
+	}
+	switch action {
 	case "reject":
 		if err := s.node.RejectTree(ctx, taskID, "rejected from mobile channel"); err != nil {
+			if errors.Is(err, core.ErrConflict) || errors.Is(err, core.ErrIllegal) {
+				return "", fmt.Errorf("任务 `%s` 当前状态无法拒绝: %w", taskID, err)
+			}
 			return "", err
 		}
 		return fmt.Sprintf("已拒绝任务 `%s`。", taskID), nil
-	default:
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE tasks SET state = 'queued', approval_disposition = 'approved', updated_at = ? WHERE task_id = ? AND state = 'review'`,
-			time.Now().Unix(), taskID); err != nil {
-			return "", err
+	case "approve", "":
+		final, _, err := s.node.ResumeApproved(ctx, taskID)
+		if err != nil {
+			switch {
+			case errors.Is(err, core.ErrConflict), errors.Is(err, core.ErrIllegal):
+				return "", fmt.Errorf("任务 `%s` 当前状态无法批准: %w", taskID, err)
+			case errors.Is(err, core.ErrApprovalNeedsChangedInput), errors.Is(err, core.ErrApprovalNeedsFollowup):
+				return "", fmt.Errorf("任务 `%s` 需要补充输入后才能继续: %w", taskID, err)
+			default:
+				return "", err
+			}
 		}
-		return fmt.Sprintf("已批准任务 `%s`，正在恢复执行。", taskID), nil
+		switch final.State {
+		case core.StateDone:
+			return fmt.Sprintf("已批准并完成任务 `%s`。", taskID), nil
+		case core.StateReview:
+			return fmt.Sprintf("已处理任务 `%s`，当前仍需审核。", taskID), nil
+		default:
+			return fmt.Sprintf("已批准任务 `%s`，当前状态：`%s`。", taskID, final.State), nil
+		}
+	default:
+		return "", fmt.Errorf("unsupported approval action %q", action)
 	}
 }
 
@@ -117,18 +193,20 @@ func (s *daemonChannelSink) StatusSummary(ctx context.Context) (string, error) {
 		s.cfg.Node.Name, running, queued, review), nil
 }
 
-func (s *daemonChannelSink) NodesSummary(ctx context.Context) (string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT node_id, name, status FROM nodes ORDER BY name`)
+func (s *daemonChannelSink) NodesSummary(_ context.Context) (string, error) {
+	nodes, err := ledger.Query(s.db, "", "")
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	var lines []string
-	for rows.Next() {
-		var id, name, status string
-		if rows.Scan(&id, &name, &status) == nil {
-			lines = append(lines, fmt.Sprintf("- **%s** (`%s`) — %s", name, id, status))
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Name != nodes[j].Name {
+			return nodes[i].Name < nodes[j].Name
 		}
+		return nodes[i].ID < nodes[j].ID
+	})
+	var lines []string
+	for _, n := range nodes {
+		lines = append(lines, fmt.Sprintf("- **%s** (`%s`) — %s", n.Name, n.ID, n.Status))
 	}
 	if len(lines) == 0 {
 		return fmt.Sprintf("- **%s** (本机在线)", s.cfg.Node.Name), nil
@@ -137,14 +215,30 @@ func (s *daemonChannelSink) NodesSummary(ctx context.Context) (string, error) {
 }
 
 func (s *daemonChannelSink) CancelSession(ctx context.Context, sessionID string) (string, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE tasks SET state = 'canceled', updated_at = ? WHERE session_id = ? AND state IN ('queued','running','review')`,
-		time.Now().Unix(), sessionID)
+	if s.node == nil {
+		return "", fmt.Errorf("task runtime unavailable")
+	}
+	tasks, err := s.node.TaskStore().ListBySession(ctx, sessionID)
 	if err != nil {
 		return "", err
 	}
-	n, _ := res.RowsAffected()
-	return fmt.Sprintf("已取消会话 `%s` 中 %d 个活动任务。", sessionID, n), nil
+	seen := make(map[string]bool)
+	for _, t := range tasks {
+		if seen[t.TaskID] || !core.CanTransition(t.State, core.StateCancelled) {
+			continue
+		}
+		cancelled, err := s.node.CancelTree(ctx, t.TaskID)
+		if err != nil {
+			if errors.Is(err, core.ErrConflict) || errors.Is(err, core.ErrIllegal) {
+				continue
+			}
+			return "", err
+		}
+		for _, id := range cancelled {
+			seen[id] = true
+		}
+	}
+	return fmt.Sprintf("已取消会话 `%s` 中 %d 个活动任务。", sessionID, len(seen)), nil
 }
 
 func (s *daemonChannelSink) TranscribeAudio(_ context.Context, _ string) (string, error) {
@@ -191,6 +285,10 @@ func openChannelStore(configPath string) (*config.Config, *sql.DB, *channel.Stor
 	db, err := storage.Open(cfg.Storage.DBPath)
 	if err != nil {
 		fatal("open storage", err)
+	}
+	if err := storage.Migrate(db); err != nil {
+		_ = db.Close()
+		fatal("migrate storage", err)
 	}
 	return cfg, db, channel.NewStore(db)
 }
@@ -242,11 +340,13 @@ func runChannelLogin(args []string) {
 					next.Weixin = config.WeixinConfig{
 						Enabled: true, BotToken: st.BotToken, BotID: st.BotID, OwnerUserID: st.UserID, BaseURL: base,
 					}
-					if err := config.UpdateChannelsSection(*configPath, next); err != nil {
+					if err := config.UpdateChannelsSection(configWritePath(*configPath), next); err != nil {
 						fatal("save config", err)
 					}
 					if st.UserID != "" {
-						_, _ = store.UpsertBinding(ctx, channel.PlatformWeixin, st.UserID, st.UserID, "微信本人")
+						if _, err := store.UpsertBinding(ctx, channel.PlatformWeixin, st.UserID, st.UserID, "微信本人"); err != nil {
+							fatal("bind weixin owner", err)
+						}
 					}
 					fmt.Println("✓ 微信已扫码连接并自动绑定本人账号！重启 panda daemon 或 panda web 即可开始对话。")
 					return
@@ -283,11 +383,13 @@ func runChannelLogin(args []string) {
 					next.Feishu = config.FeishuConfig{
 						Enabled: true, AppID: st.AppID, AppSecret: st.AppSecret, Domain: qr.Domain,
 					}
-					if err := config.UpdateChannelsSection(*configPath, next); err != nil {
+					if err := config.UpdateChannelsSection(configWritePath(*configPath), next); err != nil {
 						fatal("save config", err)
 					}
 					if st.OpenID != "" {
-						_, _ = store.UpsertBinding(ctx, channel.PlatformFeishu, st.OpenID, st.OpenID, "飞书本人")
+						if _, err := store.UpsertBinding(ctx, channel.PlatformFeishu, st.OpenID, st.OpenID, "飞书本人"); err != nil {
+							fatal("bind feishu owner", err)
+						}
 					}
 					fmt.Printf("✓ 飞书机器人已自动创建并配置（AppID: %s）！\n", st.AppID)
 					return

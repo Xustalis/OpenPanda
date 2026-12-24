@@ -69,6 +69,10 @@ var traceEventTypes = map[string]bool{
 	"judge_start":               true,
 	"supervise":                 true,
 	"result":                    true,
+	"context_overflow":          true,
+	"clarification":             true,
+	"verdict":                   true,
+	"model_injection":           true,
 	// User messages, both halves: the post and the round that folded it. The
 	// live stream is where "queued" becomes "read" without a page reload, so a
 	// console that never subscribed here could only poll for it.
@@ -154,7 +158,7 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("event: change\ndata: init\n\n"))
 	flusher.Flush()
 
-	var lastTask, lastNode, lastRem, lastSess, lastTodo, lastPair string
+	var lastTask, lastNode, lastRem, lastSess, lastTodo, lastPair, lastAsst string
 	// trace watermark: the highest task_events.id we have already delivered.
 	// The stream is a post-connect delta by design — the orbit hydrates from
 	// GET /api/tasks/{id} and the board reads each task's last_event stamp,
@@ -197,11 +201,12 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 			sessFP := h.cachedSessionFingerprint()
 			todoFP := h.cachedTodoFingerprint()
 			pairFP := h.cachedPairFingerprint()
+			asstFP := h.cachedAssistantFingerprint()
 			fpChanged := first || taskFP != lastTask || nodeFP != lastNode || remFP != lastRem ||
-				sessFP != lastSess || todoFP != lastTodo || pairFP != lastPair
+				sessFP != lastSess || todoFP != lastTodo || pairFP != lastPair || asstFP != lastAsst
 			if fpChanged {
 				first = false
-				lastTask, lastNode, lastRem, lastSess, lastTodo, lastPair = taskFP, nodeFP, remFP, sessFP, todoFP, pairFP
+				lastTask, lastNode, lastRem, lastSess, lastTodo, lastPair, lastAsst = taskFP, nodeFP, remFP, sessFP, todoFP, pairFP, asstFP
 				kinds := []string{"tasks"}
 				if nodeFP != "" {
 					kinds = append(kinds, "nodes")
@@ -218,11 +223,13 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 				if pairFP != "" {
 					kinds = append(kinds, "pairs")
 				}
+				if asstFP != "" {
+					kinds = append(kinds, "assistant")
+				}
 				// Fixed-slot fingerprint field — task/node/reminder/session/todo/
-				// pair — so a missing middle fingerprint never shifts the slots
-				// after it left. Older clients read the first three (or four) and
-				// ignore the tail; the kinds list is what they actually switch on.
-				data := taskFP + "/" + nodeFP + "/" + remFP + "/" + sessFP + "/" + todoFP + "/" + pairFP
+				// pair/assistant — so a missing middle fingerprint never shifts
+				// earlier slots. Older clients read the prefix and ignore the tail.
+				data := taskFP + "/" + nodeFP + "/" + remFP + "/" + sessFP + "/" + todoFP + "/" + pairFP + "/" + asstFP
 				if _, err := w.Write([]byte("event: change\ndata: " + strings.Join(kinds, ",") + " " + data + "\n\n")); err != nil {
 					return
 				}
@@ -437,6 +444,49 @@ func (h *handler) cachedPairFingerprint() string {
 	}
 	fp, _ := sharedFingerprints.get("pairs", func() (string, error) {
 		return core.PairFingerprint(h.db), nil
+	})
+	return fp
+}
+
+// cachedAssistantFingerprint digests the v0.2.0 Living Partner & proactive
+// tables (proactive_cards, calendar_events, peer_notes, peer_group_events,
+// collider_proposals, node_profile, peer_consents) so #/inbox, #/circle,
+// notif-dialog, and SidebarPartner live-update over SSE without manual reload.
+func (h *handler) cachedAssistantFingerprint() string {
+	if h.db == nil {
+		return ""
+	}
+	fp, _ := sharedFingerprints.get("assistant", func() (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), fingerprintScanTimeout)
+		defer cancel()
+		queries := []string{
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM proactive_cards`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM calendar_events`,
+			`SELECT COUNT(*), COALESCE(MAX(received_at), 0) FROM peer_notes`,
+			`SELECT COUNT(*), COALESCE(MAX(received_at), 0) FROM peer_group_events`,
+			`SELECT COUNT(*), COALESCE(MAX(created_at), 0) FROM collider_proposals`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM node_profile`,
+			`SELECT COUNT(*), COALESCE(MAX(expires_at), 0) FROM peer_consents`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM commitment_ledger`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM intents`,
+			`SELECT COUNT(*), COALESCE(MAX(CASE WHEN resolved_at > created_at THEN resolved_at ELSE created_at END), 0) FROM preference_conflicts`,
+			`SELECT COUNT(*), COALESCE(MAX(CASE WHEN fired_at > created_at THEN fired_at ELSE created_at END), 0) FROM reminders`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM todos`,
+			`SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM memory_entries`,
+		}
+		sum := sha256.New()
+		var buf [8]byte
+		for _, q := range queries {
+			var cnt, stamp int64
+			if err := h.db.QueryRowContext(ctx, q).Scan(&cnt, &stamp); err == nil {
+				binary.BigEndian.PutUint64(buf[:], uint64(cnt))
+				sum.Write(buf[:])
+				binary.BigEndian.PutUint64(buf[:], uint64(stamp))
+				sum.Write(buf[:])
+			}
+			sum.Write([]byte{';'})
+		}
+		return hex.EncodeToString(sum.Sum(nil))[:16], nil
 	})
 	return fp
 }

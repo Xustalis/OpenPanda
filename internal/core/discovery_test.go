@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -587,6 +588,33 @@ func TestAdvertiseIsLoopback(t *testing.T) {
 	} {
 		if got := advertiseIsLoopback(addr); got != want {
 			t.Fatalf("advertiseIsLoopback(%q) = %v, want %v", addr, got, want)
+		}
+	}
+}
+
+// TestBeaconTickOutcome: a broadcast that fails on EVERY interface is the one
+// announce failure worth a Warn — the node is invisible to the LAN while its
+// log says "listening" — and it is worth exactly one, until the beacons flow
+// again. Steady states, and a tick with nothing to send to, stay quiet.
+func TestBeaconTickOutcome(t *testing.T) {
+	refused := errors.New("sendto: permission denied")
+	for _, tc := range []struct {
+		name     string
+		sent     int
+		reaching bool
+		err      error
+		want     beaconTick
+	}{
+		{"healthy stays quiet", 2, true, nil, beaconUnchanged},
+		{"some targets refuse, still reaching", 1, true, refused, beaconUnchanged},
+		{"first total failure", 0, true, refused, beaconWentSilent},
+		{"still dead does not repeat the warning", 0, false, refused, beaconStillSilent},
+		{"back after an outage", 2, false, nil, beaconRecovered},
+		{"no target to try is not an outage", 0, true, nil, beaconUnchanged},
+	} {
+		if got := beaconTickOutcome(tc.sent, tc.reaching, tc.err); got != tc.want {
+			t.Errorf("%s: beaconTickOutcome(%d, %v, %v) = %v, want %v",
+				tc.name, tc.sent, tc.reaching, tc.err, got, tc.want)
 		}
 	}
 }

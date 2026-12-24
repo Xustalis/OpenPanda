@@ -17,6 +17,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -324,12 +325,14 @@ func (u *UDPConn) ReadLoop(ctx context.Context) {
 		}
 		n, src, err := u.conn.ReadFromUDP(buf)
 		if err != nil {
-			select {
-			case <-ctx.Done():
-			default:
-				u.logger.Debug("udp: read", "err", err)
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || !isTransientUDPErr(err) {
+				if ctx.Err() == nil {
+					u.logger.Debug("udp: read", "err", err)
+				}
+				return
 			}
-			return
+			u.logger.Debug("udp: transient read error", "err", err)
+			continue
 		}
 		d := buf[:n]
 		if len(d) >= stunHdrLen && isSTUN(d) {
@@ -503,4 +506,20 @@ func (u *UDPConn) legacyRefused(src *net.UDPAddr) (string, bool) {
 		return peer, true
 	}
 	return "", false
+}
+
+// isTransientUDPErr reports whether a ReadFromUDP error is a recoverable
+// socket condition (timeout, ICMP reset, oversized datagram, signal interrupt)
+// rather than a closed or broken descriptor.
+func isTransientUDPErr(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EMSGSIZE)
 }

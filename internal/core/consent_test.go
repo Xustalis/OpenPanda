@@ -128,3 +128,115 @@ func TestDelegateConsentRequiresVerifiedOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestSignedAuthMaxHopsEnforcement(t *testing.T) {
+	ctx := context.Background()
+	origin := newCore(t, "origin-hops")
+	relay := newCore(t, "relay-hops")
+	originPub, _, _ := origin.nodeKeyPair()
+	relay.recordPeerPubKey(ctx, origin.nodeID, hex.EncodeToString(originPub), "")
+
+	p := bus.TaskDelegatePayload{
+		TaskID:      "hops-task",
+		Chain:       []string{origin.nodeID},
+		Authorized:  true,
+		AuthHops:    2,
+		AuthMaxHops: 2,
+	}
+	origin.signConsentGrant(&p)
+	if !relay.consentGrantValid(p, origin.nodeID) {
+		t.Fatal("valid signed AuthMaxHops grant rejected")
+	}
+	// Relay rewrites AuthHops 2 -> 0 to attempt unlimited hops: must fail.
+	zeroHops := p
+	zeroHops.AuthHops = 0
+	if relay.consentGrantValid(zeroHops, origin.nodeID) {
+		t.Fatal("relay bypassed hop limit by rewriting AuthHops to 0")
+	}
+	// Relay tampers with AuthMaxHops: ConsentDigest mismatch must fail.
+	tamperedMax := p
+	tamperedMax.AuthMaxHops = 99
+	if relay.consentGrantValid(tamperedMax, origin.nodeID) {
+		t.Fatal("relay tampered with signed AuthMaxHops")
+	}
+	// Relay strips AuthMaxHops to 0 (leaving AuthHopsSig): must fail.
+	strippedMax := p
+	strippedMax.AuthMaxHops = 0
+	if relay.consentGrantValid(strippedMax, origin.nodeID) {
+		t.Fatal("relay stripped signed AuthMaxHops")
+	}
+	// Relay strips AuthHopsSig while keeping/raising AuthMaxHops: must fail.
+	strippedSig := p
+	strippedSig.AuthHopsSig = ""
+	strippedSig.AuthMaxHops = 99
+	if relay.consentGrantValid(strippedSig, origin.nodeID) {
+		t.Fatal("relay bypassed hop cap by stripping AuthHopsSig")
+	}
+	// Mixed-version v0.1.7 relay drops both unknown fields (AuthMaxHops and AuthHopsSig):
+	// v1 ConsentDigest stays byte-identical and AuthSig still verifies cleanly.
+	v017View := p
+	v017View.AuthMaxHops = 0
+	v017View.AuthHopsSig = ""
+	if !relay.consentGrantValid(v017View, origin.nodeID) {
+		t.Fatal("v0.1.7-compatible payload without AuthMaxHops/AuthHopsSig was rejected")
+	}
+	// Relay inflates AuthHops above AuthMaxHops: handleDelegate clamps it.
+	inflated := p
+	inflated.AuthHops = 10
+	if !relay.consentGrantValid(inflated, origin.nodeID) {
+		t.Fatal("grant with unchanged AuthMaxHops unexpectedly failed Verify")
+	}
+	// Also verify handleDelegate clamps AuthHops to AuthMaxHops and drops 0.
+	env, err := bus.NewEnvelope(bus.MsgTaskDelegate, origin.nodeID, "hops-env-zero", zeroHops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay.handleDelegate(ctx, env)
+	if row, err := relay.store.Get(ctx, zeroHops.TaskID); err == nil && row.Authorized {
+		t.Fatal("handleDelegate adopted Authorized when AuthHops=0 and AuthMaxHops>0")
+	}
+}
+
+func TestMixedVersionContextDataConsentDigest(t *testing.T) {
+	ctx := context.Background()
+	origin := newCore(t, "origin-ctx")
+	executor := newCore(t, "exec-ctx")
+	originPub, originPriv, _ := origin.nodeKeyPair()
+	executor.recordPeerPubKey(ctx, origin.nodeID, hex.EncodeToString(originPub), "")
+
+	// A v0.1.7 origin can send 1.7 MiB ContextData (<= 2 MiB) signed directly.
+	data := make([]byte, 1700<<10)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	p := bus.TaskDelegatePayload{
+		TaskID:       "v017-ctx-task",
+		Chain:        []string{origin.nodeID},
+		Authorized:   true,
+		ContextLevel: "full",
+		ContextData:  data,
+		AuthTs:       time.Now().Unix(),
+		AuthPub:      hex.EncodeToString(originPub),
+	}
+	p.AuthSig = bus.SignAuthorization(originPriv, p.TaskID, true, p.AuthTs, p.ConsentDigest())
+	if !executor.consentGrantValid(p, origin.nodeID) {
+		t.Fatal("v0.1.7 1.7 MiB ContextData consent grant failed verification")
+	}
+
+	// Outbound v0.2.0 signConsentGrant clamps >1.5 MiB ContextData before signing
+	// so the signature matches what clampForWire puts on the wire.
+	p2 := bus.TaskDelegatePayload{
+		TaskID:       "v020-ctx-task",
+		Chain:        []string{origin.nodeID},
+		Authorized:   true,
+		ContextLevel: "full",
+		ContextData:  data,
+	}
+	origin.signConsentGrant(&p2)
+	if len(p2.ContextData) != 0 || p2.ContextLevel != "pointer" {
+		t.Fatalf("expected signConsentGrant to clamp oversized ContextData, got len=%d level=%q", len(p2.ContextData), p2.ContextLevel)
+	}
+	if !executor.consentGrantValid(p2, origin.nodeID) {
+		t.Fatal("clamped v0.2.0 consent grant failed verification")
+	}
+}

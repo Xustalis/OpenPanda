@@ -5,7 +5,6 @@ package memory
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -66,13 +65,20 @@ func TestColliderSilenceThresholdDailyCapAndSpeak(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 
+	other, err := unr.Add("Unrelated question that should decay", "dream_theme")
+	if err != nil {
+		t.Fatalf("Add other: %v", err)
+	}
+
 	model := &fakeColliderModel{
 		results: []CollisionResult{
-			// 1st call: low confidence -> stays silent.
+			// 1st call: low confidence -> stays silent (does NOT burn spoken quota).
 			{Silent: false, UnresolvedID: item.ID, InsightMD: "weak idea", Confidence: 0.40},
-			// 2nd call: high confidence -> speaks!
+			// 2nd call: high confidence -> speaks (#1 of 2)!
 			{Silent: false, UnresolvedID: item.ID, TriggerFragment: "content-addressed artifact pool", InsightMD: "Reuse content-addressed artifact digests with per-project scope keys.", Confidence: 0.92},
-			// 3rd call: should NEVER execute due to MaxDailyCollisions=2.
+			// 3rd call: high confidence -> speaks (#2 of 2)!
+			{Silent: false, UnresolvedID: item.ID, TriggerFragment: "deterministic build hash", InsightMD: "Key shared caches by source tree digest + toolchain version.", Confidence: 0.90},
+			// 4th call: should NEVER execute due to MaxDailyCollisions=2 spoken cap.
 			{Silent: false, UnresolvedID: item.ID, InsightMD: "over budget", Confidence: 0.99},
 		},
 	}
@@ -106,51 +112,34 @@ func TestColliderSilenceThresholdDailyCapAndSpeak(t *testing.T) {
 		t.Fatalf("OnSpeak count=%d last=%+v", spokeCount, lastSpoken)
 	}
 
-	// Call 3: daily budget exhausted -> no model call, no speech.
-	p3, spoke3, err := col.RunWindow(ctx, []string{"another fragment"})
-	if err != nil || spoke3 || p3 != nil {
-		t.Fatalf("call 3 should be skipped by daily cap: p=%+v spoke=%v err=%v", p3, spoke3, err)
-	}
-	if model.calls != 2 {
-		t.Fatalf("model.calls = %d, want 2 (hard daily budget cap)", model.calls)
+	// Verify hit item was reinforced (not decayed) while unhit item decayed.
+	hitItem, okHit := unr.Get(item.ID)
+	unhitItem, okUnhit := unr.Get(other.ID)
+	if !okHit || !okUnhit || hitItem.Weight <= unhitItem.Weight {
+		t.Fatalf("expected hit item weight (%v) > unhit item weight (%v)", hitItem.Weight, unhitItem.Weight)
 	}
 
-	// ListProposals excludes silent rows and returns only the spoken proposal.
+	// Call 3: second spoken insight succeeds because silent call 1 did not burn quota.
+	p3, spoke3, err := col.RunWindow(ctx, []string{"deterministic build hash"})
+	if err != nil || !spoke3 || p3 == nil || p3.Status != ColliderStatusPushed {
+		t.Fatalf("call 3 should speak: p=%+v spoke=%v err=%v", p3, spoke3, err)
+	}
+
+	// Call 4: daily spoken quota (2) exhausted -> no model call, no speech.
+	p4, spoke4, err := col.RunWindow(ctx, []string{"another fragment"})
+	if err != nil || spoke4 || p4 != nil {
+		t.Fatalf("call 4 should be skipped by daily spoken cap: p=%+v spoke=%v err=%v", p4, spoke4, err)
+	}
+	if model.calls != 3 {
+		t.Fatalf("model.calls = %d, want 3 (1 silent + 2 spoken)", model.calls)
+	}
+
+	// ListProposals excludes silent rows and returns only the 2 spoken proposals.
 	list, err := col.ListProposals(ctx, 10)
-	if err != nil || len(list) != 1 || list[0].ProposalID != p2.ProposalID {
+	if err != nil || len(list) != 2 {
 		t.Fatalf("ListProposals = %+v, err=%v", list, err)
 	}
 	if err := col.UpdateProposalStatus(ctx, p2.ProposalID, ColliderStatusAccepted); err != nil {
 		t.Fatalf("UpdateProposalStatus: %v", err)
-	}
-}
-
-func TestBlockExternalPromotionHardSwitch(t *testing.T) {
-	hermes := NewHermes(t.TempDir())
-	daily := NewDaily(hermes.WarmDir())
-	text := "[fact:preference:preference.theme] user prefers dark mode in the UI"
-
-	// Write external + trusted entries across 3 days (normally eligible for
-	// repeated-emphasis whitelist promotion).
-	for _, day := range []string{"2026-12-01", "2026-12-02", "2026-12-03"} {
-		ts, _ := time.Parse("2006-01-02", day)
-		if err := daily.AppendExternal(ts, text); err != nil {
-			t.Fatalf("append external: %v", err)
-		}
-		if err := daily.Append(ts, text); err != nil {
-			t.Fatalf("append trusted: %v", err)
-		}
-	}
-
-	dreamer := NewDreamer(hermes)
-	dreamer.BlockExternalPromotion = true
-	dreamer.now = func() time.Time { return time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC) }
-
-	report, err := dreamer.Dream()
-	if err != nil {
-		t.Fatalf("Dream: %v", err)
-	}
-	if len(report.Promoted) != 0 {
-		t.Fatalf("BlockExternalPromotion=true must promote 0 external candidates, got %v", report.Promoted)
 	}
 }

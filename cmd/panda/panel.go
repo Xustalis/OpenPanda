@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -118,7 +117,7 @@ func runStatus(args []string) {
 		// node that hears beacons must still show them. --running filters the
 		// listing itself, so it suppresses this section like everywhere else.
 		if !*runningOnly {
-			printPendingTo(os.Stdout, db, loc)
+			printPendingTo(os.Stdout, db, cfg, loc)
 		}
 		return
 	}
@@ -263,7 +262,7 @@ func runStatus(args []string) {
 			fmt.Println(p.Muted(i18n.T(loc, "cli.status.localDown")))
 		}
 		printMeshLineTo(os.Stdout, loc, cfg, db, views)
-		printPendingTo(os.Stdout, db, loc)
+		printPendingTo(os.Stdout, db, cfg, loc)
 		printPairWaitingTo(os.Stdout, db, loc)
 	}
 }
@@ -379,9 +378,18 @@ func relayFallbackState(cfg *config.Config, bindings map[string]string, live map
 // machine's own `panda nodes` row before `nodes admit <id>` / `nodes add`.
 // Rows whose id already sits in the directory are filtered: joined, not
 // pending. Writer-scoped so the REPL can route it through commandOutput.
-func printPendingTo(w io.Writer, db *sql.DB, loc i18n.Locale) {
+//
+// An empty list says why when this node is the reason: a loopback node never
+// hears a beacon, and a bare `panda nodes` read as "no other panda on this
+// LAN" — the list and its missing cause were indistinguishable. cfg is nil
+// for a REPL without a config; nothing is known then, so nothing is claimed.
+func printPendingTo(w io.Writer, db *sql.DB, cfg *config.Config, loc i18n.Locale) {
 	pending, err := ledger.ListPending(db, 90*time.Second)
-	if err != nil || len(pending) == 0 {
+	if err != nil {
+		return
+	}
+	if len(pending) == 0 {
+		printDiscoveryOffTo(w, cfg, loc)
 		return
 	}
 	joined, err := ledger.Query(db, "", "")
@@ -425,6 +433,18 @@ func printPendingTo(w io.Writer, db *sql.DB, loc i18n.Locale) {
 	if lines > 0 {
 		fmt.Fprintln(w, p.Muted(i18n.T(loc, "cli.nodes.pending.hint")))
 	}
+}
+
+// printDiscoveryOffTo names the setting that keeps this node from hearing LAN
+// beacons. Muted like the rest of the section: it is an explanation, not a
+// fault — loopback is a legitimate choice — but it belongs next to the list
+// it empties, where the operator is already looking.
+func printDiscoveryOffTo(w io.Writer, cfg *config.Config, loc i18n.Locale) {
+	if cfg == nil || cfg.Network.DiscoveryEnabled() {
+		return
+	}
+	p := pal()
+	fmt.Fprintln(w, p.Muted(i18n.Tf(loc, "cli.nodes.pending.off", "cause", cfg.Network.DiscoveryOffCause())))
 }
 
 // printPairWaitingTo appends the pairing queue to `status`.
@@ -1544,41 +1564,7 @@ func runMetrics(args []string) {
 	}
 
 	if *asCSV {
-		w := csv.NewWriter(os.Stdout)
-		_ = w.Write([]string{"id", "task_id", "delegator", "executor", "abilities", "success", "latency_ms", "tokens", "cost", "created_at"})
-		for _, m := range metrics {
-			abilities := ""
-			if m.AbilitiesJSON != "" {
-				var parsed []string
-				if err := json.Unmarshal([]byte(m.AbilitiesJSON), &parsed); err == nil {
-					abilities = strings.Join(parsed, ";")
-				} else {
-					abilities = m.AbilitiesJSON
-				}
-			}
-			tokens := ""
-			if m.Tokens.Valid {
-				tokens = strconv.FormatInt(m.Tokens.Int64, 10)
-			}
-			cost := ""
-			if m.Cost.Valid {
-				cost = strconv.FormatFloat(m.Cost.Float64, 'f', 6, 64)
-			}
-			_ = w.Write([]string{
-				strconv.FormatInt(m.ID, 10),
-				m.TaskID,
-				m.Delegator,
-				m.Executor,
-				abilities,
-				strconv.FormatBool(m.Success),
-				strconv.FormatInt(m.LatencyMs, 10),
-				tokens,
-				cost,
-				ts(m.CreatedAt),
-			})
-		}
-		w.Flush()
-		if err := w.Error(); err != nil {
+		if err := writeMetricsCSV(os.Stdout, metrics); err != nil {
 			fatal("write csv", err)
 		}
 		return

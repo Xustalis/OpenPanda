@@ -17,13 +17,9 @@
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
   line-height: 1.6;
   user-select: none;
-}
-@keyframes orbit-pulse {
-  0%,100% { opacity: 0.3; transform: scale(0.9); }
-  50%     { opacity: 1;   transform: scale(1.1); }
 }
 .pill {
   display: inline-flex;
@@ -61,10 +57,6 @@
   color: var(--text-primary);
   border-color: var(--hairline-md);
   background: var(--surface-alpha-md);
-}
-@keyframes orbit-badge-active-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 var(--semantic-warn-soft); }
-  50% { box-shadow: 0 0 0 4px var(--semantic-warn-soft); }
 }
 
 .orbit-action-rail {

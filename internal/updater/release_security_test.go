@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,6 +213,59 @@ func TestInstallAdaptersPrunesStale(t *testing.T) {
 	}
 }
 
+func TestInstallDriversSyncsAndPrunes(t *testing.T) {
+	src := t.TempDir()
+	drivers := filepath.Join(src, "drivers")
+	if err := os.MkdirAll(drivers, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(drivers, "panda-camera"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(drivers, "panda-input.ps1"), []byte("# ps1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	dst := filepath.Join(work, "drivers")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, driversManifest), []byte("panda-camera\nstale-driver\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"stale-driver", "custom-driver"} {
+		if err := os.WriteFile(filepath.Join(dst, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := installDrivers(&stagedRelease{root: src}); err != nil {
+		t.Fatalf("installDrivers: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "stale-driver")); !os.IsNotExist(err) {
+		t.Error("stale-driver should have been pruned by .drivers.manifest")
+	}
+	for _, name := range []string{"panda-camera", "panda-input.ps1", "custom-driver"} {
+		if _, err := os.Stat(filepath.Join(dst, name)); err != nil {
+			t.Errorf("%s missing after installDrivers: %v", name, err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dst, driversManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "panda-camera\npanda-input.ps1\n" {
+		t.Errorf("manifest = %q, want %q", got, "panda-camera\npanda-input.ps1\n")
+	}
+}
+
 // TestExtractReleaseWrapper covers the wrapper itself — not the untar/unzip
 // plumbing the other tests pin. The contract: the tree lands under
 // <dest>/openpanda/, the consumed archive is deleted on success but kept on
@@ -271,4 +325,43 @@ func TestExtractReleaseWrapper(t *testing.T) {
 			t.Error("archive deleted on failure — evidence gone: " + err.Error())
 		}
 	})
+}
+
+func TestHTTPClientRejectsHTTPSDowngradeRedirect(t *testing.T) {
+	prev, err := http.NewRequest(http.MethodGet, "https://example.com/release.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := http.NewRequest(http.MethodGet, "http://mirror.example.com/release.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := httpClient.CheckRedirect(next, []*http.Request{prev}); err == nil {
+		t.Fatal("expected HTTPS -> HTTP redirect downgrade to be rejected")
+	}
+	okNext, err := http.NewRequest(http.MethodGet, "https://mirror.example.com/release.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := httpClient.CheckRedirect(okNext, []*http.Request{prev}); err != nil {
+		t.Fatalf("HTTPS -> HTTPS redirect rejected: %v", err)
+	}
+}
+
+func TestUntargzAcceptsTypeRegA(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "v7.tar.gz")
+	writeTarGz(t, archive, []*tar.Header{
+		{Name: "openpanda/bin/panda", Typeflag: '\x00', Mode: 0o755, Size: 2},
+	})
+	root := filepath.Join(dir, "out")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := untargz(archive, root); err != nil {
+		t.Fatalf("untargz rejected TypeRegA: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bin", "panda")); err != nil {
+		t.Fatalf("TypeRegA payload missing: %v", err)
+	}
 }

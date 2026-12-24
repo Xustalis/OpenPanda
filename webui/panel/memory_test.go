@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/memory"
 )
 
@@ -42,6 +43,10 @@ func newMemoryPanel(t *testing.T) (http.Handler, *config.Config) {
 		Token:     testToken,
 	})
 	return h, cfg
+}
+
+func dreamsPathForTest(cfg *config.Config) string {
+	return filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md")
 }
 
 func doJSON(t *testing.T, h http.Handler, req *http.Request) (int, map[string]any) {
@@ -310,7 +315,7 @@ func TestPutDreamsTightensPerms(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
-	fi, err := os.Stat(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+	fi, err := os.Stat(dreamsPathForTest(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,8 +335,15 @@ func TestReadFileCappedRuneBoundary(t *testing.T) {
 	if !utf8.ValidString(got) {
 		t.Fatalf("truncated output is not valid UTF-8")
 	}
-	if !strings.Contains(got, "已截断") {
-		t.Fatalf("truncation marker missing")
+	if !strings.Contains(got, i18n.T(i18n.English, "web.memory.truncated")) {
+		t.Fatalf("english truncation marker missing: %q", got[max(0, len(got)-40):])
+	}
+	gotZh, err := readDailyCappedFor(path, i18n.ChineseSimp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotZh, i18n.T(i18n.ChineseSimp, "web.memory.truncated")) {
+		t.Fatalf("zh-CN truncation marker missing: %q", gotZh[max(0, len(gotZh)-40):])
 	}
 }
 
@@ -395,15 +407,15 @@ func TestDreamsEditIncludesBeyond64KiBAndRejectsConcurrentAppend(t *testing.T) {
 		t.Fatal("diary was truncated before the edit cap")
 	}
 	version := snapshot["versions"].(map[string]any)["dreams"].(string)
-	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
-	if err := diary.Append(memory.Report{}, time.Now()); err != nil {
+	diary := memory.NewDreamDiary(dreamsPathForTest(cfg))
+	if err := diary.Append(memory.ConsolidationReport{}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	code, _ := doJSON(t, h, authedReq(http.MethodPut, "/api/memory/dreams", memoryBody(t, large+"edit", version)))
 	if code != http.StatusConflict {
 		t.Errorf("stale diary edit: %d, want 409", code)
 	}
-	data, err := os.ReadFile(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+	data, err := os.ReadFile(dreamsPathForTest(cfg))
 	if err != nil || !strings.Contains(string(data), "Promoted to long-term") {
 		t.Errorf("append was lost: %v", err)
 	}

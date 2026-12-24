@@ -7,12 +7,14 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"sort"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/channel"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
@@ -30,6 +33,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
 	"github.com/Xustalis/OpenPanda/internal/scheduler"
@@ -87,10 +91,26 @@ type Deps struct {
 	// OnChannelReviewReady, when set, receives a callback that forwards
 	// tasks entering review to the panel's live mobile IM channel gateway.
 	OnChannelReviewReady func(func(core.Task))
-	CardPath             string // where the card API reads/edits capabilities.yaml ("" = engine's card)
-	StaticDir            string
-	Token                string
-	Updater              *updater.Manager // nil disables the self-update endpoints
+	// OnMeshSync, when set, kicks an immediate cross-subnet memory & Vault pull
+	// across connected P2P mesh peers when triggered from /api/assistant/brain/sync-now.
+	OnMeshSync func(context.Context) int
+	// OnPeerNoteSend, when set, broadcasts a single-hop PeerNote to trust:mesh
+	// peers via Core.BroadcastPeerNote.
+	OnPeerNoteSend func(context.Context, bus.PeerNote, string) (int, error)
+	// OnPeerGroupSend, when set, sends one direct group event to a trust:mesh
+	// member via Core.BroadcastPeerGroupEvent.
+	OnPeerGroupSend func(context.Context, bus.PeerGroupEvent, string) (int, error)
+	CardPath        string // where the card API reads/edits capabilities.yaml ("" = engine's card)
+	StaticDir       string
+	Token           string
+	// RequireDeviceAuth, when true, enforces the per-device session gate on
+	// non-loopback /api/* requests after the Bearer check. The web entry points
+	// set it when the panel listens on a non-loopback address; loopback-only
+	// binds keep the historical behaviour (loopback requests need no device
+	// token). Tests that exercise httptest's non-loopback default RemoteAddr
+	// leave it false unless they are testing the gate itself.
+	RequireDeviceAuth bool
+	Updater           *updater.Manager // nil disables the self-update endpoints
 	// Sidecar marks the standalone panda-webui process. A self-merge
 	// approval swaps os.Executable(), and the sidecar's executable is the
 	// console binary — not the panda install target. The daemon and
@@ -142,8 +162,13 @@ func New(d Deps) http.Handler {
 		cardFilePath:       d.CardPath,
 		updater:            d.Updater,
 		sidecar:            d.Sidecar,
+		requireDeviceAuth:  d.RequireDeviceAuth,
 		preview:            d.Preview,
 		dev:                d.Dev,
+		onMeshSync:         d.OnMeshSync,
+		onPeerNoteSend:     d.OnPeerNoteSend,
+		onPeerGroupSend:    d.OnPeerGroupSend,
+		brainAuth:          core.NewBrainHTTPAuthVerifier(),
 		browseToken:        NewToken(),
 		activeAsks:         make(map[string]sessionOperation),
 		approvalOperations: make(map[string]approvalOperation),
@@ -445,6 +470,10 @@ func New(d Deps) http.Handler {
 		mux.HandleFunc("POST /api/push/subscribe", h.pushSubscribe)
 		mux.HandleFunc("POST /api/push/unsubscribe", h.pushUnsubscribe)
 	}
+	// Capability discovery is always available. The console asks this before
+	// requesting a VAPID key, so a node with push disabled does not produce a
+	// browser-level 404 on every reminder-pane open.
+	mux.HandleFunc("GET /api/push/status", h.pushStatus)
 	mux.HandleFunc("GET /api/channels", h.getChannels)
 	mux.HandleFunc("PUT /api/channels/config", h.saveChannelsConfig)
 	mux.HandleFunc("POST /api/channels/pair", h.createChannelPairCode)
@@ -459,12 +488,100 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/collider/proposals", h.listColliderProposals)
 	mux.HandleFunc("POST /api/collider/proposals/{id}/accept", h.resolveColliderProposal(memory.ColliderStatusAccepted))
 	mux.HandleFunc("POST /api/collider/proposals/{id}/dismiss", h.resolveColliderProposal(memory.ColliderStatusDismissed))
+	mux.HandleFunc("GET /api/assistant/pulse", h.assistantPulse)
+	mux.HandleFunc("GET /api/assistant/commitments", h.assistantListCommitments)
+	mux.HandleFunc("POST /api/assistant/commitments", h.assistantCreateCommitment)
+	mux.HandleFunc("POST /api/assistant/commitments/{id}/action", h.assistantCommitmentAction)
+	mux.HandleFunc("POST /api/assistant/capture", h.assistantCapture)
+	mux.HandleFunc("POST /api/assistant/intents", h.assistantCreateIntent)
+	mux.HandleFunc("POST /api/assistant/intents/{id}", h.assistantUpdateIntent)
+	mux.HandleFunc("GET /api/assistant/grants", h.assistantListGrants)
+	mux.HandleFunc("POST /api/assistant/grants", h.assistantCreateGrant)
+	mux.HandleFunc("DELETE /api/assistant/grants/{id}", h.assistantRevokeGrant)
+	mux.HandleFunc("GET /api/assistant/memory/search", h.assistantMemorySearch)
+	mux.HandleFunc("GET /api/assistant/memory/facts", h.assistantListFacts)
+	mux.HandleFunc("POST /api/assistant/memory/facts", h.assistantCreateFact)
+	mux.HandleFunc("PUT /api/assistant/memory/facts/{id}", h.assistantUpdateFact)
+	mux.HandleFunc("DELETE /api/assistant/memory/facts/{id}", h.assistantDeleteFact)
+	mux.HandleFunc("DELETE /api/assistant/memory/episodes/{id}", h.assistantDeleteEpisode)
+	mux.HandleFunc("GET /api/assistant/memory/narrative", h.assistantGetNarrative)
+	mux.HandleFunc("PUT /api/assistant/memory/narrative", h.assistantSaveNarrative)
+	mux.HandleFunc("POST /api/assistant/memory/narrative/synthesize", h.assistantSynthesizeNarrative)
+	mux.HandleFunc("GET /api/assistant/autonomy", h.assistantGetAutonomy)
+	mux.HandleFunc("PUT /api/assistant/autonomy", h.assistantSaveAutonomy)
+	mux.HandleFunc("POST /api/assistant/autonomy/interpret", h.assistantInterpretAutonomy)
+	mux.HandleFunc("GET /api/assistant/model-pools", h.assistantGetModelPools)
+	mux.HandleFunc("PUT /api/assistant/model-pools", h.assistantSaveModelPools)
+	mux.HandleFunc("GET /api/node/profile", h.nodeGetProfile)
+	mux.HandleFunc("PUT /api/node/profile", h.nodeSaveProfile)
+	mux.HandleFunc("POST /api/node/profile/generate-bio", h.nodeGenerateBio)
+	mux.HandleFunc("POST /api/sessions/partner", h.sessionPartner)
+	mux.HandleFunc("POST /api/sessions/{id}/read", h.sessionMarkRead)
+	mux.HandleFunc("GET /api/assistant/calendar", h.assistantGetCalendar)
+	mux.HandleFunc("POST /api/assistant/calendar/parse", h.assistantParseCalendar)
+	mux.HandleFunc("POST /api/assistant/calendar/parse-image", h.assistantParseCalendarImage)
+	mux.HandleFunc("POST /api/assistant/bundles/{id}/mutate", h.assistantMutateBundle)
+	mux.HandleFunc("POST /api/assistant/bundles/undo", h.assistantUndoBundle)
+	mux.HandleFunc("GET /api/assistant/journal", h.assistantGetJournal)
+	mux.HandleFunc("PUT /api/assistant/journal", h.assistantUpdateJournal)
+	mux.HandleFunc("DELETE /api/assistant/journal", h.assistantDeleteJournal)
+	mux.HandleFunc("POST /api/assistant/journal/promote", h.assistantPromoteJournalEntry)
+	mux.HandleFunc("POST /api/assistant/journal/revoke", h.assistantRevokeJournalPromotion)
+	mux.HandleFunc("GET /api/assistant/peers/circle", h.assistantGetPeerCircle)
+	mux.HandleFunc("POST /api/assistant/peers/note", h.assistantSendPeerNote)
+	mux.HandleFunc("POST /api/assistant/peers/group", h.assistantCreatePeerGroup)
+	mux.HandleFunc("POST /api/assistant/peers/group/message", h.assistantSendPeerGroupMessage)
+	mux.HandleFunc("GET /api/assistant/persuade/pending", h.assistantPendingPreviews)
+	mux.HandleFunc("POST /api/assistant/persuade/propose", h.assistantPersuadePropose)
+	mux.HandleFunc("POST /api/assistant/persuade/confirm", h.assistantPersuadeConfirm)
+	mux.HandleFunc("POST /api/assistant/persuade/reject", h.assistantPersuadeReject)
+	mux.HandleFunc("POST /api/assistant/proactive/pause", h.assistantSetPaused)
+	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
+	mux.HandleFunc("GET /api/assistant/proactive/diagnostics", h.assistantProactiveDiagnostics)
+	mux.HandleFunc("POST /api/assistant/proactive/reach-now", h.assistantProactiveReachNow)
+	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)
+	mux.HandleFunc("POST /api/assistant/cards/{id}/edit", h.assistantEditCardDraft)
+	mux.HandleFunc("POST /api/assistant/cards/{id}/snooze", h.assistantSnoozeCard)
+	mux.HandleFunc("POST /api/assistant/cards/{id}/accept", h.assistantResolveCard("accepted"))
+	mux.HandleFunc("POST /api/assistant/cards/{id}/dismiss", h.assistantResolveCard("dismissed"))
+	mux.HandleFunc("POST /api/assistant/tensions/{key}/resolve", h.assistantResolveTension)
+	mux.HandleFunc("GET /api/assistant/routing-insights", h.assistantRoutingInsights)
+	mux.HandleFunc("POST /api/assistant/decision/outcome", h.assistantDecisionOutcome)
+	mux.HandleFunc("GET /api/assistant/brain", h.assistantBrainStatus)
+	mux.HandleFunc("POST /api/assistant/brain/sync", h.assistantBrainSync)
+	mux.HandleFunc("POST /api/assistant/brain/replicate/pull", h.assistantBrainReplicatePull)
+	mux.HandleFunc("POST /api/assistant/brain/replicate/outbox", h.assistantBrainReplicateOutbox)
+	mux.HandleFunc("POST /api/assistant/brain/sync-now", h.assistantBrainSyncNow)
+	mux.HandleFunc("GET /api/assistant/brain/orphans", h.assistantBrainOrphans)
+	mux.HandleFunc("GET /api/assistant/vault", h.assistantVault)
+	mux.HandleFunc("PUT /api/assistant/vault-doc", h.assistantSaveVaultDoc)
+	mux.HandleFunc("POST /api/assistant/vault/{name}", h.assistantSaveVaultProfile)
+	mux.HandleFunc("POST /api/assistant/vault/sync", h.assistantVaultSync)
+	mux.HandleFunc("GET /api/assistant/mind", h.assistantMind)
+	mux.HandleFunc("POST /api/assistant/fractal/compact", h.assistantFractalCompact)
+	mux.HandleFunc("GET /api/assistant/preferences/conflicts", h.assistantPrefConflicts)
+	mux.HandleFunc("POST /api/assistant/preferences/conflicts/{id}/resolve", h.assistantResolvePrefConflict)
+	mux.HandleFunc("POST /api/assistant/ideas/rate", h.assistantRateIdea)
+	mux.HandleFunc("GET /api/assistant/eval/blind", h.assistantBlindEvalSummary)
+	mux.HandleFunc("POST /api/assistant/eval/blind", h.assistantRecordBlindEval)
+	mux.HandleFunc("GET /api/assistant/eval/adoption", h.assistantAdoptionSummary)
+	mux.HandleFunc("GET /api/assistant/relationships", h.assistantProtectedRelationships)
+	mux.HandleFunc("POST /api/assistant/relationships/{id}/confirm", h.assistantConfirmProtectedRelationship)
+	mux.HandleFunc("POST /api/assistant/innerlife/toggle", h.assistantToggleInnerLife)
+	mux.HandleFunc("GET /api/assistant/personality", h.assistantGetPersonality)
+	mux.HandleFunc("POST /api/assistant/personality", h.assistantSetPersonality)
+	mux.HandleFunc("POST /api/assistant/sensory/scan", h.assistantSensoryScan)
 	h.reloadChannelGateway()
 	if d.OnChannelReviewReady != nil {
 		d.OnChannelReviewReady(h.pushChannelApproval)
 	}
 	mux.Handle("/", staticHandler(d.StaticDir))
-	return h.securityHeaders(authMiddleware(d.Token, maxRequestBody(mux)))
+	h.registerPrivacyRoutes(mux)
+	var api http.Handler = maxRequestBody(mux)
+	if h.requireDeviceAuth {
+		api = h.deviceAuthHandler(api)
+	}
+	return h.securityHeaders(authMiddlewareWithBrain(d.Token, h.sharedSecret, h.brainAuth, api))
 }
 
 // maxAPIBodyBytes bounds any mutating API request body. Every JSON decoder
@@ -546,20 +663,27 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 		// tab unframeable — the CSP frame-src directive replaces default-src,
 		// it does not add to it.
 		frameOrigins := []string{"'self'"}
+		// Validate request host before interpolating into CSP directives so a
+		// crafted Host header cannot inject extra directives.
 		if h.preview != nil {
 			if origin := h.preview.OriginFor(r.Host); origin != "" {
-				imgSrc += " " + origin
-				frameOrigins = append(frameOrigins, origin)
+				if uHost, _, _ := net.SplitHostPort(trimOriginScheme(origin)); isSafeCSPHost(uHost) {
+					imgSrc += " " + origin
+					frameOrigins = append(frameOrigins, origin)
+				}
 			}
 		}
 		// Project dev servers listen on ephemeral ports, one per running
-		// project. Their origin is not known when the console document is
-		// loaded, so the frame policy admits any port on the host the console
-		// was reached on; the console itself decides which URL to frame, and
-		// script-src 'self' leaves no injection path to another one.
+		// project. Keep the validated-host port wildcard required by
+		// TestConsoleCSPAdmitsDevPorts (starting a dev server does not reload
+		// the console document); only emit origins whose host passes validation.
 		if h.dev != nil {
-			frameOrigins = append(frameOrigins, h.dev.Origins(r.Host)...)
-			if host, _, err := net.SplitHostPort(r.Host); err == nil && host != "" {
+			for _, origin := range h.dev.Origins(r.Host) {
+				if uHost, _, _ := net.SplitHostPort(trimOriginScheme(origin)); isSafeCSPHost(uHost) {
+					frameOrigins = append(frameOrigins, origin)
+				}
+			}
+			if host, _, err := net.SplitHostPort(r.Host); err == nil && isSafeCSPHost(host) {
 				frameOrigins = append(frameOrigins, "http://"+net.JoinHostPort(host, "*"))
 			}
 		}
@@ -576,17 +700,49 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware guards /api/* with a constant-time Bearer comparison. An empty
-// token fails closed (every /api/* request is rejected) so the panel can never
-// run open by accident; callers (cmd/panda, webui/cmd/panel) additionally
-// generate an ephemeral token when none is configured, so the panel always
-// runs with a credential. Static assets under / are always served. Failed
+func trimOriginScheme(origin string) string {
+	if s, ok := strings.CutPrefix(origin, "https://"); ok {
+		return s
+	}
+	return strings.TrimPrefix(origin, "http://")
+}
+
+// isSafeCSPHost reports whether host is safe to place in a CSP source
+// expression (an IP literal or an ASCII hostname label set — never whitespace,
+// semicolons, quotes, or scheme/path delimiters).
+func isSafeCSPHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isBrainSyncRoute(path string) bool {
+	return path == "/api/assistant/brain" || strings.HasPrefix(path, "/api/assistant/brain/")
+}
+
+// authMiddlewareWithBrain guards /api/* with a constant-time Bearer comparison.
+// An empty token fails closed (every /api/* request is rejected) so the panel
+// can never run open by accident; callers (cmd/panda, webui/cmd/panel)
+// additionally generate an ephemeral token when none is configured, so the panel
+// always runs with a credential. Static assets under / are always served. Failed
 // attempts are rate-limited per client IP (L1), but a
 // correct token always passes and resets that budget — the lockout throttles
 // brute force, it must never lock out a client holding valid credentials
 // (a reconnecting SSE stream with a stale token otherwise locks an IP out
 // with the panel left unusable).
-func authMiddleware(token string, next http.Handler) http.Handler {
+func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAuth *core.BrainHTTPAuthVerifier, next http.Handler) http.Handler {
 	limiter := &authLimiter{failures: map[string]*authFailure{}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -603,16 +759,53 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 				// upstream proxy's access log, so it is refused — the bundled
 				// console sends the header everywhere including the SSE
 				// stream (fetch-based, not EventSource).
-				got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-				// Hash both sides so the comparison is constant-time regardless
-				// of length — ConstantTimeCompare otherwise early-returns on a
-				// length mismatch, leaking the token length.
-				gotSum := sha256.Sum256([]byte(got))
-				wantSum := sha256.Sum256([]byte(token))
-				if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1 {
-					limiter.reset(ip)
-					next.ServeHTTP(w, r)
-					return
+				authHeader := r.Header.Get("Authorization")
+				got, hasBearer := strings.CutPrefix(authHeader, "Bearer ")
+				if hasBearer {
+					// Hash both sides so the comparison is constant-time regardless
+					// of length — ConstantTimeCompare otherwise early-returns on a
+					// length mismatch, leaking the token length.
+					gotSum := sha256.Sum256([]byte(got))
+					wantSum := sha256.Sum256([]byte(token))
+					if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1 {
+						limiter.reset(ip)
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
+			// Scoped cross-subnet brain sync HMAC authentication using
+			// network.shared_secret: strictly limited to /api/assistant/brain*.
+			if isBrainSyncRoute(r.URL.Path) && brainAuth != nil && sharedSecretFn != nil && r.Header.Get(core.BrainAuthHeader) != "" {
+				if secret := strings.TrimSpace(sharedSecretFn()); secret != "" {
+					var body []byte
+					okBody := true
+					if r.Body != nil {
+						if r.ContentLength > maxAPIBodyBytes {
+							// Leave r.Body untouched when declared oversized.
+							okBody = false
+						} else {
+							rc := http.NewResponseController(w)
+							if derr := rc.SetReadDeadline(time.Now().Add(readBodyTimeout)); derr == nil {
+								defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+							}
+							b, rerr := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes+1))
+							if rerr == nil && int64(len(b)) <= maxAPIBodyBytes {
+								_ = r.Body.Close()
+								body = b
+								r.Body = io.NopCloser(bytes.NewReader(body))
+							} else {
+								// Preserve the already-read prefix and underlying stream without closing it.
+								r.Body = &replayedReadCloser{Reader: io.MultiReader(bytes.NewReader(b), r.Body), Closer: r.Body}
+								okBody = false
+							}
+						}
+					}
+					if okBody && brainAuth.Verify(r, body, secret) {
+						limiter.reset(ip)
+						next.ServeHTTP(w, r)
+						return
+					}
 				}
 			}
 			if limiter.locked(ip) {
@@ -625,6 +818,11 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type replayedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 // maxAuthFailures is the number of failed Bearer attempts one client IP may
@@ -720,7 +918,8 @@ func clientIP(r *http.Request) string {
 }
 
 type handler struct {
-	store *core.TaskStore
+	autonomyMu sync.Mutex // serialize schedule and model pool read-modify-write
+	store      *core.TaskStore
 	// artifacts is the node-local artifact pool backing the task-output
 	// endpoints; nil → they answer 503 (a store-less embedder, e.g. a test
 	// that never produced an artifact).
@@ -756,12 +955,20 @@ type handler struct {
 	updater      *updater.Manager
 	// sidecar is true in the standalone panda-webui process; a self-merge
 	// approval there would overwrite the console binary.
-	sidecar bool
+	sidecar           bool
+	requireDeviceAuth bool
 	// preview is the artifact preview origin; nil leaves the preview endpoints
 	// answering 503.
 	preview *Preview
 	// dev is the project dev-server manager; nil leaves /api/dev answering 503.
-	dev *devserver.Manager
+	dev             *devserver.Manager
+	onMeshSync      func(context.Context) int
+	onPeerNoteSend  func(context.Context, bus.PeerNote, string) (int, error)
+	onPeerGroupSend func(context.Context, bus.PeerGroupEvent, string) (int, error)
+	persuadeMu      sync.Mutex
+	persuaderInst   *proactive.Persuader
+	imageRecognizer proactive.ImageScheduleRecognizer
+	brainAuth       *core.BrainHTTPAuthVerifier
 	// browseToken is the capability in the browser pane's frame URL. An iframe
 	// cannot send the Bearer header, so the pane's document has to carry its
 	// credential in the path — and it must not be the console's own token: a
@@ -1531,10 +1738,10 @@ func classifyReviewCause(dataRaw string) string {
 }
 
 // visibleTraceTypes is the track set the decision-orbit component paints.
-// Mirrors the map in events.go (same package, kept here so getTask's filter
-// is obvious without chasing a separate file). user_msg belongs here: the
-// whole point of the strip is "what is happening to this task right now", and
-// a queued or injected user note that never shows up reads as dropped input.
+// Subset of traceEventTypes in events.go (same package — keep both in sync
+// when adding orbit trace types). core.EvUserMsg belongs here: the whole point
+// of the strip is "what is happening to this task right now", and a queued or
+// injected user note that never shows up reads as dropped input.
 var visibleTraceTypes = map[string]bool{
 	"reasoning":                 true,
 	"classify_result":           true,
@@ -1553,8 +1760,15 @@ var visibleTraceTypes = map[string]bool{
 	"plan_intervention":         true,
 	"plan_adjustment_read":      true,
 	"artifact_transfer":         true,
-	"user_msg":                  true,
-	"user_msg_consumed":         true,
+	"agent_usage":               true,
+	"judge_start":               true,
+	"supervise":                 true,
+	"context_overflow":          true,
+	"clarification":             true,
+	"verdict":                   true,
+	"model_injection":           true,
+	core.EvUserMsg:              true,
+	core.EvUserMsgConsumed:      true,
 }
 
 // afterCursor reads the ?after=<eventID> cursor an incremental read carries.
@@ -2279,6 +2493,10 @@ func (h *handler) rejectTask(w http.ResponseWriter, r *http.Request) {
 // pushKey serves the VAPID applicationServerKey the browser subscribes with.
 func (h *handler) pushKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"key": h.push.PublicKey()})
+}
+
+func (h *handler) pushStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, map[string]bool{"enabled": h.push != nil})
 }
 
 // pushSubscribe stores a browser PushSubscription.

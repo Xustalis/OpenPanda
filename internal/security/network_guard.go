@@ -55,21 +55,26 @@ func (g *NetworkGuard) CheckURL(rawurl string) error {
 	if err != nil {
 		return fmt.Errorf("network guard: parse endpoint: %w", err)
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("network guard: model endpoint scheme must be http or https (got %q)", u.Scheme)
+	}
 	// Hostnames are case-insensitive and a trailing dot is the same host;
 	// normalise before the loopback exemption or "LOCALHOST." would be
 	// rejected for a plaintext URL that is plainly local.
 	hostName := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if u.Scheme != "https" && hostName != "localhost" && !isLoopback(hostName) && !g.plaintext {
+	if hostName == "" {
+		return fmt.Errorf("network guard: model endpoint missing hostname")
+	}
+	if scheme != "https" && hostName != "localhost" && !isLoopback(hostName) && !g.plaintext {
 		return fmt.Errorf("network guard: model endpoint must be https (got %q) — "+
 			"a plaintext endpoint needs allow_plaintext on that model", u.Scheme)
 	}
+	if len(g.allowed) == 0 {
+		return fmt.Errorf("network guard: host allowlist is empty")
+	}
 	host := strings.ToLower(u.Host)
 	if g.allowed[host] || g.allowed[hostName] {
-		return nil
-	}
-	if len(g.allowed) == 0 {
-		// An empty allowlist means "no explicit restriction beyond https" — the
-		// caller opted not to pin a host.
 		return nil
 	}
 	return fmt.Errorf("network guard: host %q not in allowlist", u.Host)

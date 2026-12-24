@@ -736,8 +736,8 @@
   border-color: color-mix(in srgb, var(--semantic-good) 40%, transparent);
 }
 .discover-chip.error {
-  color: var(--semantic-bad);
-  border-color: color-mix(in srgb, var(--semantic-bad) 40%, transparent);
+  color: var(--semantic-danger);
+  border-color: color-mix(in srgb, var(--semantic-danger) 40%, transparent);
 }
 .discover-detail {
   flex: 1;

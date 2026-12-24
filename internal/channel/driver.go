@@ -4,8 +4,20 @@ package channel
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/security"
+)
+
+const (
+	channelMaxHTTPBodyBytes = 1 << 20
+	channelMaxWSReadBytes   = 4 << 20
+	channelMaxMsgWorkers    = 8
 )
 
 // Platform names used across config, storage, CLI, and WebUI.
@@ -130,16 +142,60 @@ type RuntimeSink interface {
 	TranscribeAudio(ctx context.Context, audioPath string) (string, error)
 }
 
-// newHTTPClient returns an HTTP client honoring http.ProxyFromEnvironment per
-// OpenPanda's egress contract.
+// newHTTPClient returns an HTTP client honoring OpenPanda's proxy policy.
 func newHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
+			Proxy:               security.ProxyForRequest,
 			MaxIdleConns:        16,
 			IdleConnTimeout:     60 * time.Second,
 			TLSHandshakeTimeout: 10 * time.Second,
 		},
+	}
+}
+
+// validateChannelWSURL requires wss:// for remote hosts and allows ws:// only
+// for explicit loopback test endpoints.
+func validateChannelWSURL(driver, raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("%s returned invalid websocket url", driver)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "wss" {
+		return nil
+	}
+	if scheme == "ws" {
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s websocket url must use wss (got %q)", driver, u.Scheme)
+}
+
+// dispatchBounded runs fn on a worker slot bounded by sem, recovering panics so
+// one malformed callback cannot bring down the daemon. Returns false if ctx
+// ended while waiting for a slot.
+func dispatchBounded(ctx context.Context, sem chan struct{}, fn func()) bool {
+	if fn == nil {
+		return true
+	}
+	select {
+	case sem <- struct{}{}:
+		go func() {
+			defer func() {
+				_ = recover()
+				<-sem
+			}()
+			fn()
+		}()
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }

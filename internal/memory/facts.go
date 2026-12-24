@@ -43,6 +43,11 @@ func (f Fact) Target() string {
 	}
 }
 
+// PromotionSourceTag marks entries promoted through the repeated-emphasis
+// whitelist channel, so the user can tell log-derived memory apart and
+// correct or delete it through the memory API.
+const PromotionSourceTag = "[from:日志]"
+
 var factHeader = regexp.MustCompile(`^\[fact:([a-z]+):([a-z0-9][a-z0-9_.-]{0,95})\] (.+)$`)
 var factKey = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,95}$`)
 var transientFact = regexp.MustCompile(`(?i)(今天|明天|昨天|今晚|这次|本次|此次|临时|一次性|暂时|刚才|稍后|待办|任务总结|构建成功|测试通过|任务完成|任务失败|会议安排|天气|假设|也许|可能|扮演|例如|比如|[?？]|\b(today|tomorrow|yesterday|tonight|temporary|temporarily|one-off|this (time|session|task)|task (completed|failed|summary)|build (passed|succeeded)|tests? passed|todo|maybe|perhaps|pretend|for example)\b)`)

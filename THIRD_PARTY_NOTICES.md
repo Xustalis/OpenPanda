@@ -1,9 +1,10 @@
 # Third-Party Notices
 
 OpenPanda binaries statically link code from the third-party Go modules
-listed below. The embedded web console additionally bundles the npm
-package Preact (MIT). All components are permissively licensed; the
-complete license text of each component is reproduced in the appendix.
+listed below (union of darwin, linux, and windows builds of `./cmd/panda`).
+The embedded web console additionally bundles the npm package Preact (MIT).
+All components are permissively licensed; the complete license text of each
+component (where shipped in the module archive) is reproduced in the appendix.
 
 This file is generated from the modules actually compiled into the
 binary (`go list -deps ./...`). Regenerate when dependencies change.
@@ -21,40 +22,45 @@ binary (`go list -deps ./...`). Regenerate when dependencies change.
 | `github.com/charmbracelet/colorprofile` | v0.4.1 | MIT |
 | `github.com/charmbracelet/glamour` | v1.0.0 | MIT |
 | `github.com/charmbracelet/lipgloss` | v1.1.1-0.20250404203927-76690c660834 | MIT |
-| `github.com/charmbracelet/x/ansi` | v0.11.8 | MIT |
+| `github.com/charmbracelet/x/ansi` | v0.12.0 | MIT |
 | `github.com/charmbracelet/x/cellbuf` | v0.0.15 | MIT |
 | `github.com/charmbracelet/x/exp/slice` | v0.0.0-20250327172914-2fdc97757edf | MIT |
 | `github.com/charmbracelet/x/term` | v0.2.2 | MIT |
+| `github.com/chromedp/cdproto` | v0.160.12 | MIT |
+| `github.com/chromedp/chromedp` | v0.24.0 | MIT |
 | `github.com/clipperhouse/displaywidth` | v0.11.0 | MIT |
 | `github.com/clipperhouse/uax29/v2` | v2.7.0 | MIT |
 | `github.com/dlclark/regexp2` | v1.11.5 | MIT |
-| `github.com/dustin/go-humanize` | v1.0.1 | MIT |
+| `github.com/dustin/go-humanize` | v1.1.0 | MIT |
+| `github.com/erikgeiser/coninput` | v0.0.0-20211004153227-1c3628e74d0f | MIT |
+| `github.com/go-json-experiment/json` | v0.0.0-20260213210345-44df1a37e875 | BSD-3-Clause |
 | `github.com/google/uuid` | v1.6.0 | BSD-3-Clause |
 | `github.com/gorilla/css` | v1.0.1 | BSD-3-Clause |
-| `github.com/gorilla/websocket` | v1.5.3 | BSD-2-Clause |
-| `github.com/lucasb-eyer/go-colorful` | v1.4.0 | MIT |
+| `github.com/gorilla/websocket` | v1.5.4-0.20240701034025-d67f41855da4 | BSD-2-Clause |
+| `github.com/lucasb-eyer/go-colorful` | v1.4.1 | MIT |
 | `github.com/mattn/go-isatty` | v0.0.24 | MIT |
-| `github.com/mattn/go-runewidth` | v0.0.24 | MIT |
+| `github.com/mattn/go-localereader` | v0.0.1 | MIT |
+| `github.com/mattn/go-runewidth` | v0.0.27 | MIT |
 | `github.com/microcosm-cc/bluemonday` | v1.0.27 | BSD-3-Clause |
 | `github.com/muesli/ansi` | v0.0.0-20230316100256-276c6243b2f6 | MIT |
 | `github.com/muesli/cancelreader` | v0.2.2 | MIT |
 | `github.com/muesli/reflow` | v0.3.0 | MIT |
 | `github.com/muesli/termenv` | v0.16.0 | MIT |
-| `github.com/ncruces/go-strftime` | v1.0.0 | MIT |
+| `github.com/ncruces/go-strftime` | v1.1.0 | MIT |
 | `github.com/remyoudompheng/bigfft` | v0.0.0-20230129092748-24d4a6f8daec | BSD-3-Clause |
 | `github.com/rivo/uniseg` | v0.4.7 | MIT |
 | `github.com/xo/terminfo` | v0.0.0-20220910002029-abceb7e1c41e | MIT |
-| `github.com/yuin/goldmark-emoji` | v1.0.6 | MIT |
 | `github.com/yuin/goldmark` | v1.7.17 | MIT |
-| `golang.org/x/net` | v0.59.0 | BSD-3-Clause |
-| `golang.org/x/sys` | v0.48.0 | BSD-3-Clause |
-| `golang.org/x/term` | v0.46.0 | BSD-3-Clause |
-| `golang.org/x/text` | v0.42.0 | BSD-3-Clause |
+| `github.com/yuin/goldmark-emoji` | v1.0.6 | MIT |
+| `golang.org/x/net` | v0.63.0 | BSD-3-Clause |
+| `golang.org/x/sys` | v0.50.0 | BSD-3-Clause |
+| `golang.org/x/term` | v0.48.0 | BSD-3-Clause |
+| `golang.org/x/text` | v0.44.0 | BSD-3-Clause |
 | `gopkg.in/yaml.v3` | v3.0.1 | MIT |
-| `modernc.org/libc` | v1.75.7 | BSD-3-Clause |
+| `modernc.org/libc` | v1.80.1 | BSD-3-Clause |
 | `modernc.org/mathutil` | v1.7.1 | BSD-3-Clause |
 | `modernc.org/memory` | v1.12.1 | BSD-3-Clause |
-| `modernc.org/sqlite` | v1.59.0 | BSD-3-Clause |
+| `modernc.org/sqlite` | v1.63.0 | BSD-3-Clause |
 
 | npm package | Version | License |
 |---|---|---|
@@ -168,7 +174,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
 ```
 
 ### 5. github.com/charmbracelet/bubbles v1.0.0
@@ -301,7 +306,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 10. github.com/charmbracelet/x/ansi v0.11.8
+### 10. github.com/charmbracelet/x/ansi v0.12.0
 
 ```
 MIT License
@@ -405,7 +410,59 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 14. github.com/clipperhouse/displaywidth v0.11.0
+### 14. github.com/chromedp/cdproto v0.160.12
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2016-2026 Kenneth Shaw
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### 15. github.com/chromedp/chromedp v0.24.0
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2016-2026 Kenneth Shaw
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### 16. github.com/clipperhouse/displaywidth v0.11.0
 
 ```
 MIT License
@@ -431,7 +488,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 15. github.com/clipperhouse/uax29/v2 v2.7.0
+### 17. github.com/clipperhouse/uax29/v2 v2.7.0
 
 ```
 MIT License
@@ -457,7 +514,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 16. github.com/dlclark/regexp2 v1.11.5
+### 18. github.com/dlclark/regexp2 v1.11.5
 
 ```
 The MIT License (MIT)
@@ -483,7 +540,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 17. github.com/dustin/go-humanize v1.0.1
+### 19. github.com/dustin/go-humanize v1.1.0
 
 ```
 Copyright (c) 2005-2008  Dustin Sallings <dustin@spy.net>
@@ -509,7 +566,65 @@ SOFTWARE.
 <http://www.opensource.org/licenses/mit-license.php>
 ```
 
-### 18. github.com/google/uuid v1.6.0
+### 20. github.com/erikgeiser/coninput v0.0.0-20211004153227-1c3628e74d0f
+
+```
+MIT License
+
+Copyright (c) 2021 Erik G.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### 21. github.com/go-json-experiment/json v0.0.0-20260213210345-44df1a37e875
+
+```
+Copyright (c) 2020 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### 22. github.com/google/uuid v1.6.0
 
 ```
 Copyright (c) 2009,2014 Google Inc. All rights reserved.
@@ -541,7 +656,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 19. github.com/gorilla/css v1.0.1
+### 23. github.com/gorilla/css v1.0.1
 
 ```
 Copyright (c) 2023 The Gorilla Authors. All rights reserved.
@@ -571,10 +686,9 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
 ```
 
-### 20. github.com/gorilla/websocket v1.5.3
+### 24. github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 
 ```
 Copyright (c) 2013 The Gorilla WebSocket Authors. All rights reserved.
@@ -601,7 +715,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 21. github.com/lucasb-eyer/go-colorful v1.4.0
+### 25. github.com/lucasb-eyer/go-colorful v1.4.1
 
 ```
 Copyright (c) 2013 Lucas Beyer
@@ -613,7 +727,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### 22. github.com/mattn/go-isatty v0.0.24
+### 26. github.com/mattn/go-isatty v0.0.24
 
 ```
 Copyright (c) Yasuhiro MATSUMOTO <mattn.jp@gmail.com>
@@ -627,7 +741,11 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### 23. github.com/mattn/go-runewidth v0.0.24
+### 27. github.com/mattn/go-localereader v0.0.1
+
+No standalone `LICENSE` file is included in the `github.com/mattn/go-localereader@v0.0.1` module archive. Its `README.md` declares `License: MIT` and `Author: Yasuhiro Matsumoto (a.k.a. mattn)`.
+
+### 28. github.com/mattn/go-runewidth v0.0.27
 
 ```
 The MIT License (MIT)
@@ -653,7 +771,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 24. github.com/microcosm-cc/bluemonday v1.0.27
+### 29. github.com/microcosm-cc/bluemonday v1.0.27
 
 ```
 Copyright (c) 2014, David Kitchen <david@buro9.com>
@@ -686,7 +804,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 25. github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6
+### 30. github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6
 
 ```
 MIT License
@@ -712,7 +830,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 26. github.com/muesli/cancelreader v0.2.2
+### 31. github.com/muesli/cancelreader v0.2.2
 
 ```
 MIT License
@@ -738,7 +856,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 27. github.com/muesli/reflow v0.3.0
+### 32. github.com/muesli/reflow v0.3.0
 
 ```
 MIT License
@@ -764,7 +882,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 28. github.com/muesli/termenv v0.16.0
+### 33. github.com/muesli/termenv v0.16.0
 
 ```
 MIT License
@@ -790,7 +908,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 29. github.com/ncruces/go-strftime v1.0.0
+### 34. github.com/ncruces/go-strftime v1.1.0
 
 ```
 MIT License
@@ -816,7 +934,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 30. github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
+### 35. github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
 
 ```
 Copyright (c) 2012 The Go Authors. All rights reserved.
@@ -848,7 +966,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 31. github.com/rivo/uniseg v0.4.7
+### 36. github.com/rivo/uniseg v0.4.7
 
 ```
 MIT License
@@ -874,7 +992,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 32. github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e
+### 37. github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e
 
 ```
 The MIT License (MIT)
@@ -900,7 +1018,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 33. github.com/yuin/goldmark v1.7.17
+### 38. github.com/yuin/goldmark v1.7.17
 
 ```
 MIT License
@@ -926,7 +1044,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 34. github.com/yuin/goldmark-emoji v1.0.6
+### 39. github.com/yuin/goldmark-emoji v1.0.6
 
 ```
 MIT License
@@ -952,7 +1070,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 35. golang.org/x/net v0.59.0
+### 40. golang.org/x/net v0.63.0
 
 ```
 Copyright 2009 The Go Authors.
@@ -984,7 +1102,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 36. golang.org/x/sys v0.48.0
+### 41. golang.org/x/sys v0.50.0
 
 ```
 Copyright 2009 The Go Authors.
@@ -1016,7 +1134,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 37. golang.org/x/term v0.46.0
+### 42. golang.org/x/term v0.48.0
 
 ```
 Copyright 2009 The Go Authors.
@@ -1048,7 +1166,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 38. golang.org/x/text v0.42.0
+### 43. golang.org/x/text v0.44.0
 
 ```
 Copyright 2009 The Go Authors.
@@ -1080,7 +1198,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 39. gopkg.in/yaml.v3 v3.0.1
+### 44. gopkg.in/yaml.v3 v3.0.1
 
 ```
 
@@ -1135,7 +1253,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### 40. modernc.org/libc v1.75.7
+### 45. modernc.org/libc v1.80.1
 
 ```
 Copyright (c) 2017 The Libc Authors. All rights reserved.
@@ -1167,7 +1285,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 41. modernc.org/mathutil v1.7.1
+### 46. modernc.org/mathutil v1.7.1
 
 ```
 Copyright (c) 2014 The mathutil Authors. All rights reserved.
@@ -1199,7 +1317,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 42. modernc.org/memory v1.12.1
+### 47. modernc.org/memory v1.12.1
 
 ```
 Copyright (c) 2017 The Memory Authors. All rights reserved.
@@ -1231,7 +1349,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 43. modernc.org/sqlite v1.59.0
+### 48. modernc.org/sqlite v1.63.0
 
 ```
 Copyright (c) 2017 The Sqlite Authors. All rights reserved.
@@ -1261,4 +1379,3 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
-

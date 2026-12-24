@@ -97,6 +97,15 @@ func TestEnsureWorktreeAndReset(t *testing.T) {
 	if err := m.EnsureWorktree(ctx); err != nil {
 		t.Fatalf("ensure must be idempotent: %v", err)
 	}
+	// A worktree belonging to a different repo must be rejected.
+	otherRepo := t.TempDir()
+	if out, err := gitOut(ctx, otherRepo, "init", "-q"); err != nil {
+		t.Fatalf("git init other: %s", out)
+	}
+	wrongRepoMgr := New(m.Root(), otherRepo, slog.New(slog.DiscardHandler))
+	if err := wrongRepoMgr.EnsureWorktree(ctx); err == nil || !strings.Contains(err.Error(), "belongs to") {
+		t.Fatalf("expected mismatch error for foreign worktree, got %v", err)
+	}
 	if err := m.Reset(ctx, false); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
@@ -361,6 +370,33 @@ func TestRebaseOnto(t *testing.T) {
 	}
 	if err := m.RebaseOnto(ctx, "nope", newHead, pub, priv); err == nil {
 		t.Fatal("rebase of a missing set must error")
+	}
+	// Second rebase must not clobber 0001-rebased.patch before manifest.json swaps.
+	if err := os.WriteFile(filepath.Join(repo, "upstream2.txt"), []byte("u2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := gitOut(ctx, repo, "add", "-A"); err != nil {
+		t.Fatalf("add2: %s", out)
+	}
+	if out, err := gitOut(ctx, repo, "commit", "-qm", "upstream move 2"); err != nil {
+		t.Fatalf("commit2: %s", out)
+	}
+	newHead2, err := GitHead(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RebaseOnto(ctx, set.Manifest.ID, newHead2, pub, priv); err != nil {
+		t.Fatalf("second rebase: %v", err)
+	}
+	rebased2, err := m.Get(set.Manifest.ID)
+	if err != nil {
+		t.Fatalf("Get after second rebase: %v", err)
+	}
+	if rebased2.Manifest.Base != newHead2 {
+		t.Fatalf("second rebase base = %s, want %s", rebased2.Manifest.Base, newHead2)
+	}
+	if _, err := os.Stat(filepath.Join(rebased2.Dir, "0001-rebased.patch")); !os.IsNotExist(err) {
+		t.Fatalf("old 0001-rebased.patch should be removed after second rebase swap")
 	}
 }
 

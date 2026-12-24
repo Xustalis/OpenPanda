@@ -25,13 +25,19 @@ if ($PubKey) {
   if (-not (Test-Path -LiteralPath $PubKeyPath)) {
     throw "public key not found: $PubKeyPath"
   }
+  $rawBytes = [System.IO.File]::ReadAllBytes($PubKeyPath)
   if ($PubKeySha256) {
-    $actual = (Get-FileHash -LiteralPath $PubKeyPath -Algorithm SHA256).Hash
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $actual = ([System.BitConverter]::ToString($sha.ComputeHash($rawBytes))).Replace('-', '')
+    } finally {
+      $sha.Dispose()
+    }
     if ($actual -ne $PubKeySha256.Replace(':','').ToUpperInvariant()) {
       throw "public key hash mismatch: $actual"
     }
   }
-  $content = Get-Content -LiteralPath $PubKeyPath -Raw
+  $content = [System.Text.Encoding]::UTF8.GetString($rawBytes)
 }
 $content = $content.Trim()
 if ($content -match '[\r\n\x00]') {
@@ -48,5 +54,8 @@ if (Select-String -Path $auth -SimpleMatch $content -Quiet) {
   Add-Content -Path $auth -Value $content
   Write-Output 'key added'
 }
-icacls $auth /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F' | Out-Null
+icacls $auth /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  throw "icacls failed with exit code $LASTEXITCODE"
+}
 Write-Output ('auth file: ' + (Get-Content $auth -Raw).Trim())

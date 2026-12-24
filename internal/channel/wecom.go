@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -17,12 +18,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+)
+
+const (
+	wecomTimestampWindow = 5 * time.Minute
+	wecomNonceCacheCap   = 4096
 )
 
 // WeComDriver connects to Enterprise WeChat (which supports native WeChat
@@ -32,18 +40,96 @@ import (
 type WeComDriver struct {
 	cfg    config.WeComConfig
 	client *http.Client
+	now    func() time.Time
 
 	tokMu    sync.Mutex
 	token    string
 	tokenExp time.Time
+
+	replayMu   sync.Mutex
+	seenNonces map[string]time.Time
+
+	semOnce sync.Once
+	msgSem  chan struct{}
 }
 
 // NewWeComDriver creates a WeCom (WeChat interop) driver.
 func NewWeComDriver(cfg config.WeComConfig) *WeComDriver {
 	return &WeComDriver{
-		cfg:    cfg,
-		client: newHTTPClient(30 * time.Second),
+		cfg:        cfg,
+		client:     newHTTPClient(30 * time.Second),
+		now:        time.Now,
+		seenNonces: make(map[string]time.Time),
+		msgSem:     make(chan struct{}, channelMaxMsgWorkers),
 	}
+}
+
+func (d *WeComDriver) workerSem() chan struct{} {
+	d.semOnce.Do(func() {
+		if d.msgSem == nil {
+			d.msgSem = make(chan struct{}, channelMaxMsgWorkers)
+		}
+	})
+	return d.msgSem
+}
+
+func (d *WeComDriver) currentTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+func (d *WeComDriver) checkTimestampAndNonce(tsRaw, nonce string) (int, string) {
+	tsRaw = strings.TrimSpace(tsRaw)
+	nonce = strings.TrimSpace(nonce)
+	if tsRaw == "" || nonce == "" {
+		return http.StatusForbidden, "missing timestamp or nonce"
+	}
+	tsSec, err := strconv.ParseInt(tsRaw, 10, 64)
+	if err != nil {
+		return http.StatusForbidden, "invalid timestamp"
+	}
+	now := d.currentTime()
+	delta := now.Sub(time.Unix(tsSec, 0))
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta > wecomTimestampWindow {
+		return http.StatusForbidden, "stale timestamp"
+	}
+	d.replayMu.Lock()
+	defer d.replayMu.Unlock()
+	if d.seenNonces == nil {
+		d.seenNonces = make(map[string]time.Time)
+	}
+	key := tsRaw + ":" + nonce
+	if exp, exists := d.seenNonces[key]; exists && now.Before(exp) {
+		return http.StatusForbidden, "replayed nonce"
+	}
+	if len(d.seenNonces) >= wecomNonceCacheCap {
+		for k, exp := range d.seenNonces {
+			if !now.Before(exp) {
+				delete(d.seenNonces, k)
+			}
+		}
+		if len(d.seenNonces) >= wecomNonceCacheCap {
+			return http.StatusTooManyRequests, "replay cache full"
+		}
+	}
+	d.seenNonces[key] = now.Add(2 * wecomTimestampWindow)
+	return 0, ""
+}
+
+func (d *WeComDriver) forgetNonce(tsRaw, nonce string) {
+	tsRaw = strings.TrimSpace(tsRaw)
+	nonce = strings.TrimSpace(nonce)
+	if tsRaw == "" || nonce == "" {
+		return
+	}
+	d.replayMu.Lock()
+	delete(d.seenNonces, tsRaw+":"+nonce)
+	d.replayMu.Unlock()
 }
 
 func (d *WeComDriver) Name() string { return PlatformWeCom }
@@ -62,7 +148,7 @@ func (d *WeComDriver) accessToken(ctx context.Context) (string, error) {
 		return d.token, nil
 	}
 	u := fmt.Sprintf("%s/cgi-bin/gettoken?corpid=%s&corpsecret=%s",
-		d.apiBase(), d.cfg.CorpID, d.cfg.Secret)
+		d.apiBase(), url.QueryEscape(d.cfg.CorpID), url.QueryEscape(d.cfg.Secret))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", err
@@ -72,13 +158,17 @@ func (d *WeComDriver) accessToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+		return "", fmt.Errorf("wecom gettoken HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		ErrCode     int    `json:"errcode"`
 		ErrMsg      string `json:"errmsg"`
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 	if res.ErrCode != 0 || res.AccessToken == "" {
@@ -145,11 +235,16 @@ func (d *WeComDriver) CallbackHandler(onMsg func(InboundMessage)) http.HandlerFu
 				http.Error(w, "invalid signature", http.StatusForbidden)
 				return
 			}
+			if status, msg := d.checkTimestampAndNonce(ts, nonce); status != 0 {
+				http.Error(w, msg, status)
+				return
+			}
 			plain, err := DecryptWeComMessage(d.cfg.EncodingAESKey, echostr, d.cfg.CorpID)
 			if err != nil {
 				http.Error(w, "decrypt failed", http.StatusBadRequest)
 				return
 			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(plain)
 			return
@@ -175,6 +270,10 @@ func (d *WeComDriver) CallbackHandler(onMsg func(InboundMessage)) http.HandlerFu
 			http.Error(w, "invalid signature", http.StatusForbidden)
 			return
 		}
+		if status, msg := d.checkTimestampAndNonce(ts, nonce); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
 		plain, err := DecryptWeComMessage(d.cfg.EncodingAESKey, env.Encrypt, d.cfg.CorpID)
 		if err != nil {
 			http.Error(w, "decrypt failed", http.StatusBadRequest)
@@ -188,14 +287,31 @@ func (d *WeComDriver) CallbackHandler(onMsg func(InboundMessage)) http.HandlerFu
 		}
 		if err := xml.Unmarshal(plain, &msg); err == nil && msg.FromUserName != "" && onMsg != nil {
 			if msg.MsgType == "text" && strings.TrimSpace(msg.Content) != "" {
-				go onMsg(InboundMessage{
+				in := InboundMessage{
 					Platform:  PlatformWeCom,
 					MessageID: msg.MsgId,
 					ChatID:    msg.FromUserName,
 					UserID:    msg.FromUserName,
 					Text:      strings.TrimSpace(msg.Content),
 					Timestamp: time.Now(),
-				})
+				}
+				sem := d.workerSem()
+				select {
+				case sem <- struct{}{}:
+					go func() {
+						defer func() {
+							_ = recover()
+							<-sem
+						}()
+						onMsg(in)
+					}()
+				default:
+					// Release the replay marker so WeCom retries after 503 are
+					// processed instead of rejected as replayed.
+					d.forgetNonce(ts, nonce)
+					http.Error(w, "worker pool busy", http.StatusServiceUnavailable)
+					return
+				}
 			}
 		}
 		w.WriteHeader(http.StatusOK)
@@ -234,7 +350,7 @@ func (d *WeComDriver) sendPayload(ctx context.Context, payload map[string]any) (
 	}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		d.apiBase()+"/cgi-bin/message/send?access_token="+tok, bytes.NewReader(body))
+		d.apiBase()+"/cgi-bin/message/send?access_token="+url.QueryEscape(tok), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -244,12 +360,16 @@ func (d *WeComDriver) sendPayload(ctx context.Context, payload map[string]any) (
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, channelMaxHTTPBodyBytes))
+		return "", fmt.Errorf("wecom send HTTP %d", resp.StatusCode)
+	}
 	var res struct {
 		ErrCode int    `json:"errcode"`
 		ErrMsg  string `json:"errmsg"`
 		MsgID   string `json:"msgid"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 	if res.ErrCode != 0 {
@@ -258,7 +378,8 @@ func (d *WeComDriver) sendPayload(ctx context.Context, payload map[string]any) (
 	return res.MsgID, nil
 }
 
-// VerifyWeComSignature checks WeCom's official SHA1 callback signature.
+// VerifyWeComSignature checks WeCom's official SHA1 callback signature in
+// constant time.
 func VerifyWeComSignature(token, timestamp, nonce, encrypt, wantSig string) bool {
 	if token == "" || wantSig == "" {
 		return false
@@ -266,7 +387,8 @@ func VerifyWeComSignature(token, timestamp, nonce, encrypt, wantSig string) bool
 	parts := []string{token, timestamp, nonce, encrypt}
 	sort.Strings(parts)
 	sum := sha1.Sum([]byte(strings.Join(parts, "")))
-	return hex.EncodeToString(sum[:]) == wantSig
+	got := hex.EncodeToString(sum[:])
+	return hmac.Equal([]byte(got), []byte(strings.ToLower(strings.TrimSpace(wantSig))))
 }
 
 // DecryptWeComMessage decrypts a base64 WeCom AES-256-CBC payload and verifies
@@ -302,7 +424,7 @@ func DecryptWeComMessage(encodingAESKey, cipherB64, expectedCorpID string) ([]by
 	}
 	msg := plain[20 : 20+msgLen]
 	corpID := string(plain[20+msgLen:])
-	if expectedCorpID != "" && corpID != expectedCorpID {
+	if expectedCorpID == "" || corpID != expectedCorpID {
 		return nil, fmt.Errorf("wecom: corp_id mismatch")
 	}
 	return msg, nil

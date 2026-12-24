@@ -87,7 +87,11 @@ click_parts() { # "x,y[,button[,times]]" -> x y button times
 # normalize_key_spec <spec> -> "mods keyname" on stdout, e.g. "ctrl alt c".
 # Mod names normalized to: ctrl alt shift cmd.
 normalize_key_spec() {
-    spec=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' ')
+    if [ "$1" = " " ]; then
+        spec=" "
+    else
+        spec=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' ')
+    fi
     mods=""
     while :; do
         case $spec in
@@ -188,7 +192,8 @@ mac_key() { # normalized "mods|key" -> osascript keystroke/key code
     if [ -n "$code" ]; then
         stmt="key code $code"
     elif [ "${#key}" = 1 ]; then
-        stmt="keystroke \"$key\""
+        esc=$(printf '%s' "$key" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+        stmt="keystroke \"$esc\""
     else
         echo "panda-input: unknown key '$key' for macOS backend" >&2; exit 2
     fi

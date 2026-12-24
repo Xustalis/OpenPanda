@@ -118,8 +118,8 @@ func CleanTags(in []string) []string {
 		if t == "" || seen[strings.ToLower(t)] {
 			continue
 		}
-		if len(t) > 24 {
-			t = t[:24]
+		if r := []rune(t); len(r) > 24 {
+			t = string(r[:24])
 		}
 		seen[strings.ToLower(t)] = true
 		out = append(out, t)
@@ -210,7 +210,7 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Todo, error) {
 		like := "%" + escapeLike(q2) + "%"
 		args = append(args, like, like, like)
 	}
-	q += ` LIMIT 2000`
+	q += ` ORDER BY CASE WHEN seq > 0 THEN 0 ELSE 1 END, seq, CASE priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, CASE WHEN due_at > 0 THEN 0 ELSE 1 END, due_at, created_at, id LIMIT 2000`
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -502,7 +502,7 @@ func (s *Store) Reorder(ctx context.Context, ids []int64) error {
 // event, not a board edit.
 func (s *Store) Fingerprint(ctx context.Context) (string, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, status, updated_at FROM todos ORDER BY id`)
+		`SELECT id, status, updated_at, COALESCE(title,''), COALESCE(description,''), COALESCE(priority,''), due_at, COALESCE(tags,''), seq, work_revision FROM todos ORDER BY id`)
 	if err != nil {
 		return "", err
 	}
@@ -510,13 +510,13 @@ func (s *Store) Fingerprint(ctx context.Context) (string, error) {
 	var sum uint64 = 1469598103934665603
 	for rows.Next() {
 		var (
-			id, updated int64
-			status      string
+			id, updated, dueAt, seq, rev    int64
+			status, title, desc, prio, tags string
 		)
-		if err := rows.Scan(&id, &status, &updated); err != nil {
+		if err := rows.Scan(&id, &status, &updated, &title, &desc, &prio, &dueAt, &tags, &seq, &rev); err != nil {
 			return "", err
 		}
-		for _, b := range []byte(fmt.Sprintf("%d:%s:%d;", id, status, updated)) {
+		for _, b := range []byte(fmt.Sprintf("%d:%s:%d:%d:%d:%s:%s:%s:%d:%s;", id, status, updated, dueAt, seq, prio, title, desc, rev, tags)) {
 			sum = (sum ^ uint64(b)) * 1099511628211
 		}
 	}

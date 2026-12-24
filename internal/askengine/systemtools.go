@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // The entry model otherwise has no clock of its own — it cannot answer "what
@@ -62,7 +64,25 @@ func weekdayCN(t time.Time) string {
 var (
 	weatherGeocodeURL  = "https://geocoding-api.open-meteo.com/v1/search"
 	weatherForecastURL = "https://api.open-meteo.com/v1/forecast"
-	weatherHTTPClient  = &http.Client{Timeout: 10 * time.Second}
+	weatherHTTPClient  = &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:       security.ProxyForRequest,
+			DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("天气服务重定向次数过多")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("不支持的重定向协议：%s", req.URL.Scheme)
+			}
+			if security.ProxyTargetMetadata(req.URL.String()) {
+				return fmt.Errorf("重定向目标被拦截")
+			}
+			return nil
+		},
+	}
 )
 
 // weatherDescription maps WMO weather codes to human-readable Chinese.
@@ -190,7 +210,7 @@ func fetchWeather(ctx context.Context, location string) (string, error) {
 		geo.Name, geo.Country, weatherDescription(fc.Current.WeatherCode),
 		fc.Current.Temperature, fc.Current.Apparent, fc.Current.Humidity, fc.Current.WindSpeed)
 	for i, day := range fc.Daily.Time {
-		if i >= 2 {
+		if i >= 2 || i >= len(fc.Daily.WeatherCode) || i >= len(fc.Daily.TempMax) || i >= len(fc.Daily.TempMin) {
 			break
 		}
 		fmt.Fprintf(&b, "\n%s：%s，%.1f°C / %.1f°C",

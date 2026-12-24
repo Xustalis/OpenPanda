@@ -37,6 +37,8 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
+	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
 )
@@ -48,6 +50,7 @@ type rpcRequest struct {
 }
 
 type rpcServer struct {
+	ctx        context.Context
 	cfg        *config.Config
 	configPath string
 	cardPath   string
@@ -55,6 +58,13 @@ type rpcServer struct {
 	store      *sessions.Store
 	engine     *askengine.Engine // built lazily on the first ask
 	out        *bufio.Writer
+}
+
+func (s *rpcServer) baseContext() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
 }
 
 func runRPC(args []string) {
@@ -68,7 +78,12 @@ func runRPC(args []string) {
 	if err != nil {
 		fatal("load config", err)
 	}
+	ctx, stop := shutdownContext()
+	defer stop()
+	undoClose := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
+	defer undoClose()
 	srv := &rpcServer{
+		ctx:        ctx,
 		cfg:        cfg,
 		configPath: *configPath,
 		cardPath:   *cardPath,
@@ -86,6 +101,9 @@ func runRPC(args []string) {
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
 		line := sc.Bytes()
 		if len(line) == 0 {
 			continue
@@ -100,9 +118,44 @@ func runRPC(args []string) {
 	// A scan error (a line over the 4 MiB cap, or an I/O fault) ends the loop
 	// silently — the embedder sees only EOF. Say why on stderr so it is not
 	// indistinguishable from a clean shutdown.
-	if err := sc.Err(); err != nil {
+	if err := sc.Err(); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "panda rpc: input error: %v\n", err)
 	}
+}
+
+func scrubSessionForRPC(sess *sessions.Session, redact *security.RedactionSession) *sessions.Session {
+	if sess == nil || redact == nil {
+		return sess
+	}
+	cp := *sess
+	cp.Title = redact.SanitizeOutbound(cp.Title)
+	cp.Summary = redact.SanitizeOutbound(cp.Summary)
+	if len(sess.Turns) > 0 {
+		cp.Turns = make([]sessions.Turn, len(sess.Turns))
+		for i, t := range sess.Turns {
+			t.Text = redact.SanitizeOutbound(t.Text)
+			t.Warning = redact.SanitizeOutbound(t.Warning)
+			t.Delivery = redact.SanitizeOutbound(t.Delivery)
+			t.Verdict = redact.SanitizeOutbound(t.Verdict)
+			t.Thought = redact.SanitizeOutbound(t.Thought)
+			t.ErrDetail = redact.SanitizeOutbound(t.ErrDetail)
+			t.Intelligence = nil
+			cp.Turns[i] = t
+		}
+	}
+	return &cp
+}
+
+func scrubConvoTurnsForRPC(turns []entry.Turn, redact *security.RedactionSession) []entry.Turn {
+	if redact == nil || len(turns) == 0 {
+		return turns
+	}
+	out := make([]entry.Turn, len(turns))
+	for i, t := range turns {
+		t.Content = redact.SanitizeOutbound(t.Content)
+		out[i] = t
+	}
+	return out
 }
 
 func (s *rpcServer) dispatch(req *rpcRequest) {
@@ -115,6 +168,12 @@ func (s *rpcServer) dispatch(req *rpcRequest) {
 			"sessions_dir": sessionStoreRoot(s.cfg),
 		})
 	case "session.list":
+		var p struct {
+			IncludePersonalMemory bool `json:"include_personal_memory"`
+		}
+		if !s.params(req, &p) {
+			return
+		}
 		list, err := s.store.List()
 		if err != nil {
 			s.replyError(req.ID, err.Error())
@@ -123,10 +182,19 @@ func (s *rpcServer) dispatch(req *rpcRequest) {
 		if list == nil {
 			list = []*sessions.Session{}
 		}
+		if !p.IncludePersonalMemory {
+			redact := security.NewRedactionSession()
+			scrubbed := make([]*sessions.Session, len(list))
+			for i, sess := range list {
+				scrubbed[i] = scrubSessionForRPC(sess, redact)
+			}
+			list = scrubbed
+		}
 		s.reply(req.ID, list)
 	case "session.get":
 		var p struct {
-			ID string `json:"id"`
+			ID                    string `json:"id"`
+			IncludePersonalMemory bool   `json:"include_personal_memory"`
 		}
 		if !s.params(req, &p) {
 			return
@@ -135,6 +203,9 @@ func (s *rpcServer) dispatch(req *rpcRequest) {
 		if err != nil {
 			s.replyError(req.ID, "no such session")
 			return
+		}
+		if !p.IncludePersonalMemory {
+			sess = scrubSessionForRPC(sess, security.NewRedactionSession())
 		}
 		s.reply(req.ID, sess)
 	case "session.new":
@@ -152,7 +223,7 @@ func (s *rpcServer) dispatch(req *rpcRequest) {
 		}
 		wt := openWorktreesForSessionBase(s.cfg, p.Project, projectWorkDir(s.cfg, p.Project))
 		if wt != nil {
-			if path, err := wt.Ensure(context.Background(), sess.ID); err == nil {
+			if path, err := wt.Ensure(s.baseContext(), sess.ID); err == nil {
 				_ = s.store.SetWorktree(sess.ID, path, sessions.Branch(sess.ID))
 				sess, _ = s.store.Get(sess.ID)
 			}
@@ -183,7 +254,7 @@ func (s *rpcServer) dispatch(req *rpcRequest) {
 			}
 			// Fork carries the parent's uncommitted work: an embedding client
 			// forks to keep going, and it reads the files as they are.
-			path, ferr := wt.Fork(context.Background(), parent.ID, child.ID, base)
+			path, ferr := wt.Fork(s.baseContext(), parent.ID, child.ID, base)
 			if path != "" {
 				_ = s.store.SetWorktree(child.ID, path, sessions.Branch(child.ID))
 				child, _ = s.store.Get(child.ID)
@@ -195,7 +266,17 @@ func (s *rpcServer) dispatch(req *rpcRequest) {
 		}
 		s.reply(req.ID, child)
 	case "convo.get":
-		s.reply(req.ID, map[string]any{"turns": loadConvo()})
+		var p struct {
+			IncludePersonalMemory bool `json:"include_personal_memory"`
+		}
+		if !s.params(req, &p) {
+			return
+		}
+		turns := loadConvo()
+		if !p.IncludePersonalMemory {
+			turns = scrubConvoTurnsForRPC(turns, security.NewRedactionSession())
+		}
+		s.reply(req.ID, map[string]any{"turns": turns})
 	case "ask":
 		s.handleAsk(req)
 	default:
@@ -220,7 +301,7 @@ func (s *rpcServer) ensureEngine() (*askengine.Engine, error) {
 	if s.engine != nil {
 		return s.engine, nil
 	}
-	engine, err := askengine.New(context.Background(), s.cfg, askengine.Options{
+	engine, err := askengine.New(s.baseContext(), s.cfg, askengine.Options{
 		CardPath:   s.cardPath,
 		MCPCommand: s.mcpCmd,
 		ConfigPath: s.configPath,
@@ -239,10 +320,11 @@ func (s *rpcServer) ensureEngine() (*askengine.Engine, error) {
 // including the error side on failure).
 func (s *rpcServer) handleAsk(req *rpcRequest) {
 	var p struct {
-		Prompt    string `json:"prompt"`
-		SessionID string `json:"session_id"`
-		WorkDir   string `json:"work_dir"`
-		Authorize bool   `json:"authorize"`
+		Prompt                string `json:"prompt"`
+		SessionID             string `json:"session_id"`
+		WorkDir               string `json:"work_dir"`
+		Authorize             bool   `json:"authorize"`
+		IncludePersonalMemory bool   `json:"include_personal_memory"`
 	}
 	if !s.params(req, &p) {
 		return
@@ -251,12 +333,18 @@ func (s *rpcServer) handleAsk(req *rpcRequest) {
 		s.replyError(req.ID, "prompt must not be empty")
 		return
 	}
+	if p.WorkDir != "" {
+		if err := projectstore.ValidateWorkDir(p.WorkDir); err != nil {
+			s.replyError(req.ID, err.Error())
+			return
+		}
+	}
 	engine, err := s.ensureEngine()
 	if err != nil {
 		s.replyError(req.ID, err.Error())
 		return
 	}
-	ctx := context.Background()
+	ctx := s.baseContext()
 	send := func(event string, data any) {
 		s.event(req.ID, event, data)
 	}
@@ -290,10 +378,20 @@ func (s *rpcServer) handleAsk(req *rpcRequest) {
 		engine.SetProject("", "")
 	}
 
+	var redact *security.RedactionSession
+	if !p.IncludePersonalMemory {
+		redact = security.NewRedactionSession()
+	}
+	scrub := func(s string) string {
+		if redact == nil || s == "" {
+			return s
+		}
+		return redact.SanitizeOutbound(s)
+	}
 	cb := askengine.StreamCallbacks{
-		OnDelta:     func(chunk string) { send("delta", map[string]string{"text": chunk}) },
-		OnReasoning: func(text string) { send("reasoning", map[string]string{"text": text}) },
-		OnStatus:    func(text string) { send("status", map[string]string{"text": text}) },
+		OnDelta:     func(chunk string) { send("delta", map[string]string{"text": scrub(chunk)}) },
+		OnReasoning: func(text string) { send("reasoning", map[string]string{"text": scrub(text)}) },
+		OnStatus:    func(text string) { send("status", map[string]string{"text": scrub(text)}) },
 	}
 	// Carry the bound session's roster: a thread continued from an embedding
 	// client must be bound by the same team pick the console and REPL honor.
@@ -302,17 +400,29 @@ func (s *rpcServer) handleAsk(req *rpcRequest) {
 		agents = sess.Team
 	}
 	out, err := engine.AskTurnsScoped(ctx, history, p.Prompt, askengine.AskScope{
-		PersonalMemory: true,
+		// External RPC embedders default to PersonalMemory=false per
+		// security-brain-and-clients.md section 1.4 unless explicitly requested.
+		PersonalMemory: p.IncludePersonalMemory,
 		WorkDir:        workDir,
 		SessionID:      sessID(sess),
 		Agents:         agents,
 		AmbientProject: true,
 	}, p.Authorize, cb)
+	if err == nil && out != nil && redact != nil {
+		out.Answer = scrub(out.Answer)
+		out.Stdout = scrub(out.Stdout)
+		out.Stderr = scrub(out.Stderr)
+		out.Report = scrub(out.Report)
+		out.Note = scrub(out.Note)
+		out.Question = scrub(out.Question)
+		out.Warning = scrub(out.Warning)
+	}
 	if err != nil {
+		safeErr := security.Redact(err.Error())
 		if sess != nil {
-			_, _ = s.store.AppendTurn(sess.ID, sessions.Turn{Role: "assistant", Text: "⚠ " + err.Error(), Kind: "error"})
+			_, _ = s.store.AppendTurn(sess.ID, sessions.Turn{Role: "assistant", Text: "⚠ " + safeErr, Kind: "error"})
 		}
-		s.replyError(req.ID, err.Error())
+		s.replyError(req.ID, safeErr)
 		return
 	}
 	if sess != nil {
@@ -340,7 +450,7 @@ func (s *rpcServer) reply(id json.RawMessage, result any) {
 }
 
 func (s *rpcServer) replyError(id json.RawMessage, msg string) {
-	s.write(map[string]any{"id": id, "error": map[string]string{"message": msg}})
+	s.write(map[string]any{"id": id, "error": map[string]string{"message": security.Redact(msg)}})
 }
 
 func (s *rpcServer) event(id json.RawMessage, name string, data any) {

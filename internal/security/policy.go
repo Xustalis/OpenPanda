@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -63,22 +64,31 @@ var (
 	basePolicy = Policy{Mode: ModeOff, AllowNetwork: true}
 )
 
+func clonePolicy(p Policy) Policy {
+	p.WritablePaths = slices.Clone(p.WritablePaths)
+	p.WritableFiles = slices.Clone(p.WritableFiles)
+	p.DenyReadPaths = slices.Clone(p.DenyReadPaths)
+	p.DenyWritePaths = slices.Clone(p.DenyWritePaths)
+	return p
+}
+
 // SetBasePolicy installs the deployer-level sandbox settings every ApplyPolicy
 // call starts from. Called once during daemon wiring.
 func SetBasePolicy(p Policy) {
 	if p.Mode != ModeStandard && p.Mode != ModeStrict {
 		p.Mode = ModeOff
 	}
+	p = clonePolicy(p)
 	policyMu.Lock()
 	basePolicy = p
 	policyMu.Unlock()
 }
 
-// BasePolicy returns a copy of the configured base policy.
+// BasePolicy returns a deep copy of the configured base policy.
 func BasePolicy() Policy {
 	policyMu.RLock()
 	defer policyMu.RUnlock()
-	return basePolicy
+	return clonePolicy(basePolicy)
 }
 
 // DefaultPolicy derives the launch policy for a subprocess whose working

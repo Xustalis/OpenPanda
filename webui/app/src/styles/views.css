@@ -39,4 +39,7 @@
 @import './views/model-registry-settings.css';
 @import './views/settings-detail.css';
 @import './views/memory-page.css';
+@import './views/living-partner.css';
+@import './views/channels.css';
+@import './views/memory-journal.css';
 @import './views/settings-responsive.css';

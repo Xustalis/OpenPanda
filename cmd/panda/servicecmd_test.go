@@ -84,6 +84,26 @@ func TestRenderWindowsWrapper(t *testing.T) {
 	if !strings.Contains(out, `>> "/Users/me/Library/Logs/OpenPanda/web.log" 2>&1`) {
 		t.Fatalf("wrapper redirect wrong:\n%s", out)
 	}
+
+	special := testServiceSpec()
+	special.Exe = `C:\Users\100%me\"bin\panda.exe`
+	special.LogPath = "C:\\Logs\\%TEMP%\\web.log\r\necho pwned"
+	esc := string(renderWindowsWrapper(special))
+	// Check that neither raw single-% expansion nor newline injection survives;
+	// doubled %%TEMP%% and %%me are intentional, so strip %% before checking %.
+	if strings.Contains(strings.ReplaceAll(esc, "%%", ""), "%") || strings.Contains(esc, "\r\necho pwned") || strings.Contains(esc, "\necho pwned") {
+		t.Fatalf("unescaped batch metacharacters in wrapper:\n%s", esc)
+	}
+	if !strings.Contains(esc, `"C:\Users\100%%me\bin\panda.exe"`) || !strings.Contains(esc, `%%TEMP%%`) {
+		t.Fatalf("expected doubled %% and stripped embedded quotes in wrapper:\n%s", esc)
+	}
+}
+
+func TestSystemdQuotePathEscapesSpecifiersAndVars(t *testing.T) {
+	got := systemdQuotePath(`/opt/%i/$HOME/bin`)
+	if got != `"/opt/%%i/$$HOME/bin"` {
+		t.Fatalf("systemdQuotePath = %q, want %q", got, `"/opt/%%i/$$HOME/bin"`)
+	}
 }
 
 // A service restart re-runs `panda web`, so the token must survive on disk;

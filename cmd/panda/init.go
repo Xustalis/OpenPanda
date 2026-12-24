@@ -168,6 +168,13 @@ func runInit(args []string) {
 	// keep leaking the secret inside to group/other readers.
 	_ = os.Chmod(target, 0o600)
 	fmt.Println(i18n.Tf(loc, "init.config.written", "path", target))
+	// The default reaches the LAN — the first thing a second device needs,
+	// and the one fact about a new node a person should not have to learn by
+	// reading config.yaml. Said where the file is named; a preserved or chosen
+	// mode other than lan is the operator's own and needs no announcement.
+	if def.Network.Exposure() == config.ExposureLAN {
+		fmt.Println(i18n.T(loc, "init.exposure.lan"))
+	}
 
 	// Capability card next to the config unless the user named one.
 	cardOut := *cardPath

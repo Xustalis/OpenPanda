@@ -144,6 +144,10 @@ func progressNote(loc i18n.Locale, p askengine.Progress) string {
 		} else {
 			note = i18n.T(loc, "cli.progress.offline")
 		}
+	case askengine.ProgressClarify:
+		// The clarify choice card is the UI; keep its header without adding
+		// extra status wording (pinned by TestProgressClarifyUsesHeaderFallback).
+		note = p.Name
 	default:
 		note = p.Name
 	}

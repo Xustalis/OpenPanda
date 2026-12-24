@@ -19,6 +19,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodeidentity"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 	"github.com/Xustalis/OpenPanda/internal/version"
 )
 
@@ -77,6 +78,9 @@ type askResult struct {
 	// Answer; the structured set lets a card render the options.
 	NeedsClarification bool               `json:"needs_clarification,omitempty"`
 	Clarification      *entry.ClarifySpec `json:"clarification,omitempty"`
+	// Intelligence holds compact, privacy-safe, display-only attribution for
+	// an assistant reply (recalled memories, context counts, route rationale).
+	Intelligence *sessions.TurnIntelligence `json:"intelligence,omitempty"`
 	// Warning is a non-fatal advisory the surface should show alongside the
 	// result — currently the "queued work with no consumer to drain this
 	// store" notice, which distinguishes parked work from dispatched work.
@@ -121,6 +125,7 @@ func planResultOf(out *askengine.Result) askResult {
 		Warning:            out.Warning,
 		NeedsClarification: out.NeedsClarification,
 		Clarification:      out.Clarification,
+		Intelligence:       out.Intelligence,
 	}
 	if out.NeedsApproval && out.Approval != nil {
 		res.NeedsApproval = true
@@ -464,4 +469,24 @@ func (h *handler) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, chars := h.projectMemorySize(p.Name)
 	writeJSON(w, projectView{Project: p, Active: enter, Entries: entries, Chars: chars})
+}
+
+// registerPrivacyRoutes adds the egress-privacy and device-session routes to a
+// panel mux. New() calls this for every panel; the device-session gate itself
+// is only installed when Deps.RequireDeviceAuth is set (non-loopback binds).
+func (h *handler) registerPrivacyRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/privacy/egress", h.privacySummary)
+	mux.HandleFunc("POST /api/privacy/pause", h.privacySetPause)
+	mux.HandleFunc("POST /api/privacy/tier", h.privacySetTier)
+	mux.HandleFunc("GET /api/devices", h.listDevices)
+	mux.HandleFunc("POST /api/devices/pair", h.createDevicePair)
+	mux.HandleFunc("POST /api/devices/pair/claim", h.claimDevicePair)
+	mux.HandleFunc("POST /api/devices/{id}/revoke", h.revokeDevice)
+}
+
+// deviceAuthHandler wraps the panel's protected handler with the per-device
+// session gate. It runs after the Bearer check: a non-loopback request must
+// also carry a live X-Device-Token; loopback requests pass unchanged.
+func (h *handler) deviceAuthHandler(next http.Handler) http.Handler {
+	return h.deviceSessionGate(next)
 }

@@ -91,6 +91,13 @@ type Core struct {
 	// daily feeds the Dreaming engine with a line per completed task. Nil
 	// disables daily logging.
 	daily *memory.Daily
+	// postTaskCompleter resolves the model used for post-task lesson
+	// distillation; nil falls back to the supervisor model.
+	postTaskCompleter func() memory.PromptCompleter
+	// postTaskAllow gates background post-task LLM distillation behind TempoGate
+	// so tempo=off produces zero background model calls.
+	postTaskAllow func() bool
+	postTaskWG    sync.WaitGroup
 	// skills supplies progressive skill loading into agent execution context
 	// (docs/design/execution-and-defense.md). Nil disables skill injection.
 	skills *skills.Store
@@ -239,6 +246,10 @@ type Core struct {
 	// mesh counts the cross-network plane's traffic (meshmetrics.go): relay
 	// bytes, directory rows exchanged, punch and dial_check outcomes.
 	mesh meshCounters
+
+	// memSync guards v0.2.0 cross-subnet personal memory and Open Vault
+	// replication state over the P2P mesh (memsync.go).
+	memSync memSyncState
 
 	// att holds the contact-point bindings for pair-over-transit (P4b):
 	// stable identity → unauthenticated joiner conn, in attclients.go.
@@ -547,13 +558,6 @@ type Core struct {
 	// task waits in queued for any scheduler instance to pick it up).
 	queueSched *queue.Scheduler
 
-	// progressMu + lastProgress throttle EvProgress recordings across ALL
-	// concurrently running tasks: they are one shared limiter, deliberately —
-	// progress events are a convenience view, not per-task state, and a node
-	// running several agents must not multiply its event writes.
-	progressMu   sync.Mutex
-	lastProgress time.Time
-
 	// outboxFlushing marks peers whose outbox flush is currently running so
 	// the monitor tick's sweep cannot stack a second flush on top of it.
 	// Guarded by mu.
@@ -738,6 +742,10 @@ func NewCore(db *sql.DB, nodeID string, card ledger.Card, tier int, logger *slog
 		// is non-mutating (Blocked, not Allow), so ranking never spends a
 		// half-open trial slot on an agent that may not run.
 		c.router.SetAgentBlocked(func(name string) bool { return c.breaker.Blocked("agent:" + name) })
+		if db != nil {
+			c.router.SetBriefCompiler(commander.NewBriefCompiler(memory.NewLongTermStore(db)).WithAuditDB(db))
+			c.router.SetAgentEmpirical(empiricalAgentMultiplier(db))
+		}
 	}
 	// P2-9: hand the task store and the audit log this node's identity so
 	// every event and high-risk record they write carries the Ed25519

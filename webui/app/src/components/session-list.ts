@@ -94,13 +94,19 @@ export function threadMark(s: Session, seen: Record<string, string>): ThreadOutc
   return seen[s.id] === threadMarkKey(s) ? '' : outcome
 }
 
+/** Return the permanently pinned primary_partner session if present. */
+export function findPartnerSession(list: Session[]): Session | null {
+  return list.find((s) => s.kind === 'primary_partner') ?? null
+}
+
 /** History grouped by working directory, in the order the rail — now the
  *  sidebar — shows it: a session with no project leads, then project groups
- *  ordered by the newest thread inside each. The grouping is what answers
- *  "what did I do in panda-w?" without a filter control. */
+ *  ordered by the newest thread inside each. The permanently pinned
+ *  primary_partner window is excluded so it never falls into "未归属项目". */
 export function groupSessions(ordered: Session[]): Array<[string, Session[]]> {
   const groups = new Map<string, Session[]>()
   for (const s of ordered) {
+    if (s.kind === 'primary_partner') continue
     const key = s.project || ''
     const list = groups.get(key)
     if (list) list.push(s)

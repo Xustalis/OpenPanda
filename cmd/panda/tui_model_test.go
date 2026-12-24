@@ -691,16 +691,17 @@ func TestTUIMouseClickActions(t *testing.T) {
 		}
 	}
 
-	// 3. modeAsking: clicking Thought button (X=55, Y=38) toggles expandThought
+	// 3. modeAsking: clicking slot 2 matches hintKeys() — Drop when queue is non-empty,
+	//    Inject when queue is empty (no longer toggles expandThought).
 	{
 		m := newTestTUI(t)
 		m = step(m, tea.WindowSizeMsg{Width: 100, Height: 40})
 		m.mode = modeAsking
-		m.expandThought = false
+		m.pendingInputs = []string{"queued one", "queued two"}
 
 		buttons := m.askingButtonRects()
 		if len(buttons) != 3 || buttons[2].w == 0 {
-			t.Fatalf("thought button has no rendered hitbox: %+v", buttons)
+			t.Fatalf("drop button has no rendered hitbox: %+v", buttons)
 		}
 		mouseMsg := tea.MouseMsg{
 			X:      buttons[2].x + buttons[2].w/2,
@@ -710,10 +711,10 @@ func TestTUIMouseClickActions(t *testing.T) {
 		}
 		next, _ := m.Update(mouseMsg)
 		got := next.(tuiModel)
-		if !got.expandThought {
-			t.Fatal("clicking thought button should expand thought")
+		if len(got.pendingInputs) != 1 || got.pendingInputs[0] != "queued one" {
+			t.Fatalf("clicking drop button should retract last queued item: %+v", got.pendingInputs)
 		}
-		// Subsequent mouse release must NOT toggle thought back:
+		// Subsequent mouse release must NOT drop another item:
 		releaseMsg := tea.MouseMsg{
 			X:      buttons[2].x + buttons[2].w/2,
 			Y:      buttons[2].y,
@@ -722,8 +723,37 @@ func TestTUIMouseClickActions(t *testing.T) {
 		}
 		next2, _ := got.Update(releaseMsg)
 		got2 := next2.(tuiModel)
-		if !got2.expandThought {
-			t.Fatal("mouse release must not revert thought toggle")
+		if len(got2.pendingInputs) != 1 {
+			t.Fatalf("mouse release must not drop another queued item: %+v", got2.pendingInputs)
+		}
+	}
+	{
+		m := newTestTUI(t)
+		m = step(m, tea.WindowSizeMsg{Width: 100, Height: 40})
+		m.mode = modeAsking
+		m.stream = &askStream{cancel: func() {}, dropped: make(chan struct{}), events: make(chan tea.Msg, 4)}
+		origStream := m.stream
+		m.ta.SetValue("urgent fix")
+
+		buttons := m.askingButtonRects()
+		if len(buttons) != 3 || buttons[2].w == 0 {
+			t.Fatalf("inject button has no rendered hitbox: %+v", buttons)
+		}
+		next, cmd := m.Update(tea.MouseMsg{
+			X:      buttons[2].x + buttons[2].w/2,
+			Y:      buttons[2].y,
+			Action: tea.MouseActionPress,
+			Button: tea.MouseButtonLeft,
+		})
+		got := next.(tuiModel)
+		if !origStream.detached || got.stream != nil || got.mode != modeIdle {
+			t.Fatalf("clicking inject button should interrupt the live stream and drain draft: detached=%v stream=%v mode=%v", origStream.detached, got.stream, got.mode)
+		}
+		if got.ta.Value() != "" || cmd == nil {
+			t.Fatalf("inject should clear input box and emit cmds: ta=%q cmd=%v", got.ta.Value(), cmd)
+		}
+		if got.expandThought {
+			t.Fatal("clicking inject button must not toggle expandThought")
 		}
 	}
 

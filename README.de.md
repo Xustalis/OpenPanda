@@ -90,7 +90,7 @@ Ein zweites Gerät im Netzwerk koppeln:
 panda pair <peer-address>   # Kurzcode auf Gerät B mit `panda pair confirm` bestätigen
 ```
 
-Aus dem Quellcode: `git clone` und `make build` (Go ≥ 1.26.11, ohne CGO). Update an Ort und Stelle: `panda update`.
+Aus dem Quellcode: `git clone` und `make build` (Go ≥ 1.26.12, ohne CGO). Update an Ort und Stelle: `panda update`.
 
 ---
 
@@ -111,6 +111,10 @@ Aus dem Quellcode: `git clone` und `make build` (Go ≥ 1.26.11, ohne CGO). Upda
 
 ### Speicher, Skills & Oberflächen
 - **Zweischicht-Speicher & lernende Skills** — trennt Benutzerpräferenzen (`USER.md`) von Projektfakten (`MEMORY.md`), mit Session-Bäumen (`/fork`), Auto-Kompaktierung und `SKILL.md`-Playbooks (`panda skill hub`).
+- **Kuratierte Speicherebenen** — was Panda über dich, über sich selbst, über die Welt und über jedes Projekt weiß, liegt als lesbares Markdown in einem Vault; der Konsolidierer ist sein einziger regulärer Schreiber, darunter ist das Ereignisprotokoll die Wahrheit.
+- **Hybride Suche** — Vektoren plus BM25 mit Zeitabfall, Wichtigkeit und Vielfalt, dazu Abfrageerweiterung und ein Schritt über den Beziehungsgraphen; keine Stichworttabelle entscheidet etwas.
+- **Autonomes Arbeiten in drei Stufen** — Entwurf, Einreihen oder Ausführen je Zweck, mit eigenem Modell, Budget und Zeitfenster; eine kontaminierte Quelle ist auf isolierte Ausführung begrenzt, und jede Aktion läuft durch denselben Autorisierungskern wie ein Gespräch.
+- **Lebendiger Partner, kausaler Kalender und Peer-Kreis** — jeder Knoten hat Namen und Kurzbeschreibung; ruhiger Partner-Chat, kausale Terminbündel mit Konfliktprüfung und 24-Stunden-Undo, Freigabe vor Weitergabe, Deduplizierung von Erinnerungen und direkte Gruppenchats zwischen mehreren Pandas laufen über das verschlüsselte Mesh, ergänzt durch eine sprachorientierte Mobilansicht.
 - **Flexible Einstiegspunkte** — Bubble-Tea-TUI, Zero-Config-Web-Konsole (Live-SSE, Topologie, Kanban, Web Push), skriptbares CLI (`panda ask`), `panda mcp`-Stdio-Server sowie experimentelles `panda rpc` und `panda voice`.
 
 ---
@@ -181,7 +185,8 @@ Neueste zuerst. Vollständige Hinweise stehen in [CHANGELOG.de.md](CHANGELOG.de.
 
 | Version | Thema |
 |---|---|
-| **v0.1.7** (aktuell) — "Constellation" | Ziele lassen sich über Runden fortsetzen; Pläne erfordern Bestätigung; TaskSync ergänzt Geräteautorisierung und signierte Übergaben (Schema 77). |
+| **v0.2.0** — "Cynosure" | Kuratierte Speicherebenen mit Herkunfts-Gate, autonomer Zeitplan (Standard `tempo: light`) & stiller Posteingang, Living Partner, Peer-Kreis & Gruppen, überarbeitete Konsole (Schema 105). |
+| **v0.1.7** — "Constellation" | Ziele lassen sich über Runden fortsetzen; Pläne erfordern Bestätigung; TaskSync ergänzt Geräteautorisierung und signierte Übergaben (Schema 77). |
 | **v0.1.6** — "Constellation" | Ehrliche Abschluss- und Wiederherstellungs-Integrität, Stufenverträge, kritischer Pfad, Claude-Code-Relay-Erkennung, harte Gerätebindung, vereinte Konsole, Go 1.26.11. |
 | **v0.1.5** — "Constellation" | Einheitlicher Schalter `network.exposure_mode` (Standard loopback), Kennzeichnung `verification: unverified`, lokaler Schnellpfad, Live-Agentenkonfiguration, neunseitige Website. |
 | **v0.1.4** — "Constellation" | Deterministischer Workspace-Scout, evidenzbasierte Abschlussprüfung, strukturierte Rückfragen, angedockte Seitenansichten, Benutzerdienst, Lifecycle-Hooks. |

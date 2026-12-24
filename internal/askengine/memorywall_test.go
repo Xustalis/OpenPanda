@@ -25,14 +25,15 @@ import (
 // Personal memory follows the trusted owner entry, independently of cwd.
 // Non-owner asks remain isolated even when they do not name a project.
 func TestAskTurnsMemoryWall(t *testing.T) {
-	// One Hermes store holding one deliberately recognizable profile fact.
+	// One Vault holding one deliberately recognizable user directive.
 	root := t.TempDir()
-	hermes := memory.NewHermes(root)
-	profile := filepath.Join(root, "USER.md")
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	hermes := memory.NewHermes(filepath.Join(root, "memory"))
+	vault := memory.NewVault(filepath.Join(root, "vault"))
+	if err := vault.EnsureScaffold(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(profile, []byte("- 用户喜欢暗色主题\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "vault", "profile", "USER.md"),
+		[]byte("- 用户喜欢暗色主题 <!-- subject:user key:preference.theme status:active -->\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -60,6 +61,7 @@ func TestAskTurnsMemoryWall(t *testing.T) {
 		cfg:      &config.Config{},
 		injector: memory.NewInjector(hermes, nil),
 	}
+	e.cfg.Storage.MemoryPath = filepath.Join(root, "MEMORY.md")
 	e.registry = buildToolRegistry(e, hermes, nil, nil)
 	// AskTurns reads the capability directory (ledger.Query); give it a real
 	// (empty) SQLite store so the query succeeds with no devices.
@@ -68,6 +70,9 @@ func TestAskTurnsMemoryWall(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := storage.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
 	e.db = db
 	e.client.Store(client)
 

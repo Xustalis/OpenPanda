@@ -12,11 +12,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/Xustalis/OpenPanda/internal/mcpserve"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/taskflow"
 	"github.com/Xustalis/OpenPanda/internal/taskhub"
 	"github.com/google/uuid"
@@ -149,13 +149,11 @@ func (d *selfToolsDeps) toolWorkList(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return "", err
 	}
-	offset := 0
-	if raw, ok := args["offset"]; ok {
-		offset, err = strconv.Atoi(fmt.Sprint(raw))
-		if err != nil || offset < 0 {
-			return "", errors.New("invalid task offset")
-		}
+	parsedOffset, err := childIntegerArg(args, "offset", 0, 1<<31-1)
+	if err != nil {
+		return "", errors.New("invalid task offset")
 	}
+	offset := int(parsedOffset)
 	out := []map[string]any{}
 	total := 0
 	for _, t := range tasks {
@@ -310,19 +308,17 @@ func (d *selfToolsDeps) toolWorkResult(ctx context.Context, args map[string]any)
 	if err != nil {
 		return "", err
 	}
+	b = []byte(security.NewRedactionSession().SanitizeOutbound(string(b)))
 	hash := sha256.Sum256(b)
 	digest := hex.EncodeToString(hash[:])
 	if expected := mcpserve.Arg(args, "sha256"); expected != "" && expected != digest {
 		return "", errors.New("business result changed; restart from offset zero")
 	}
-	offset := 0
-	if raw, ok := args["offset"]; ok {
-		parsed, err := strconv.Atoi(fmt.Sprint(raw))
-		if err != nil {
-			return "", errors.New("invalid result offset")
-		}
-		offset = parsed
+	parsedOffset, err := childIntegerArg(args, "offset", 0, 1<<31-1)
+	if err != nil {
+		return "", errors.New("invalid result offset")
 	}
+	offset := int(parsedOffset)
 	if offset < 0 || offset > len(b) || offset < len(b) && !utf8.RuneStart(b[offset]) {
 		return "", errors.New("invalid result offset")
 	}

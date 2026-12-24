@@ -48,9 +48,11 @@ type Mutate func(fn func(*config.Config) error) error
 
 // RepairOptions carries the one decision a repair cannot make for the user.
 type RepairOptions struct {
-	// Exposure is the mode written for a legacy-exposure finding: loopback
-	// (default) or lan. Public is deliberately not offered — declaring a
-	// public bind is an operator decision with credentials attached.
+	// Exposure is the mode written for a legacy-exposure finding: loopback or
+	// lan, defaulting to lan — the default a fresh install gets, and the one
+	// that leaves the mesh where the wide legacy bind already had it. Public
+	// is deliberately not offered — declaring a public bind is an operator
+	// decision with credentials attached.
 	Exposure string
 	Mutate   Mutate
 }
@@ -104,6 +106,7 @@ func Repair(checks []Check, configPath string, keys []string, opts RepairOptions
 // branch reports through the same two helpers so no path can return a result
 // with an empty message.
 func applyFix(c Check, configPath string, opts RepairOptions) RepairResult {
+	resolvedPath := config.ResolvePath(configPath)
 	res := RepairResult{Key: c.Key, Fix: c.Fix}
 	ok := func(key string, pairs ...string) RepairResult {
 		res.OK, res.Msg, res.Pairs = true, key, pairs
@@ -150,7 +153,7 @@ func applyFix(c Check, configPath string, opts RepairOptions) RepairResult {
 			if err != nil {
 				return err
 			}
-			if err := config.UpdateNetworkSection(configPath, config.NetworkConfig{SharedSecret: secret}); err != nil {
+			if err := config.UpdateNetworkSection(resolvedPath, config.NetworkConfig{SharedSecret: secret}); err != nil {
 				return err
 			}
 			cfg.Network.SharedSecret = secret
@@ -165,12 +168,12 @@ func applyFix(c Check, configPath string, opts RepairOptions) RepairResult {
 			return fail("doctor.fix.failed", "err", err.Error())
 		}
 		res.Restart = true
-		return ok("doctor.fix.secret.ok", "path", config.ResolvePath(configPath))
+		return ok("doctor.fix.secret.ok", "path", resolvedPath)
 
 	case FixExposure:
 		mode := strings.ToLower(strings.TrimSpace(opts.Exposure))
 		if mode == "" {
-			mode = config.ExposureLoopback
+			mode = config.ExposureLAN
 		}
 		if mode != config.ExposureLoopback && mode != config.ExposureLAN {
 			return fail("doctor.fix.exposure.invalid", "mode", mode)
@@ -217,7 +220,7 @@ func applyFix(c Check, configPath string, opts RepairOptions) RepairResult {
 					next.PanelAddr = config.LoopbackAddr(n.PanelAddr, "7840")
 				}
 			}
-			if err := config.UpdateNetworkSection(configPath, next); err != nil {
+			if err := config.UpdateNetworkSection(resolvedPath, next); err != nil {
 				return err
 			}
 			cfg.Network.ExposureMode = next.ExposureMode
@@ -245,7 +248,7 @@ func applyFix(c Check, configPath string, opts RepairOptions) RepairResult {
 		}
 		days := config.DefaultTaskRetentionDays
 		err := opts.Mutate(func(cfg *config.Config) error {
-			if err := config.UpdateSectionFieldInt(configPath, []string{"storage"}, "task_retention_days", days); err != nil {
+			if err := config.UpdateSectionFieldInt(resolvedPath, []string{"storage"}, "task_retention_days", days); err != nil {
 				return err
 			}
 			d := days
@@ -319,6 +322,11 @@ func hasMeshHistory(cfg *config.Config) bool {
 // the manifest move: a stale __pycache__ from another interpreter is worse
 // than none, and anything else in the tree is not an adapter.
 func copyAdapterScripts(src, dst string) (int, error) {
+	if srcInfo, err := os.Stat(src); err == nil {
+		if dstInfo, err := os.Stat(dst); err == nil && os.SameFile(srcInfo, dstInfo) {
+			return 0, fmt.Errorf("doctor: adapter source and target are the same directory (%s)", src)
+		}
+	}
 	if filepath.Clean(src) == filepath.Clean(dst) {
 		return 0, fmt.Errorf("doctor: adapter source and target are the same directory (%s)", src)
 	}
@@ -343,7 +351,7 @@ func copyAdapterScripts(src, dst string) (int, error) {
 		if info, ierr := e.Info(); ierr == nil {
 			perm = info.Mode().Perm()
 		}
-		if err := os.WriteFile(filepath.Join(dst, name), data, perm); err != nil {
+		if err := writeFileAtomic(filepath.Join(dst, name), data, perm); err != nil {
 			return n, err
 		}
 		n++
@@ -352,4 +360,35 @@ func copyAdapterScripts(src, dst string) (int, error) {
 		return 0, fmt.Errorf("doctor: no adapter scripts in %s", src)
 	}
 	return n, nil
+}
+
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

@@ -156,32 +156,38 @@ trust model, not a patch), the following are mandatory:
    long-term external exposure configure a stable token or a TLS reverse
    proxy. Do not paste auto-login URLs containing the token into chat or
    ticketing systems.
-5. **A new install listens on loopback only; widening it is an explicit
-   act.** With `network.exposure_mode: loopback` (the default) the bus, the
-   console and the UDP datagram plane all bind `127.0.0.1`, and LAN discovery
-   is off. Only `lan` or `public` makes the bus reachable — the datagram plane
-   and discovery open with it, and a daemon also generates a `shared_secret`
-   and persists it into `config.yaml` at first boot, so the listener always
-   starts: an unset secret does not keep the node local. An unknown device can
-   open the port and learn the node exists, but cannot pass the HMAC
-   membership check or submit a task. Holding that secret is membership, and
-   the default trust tier is `mesh`: delegates are accepted automatically,
-   which is remote execution. A config written before 0.1.5 that declared its
-   own binds resolves to `legacy` and keeps them. On a host with a public IP,
-   follow "Public-host deployment" below.
+5. **A new install is reachable from its LAN; the boundary is the secret,
+   not the port.** `network.exposure_mode` defaults to `lan`: the bus binds
+   `0.0.0.0:7836`, the UDP datagram plane follows it on every interface, LAN
+   discovery binds `:7837` — devices on the same network can discover and pair
+   with the node out of the box — and the console stays on `127.0.0.1`. A
+   daemon generates a `shared_secret` and persists it into `config.yaml` at
+   first boot, so the listener always starts: an unset secret does not keep
+   the node local. An unknown device can open the port, learn the node exists
+   and read its discovery beacons (node id, address, version and public key —
+   never a credential), but cannot pass the HMAC membership check or submit a
+   task. Holding that secret is membership, and the default trust tier is
+   `mesh`: delegates are accepted automatically, which is remote execution. To
+   keep a node entirely to itself set `loopback`: bus, console and UDP plane
+   back on `127.0.0.1`, discovery off. Existing configs are not rewritten: the
+   `loopback` `panda init` wrote for 0.1.5–0.1.7 stays loopback, and a config
+   written before 0.1.5 that declared its own binds resolves to `legacy` and
+   keeps them. On a host with a public IP `0.0.0.0` is a public bind: follow
+   "Public-host deployment" below.
 
 ## Public-host deployment
 
 `network.exposure_mode` is the single switch for who may reach this machine:
-`loopback` (the default for new installs — every listener bound to loopback),
-`lan` (bus reachable on the private network, console stays on loopback),
-`public` (reachable from a public interface; requires a stable `shared_secret`
-and `panel_token`, disables discovery and refuses cleartext dials) and
-`legacy` (keeps the pre-0.1.5 binds exactly as written). Load rewrites
-`listen_addr` / `panel_addr` / `udp_listen` / `discovery_*` from it, so
-`panda doctor` reports the addresses actually bound. A config that already
-declared one of those binds is treated as `legacy`, so upgrading never moves an
-existing node's sockets.
+`loopback` (every listener bound to loopback, discovery off), `lan` (the
+default for new installs — bus reachable on the private network, discovery on,
+console stays on loopback), `public` (reachable from a public interface;
+requires a stable `shared_secret` and `panel_token`, disables discovery and
+refuses cleartext dials) and `legacy` (keeps the pre-0.1.5 binds exactly as
+written). Load rewrites `listen_addr` / `panel_addr` / `udp_listen` /
+`discovery_*` from it, so `panda doctor` reports the addresses actually bound.
+A config that already states a mode, or declared one of those binds, keeps
+what it says (the latter as `legacy`), so upgrading never moves an existing
+node's sockets.
 
 `panel_addr` defaults to `127.0.0.1:7840`, so the console itself is not
 reachable; the bus, UDP plane and LAN discovery are. `--lan` and

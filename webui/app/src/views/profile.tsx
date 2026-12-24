@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useMemo, useState } from 'preact/hooks'
+import { useEffect, useMemo, useState } from 'preact/hooks'
 import {
   api,
   displayVersion,
@@ -104,8 +104,65 @@ export function ProfileView() {
 /** Who this node is: the same name the sidebar chip shows, plus the machine
  *  facts that used to be buried two levels deep in Settings → System. */
 function IdentityCard({ self }: { self: SelfInfo }) {
-  const name = self.node_name || self.hostname || '—'
+  const [displayName, setDisplayName] = useState('Panda')
+  const [bio, setBio] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [generating, setGenerating] = useState(false)
+  const [agentMeta, setAgentMeta] = useState<{ stage?: string; turns?: number; intents?: number; commitments?: number }>({})
+
+  useEffect(() => {
+    let alive = true
+    api.nodeProfile()
+      .then((res) => {
+        if (!alive) return
+        if (res.profile?.display_name) setDisplayName(res.profile.display_name)
+        setBio(res.profile?.bio ?? '')
+      })
+      .catch(() => {})
+    api.assistantPulse()
+      .then((p) => {
+        if (!alive) return
+        setAgentMeta({
+          stage: p.relationship_stage,
+          turns: p.turn_count,
+          intents: (p.intents ?? []).filter((it) => it.status === 'active' || it.status === 'advancing').length,
+          commitments: (p.commitments ?? []).length,
+        })
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [])
+
+  const name = displayName.trim() || self.node_name || self.hostname || 'Panda'
   const initial = name.slice(0, 1).toUpperCase()
+
+  async function saveCard() {
+    setSaving(true)
+    try {
+      const res = await api.saveNodeProfile({ display_name: displayName, bio })
+      setDisplayName(res.profile.display_name)
+      setBio(res.profile.bio)
+      toast(t('inbox.saved'), 'success')
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function autoBio() {
+    if (generating) return
+    setGenerating(true)
+    try {
+      const res = await api.generateNodeBio()
+      if (res.bio) setBio(res.bio)
+    } catch (err) {
+      toastError(err)
+    } finally {
+      setGenerating(false)
+    }
+  }
+
   return (
     <section class="card profile-identity">
       <div class="profile-head">
@@ -114,12 +171,40 @@ function IdentityCard({ self }: { self: SelfInfo }) {
         </span>
         <div class="profile-id">
           <span class="profile-name">{name}</span>
-          <span class="profile-host mono">{self.hostname}</span>
+          <span class="profile-host">{bio || self.hostname}</span>
         </div>
         <span class={`profile-state${isSelfNodeUp(self) ? ' on' : ''}`}>
           <span class="profile-state-dot" aria-hidden="true" />
           {t(isSelfNodeUp(self) ? 'profile.state.running' : 'profile.state.stopped')}
         </span>
+      </div>
+      <div class="profile-identity-editor">
+        <div class="profile-identity-fields">
+          <input
+            type="text"
+            class="input"
+            value={displayName}
+            aria-label={t('partner.displayName')}
+            placeholder={t('partner.displayName')}
+            onInput={(e) => setDisplayName((e.target as HTMLInputElement).value)}
+          />
+          <input
+            type="text"
+            class="input"
+            value={bio}
+            aria-label={t('partner.bio')}
+            placeholder={t('partner.bioPlaceholder')}
+            onInput={(e) => setBio((e.target as HTMLInputElement).value)}
+          />
+        </div>
+        <div class="profile-identity-actions">
+          <button type="button" class="btn small" disabled={generating || saving} onClick={() => void autoBio()}>
+            {t('partner.generateBio')}
+          </button>
+          <button type="button" class="btn small primary" disabled={saving} onClick={() => void saveCard()}>
+            {saving ? t('memory.saving') : t('partner.saveCard')}
+          </button>
+        </div>
       </div>
       <dl class="profile-facts">
         <div>
@@ -154,6 +239,24 @@ function IdentityCard({ self }: { self: SelfInfo }) {
             <dd class="mono profile-node-id" title={self.node_id}>
               {self.node_id}
             </dd>
+          </div>
+        )}
+        {agentMeta.stage && (
+          <div>
+            <dt>{t('profile.fact.relationship')}</dt>
+            <dd>{t(`autonomy.stage.${agentMeta.stage}`, agentMeta.stage)}{agentMeta.turns ? ` · ${agentMeta.turns}` : ''}</dd>
+          </div>
+        )}
+        {!!agentMeta.intents && (
+          <div>
+            <dt>{t('profile.fact.campaigns')}</dt>
+            <dd class="mono">{agentMeta.intents}</dd>
+          </div>
+        )}
+        {!!agentMeta.commitments && (
+          <div>
+            <dt>{t('nav.commitments')}</dt>
+            <dd class="mono">{agentMeta.commitments}</dd>
           </div>
         )}
       </dl>
@@ -319,7 +422,7 @@ function UsageCard({ stats, error }: { stats: StatsInfo | null; error: string | 
             {week.map((cell) => {
               if (cell.future) return <div class="heat-cell future" key={cell.date} />
               const day = heat?.byDay.get(cell.date)
-              const count = day ? day.messages + day.tasks : 0
+              const count = day ? (day.messages + day.tasks || (day.sessions > 0 || day.tokens > 0 ? 1 : 0)) : 0
               const level = heatLevel(count, heat?.max ?? 0)
               const shade = heatShade(level)
               return (
@@ -408,7 +511,8 @@ function heatWindow(stats: StatsInfo, weeks: { date: string }[][]) {
     if (start && d.date < start) continue
     if (end && d.date > end) continue
     byDay.set(d.date, d)
-    max = Math.max(max, d.messages + d.tasks)
+    const count = d.messages + d.tasks || (d.sessions > 0 || d.tokens > 0 ? 1 : 0)
+    max = Math.max(max, count)
   }
   return { byDay, max }
 }

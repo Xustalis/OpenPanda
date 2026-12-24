@@ -737,6 +737,12 @@
 }
 
 @media (max-width: 720px) {
+  .settings-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    height: min(780px, calc(100dvh - 16px));
+    max-height: calc(100dvh - 16px);
+  }
   .settings-shell {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
@@ -745,18 +751,30 @@
     flex-direction: row;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+    max-width: 100%;
     padding: 8px;
     border-right: 0;
     border-bottom: 1px solid var(--border-soft);
-    overflow-x: auto;
+    overflow: hidden;
   }
   .settings-search {
     width: 150px;
   }
   .settings-nav {
     flex-direction: row;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     gap: 4px;
     padding-bottom: 0;
+  }
+  .settings-nav::-webkit-scrollbar {
+    display: none;
   }
   .settings-nav-group {
     flex-direction: row;
@@ -767,10 +785,14 @@
   }
   .settings-nav-item {
     width: auto;
+    flex: none;
     white-space: nowrap;
   }
+  .settings-pane {
+    min-width: 0;
+  }
   .settings-pane-body {
-    padding: 0 16px 24px;
+    padding: 14px 16px 24px;
   }
   .settings-dialog .settings-card > .field-group {
     grid-template-columns: minmax(0, 1fr);
@@ -811,9 +833,9 @@
    below). */
 .settings-pane-title { letter-spacing: -.025em; }
 @media (max-width: 720px) {
-  .settings-rail { display: grid; grid-template-columns: minmax(0, 1fr); overflow: visible; }
-  .settings-search { width: auto; }
-  .settings-nav { overflow-x: auto; align-items: center; }
+  .settings-rail { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; overflow: hidden; }
+  .settings-search { width: auto; min-width: 0; }
+  .settings-nav { width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; align-items: center; }
   .settings-nav-group { flex: none; }
   .settings-nav-item { min-height: 44px; }
 }

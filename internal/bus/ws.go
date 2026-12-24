@@ -86,9 +86,10 @@ func qosForType(typ string) int {
 // ORDER of writes is prioritized. binary marks a data-frame write: the data
 // lanes carry both, and the flag selects the WS opcode at write time.
 type queuedWrite struct {
-	data   []byte
-	binary bool
-	res    chan error
+	data     []byte
+	binary   bool
+	closeMsg bool
+	res      chan error
 }
 
 // Conn wraps one websocket.Conn with a prioritized writer goroutine (the
@@ -283,13 +284,32 @@ func (c *Conn) sessionCipher() cipher.AEAD {
 func (c *Conn) Encrypted() bool { return c.sessionCipher() != nil }
 
 // CloseReason sends a WebSocket close frame carrying a human-readable
-// reason, then closes the socket — the far read loop surfaces it as the
-// close error, so a post-handshake policy refusal is diagnosable instead
-// of a bare EOF that looks like flaky connectivity.
+// reason via the single writer goroutine, then closes the socket — the far
+// read loop surfaces it as the close error, so a post-handshake policy
+// refusal is diagnosable instead of a bare EOF that looks like flaky
+// connectivity.
 func (c *Conn) CloseReason(code int, reason string) {
-	_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
-	_ = c.ws.WriteMessage(websocket.CloseMessage,
-		websocket.FormatCloseMessage(code, reason))
+	m := queuedWrite{
+		data:     websocket.FormatCloseMessage(code, reason),
+		closeMsg: true,
+		res:      make(chan error, 1),
+	}
+	timer := time.NewTimer(writeWait)
+	defer timer.Stop()
+	select {
+	case c.lanes[QoSControl] <- m:
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+		select {
+		case <-m.res:
+		case <-c.done:
+		case <-timer.C:
+		}
+	case <-c.done:
+	case <-timer.C:
+	}
 	_ = c.Close()
 }
 
@@ -373,6 +393,12 @@ func (c *Conn) writeLoop() {
 		_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
 		var err error
 		switch {
+		case m.closeMsg:
+			err = c.ws.WriteMessage(websocket.CloseMessage, m.data)
+			m.res <- err
+			_ = c.ws.Close()
+			c.failQueued()
+			return
 		case m.data == nil:
 			var ping [8]byte
 			c.pingMu.Lock()

@@ -11,6 +11,8 @@ import { ExecutionSteps, ReplyActivity } from '../../components/execution-steps-
 import { taskSteps } from '../../components/execution-steps'
 import { isActiveState } from '../../components/task-activity'
 import { Icon } from '../../components/icons'
+import { TurnMemoryNotes } from '../../components/memory-notes-view'
+import { MessageQuickActions, TurnContextPill } from '../../components/turn-intelligence'
 import { UserFiles } from '../../components/msg-files'
 import { splitReportHead } from '../../components/report-head'
 import { clockStamp, clockTime } from '../../format/time'
@@ -155,6 +157,7 @@ export function ChatStarters({ onPick }: { onPick(text: string): void }) {
  *  fill the composer. The brand mark and fleet strip stay out — the pet is
  *  already standing on the composer — but a blank page gives a first-time
  *  reader no verb, and a chip is cheaper to click than a sentence to invent. */
+export { QuietPresenceView } from './quiet-presence-view'
 export function ChatEmpty({
   onPick,
   hasDraft,
@@ -464,9 +467,15 @@ function ChatBubble(props: {
                 </span>
               )}
               {hasTaskStatus && (
-                <span class="status-line u-color-tert">
+                <span
+                  class="status-line u-color-tert"
+                  data-kind={msg.statusEv?.kind || undefined}
+                  style={msg.statusEv?.kind === 'retry' && msg.statusEv.delay_ms
+                    ? ({ '--retry-ms': `${Math.max(500, msg.statusEv.delay_ms)}ms` } as Record<string, string>)
+                    : undefined}
+                >
                   <span class="spinner" aria-hidden="true" />
-                  {msg.status}
+                  <span key={`${msg.statusEv?.kind ?? ''}:${msg.status ?? ''}`} class="status-line-text">{msg.status}</span>
                 </span>
               )}
             </div>
@@ -476,6 +485,8 @@ function ChatBubble(props: {
             activities={activityTurn?.activities}
             scope={'reply:' + (activityTurn?.operation_id || msg.operation_id || msg.k)}
           />
+          {!msg.streaming && <TurnMemoryNotes activities={activityTurn?.activities} />}
+          {!msg.streaming && <TurnContextPill intel={msg.result?.intelligence ?? activityTurn?.intelligence ?? msg.intelligence} />}
         </div>
 
         {/* The reply is copied as the Markdown it was written in, the way
@@ -485,6 +496,7 @@ function ChatBubble(props: {
         {msg.text && !msg.streaming && (
           <div class="msg-foot">
             <MessageCopyButton text={msg.delivery ? `${msg.text.split('\n', 1)[0]}\n\n${msg.delivery}` : msg.text} markdown={msg.kind !== 'error'} />
+            {!isTaskKind && speaker.who === 'panda' && <MessageQuickActions text={msg.text} />}
             {/* A task's own card already carries the employee in its cast
                 line; this is the plain-answer case. */}
             {!isTaskKind && speaker.who === 'panda' && replyModel && (

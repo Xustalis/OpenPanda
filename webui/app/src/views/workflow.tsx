@@ -30,7 +30,7 @@ function RunCard({ id, title, state, updatedAt, tick, reload }: { id: string; ti
   </details>
 }
 
-function RunDisclosure({ id, tick, reload }: { id: string; tick: number; reload(): void }) {
+export function RunDisclosure({ id, tick, reload }: { id: string; tick: number; reload(): void }) {
   const result = useWorkRead(() => api.workResult(id), [id], tick)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -108,9 +108,17 @@ function RunDisclosure({ id, tick, reload }: { id: string; tick: number; reload(
 
 function SyncFacts({ run }: { run: WorkRun }) {
   const waiting = run.sync.some(s => !['sent', 'archived'].includes(s.state))
+  const failed = run.sync.some(s => !!s.error)
+  const list = <ul>{run.sync.map(s => <li key={s.eventId}>{s.kind} · {s.state} · {t('work.attempts')} {s.attempts}{s.error && <strong class="work-error"> · {s.error}</strong>}</li>)}</ul>
+  if (!waiting && !failed && run.sync.length > 0) {
+    return <details class="work-sync work-sync-compact">
+      <summary>{t('work.syncAllDone', { count: String(run.sync.length) })}</summary>
+      {list}
+    </details>
+  }
   return <div class="work-sync"><h3>{t('work.syncStatus')}</h3>
     {waiting && <p role="status">{run.actions.some(a => a.receipt) ? t('work.completedPendingSync') : t('work.pendingSync')}</p>}
-    <ul>{run.sync.map(s => <li key={s.eventId}>{s.kind} · {s.state} · {t('work.attempts')} {s.attempts}{s.error && <strong class="work-error"> · {s.error}</strong>}</li>)}</ul>
+    {list}
   </div>
 }
 

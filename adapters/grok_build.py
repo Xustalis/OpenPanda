@@ -232,10 +232,21 @@ def main():
         text, returncode, err, timed_out, rejected, tool, stream_error = _stream_turn(
             argv("streaming-json", session), cwd, timeout,
             stop_on_tool=_injected_model())
+    except harness.UnsafeShimCommand as ex:
+        harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
+                           content=str(ex))
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
                            content="grok binary not found")
         harness.emit(False, "grok binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, "grok")
+        harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
+                           content=diag)
+        harness.emit(False, diag, code)
         return
 
     if tool:
@@ -269,6 +280,22 @@ def main():
             harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
                                content="grok timed out")
             harness.emit(False, "grok timed out", 124)
+            return
+        except harness.UnsafeShimCommand as ex:
+            harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
+                               content=str(ex))
+            harness.emit(False, str(ex), 126)
+            return
+        except FileNotFoundError:
+            harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
+                               content="grok binary not found")
+            harness.emit(False, "grok binary not found", 127)
+            return
+        except (PermissionError, ValueError, OSError) as ex:
+            diag, code = harness.spawn_error(ex, "grok")
+            harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
+                               content=diag)
+            harness.emit(False, diag, code)
             return
         text = out.strip() or err.strip()
         harness.emit_event("tool_result", tool_use_id="grok",

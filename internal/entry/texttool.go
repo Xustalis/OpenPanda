@@ -44,28 +44,37 @@ func ContainsTextualToolCall(s string) bool {
 	return ContainsDSMLToolCall(s) || strings.Contains(s, xmlToolOpen)
 }
 
-// StripTextualToolCalls removes tool-call markup from text, keeping the prose
-// around it: what preceded the first marker plus whatever follows the last
-// closing tag. Text without markup is returned unchanged.
+// StripTextualToolCalls removes tool-call markup from text, keeping prose
+// before, between, and after each <tool_call>...</tool_call> block. Text
+// without markup is returned unchanged.
 func StripTextualToolCalls(text string) string {
 	out := StripDSMLToolCalls(text)
-	start := strings.Index(out, xmlToolOpen)
-	if start < 0 {
+	if !strings.Contains(out, xmlToolOpen) {
 		return out
 	}
-	head := strings.TrimSpace(out[:start])
-	tail := ""
-	if end := strings.LastIndex(out, xmlToolClose); end >= 0 {
-		tail = strings.TrimSpace(out[end+len(xmlToolClose):])
+	var parts []string
+	pos := 0
+	for {
+		relStart := strings.Index(out[pos:], xmlToolOpen)
+		if relStart < 0 {
+			if tail := strings.TrimSpace(out[pos:]); tail != "" {
+				parts = append(parts, tail)
+			}
+			break
+		}
+		start := pos + relStart
+		if seg := strings.TrimSpace(out[pos:start]); seg != "" {
+			parts = append(parts, seg)
+		}
+		afterOpen := start + len(xmlToolOpen)
+		relEnd := strings.Index(out[afterOpen:], xmlToolClose)
+		if relEnd < 0 {
+			// Unclosed tag: drop from opening marker to end of string.
+			break
+		}
+		pos = afterOpen + relEnd + len(xmlToolClose)
 	}
-	switch {
-	case head != "" && tail != "":
-		return head + "\n" + tail
-	case head != "":
-		return head
-	default:
-		return tail
-	}
+	return strings.Join(parts, "\n")
 }
 
 // parseXMLToolCalls extracts the <tool_call> blocks from text carrying GLM

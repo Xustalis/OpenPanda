@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -78,7 +79,7 @@ func StartFeishuQR(ctx context.Context, domain string) (FeishuQRStart, error) {
 		Interval                int    `json:"interval"`
 		ExpiresIn               int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&raw); err != nil {
 		return FeishuQRStart{}, fmt.Errorf("feishu qr begin decode: %w", err)
 	}
 	verifyURL := raw.VerificationURIComplete
@@ -142,7 +143,7 @@ func PollFeishuQR(ctx context.Context, domain, deviceCode string) (FeishuQRStatu
 			OpenID string `json:"open_id"`
 		} `json:"user_info"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, channelMaxHTTPBodyBytes)).Decode(&raw); err != nil {
 		return FeishuQRStatus{}, err
 	}
 	if raw.ClientID != "" && raw.ClientSecret != "" {

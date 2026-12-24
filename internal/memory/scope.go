@@ -25,6 +25,12 @@ func WithoutPersonalMemory(ctx context.Context) context.Context {
 	return context.WithValue(ctx, scopePersonalAccessKey{}, false)
 }
 
+// PersonalMemoryAllowed reports whether ctx carries an explicit personal-memory
+// access decision from the ask engine (WithPersonalMemory / WithoutPersonalMemory).
+func PersonalMemoryAllowed(ctx context.Context) (allowed, explicit bool) {
+	return personalMemoryAccess(ctx)
+}
+
 func personalMemoryAccess(ctx context.Context) (allowed, explicit bool) {
 	if ctx == nil {
 		return false, false
@@ -50,4 +56,24 @@ func ScopeProject(ctx context.Context) (string, bool) {
 	}
 	v, ok := ctx.Value(scopeProjectKey{}).(string)
 	return v, ok
+}
+
+type taintedTurnKey struct{}
+
+// WithTaintedTurn marks the context as belonging to a turn whose remaining
+// assistant output is derived from external content
+// (memory-and-autonomy-redesign.md, "卫生规则"). Memory tools read it to keep
+// such a turn out of the curated tier structurally, rather than by inspecting
+// the text for markers.
+func WithTaintedTurn(ctx context.Context, tainted bool) context.Context {
+	return context.WithValue(ctx, taintedTurnKey{}, tainted)
+}
+
+// TaintedTurn reports whether WithTaintedTurn marked this context.
+func TaintedTurn(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	tainted, _ := ctx.Value(taintedTurnKey{}).(bool)
+	return tainted
 }

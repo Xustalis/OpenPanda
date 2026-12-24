@@ -187,13 +187,13 @@ func TestUpdateNetworkSectionOnMissingFileKeepsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("created config does not load: %v", err)
 	}
-	if cfg.Network.Exposure() != ExposureLoopback {
-		t.Fatalf("exposure = %q, want loopback", cfg.Network.Exposure())
+	if cfg.Network.Exposure() != ExposureLAN {
+		t.Fatalf("exposure = %q, want the default lan", cfg.Network.Exposure())
 	}
 	if cfg.Network.SharedSecret != "abc123" {
 		t.Fatalf("shared_secret = %q, want abc123", cfg.Network.SharedSecret)
 	}
-	if !IsLoopbackBind(cfg.Network.ListenAddr) || !IsLoopbackBind(cfg.Network.PanelAddr) {
-		t.Fatalf("created config is not loopback-bound: %s / %s", cfg.Network.ListenAddr, cfg.Network.PanelAddr)
+	if !IsPrivateBind(cfg.Network.ListenAddr) || !IsLoopbackBind(cfg.Network.PanelAddr) {
+		t.Fatalf("created config is not a default lan node (mesh reachable, console on loopback): %s / %s", cfg.Network.ListenAddr, cfg.Network.PanelAddr)
 	}
 }

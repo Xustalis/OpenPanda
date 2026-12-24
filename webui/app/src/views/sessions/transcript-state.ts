@@ -21,6 +21,7 @@ export interface ChatMsg extends SessionTurn {
   k: string
   streaming?: boolean
   status?: string
+  statusEv?: AskStatusEvent
   result?: AskResult
   /** Provider-supplied reasoning/summary, kept separate from answer replay. */
   thought?: string
@@ -95,6 +96,14 @@ export function statusNote(text: string, ev?: AskStatusEvent): string {
     if (ev.detail === 'isolated') return t('sessions.spawn.isolated', { name: ev.name })
     if (ev.detail) return t('sessions.spawn.scoped', { name: ev.name, paths: ev.detail })
     return t('sessions.spawn', { name: ev.name })
+  }
+  if (ev?.kind === 'clarify') {
+    return ev.name || text || t('sessions.progress.clarify')
+  }
+  if (ev?.kind && ['task', 'plan', 'tool', 'route', 'exec', 'judge', 'wait', 'agent_text'].includes(ev.kind)) {
+    const label = t(`sessions.progress.${ev.kind}`)
+    if (ev.name) return `${label} · ${ev.name}`
+    return label
   }
   return text
 }

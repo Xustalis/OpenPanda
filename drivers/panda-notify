@@ -32,8 +32,8 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --title) title="$2"; shift 2 ;;
-        --body)  body="$2"; shift 2 ;;
+        --title) [ $# -ge 2 ] || { usage; exit 2; }; title="$2"; shift 2 ;;
+        --body)  [ $# -ge 2 ] || { usage; exit 2; }; body="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
@@ -59,11 +59,11 @@ EOF
 elif command -v powershell.exe >/dev/null 2>&1 || command -v powershell >/dev/null 2>&1; then
     ps=powershell.exe
     command -v powershell.exe >/dev/null 2>&1 || ps=powershell
-    # Single-quoted PowerShell literals after escaping embedded quotes.
-    t=$(printf '%s' "$title" | sed "s/'/''/g")
-    b=$(printf '%s' "$body" | sed "s/'/''/g")
-    if ! "$ps" -NoProfile -Command \
-        "[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null; \$n = New-Object System.Windows.Forms.NotifyIcon; \$n.Icon = [System.Drawing.SystemIcons]::Information; \$n.Visible = \$true; \$n.ShowBalloonTip(3000, '$t', '$b', [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Seconds 1" \
+    # Pass title/body via environment variables to avoid PowerShell string
+    # literal injection (e.g. typographic single quotes in PS 5.1) and dispose
+    # the NotifyIcon afterwards so no ghost icon lingers in the tray.
+    if ! PANDA_TITLE="$title" PANDA_BODY="$body" "$ps" -NoProfile -Command \
+        "[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null; \$n = New-Object System.Windows.Forms.NotifyIcon; try { \$n.Icon = [System.Drawing.SystemIcons]::Information; \$n.Visible = \$true; \$n.ShowBalloonTip(3000, \$env:PANDA_TITLE, \$env:PANDA_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Seconds 1 } finally { \$n.Visible = \$false; \$n.Dispose() }" \
         >/dev/null 2>&1; then
         echo "panda-notify: powershell toast failed" >&2; exit 1
     fi

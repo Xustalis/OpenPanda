@@ -81,13 +81,9 @@
   max-width: 100%;
 }
 
-/* Three families of surface, one strip: the map, the live files, and the
-   archives. A little air between families says what the counts cannot —
-   these are different kinds of memory, not seven equal drawers. */
-.memory-tabs .seg:nth-child(2),
-.memory-tabs .seg:nth-child(5) {
-  margin-left: 9px;
-}
+/* Spacing between tab families is handled explicitly via .memory-tabs-sep so
+   dynamic tab visibility (legacy Hermes tabs hidden on clean installs) never
+   shifts the dividers onto the wrong button. */
 
 /* Entry counts ride the tabs so the strip says where the content is, not
    only which surface you are on. */

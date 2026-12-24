@@ -66,6 +66,70 @@ func TestPairListSeedsRequestsAndDiscovered(t *testing.T) {
 	}
 }
 
+// TestPairListNamesWhyDiscoveryIsEmpty pins what the console reads to tell
+// "nothing on this LAN" from "this node is not looking". The view is taken
+// from a real Load for the three shapes a node can have on disk: a fresh
+// install (lan by default) reports discovery on and prints its address; the
+// loopback file `panda init` wrote for 0.1.5–0.1.7 pairs the mode with a
+// LAN-shaped listen_addr and must report discovery off, with the cause, and
+// withhold an address the other machine could not dial.
+func TestPairListNamesWhyDiscoveryIsEmpty(t *testing.T) {
+	load := func(body string) *config.Config {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if body != "" {
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		return cfg
+	}
+	oldInit := "network:\n  exposure_mode: loopback\n  listen_addr: \"0.0.0.0:7836\"\n  discovery_addr: \"\"\n  discovery_auto_dial: true\n"
+	freshInit := "network:\n  exposure_mode: lan\n  listen_addr: \"0.0.0.0:7836\"\n  discovery_addr: \"\"\n  discovery_auto_dial: true\n"
+
+	for _, tc := range []struct {
+		name       string
+		cfg        *config.Config
+		discovery  string
+		cause      string
+		wantNoAddr bool
+	}{
+		{"no config file", load(""), "on", "", false},
+		{"fresh install", load(freshInit), "on", "", false},
+		{"0.1.5–0.1.7 init file", load(oldInit), "off", "network.exposure_mode: loopback", true},
+		{"lan with discovery switched off", load("network:\n  exposure_mode: lan\n  listen_addr: \"0.0.0.0:7836\"\n  discovery_addr: \"off\"\n"), "off", `network.discovery_addr: "off"`, false},
+	} {
+		h := New(Deps{Store: newTestStore(t), DB: newTestDB(t), Cfg: tc.cfg, StaticDir: t.TempDir(), Token: testToken})
+		code, out := doJSON(t, h, authedReq(http.MethodGet, "/api/pair", nil))
+		if code != http.StatusOK {
+			t.Fatalf("%s: GET /api/pair = %d", tc.name, code)
+		}
+		if got := out["discovery"]; got != tc.discovery {
+			t.Errorf("%s: discovery = %v, want %q", tc.name, got, tc.discovery)
+		}
+		if got, _ := out["discovery_cause"].(string); got != tc.cause {
+			t.Errorf("%s: discovery_cause = %q, want %q", tc.name, got, tc.cause)
+		}
+		addr, _ := out["self_addr"].(string)
+		// A host with no non-loopback IPv4 prints no address in any mode, so
+		// "must print" is only checkable where one exists.
+		if tc.wantNoAddr && addr != "" {
+			t.Errorf("%s: loopback node advertised %q as its dialable address", tc.name, addr)
+		}
+		if !tc.wantNoAddr && selfIPv4HasAddr() && addr == "" {
+			t.Errorf("%s: reachable node printed no address", tc.name)
+		}
+	}
+}
+
+func selfIPv4HasAddr() bool {
+	_, ok := selfIPv4()
+	return ok
+}
+
 // TestPairAnswerFlipsSession covers POST /api/pair/answer: confirm moves
 // the row out of ready so the daemon's session goroutine can pick it up;
 // reject lands terminal.

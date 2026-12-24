@@ -4,9 +4,9 @@
 
 | 平台      | 方式                         |
 | ------- | -------------------------- |
-| macOS   | `curl … \| sh`（或 Homebrew） |
+| macOS   | `curl … \| sh`、Homebrew 或 `.dmg`（`.app` 包） |
 | Linux   | `curl … \| sh`             |
-| Windows | PowerShell 一键脚本            |
+| Windows | PowerShell 一键脚本或 Inno Setup 安装器（`.exe`） |
 
 安装器会做五件事：**下载**对应平台/架构的 release 包 → **SHA-256 校验** → **验签**（`checksums.txt.sig`，本机 openssl 支持 Ed25519 时）→ **解压到前缀目录** → **软链/加入 PATH**；随后（交互式）询问是否**注册开机自启服务**。
 
@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/ins
 等效的显式写法：
 
 ```bash
-sh scripts/install.sh --version 0.1.7           # 安装指定版本（默认 latest，即最新稳定版；预发布版必须显式指定）
+sh scripts/install.sh --version 0.2.0           # 安装指定版本（默认 latest，即最新稳定版；预发布版必须显式指定）
 sh scripts/install.sh --prefix /opt/openpanda  # 自定义安装目录
 sh scripts/install.sh --lite                   # lite 构建：无内嵌 Web 控制台/TUI（仅 Linux）
 sh scripts/install.sh --yes                    # 额外注册开机自启（不询问）
@@ -27,7 +27,7 @@ sh scripts/install.sh --no-service             # 不碰开机自启
 sh scripts/install.sh --force                  # 强制安装：跳过“版本低于数据目录 schema”的拒绝
 ```
 
-当前稳定版是 `0.1.7`；上一支稳定版 `0.1.6` 仍可按版本号显式安装（`--version 0.1.6`），预发布版同理，`latest` 永远只指最新稳定版。
+目标版本是 `0.2.0`（Cynosure）；上一支稳定版 `0.1.7` 仍可按版本号显式安装（`--version 0.1.7`），预发布版同理，`latest` 永远只指最新稳定版。
 
 默认前缀（与 Go 的 XDG/用户目录约定对齐）：
 
@@ -36,6 +36,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 ├── bin/panda            # 真实二进制
 ├── adapters/*.py        # 智能体适配器（daemon 委派任务必需）
 ├── drivers/panda-*      # 参考执行器驱动（舵机/麦克风/摄像头/串口/截屏/GUI 输入）
+├── extensions/voice/    # 语音扩展脚本（stt.py / tts.py / wake.py）
 ├── config.example.yaml
 └── capabilities.example-*.yaml
 ```
@@ -55,7 +56,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 - **自更新器**：报 `fetch checksums: … net/http: TLS handshake timeout`。用 `OPENPANDA_UPDATE_BASE` 把下载指向镜像，值就是"到版本目录为止"的完整 URL：
 
   ```powershell
-  $env:OPENPANDA_UPDATE_BASE = "https://<镜像>/Xustalis/OpenPanda/releases/download/v0.1.7"
+  $env:OPENPANDA_UPDATE_BASE = "https://<镜像>/Xustalis/OpenPanda/releases/download/v0.2.0"
   panda upgrade
   ```
 
@@ -87,6 +88,8 @@ brew install Xustalis/openpanda/openpanda
 
 配方 `deploy/homebrew/openpanda.rb` 从 GitHub Release 拉取二进制与适配器，自适应 Apple Silicon（arm64）与 Intel（amd64）。
 
+桌面安装包：macOS 另提供 `OpenPanda.app` 与 `.dmg`（由 `scripts/build-macos-app.sh` 构建；发布环境未配置签名/公证凭据时为 ad-hoc 签名）。
+
 ## 3. Windows 一键安装
 
 在 **PowerShell (5.1+)** 里执行：
@@ -99,16 +102,18 @@ irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps
 或下载后运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.7 -Yes
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -Yes
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # 强制降级（跳过 schema 守卫）
 ```
 
 安装到 `%LOCALAPPDATA%\OpenPanda\`，并把 `bin` 加入**用户 PATH**（持久化）。交互式运行时询问是否注册**登录计划任务**（`schtasks /SC ONLOGON`）在后台跑 `panda daemon`。参数与 `install.sh` 一一对应：`-Version` / `-Prefix` / `-Yes` / `-NoService` / `-Force`，环境变量 `OPENPANDA_*` 同样生效。
 
+桌面安装包：Windows 另提供 Inno Setup 安装器（`deploy/windows/openpanda.iss`，由 `scripts/build-windows-installer.ps1` 构建，打包 `panda.exe`、`adapters/`、`drivers/` 与 `extensions/`；未配置签名凭据时为未签名）。
+
 ## 4. 从源码 / Go
 
 ```bash
-# 源码构建（Go 1.26.11+、Node.js/npm、Python 3）
+# 源码构建（Go 1.26.12+、Node.js/npm、Python 3）
 make web              # 生成当前 Web 控制台
 make build            # → bin/panda，嵌入刚生成的控制台
 
@@ -116,7 +121,7 @@ make build            # → bin/panda，嵌入刚生成的控制台
 make install-local    # ~/.local/bin/panda + 适配器、语音脚本和驱动
 ```
 
-安装使用原子重命名，保留个人配置和数据；已有发行目录会继续使用 PATH 软链。此命令不修改 shell 配置，也不重启现有进程。若命令找不到，先执行 `export PATH="$HOME/.local/bin:$PATH"`。同一个版本号可能对应不同源码，测试前应确认安装文件，运行中的 daemon 需要空闲后另行重启。详见 [v0.1.6 测试与发布清单](release-v0.1.6.md)。
+安装使用原子重命名，保留个人配置和数据；已有发行目录会继续使用 PATH 软链。此命令不修改 shell 配置，也不重启现有进程。若命令找不到，先执行 `export PATH="$HOME/.local/bin:$PATH"`。同一个版本号可能对应不同源码，测试前应确认安装文件，运行中的 daemon 需要空闲后另行重启。详见 [v0.2.0 测试与发布清单](release-v0.2.0.md)。
 
 ## 安装后
 
@@ -132,6 +137,8 @@ panda doctor --fix   # 顺手修掉能自动修的项（PATH 持久化、shared_
 > `panda service` 管理的是**控制台**服务（macOS `com.openpanda.web`、Linux `openpanda-web.service`、Windows `OpenPandaWeb`）；daemon 的自启单元仍由安装器注册，两者可以同时存在——daemon 持锁时控制台自动降级为借用引擎，不抢节点。
 
 > 开机自启服务以 `panda daemon` 启动（不带 `--config`/`--card`）：daemon 与交互运行一样自动发现配置——`OPENPANDA_CONFIG_PATH` 环境变量 → 用户级配置（macOS `~/Library/Application Support/openpanda/config.yaml`，Linux `~/.config/openpanda/config.yaml`，即 `panda init` 的写入位置）→ `/etc/openpanda/config.yaml`；能力卡按工作目录与配置同目录查找。因此请先 `panda init` 生成配置，否则 daemon 会以默认配置运行且无能力卡（无法执行任务）。
+
+> 新装的节点默认对局域网可达（`network.exposure_mode: lan`）：总线监听所有网卡，同网段的设备在工作空间点「新增设备」就能发现并配对；Web 控制台仍只在本机。第一次运行时 macOS / Windows 防火墙会询问是否允许 panda 接受传入连接——选「允许」，否则别的设备发现得了本机却连不上。0.1.5–0.1.7 生成的配置写的是 `loopback`：要让这类节点对局域网可达，把 `config.yaml` 里的 `exposure_mode` 改成 `lan` 并重启；反过来想仅限本机就改成 `loopback`。有公网 IP 的机器见下文「云服务器 / 公网 IP 部署」。
 
 ## 开机自启：手动控制
 
@@ -191,12 +198,16 @@ panda uninstall --backup-only
 
 ## 云服务器 / 公网 IP 部署
 
-`network.exposure_mode` 决定对外面：新装默认 `loopback`，总线与控制台都只在
-`127.0.0.1`（`7836` / `7840`），UDP 数据面绑定回环的总线同号端口（可用 `udp_listen: "off"` 关闭），LAN 发现关闭。改成 `lan` 后总线默认绑
-`0.0.0.0:7836`、发现绑 `:7837`，控制台仍在回环；`public` 额外强制稳定
-`shared_secret` 与 `panel_token`、关闭发现、拒绝明文拨号。已有配置只要显式写过
-`listen_addr` / `panel_addr` / `udp_listen`，就按 `legacy` 保持 0.1.5 之前的绑定，
-升级不会挪端口。
+`network.exposure_mode` 决定对外面：新装默认 `lan`，总线绑 `0.0.0.0:7836`（所有
+网卡）、UDP 数据面随总线监听同号端口（可用 `udp_listen: "off"` 关闭），LAN 发现绑
+`:7837`——同一局域网的设备可以直接发现并配对本机；控制台仍只绑 `127.0.0.1:7840`。
+改成 `loopback` 后总线、控制台与 UDP 数据面全部收回 `127.0.0.1`，LAN 发现关闭，
+节点仅本机可用；`public` 额外强制稳定 `shared_secret` 与 `panel_token`、关闭发现、
+拒绝明文拨号。已有配置保持原样：显式写过 `exposure_mode` 的（包括 `panda init`
+在 0.1.5–0.1.7 写下的 `loopback`）不会被改写，只写过 `listen_addr` / `panel_addr` /
+`udp_listen` 的按 `legacy` 保持 0.1.5 之前的绑定，升级不会挪端口。**在有公网 IP
+的机器上 `0.0.0.0` 就是公网监听**：云主机务必按下面的顺序改成 `public`，或把
+`listen_addr` 绑到 overlay / 回环地址。
 
 daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的地址监听总线。陌生设备能否连接取决于监听与网络策略；即使连得上端口，也过不了 HMAC 成员校验、下发不了任务；持有共享
 密钥即为 `mesh` 成员，可自动委派任务（等价于远程执行）。当前版本没有按设备或被
@@ -210,14 +221,14 @@ daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的
 1. 设 `network.exposure_mode: public`（云主机）或 `lan`（只有私网），再把
    `network.listen_addr` 绑到 Tailscale / WireGuard 的 overlay 网卡地址；
    `udp_listen: "off"`、`discovery_addr: "off"`、`discovery_auto_dial: false`。
-2. 安全组入站只放行 overlay 网段与端口。下表区分全新安装与显式组网，均不对
-   `0.0.0.0/0` 开放。
+2. 安全组入站只放行 overlay 网段与端口。全新安装的总线监听所有网卡，所以在
+   云主机上改完模式之前，不要对 `0.0.0.0/0` 放行 7836。下表区分全新安装与显式组网。
 
-   | 端口 | 用途 | 全新 loopback 安装 | 显式组网 |
+   | 端口 | 用途 | 全新安装（lan） | 显式组网 |
    | --- | --- | --- | --- |
-   | 7836/TCP | 节点间 WebSocket 总线 | `127.0.0.1` | lan/public 按 `listen_addr`，默认 `0.0.0.0` |
-   | 7836/UDP | 数据面（默认与总线同号） | `127.0.0.1`，可关闭 | 按 `udp_listen`，留空随总线，可关闭 |
-   | 7837/UDP | LAN 发现信标 | 关闭 | lan 默认 `:7837`；public 关闭 |
+   | 7836/TCP | 节点间 WebSocket 总线 | `0.0.0.0` | loopback 收回 `127.0.0.1`；public / overlay 按 `listen_addr` |
+   | 7836/UDP | 数据面（默认与总线同号） | 随总线，所有网卡 | 按 `udp_listen`，留空随总线，可关闭 |
+   | 7837/UDP | LAN 发现信标 | `:7837` | lan 同左；loopback / public 关闭 |
    | 7840/TCP | Web 控制台 | `127.0.0.1` | `--lan` 后为 `0.0.0.0` |
    | 动态 | 产物预览、项目开发服务器 | 回环 | 随 `--lan` 变 `0.0.0.0` |
 
@@ -235,7 +246,7 @@ daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的
 
 ## 发布一个新版本
 
-1. 变更合入 `main`，确认该 commit 的 **Gate 已经跑绿**，再打标签：`git tag v0.1.7 && git push origin v0.1.7`（注意两点：CHANGELOG 必须先有该版本章节，否则 release 流水线会拒绝发布；release 流水线会向 Gate 查验**同一个 commit** 的结论，没有 push 触发的 Gate 运行记录、或结论不是 success，都会直接拒绝发布并报错）。
+1. 变更合入 `main`，确认该 commit 的 **Gate 已经跑绿**，再打标签：`git tag v0.2.0 && git push origin v0.2.0`（注意两点：CHANGELOG 必须先有该版本章节，否则 release 流水线会拒绝发布；release 流水线会向 Gate 查验**同一个 commit** 的结论，没有 push 触发的 Gate 运行记录、或结论不是 success，都会直接拒绝发布并报错）。
 2. `.github/workflows/release.yml` 自动跨平台构建 → 打包 `.tar.gz`/`.zip` → 生成 `checksums.txt` → 发布 GitHub Release。
 3. 预发布（带连字符的标签，如 `v0.0.9-beta`、`v0.0.8-alpha`、`v1.0.0-rc1`）会自动标记为 **pre-release**：它不会成为仓库的 Latest，`releases/latest` 仍指向最后一个稳定版，一键安装脚本也只装稳定版；同时**不会**同步 Homebrew tap。
 4. 落地后可用：

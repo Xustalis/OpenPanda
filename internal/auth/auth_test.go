@@ -170,6 +170,21 @@ func TestStoreSnapshots(t *testing.T) {
 	if _, ok := s.Get("anthropic"); ok {
 		t.Error("Get on corrupt file found a token")
 	}
+	// Mutating operations must refuse corrupt JSON instead of wiping auth.json.
+	corruptBytes := []byte("{not json")
+	if err := s.Put("openai", Token{AccessToken: "o"}); err == nil {
+		t.Error("Put succeeded on corrupt auth.json, want error")
+	}
+	if err := s.Delete("anthropic"); err == nil {
+		t.Error("Delete succeeded on corrupt auth.json, want error")
+	}
+	if _, err := s.Token(context.Background(), "anthropic"); err == nil {
+		t.Error("Token succeeded on corrupt auth.json, want error")
+	}
+	after, err := os.ReadFile(s.path)
+	if err != nil || string(after) != string(corruptBytes) {
+		t.Errorf("corrupt auth.json was modified: %q err=%v", after, err)
+	}
 }
 
 // TestProviderIDsRegistry pins the catalog contract: non-empty, each id

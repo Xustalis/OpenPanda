@@ -10,6 +10,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/ledger"
+	"github.com/Xustalis/OpenPanda/internal/trust"
 )
 
 // seedNeighbor writes a directory row with the given advertised adjacency —
@@ -274,5 +275,46 @@ func TestParkBundleUpdatesVia(t *testing.T) {
 	c.parkBundle(ctx, "peer-b", "dtn-d", bnd, blob)
 	if via, ok := parkedRow(t, c, "dtn-d", "t-via-1"); !ok || via != "peer-b" {
 		t.Fatalf("re-park via = %q ok=%v, want peer-b", via, ok)
+	}
+}
+
+func TestDTNRelayTrustGating(t *testing.T) {
+	ctx := context.Background()
+	c := newCoreWithNative(t, "dtn-trust-r", ledger.NativeAbility{ID: "x", Command: "true"})
+	seedNeighbor(t, c, "peer-mesh", []string{c.nodeID, "dtn-dest"}, true)
+	seedNeighbor(t, c, "peer-guarded", []string{c.nodeID, "dtn-dest"}, true)
+	seedNeighbor(t, c, "peer-open", []string{c.nodeID, "dtn-dest"}, true)
+	seedNeighbor(t, c, "dtn-dest", []string{"peer-open"}, false)
+	seedAdjacency(t, c, []string{"peer-open"})
+	if err := ledger.SetPeerTrust(c.db, "peer-guarded", string(trust.Guarded)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.SetPeerTrust(c.db, "peer-open", string(trust.Open)); err != nil {
+		t.Fatal(err)
+	}
+
+	restricted, err := json.Marshal(bus.TaskDelegatePayload{
+		TaskID: "t-secret", Project: "proj", ProjectPack: []byte("mem"), Authorized: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bnd, err := bus.NewBundle("bnd-trust-1", bus.EID(c.nodeID), bus.EID("dtn-dest"),
+		bus.MsgTaskDelegate, 3600, restricted, []byte(testSharedSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.dtnDelegateAllowed(ctx, "peer-mesh", bnd) {
+		t.Fatal("mesh peer should be allowed")
+	}
+	if c.dtnDelegateAllowed(ctx, "peer-guarded", bnd) {
+		t.Fatal("guarded peer must not receive restricted task_delegate DTN bundle")
+	}
+	if c.dtnDelegateAllowed(ctx, "peer-open", bnd) {
+		t.Fatal("open peer must not receive task_delegate DTN bundle")
+	}
+	// dtnNextHop must exclude open peers even without a bundle payload.
+	if hop, _ := c.dtnNextHop(ctx, "dtn-dest", nil, 0, 0); hop == "peer-open" {
+		t.Fatalf("dtnNextHop returned open peer %q", hop)
 	}
 }

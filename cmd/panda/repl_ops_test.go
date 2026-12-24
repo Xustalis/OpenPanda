@@ -68,6 +68,25 @@ func TestReplAuditVerifyAndEntries(t *testing.T) {
 	}
 }
 
+// TestReplNodesNamesDisabledDiscovery: an empty discovered list means "nothing
+// on the LAN" only while this node is listening. A node switched to loopback
+// has to be told so — and a lan node (the default, including the blank network
+// section this harness carries) must not, nor a REPL with no config at all.
+func TestReplNodesNamesDisabledDiscovery(t *testing.T) {
+	r, _ := newOpsTestRepl(t)
+	if out := dispatchCapture(t, r, "/nodes"); strings.Contains(out, "LAN discovery is off") {
+		t.Fatalf("the default lan node must not be told discovery is off, got %q", out)
+	}
+	r.cfg.Network.ExposureMode = config.ExposureLoopback
+	if out := dispatchCapture(t, r, "/nodes"); !strings.Contains(out, "LAN discovery is off on this node (network.exposure_mode: loopback)") {
+		t.Fatalf("a loopback node's empty /nodes should name why, got %q", out)
+	}
+	r.cfg = nil
+	if out := dispatchCapture(t, r, "/nodes"); strings.Contains(out, "LAN discovery is off") {
+		t.Fatalf("a REPL without a config must not claim a cause, got %q", out)
+	}
+}
+
 func TestReplReminderLifecycle(t *testing.T) {
 	r, _ := newOpsTestRepl(t)
 	out := dispatchCapture(t, r, "/reminder")

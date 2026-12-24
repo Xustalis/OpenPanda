@@ -39,6 +39,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"time"
 
@@ -109,7 +110,12 @@ func (c *Core) proxyPairHello(ctx context.Context, conn *bus.Conn, env bus.Envel
 		c.sendPairReject(conn, p.Session, "malformed")
 		return
 	}
-	srcIP, _, _ := strings.Cut(conn.RemoteAddr(), ":")
+	srcIP := ""
+	if host, _, err := net.SplitHostPort(conn.RemoteAddr()); err == nil {
+		srcIP = host
+	} else {
+		srcIP = strings.Trim(conn.RemoteAddr(), "[]")
+	}
 	c.pairing.mu.Lock()
 	if c.pairing.rate == nil {
 		c.pairing.rate = make(map[string][]time.Time)

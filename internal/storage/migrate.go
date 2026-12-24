@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+	"time"
 )
 
 // MigrationExec is the statement surface a migration body needs: Exec, Query,
@@ -50,6 +52,11 @@ func Migrate(db *sql.DB) error {
 	for _, m := range migrations {
 		if m.Version <= version {
 			continue
+		}
+		if m.Version == v020MigrationVersion {
+			if err := backupBeforeV020(db, version); err != nil {
+				return fmt.Errorf("migrate v%d %s: %w", m.Version, m.Name, err)
+			}
 		}
 		if err := runMigration(db, m); err != nil {
 			return fmt.Errorf("migrate v%d %s: %w", m.Version, m.Name, err)
@@ -103,10 +110,12 @@ func runMigration(db *sql.DB, m Migration) error {
 
 	// BEGIN IMMEDIATE acquires the reserved write lock before the first
 	// statement runs, so concurrent handles migrating the same file queue up
-	// here (bounded by the busy_timeout pragma) instead of discovering each
-	// other at commit — where a deferred transaction's lock upgrade fails
-	// instantly under WAL and cannot be retried.
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	// instead of discovering each other at commit — where a deferred
+	// transaction's lock upgrade fails instantly under WAL and cannot be
+	// retried. A single heavy migration (e.g. phase0_baseline or v0.2.0
+	// backfill under -race or slow flash storage) can hold the lock past the
+	// default 5s busy_timeout, so retry SQLITE_BUSY for a bounded window.
+	if err := beginImmediateWithRetry(ctx, conn, 30*time.Second); err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	committed := false
@@ -147,4 +156,26 @@ func runMigration(db *sql.DB, m Migration) error {
 	}
 	committed = true
 	return nil
+}
+
+func beginImmediateWithRetry(ctx context.Context, conn *sql.Conn, maxWait time.Duration) error {
+	deadline := time.Now().Add(maxWait)
+	for {
+		_, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`)
+		if err == nil {
+			return nil
+		}
+		if !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }

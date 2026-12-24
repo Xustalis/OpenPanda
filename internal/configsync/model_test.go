@@ -184,3 +184,36 @@ func TestModelSyncAcrossOSProcesses(t *testing.T) {
 		t.Fatalf("missing cross-process acknowledgement: %+v %v; child %s", report, err, output.String())
 	}
 }
+
+func TestReadReportHeartbeatTTL(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := []byte("node:\n  name: ttl-test\nmodel:\n  provider: deepseek\n  model: selected\n")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := testdb.OpenFile(t, filepath.Join(t.TempDir(), "runtime.db"))
+	rev := revision(body)
+	liveKey := statusPrefix + pathKey(path) + ":100:live"
+	staleKey := statusPrefix + pathKey(path) + ":101:stale"
+	live, _ := json.Marshal(Status{
+		PID: 100, Role: "live", Revision: rev, Applied: true,
+		SeenAt: time.Now().Add(-2 * heartbeatInterval).Unix(),
+	})
+	stale, _ := json.Marshal(Status{
+		PID: 101, Role: "stale", Revision: rev, Applied: true,
+		SeenAt: time.Now().Add(-3*heartbeatInterval - 2*time.Second).Unix(),
+	})
+	for k, v := range map[string]string{liveKey: string(live), staleKey: string(stale)} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?)`, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := ReadReport(ctx, db, path)
+	if err != nil {
+		t.Fatalf("ReadReport: %v", err)
+	}
+	if len(report.Processes) != 1 || report.Processes[0].Role != "live" || !report.Processes[0].Applied {
+		t.Fatalf("unexpected report processes for heartbeat TTL: %+v", report.Processes)
+	}
+}

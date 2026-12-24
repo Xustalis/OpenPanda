@@ -96,6 +96,16 @@ func completionTopWords() string {
 	return strings.Join(subcommandNames(), " ")
 }
 
+// completionVerbCommands lists every command with second-level verbs in a
+// deterministic order shared across bash, zsh, fish, and PowerShell scripts.
+var completionVerbCommands = []string{
+	"nodes", "join", "task", "plan", "session", "sessions", "skill",
+	"model", "models", "config", "memory", "project", "reminder",
+	"todo", "todos", "work", "connection", "channel", "service",
+	"hooks", "self", "intent", "grant", "brain", "tray",
+	"card", "agents", "auth", "completion",
+}
+
 func completionVerbsFor(cmd string) string {
 	if cmd == "todos" {
 		cmd = "todo"
@@ -168,7 +178,7 @@ _panda() {
     fi
     case "$sub" in
 `)
-	for _, cmd := range []string{"nodes", "join", "task", "plan", "session", "sessions", "skill", "model", "models", "config", "memory", "project", "reminder", "todo", "todos", "card", "agents", "auth", "completion"} {
+	for _, cmd := range completionVerbCommands {
 		words := completionVerbsFor(cmd)
 		if cmd == "sessions" {
 			words = completionVerbsFor("session")
@@ -230,7 +240,7 @@ _panda() {
     local -a verbs
     case "${bare[1]}" in
 `)
-	for _, cmd := range []string{"nodes", "join", "task", "plan", "session", "sessions", "skill", "model", "models", "config", "memory", "project", "reminder", "todo", "todos", "card", "agents", "auth", "completion"} {
+	for _, cmd := range completionVerbCommands {
 		words := completionVerbsFor(cmd)
 		switch cmd {
 		case "sessions":
@@ -270,7 +280,7 @@ end
 
 complete -c panda -f -n 'test (__fish_panda_bare_count) -eq 0' -a '` + completionTopWords() + `' -d 'panda command'
 `)
-	for _, cmd := range []string{"nodes", "join", "task", "plan", "session", "sessions", "skill", "model", "models", "config", "memory", "project", "reminder", "todo", "todos", "card", "agents", "auth", "completion"} {
+	for _, cmd := range completionVerbCommands {
 		words := completionVerbsFor(cmd)
 		switch cmd {
 		case "sessions":
@@ -312,7 +322,10 @@ func powershellCompletion() string {
 
 $_pandaCommands = @(` + quote(subcommandNames()) + ")\n")
 	b.WriteString("$_pandaVerbs = @{\n")
-	for _, cmd := range []string{"nodes", "join", "task", "plan", "session", "skill", "model", "config", "memory", "project", "reminder", "todo", "todos", "card", "agents", "auth", "completion"} {
+	for _, cmd := range completionVerbCommands {
+		if cmd == "sessions" || cmd == "models" {
+			continue
+		}
 		words := completionVerbs[cmd]
 		if cmd == "todos" {
 			words = completionVerbs["todo"]

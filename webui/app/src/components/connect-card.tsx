@@ -10,6 +10,7 @@ import { DeviceSection } from './device-section'
 import { toastError } from './toast'
 import { PairInboundCard } from './pair-inbound'
 import {
+  emptyState,
   formatLeft,
   mergeCandidates,
   requestLeft,
@@ -261,7 +262,8 @@ function ConnectBody({ onChanged }: { onChanged(): void }) {
     start(target)
   }
 
-  const showEmpty = candidates.length === 0 && !scanning
+  const empty = emptyState(data, candidates.length)
+  const showEmpty = empty !== 'hidden' && !scanning
   // "Ready to pair (n)" is a promise; when every row on the LAN is already
   // joined there is nothing to pair, and the count would be a lie.
   const pairable = candidates.filter((c) => !linkedHosts.has(c.key)).length
@@ -384,20 +386,29 @@ function ConnectBody({ onChanged }: { onChanged(): void }) {
                 <Icon name="devices" size={17} />
               </span>
               <div class="pair-empty-copy">
+                {/* The title names what the list is empty OF. "No devices
+                    found" is only true of a LAN that stayed silent: a node
+                    that is not looking has a fix, and this is where the
+                    operator is standing when they need it. */}
                 <p class="pair-empty-title">
-                  {linked > 0
+                  {empty === 'linked'
                     ? t('nodes.pair.linkedTitle', { n: linked })
-                    : t('nodes.pair.emptyTitle')}
+                    : empty === 'discovery-off'
+                      ? t('nodes.pair.offTitle', { cause: data?.discovery_cause || '' })
+                      : t('nodes.pair.emptyTitle')}
                 </p>
                 <p class="dim">
-                  {linked > 0
+                  {empty === 'linked'
                     ? t('nodes.pair.linkedHint', { n: linked })
-                    : t('nodes.pair.emptyHint')}
+                    : empty === 'discovery-off'
+                      ? t('nodes.pair.offHint')
+                      : t('nodes.pair.emptyHint')}
                 </p>
               </div>
             </div>
             {linked === 0 && (
               <ul class="pair-checks">
+                {empty === 'discovery-off' && <li>{t('nodes.pair.checkExposure')}</li>}
                 <li>{t('nodes.pair.checkDaemon')}</li>
                 <li>{t('nodes.pair.checkSameLan')}</li>
                 <li>{t('nodes.pair.checkFirewall')}</li>

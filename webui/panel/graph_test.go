@@ -202,7 +202,7 @@ func TestMemoryGraphReceiptRequiresRetainedFact(t *testing.T) {
 		t.Fatal(err)
 	}
 	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
-	if err := diary.Append(memory.Report{Promoted: []string{fact.Entry(), "task completed"}}, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)); err != nil {
+	if err := diary.Append(memory.ConsolidationReport{Promoted: []string{fact.Entry(), "task completed"}}, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	_, out := doJSON(t, h, authedReq(http.MethodGet, "/api/memory/graph", nil))
@@ -252,7 +252,7 @@ func TestMemoryGraphReceiptUsesSelectedCanonicalSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	diary := memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
-	if err := diary.Append(memory.Report{Promoted: []string{old, current}}, time.Now()); err != nil {
+	if err := diary.Append(memory.ConsolidationReport{Promoted: []string{old, current}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	status, out := doJSON(t, h, authedReq(http.MethodGet, "/api/memory/graph", nil))
@@ -567,5 +567,25 @@ func TestMemoryGraphEntityLimitDeterminismAndETag(t *testing.T) {
 	}
 	if c := get("?entities=24", a.Header().Get("ETag")); c.Code != http.StatusOK {
 		t.Fatalf("different cap answered 304")
+	}
+}
+
+func TestMemoryGraphReceiptInVaultDiary(t *testing.T) {
+	h, cfg := newMemoryPanel(t)
+	hermes := memory.NewHermes(cfg.Storage.MemoryPath)
+	fact := memory.Fact{Category: "preference", Key: "answer.language", Text: "用户偏好中文回答"}
+	if err := hermes.SaveUser(memory.MemFile{Entries: []string{fact.Entry()}}); err != nil {
+		t.Fatal(err)
+	}
+	diary := memory.NewDreamDiary(filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md"))
+	if err := diary.Append(memory.ConsolidationReport{Promoted: []string{fact.Entry()}}, time.Date(2026, 2, 4, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	_, out := doJSON(t, h, authedReq(http.MethodGet, "/api/memory/graph", nil))
+	if graphEdgeWeight(out, "core:dreams", "core:user", "promotion") != 1 {
+		t.Fatal(out)
+	}
+	if node := graphNode(t, out, "core:dreams"); node["first_seen"] != "2026-02-04" {
+		t.Fatal(node)
 	}
 }

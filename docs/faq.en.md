@@ -222,21 +222,23 @@ online status, and trust tiers.
 **If panda runs on a cloud server, can every device that reaches the host connect to it?**
 
 The web console binds to `127.0.0.1:7840` by default, so it is not reachable
-from the internet. `network.exposure_mode` defaults to `loopback` on a new
-install: the bus, the UDP datagram plane and LAN discovery all stay on
-loopback, so an outside device cannot even open the port. Only `lan` or
-`public` makes them reachable — then the bus binds `0.0.0.0:7836`, discovery
-binds `:7837`, and a daemon generates and persists a `shared_secret` at boot,
-so those ports are always listening. An unknown device can open the port and
-learn the node exists, but it cannot pass the HMAC membership check or submit
-a task — the real boundary is "holding the shared secret is membership", with
-no per-device or per-authorized-user admission list. If the secret leaks, the
-default `mesh` trust tier accepts delegated tasks automatically, which is
-remote execution. `--lan` binds the console to `0.0.0.0` too, where cleartext
-HTTP is guarded only by a Bearer token; do not use it directly on the public
-internet. The full checklist for narrowing the bind, security groups, a TLS
-reverse proxy and trust tiers is in `SECURITY.en.md` ("Public-host
-deployment") and `docs/install.en.md`.
+from the internet. `network.exposure_mode` defaults to `lan` on a new install:
+the bus binds `0.0.0.0:7836` and LAN discovery `:7837`, so devices on the same
+network can discover and pair with the node out of the box. On a host with a
+public IP, though, `0.0.0.0` listens on that address too — there switch to
+`public` (stable `shared_secret` and `panel_token` required, discovery off,
+cleartext dials refused), or to `loopback` with `listen_addr` on the overlay
+interface. In every mode a daemon generates and persists a `shared_secret` at
+boot, so the ports are always listening. An unknown device can open the port
+and learn the node exists, but it cannot pass the HMAC membership check or
+submit a task — the real boundary is "holding the shared secret is
+membership", with no per-device or per-authorized-user admission list. If the
+secret leaks, the default `mesh` trust tier accepts delegated tasks
+automatically, which is remote execution. `--lan` binds the console to
+`0.0.0.0` too, where cleartext HTTP is guarded only by a Bearer token; do not
+use it directly on the public internet. The full checklist for narrowing the
+bind, security groups, a TLS reverse proxy and trust tiers is in
+`SECURITY.en.md` ("Public-host deployment") and `docs/install.en.md`.
 
 **Can two nodes run on the same machine?**
 

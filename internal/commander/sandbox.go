@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/agents"
+	"github.com/Xustalis/OpenPanda/internal/auth"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
@@ -56,7 +57,7 @@ func SetSandboxConfig(sc config.SandboxConfig, protected, secretReads []string) 
 		AllowNetwork:   sc.NetworkEnabled(),
 		WritablePaths:  sc.WritablePaths,
 		DenyReadPaths:  denyRead,
-		DenyWritePaths: append(sc.DenyWritePaths, protected...),
+		DenyWritePaths: append(slices.Clone(sc.DenyWritePaths), protected...),
 	})
 	return security.Backend()
 }
@@ -90,7 +91,8 @@ func SecretReadDenyPaths(cfg *config.Config, configPath, cardPath string) []stri
 		out = append(out, p)
 		// SQLite keeps -wal/-shm siblings; deny them by name too, since a
 		// deny on the main file does not cover a differently named path.
-		if strings.HasSuffix(strings.ToLower(p), ".db") {
+		low := strings.ToLower(p)
+		if strings.HasSuffix(low, ".db") || strings.HasSuffix(low, ".sqlite") || strings.HasSuffix(low, ".sqlite3") {
 			out = append(out, p+"-wal", p+"-shm")
 		}
 	}
@@ -98,6 +100,9 @@ func SecretReadDenyPaths(cfg *config.Config, configPath, cardPath string) []stri
 	add(cardPath)
 	if cfg != nil {
 		add(cfg.Storage.DBPath)
+	}
+	if dir := auth.DefaultStateDir(); dir != "" {
+		add(filepath.Join(dir, "auth.json"))
 	}
 	if state := os.Getenv("XDG_STATE_HOME"); state != "" {
 		add(filepath.Join(state, "openpanda", "auth.json"))
@@ -114,20 +119,46 @@ func SecretReadDenyPaths(cfg *config.Config, configPath, cardPath string) []stri
 // arbitration shadow tree — bookkeeping the drift detector and audit chain
 // verify, so a sandboxed subprocess must never be able to rewrite it.
 func ProtectedPaths(cfg *config.Config, configPath, cardPath string) []string {
-	protected := []string{
-		filepath.Dir(cfg.Storage.DBPath),
-		cfg.Storage.DBPath,
-		cfg.Storage.MemoryPath,
-		cfg.Storage.ProjectsPath,
-		cfg.Storage.SkillsPath,
-		cfg.Storage.ArtifactPath,
-		cfg.Storage.ContextPath,
-		configPath,
-		filepath.Join(cfg.Storage.WorkPath, ".panda-shadow"),
+	var protected []string
+	add := func(p string) {
+		if strings.TrimSpace(p) != "" {
+			protected = append(protected, p)
+		}
 	}
-	protected = append(protected, cfg.Storage.ArtifactExtraPaths...)
-	if cardPath != "" {
-		protected = append(protected, cardPath)
+	if cfg != nil {
+		if cfg.Storage.DBPath != "" {
+			add(filepath.Dir(cfg.Storage.DBPath))
+			add(cfg.Storage.DBPath)
+		}
+		add(cfg.Storage.MemoryPath)
+		add(cfg.Storage.ProjectsPath)
+		add(cfg.Storage.SkillsPath)
+		add(cfg.Storage.ArtifactPath)
+		add(cfg.Storage.ContextPath)
+		if cfg.Storage.WorkPath != "" {
+			add(filepath.Join(cfg.Storage.WorkPath, ".panda-shadow"))
+		}
+		for _, p := range cfg.Storage.ArtifactExtraPaths {
+			add(p)
+		}
+	}
+	add(configPath)
+	add(cardPath)
+	// Protect auth.json and the openpanda state dir from writes even in
+	// ModeStandard, matching SecretReadDenyPaths.
+	if dir := auth.DefaultStateDir(); dir != "" {
+		add(dir)
+		add(filepath.Join(dir, "auth.json"))
+	}
+	if state := os.Getenv("XDG_STATE_HOME"); state != "" {
+		dir := filepath.Join(state, "openpanda")
+		add(dir)
+		add(filepath.Join(dir, "auth.json"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		dir := filepath.Join(home, ".local", "state", "openpanda")
+		add(dir)
+		add(filepath.Join(dir, "auth.json"))
 	}
 	return protected
 }

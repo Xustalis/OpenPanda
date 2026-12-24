@@ -27,6 +27,14 @@ for archive in "$@"; do
     awk -v f="$archive" '$2==f { found=1 } END { exit(found ? 0 : 1) }' "$DIST/checksums.txt" \
       || { echo "missing checksum entry: $archive" >&2; exit 1; }
 done
+# Desktop installers are attached only when built by the release workflow;
+# when present in dist/, they must also be covered by checksums.txt.
+for installer in "$DIST"/panda-*.dmg "$DIST"/panda-*-setup.exe; do
+    [ -f "$installer" ] || continue
+    name="$(basename "$installer")"
+    awk -v f="$name" '$2==f { found=1 } END { exit(found ? 0 : 1) }' "$DIST/checksums.txt" \
+      || { echo "missing checksum entry: $name" >&2; exit 1; }
+done
 (cd "$DIST" && {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum -c checksums.txt;
     else

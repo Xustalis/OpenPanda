@@ -217,6 +217,19 @@ func TestSweepablePrefixRefusals(t *testing.T) {
 	if p, ok := SweepablePrefix(plain); !ok || p != want {
 		t.Fatalf("plain install prefix not detected: %q (want %q) %v", p, want, ok)
 	}
+
+	// Inno Setup flat layout: <prefix>/panda.exe with sibling adapters/.
+	flat := t.TempDir()
+	flatExe := filepath.Join(flat, "panda.exe")
+	os.WriteFile(flatExe, []byte("x"), 0o755)
+	os.MkdirAll(filepath.Join(flat, "adapters"), 0o755)
+	wantFlat := flat
+	if resolved, err := filepath.EvalSymlinks(wantFlat); err == nil {
+		wantFlat = resolved
+	}
+	if p, ok := SweepablePrefix(flatExe); !ok || p != wantFlat {
+		t.Fatalf("flat Windows install prefix not detected: %q (want %q) %v", p, wantFlat, ok)
+	}
 }
 
 // TestScanKeepsHomebrewCellar pins the full-plan behavior for a Homebrew
@@ -298,6 +311,8 @@ func TestBackupZipAndRemoveOne(t *testing.T) {
 	}
 
 	zipPath := filepath.Join(root, "backup.zip")
+	fileLink := filepath.Join(ctxDir, "escape.txt")
+	_ = os.Symlink(filepath.Join(target, "precious.txt"), fileLink)
 	n, err := BackupZip(zipPath, []Target{
 		{Path: ctxDir, Kind: KindData, Delete: true, Exists: true},
 		{Path: db, Kind: KindData, Delete: true, Exists: true},

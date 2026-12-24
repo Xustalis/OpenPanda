@@ -97,6 +97,8 @@ func dispatchSub(sub string, args []string) {
 		runInit(args)
 	case "metrics":
 		runMetrics(args)
+	case "eval":
+		runEval(args)
 	case "heatmap":
 		runHeatmap(args)
 	case "audit":
@@ -105,6 +107,14 @@ func dispatchSub(sub string, args []string) {
 		runSession(args)
 	case "memory":
 		runMemory(args)
+	case "intent":
+		runIntent(args)
+	case "grant":
+		runGrant(args)
+	case "brain":
+		runBrain(args)
+	case "tray":
+		runTray(args)
 	case "config":
 		runConfig(args)
 	case "model", "models":

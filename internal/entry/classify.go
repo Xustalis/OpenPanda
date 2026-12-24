@@ -41,7 +41,8 @@ const ToolNameTaskBudget = "task_budget"
 // v7: task_kind persists the task-specific delivery evidence contract.
 // v8: workspace classifications bypass cache until content revisions are keyed.
 // v9: include the exposed tool schemas, including discovery changes.
-const classificationCacheVersion = "v12" // model-produced objective policies in task/plan contracts
+// v13: the prompt asks for the recall_intent flag and the output carries it.
+const classificationCacheVersion = "v13" // model-produced objective policies in task/plan contracts
 
 // classificationCacheable reports whether a classified Output may be replayed
 // from the disk cache. Kinds that materialize durable work — a task row, or a

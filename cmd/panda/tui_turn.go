@@ -98,8 +98,8 @@ func (m tuiModel) onProgress(msg progressMsg) (tea.Model, tea.Cmd) {
 		if m.liveTask != nil {
 			m.liveTask.say(p.Detail)
 		}
-	case askengine.ProgressModel, askengine.ProgressRetry, askengine.ProgressOffline:
-		// A model retry (or an outage being waited out) belongs on the status
+	case askengine.ProgressModel, askengine.ProgressRetry, askengine.ProgressOffline, askengine.ProgressClarify:
+		// A model retry, outage wait, or clarify prompt belongs on the status
 		// line only — folding it into the delegated-task card's trail would
 		// masquerade as a lifecycle stage.
 	default:

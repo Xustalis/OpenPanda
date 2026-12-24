@@ -122,6 +122,81 @@ var migrations = []Migration{
 	{Version: 85, Name: "channel_bindings_and_sessions", Apply: migrateV85},
 	{Version: 86, Name: "subplan_proposals", Apply: migrateV86},
 	{Version: 87, Name: "collider_proposals", Apply: migrateV87},
+	{Version: 88, Name: "v020_cognitive_action_engine", Apply: migrateV88},
+	{Version: 89, Name: "v020_intents_decision_brain_lease", Apply: migrateV89},
+	{Version: 90, Name: "v020_review_hardening_and_verification", Apply: migrateV90},
+	{Version: 91, Name: "v020_cross_subnet_memory_and_vault_sync", Apply: migrateV91},
+	{Version: 92, Name: "v020_memory_tiers", Apply: migrateV92},
+	{Version: 93, Name: "v020_visibility_and_ephemeral", Apply: migrateV93},
+	{Version: 94, Name: "v020_living_partner_core", Apply: migrateV94},
+	{Version: 95, Name: "v020_curiosity_and_peer_society", Apply: migrateV95},
+	{Version: 96, Name: "partner_delivery_and_consent", Apply: migrateV96},
+	{Version: 97, Name: "calendar_origin_peer", Apply: migrateV97},
+	{Version: 98, Name: "peer_group_events", Apply: migrateV98},
+	{Version: 99, Name: "add_hot_path_indexes", Apply: migrateV99},
+	{Version: 100, Name: "add_v020_partner_hot_path_indexes", Apply: migrateV100},
+	{Version: 101, Name: "egress_pause_and_source_privacy", Apply: migrateV101},
+	{Version: 102, Name: "device_sessions", Apply: migrateV102},
+	{Version: 103, Name: "proactive_adoption_events", Apply: migrateV103},
+	{Version: 104, Name: "commitment_state_tracking", Apply: migrateV104},
+	{Version: 105, Name: "intelligence_upgrade", Apply: migrateV105},
+}
+
+// migrateV100 adds missing hot-path indexes for living-partner, peer-note,
+// delivery-ledger, and consent tables introduced in V95–V96.
+func migrateV100(tx MigrationExec) error {
+	indexes := []struct {
+		table string
+		stmt  string
+	}{
+		{"peer_consents", `CREATE INDEX IF NOT EXISTS idx_peer_consents_entry_peer ON peer_consents(entry_id, peer_id)`},
+		{"peer_consents", `CREATE INDEX IF NOT EXISTS idx_peer_consents_expires ON peer_consents(expires_at)`},
+		{"partner_push", `CREATE INDEX IF NOT EXISTS idx_partner_push_sent_created ON partner_push(sent_at, created_at)`},
+		{"partner_push", `CREATE INDEX IF NOT EXISTS idx_partner_push_event_rev ON partner_push(event_id, revision)`},
+		{"partner_jobs", `CREATE INDEX IF NOT EXISTS idx_partner_jobs_expires ON partner_jobs(expires_at)`},
+		{"delivery_ledger", `CREATE INDEX IF NOT EXISTS idx_delivery_ledger_by_at ON delivery_ledger(delivered_by, delivered_at)`},
+		{"peer_notes", `CREATE INDEX IF NOT EXISTS idx_peer_notes_ttl ON peer_notes(ttl)`},
+		{"curiosity_threads", `CREATE INDEX IF NOT EXISTS idx_curiosity_threads_status ON curiosity_threads(status)`},
+	}
+	for _, idx := range indexes {
+		exists, err := tableExistsTx(tx, idx.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if _, err := tx.Exec(idx.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV99(tx MigrationExec) error {
+	indexes := []struct {
+		table string
+		stmt  string
+	}{
+		{"tasks", `CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)`},
+		{"tasks", `CREATE INDEX IF NOT EXISTS idx_tasks_session_state ON tasks(session_id, state)`},
+		{"task_events", `CREATE INDEX IF NOT EXISTS idx_task_events_task_type ON task_events(task_id, type, id)`},
+		{"memory_vectors", `CREATE INDEX IF NOT EXISTS idx_memory_vectors_dims_tag ON memory_vectors(dims, model_tag)`},
+		{"memory_entries", `CREATE INDEX IF NOT EXISTS idx_memory_entries_status_observed ON memory_entries(status, observed_at)`},
+	}
+	for _, idx := range indexes {
+		exists, err := tableExistsTx(tx, idx.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if _, err := tx.Exec(idx.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateV83(tx MigrationExec) error {
@@ -1615,7 +1690,7 @@ func migrateV61(tx MigrationExec) error {
 	return err
 }
 
-// migrateV63 adds the acceptance layer: tasks.verification carries the
+// migrateV64 adds the acceptance layer: tasks.verification carries the
 // contract verdict (verified / failed / partial / skipped, empty for tasks
 // that never had one), and task_checks records every check the orchestrator
 // ran, by phase. The rows are evidence, not a cache: the baseline phase is

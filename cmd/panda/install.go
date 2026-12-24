@@ -158,7 +158,7 @@ func runDoctor(args []string) {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	configPath := fs.String("config", cliConfigPath, "path to config.yaml")
 	fix := fs.Bool("fix", false, "apply the repairs behind fixable findings, then re-check")
-	exposure := fs.String("exposure", "", "exposure_mode to declare when fixing a legacy bind (loopback|lan; default loopback)")
+	exposure := fs.String("exposure", "", "exposure_mode to declare when fixing a legacy bind (loopback|lan; default lan)")
 	fs.Parse(reorderFlags(fs, args))
 	rejectExtraArgs(fs, "usage: panda doctor [--fix] [--exposure loopback|lan]")
 

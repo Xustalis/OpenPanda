@@ -115,6 +115,9 @@ export interface DockProps {
   onWidth(width: number): void
   /** What the start pane says about this thread. */
   env?: DockEnv
+  /** Optional context card shown at the top of the start pane (e.g.
+   *  PersonalAgent live context in the pinned primary_partner thread). */
+  topSlot?: ComponentChildren
   /** The `+` in the head: a fresh object in the current panel (a new page, a
    *  new side conversation, the workspace root). The button is always shown
    *  while the column is open; without a handler it opens a fresh side chat. */
@@ -239,6 +242,7 @@ export function Dock(props: DockProps) {
 
   const startPane = open && !showBody ? (
     <div class="dock-start">
+      {props.topSlot}
       {/* Where this thread runs. Claude's panel opens with the environment for
           the same reason: a conversation is pinned to a machine and a
           directory, and both are invisible everywhere else in the pane. */}

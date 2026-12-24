@@ -62,6 +62,9 @@ def check_port(path: str) -> None:
         fail(2, f"--port {path!r} is not a recognized serial device path "
                 "(ttyUSB*/ttyACM*/ttyS*/tty.*/cu.*/serial/*/COMx); "
                 "set PANDA_MCU_PORT_ANY=1 to override")
+    resolved = os.path.realpath(path)
+    if resolved != path and not PORT_RE.match(resolved):
+        fail(2, f"--port {path!r} resolves to {resolved!r}, which is not a recognized serial device path")
 
 
 def fail(code: int, msg: str) -> None:
@@ -131,7 +134,19 @@ def main() -> None:
                 fail(2, f"--send {a.send!r} is not encodable as serial bytes "
                         "(\\u escapes above latin-1 are not)")
         if payload:
-            os.write(fd, payload)
+            view = memoryview(payload)
+            written = 0
+            write_deadline = time.monotonic() + 5.0
+            while written < len(view):
+                try:
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to serial port")
+                    written += n
+                except BlockingIOError:
+                    if time.monotonic() >= write_deadline:
+                        fail(1, "timed out writing payload to serial port")
+                    time.sleep(0.01)
 
         deadline = time.monotonic() + (a.listen if a.listen > 0 else a.read_seconds)
         buf = bytearray()

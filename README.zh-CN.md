@@ -90,7 +90,7 @@ panda web       # 启动本地网页控制台
 panda pair <对端地址>   # 在设备 B 运行 `panda pair confirm` 核对短码即可加入
 ```
 
-源码构建：`git clone` 后运行 `make build`（需 Go ≥ 1.26.11，无 CGO）。原地升级：`panda update`。
+源码构建：`git clone` 后运行 `make build`（需 Go ≥ 1.26.12，无 CGO）。原地升级：`panda update`。
 
 ---
 
@@ -111,6 +111,10 @@ panda pair <对端地址>   # 在设备 B 运行 `panda pair confirm` 核对短�
 
 ### 记忆、技能与多入口
 - **双层记忆与自进化技能** —— 严格分离用户偏好（`USER.md`）与项目事实（`MEMORY.md`），支持会话树分支（`/fork`）、自动压缩与 `SKILL.md` 技能库（`panda skill hub`）。
+- **策展记忆分层** —— 关于你、关于它自己、关于世界和每个项目的记忆，都以可读 Markdown 存在 Vault 里；常规写手只有整合器，事件日志是它下面的真相。
+- **混合检索** —— 向量加 BM25，带时间衰减、重要度与多样性去重，再加查询扩展与一轮关联扩散；决策路径上没有关键词表。
+- **三级自主工作** —— 按用途分草稿、入队、执行三档，各有模型、预算和时段；带污点的来源上限是隔离执行，每个动作都过与对话相同的授权内核。意识流运行器已在 tempo 门禁后接入日历、PeerNote、ephemeral 与好奇心触发源，`off` 时不运行后台工作。
+- **活人感伙伴、因果日历与朋友圈** —— 每台设备有名字和一句话介绍；安静伙伴对话、带冲突检查与 24 小时撤销的因果日程束、同意式分享、防重复提醒和跨节点多 Panda 群聊都走加密网格，手机端提供语音优先入口。
 - **多形态交互入口** —— Bubble Tea 终端 TUI、零配置网页控制台（SSE 实时轨迹、设备拓扑、看板、Web Push）、脚本化 CLI（`panda ask`）、`panda mcp` stdio 服务、实验性 `panda rpc` 与 `panda voice`。
 
 ---
@@ -181,7 +185,8 @@ panda pair <对端地址>   # 在设备 B 运行 `panda pair confirm` 核对短�
 
 | 版本 | 主题 |
 |---|---|
-| **v0.1.7**（当前）— "Constellation" | 会话目标支持跨轮次恢复，计划经确认后执行；TaskSync 增加设备授权与签名交付（schema 77）。 |
+| **v0.2.0** — "Cynosure" | 策展记忆分层与来源闸门、自主工作日程（默认 `tempo: light`）与静默收件箱、Living Partner 陪伴界面、同行圈与同行群聊、控制台视觉体系重构（schema 105）。 |
+| **v0.1.7** — "Constellation" | 会话目标支持跨轮次恢复，计划经确认后执行；TaskSync 增加设备授权与签名交付（schema 77）。 |
 | **v0.1.6** — "Constellation" | 完成与恢复完整性、阶段验收契约与关键路径调度、Claude Code 中转发现、硬绑定与软偏好分离、统一控制台界面、Go 1.26.11 下限。 |
 | **v0.1.5** — "Constellation" | 单一 `network.exposure_mode` 开关（默认仅回环）、未核实运行显式标记 `verification: unverified`、本地快路径、热改 Agent 执行配置、九页官网。 |
 | **v0.1.4** — "Constellation" | 确定性工作区侦察、基于证据的完成判定、派发前与运行中结构化澄清、控制台侧边停靠区、用户级自启动服务、生命周期钩子。 |

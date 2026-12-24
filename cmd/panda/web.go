@@ -15,6 +15,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,28 +28,54 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/bus"
+	"github.com/Xustalis/OpenPanda/internal/commander"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/devserver"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/log"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 	"github.com/Xustalis/OpenPanda/internal/skills"
 	"github.com/Xustalis/OpenPanda/internal/storage"
 	"github.com/Xustalis/OpenPanda/internal/todos"
+	"github.com/Xustalis/OpenPanda/internal/trust"
 	"github.com/Xustalis/OpenPanda/internal/updater"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
+	"github.com/Xustalis/OpenPanda/internal/work"
 	"github.com/Xustalis/OpenPanda/webui/panel"
 	"github.com/Xustalis/OpenPanda/webui/push"
 )
+
+type dynamicAutonomySubmitter struct {
+	resolve func() *core.Core
+	scratch string
+}
+
+func (s dynamicAutonomySubmitter) EnforcesIsolation() bool {
+	return autonomySubmitter{scratch: s.scratch}.EnforcesIsolation()
+}
+
+func (s dynamicAutonomySubmitter) SubmitAutonomous(ctx context.Context, spec proactive.TaskSpec) (string, error) {
+	c := s.resolve()
+	if c == nil {
+		return "", errors.New("core engine unavailable")
+	}
+	return autonomySubmitter{core: c, scratch: s.scratch}.SubmitAutonomous(ctx, spec)
+}
 
 func runWeb(args []string) {
 	fs := flag.NewFlagSet("web", flag.ExitOnError)
@@ -65,6 +93,12 @@ func runWeb(args []string) {
 	if err != nil {
 		fatal("load config", err)
 	}
+	if mig, merr := config.MigrateAutonomy(config.ResolvePath(*configPath)); merr == nil && mig.Changed {
+		fmt.Fprintf(os.Stderr, "panda web: merged legacy autonomy model settings into one source; backup saved to %s\n", mig.BackupPath)
+		if reloaded, lerr := config.Load(*configPath); lerr == nil {
+			cfg = reloaded
+		}
+	}
 	loc := i18n.Detect()
 
 	// Ensure background log directory and file
@@ -81,10 +115,20 @@ func runWeb(args []string) {
 		}
 		var childArgs []string
 		for _, a := range args {
-			if a == "-d" || a == "--daemon" || a == "-daemon" {
+			if a == "-d" || a == "--daemon" || a == "-daemon" ||
+				strings.HasPrefix(a, "-d=") || strings.HasPrefix(a, "--daemon=") || strings.HasPrefix(a, "-daemon=") {
 				continue
 			}
 			childArgs = append(childArgs, a)
+		}
+		if cliConfigPath != "" {
+			childArgs = append(childArgs, "--config", cliConfigPath)
+		}
+		if cliCardPath != "" {
+			childArgs = append(childArgs, "--card", cliCardPath)
+		}
+		if cliMCP != "" {
+			childArgs = append(childArgs, "--mcp", cliMCP)
 		}
 		subArgs := append([]string{"web"}, childArgs...)
 		// 0o600, not 0o644: the daemon child's stdout lands here, and it prints
@@ -102,6 +146,7 @@ func runWeb(args []string) {
 		cmd.Stdin = nil
 		detachCommand(cmd)
 		if err := cmd.Start(); err != nil {
+			_ = lf.Close()
 			fatal("start background web", err)
 		}
 		targetAddr := cfg.Network.PanelAddr
@@ -178,6 +223,7 @@ func runWeb(args []string) {
 		fatal("open store", err)
 	}
 	defer db.Close()
+	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, security.NewAudit(db)))
 
 	// Redirect logger to file to prevent console spam — owner-only like the
 	// daemon path above: this log catches everything slog emits.
@@ -266,11 +312,11 @@ func runWeb(args []string) {
 	// TaskStore handle), because the review transition happens inside the
 	// engine's scheduler core — a callback on any other handle never fires.
 	// It only announces the approval; the decision stays with the user.
-	var notifyChannelReview func(core.Task)
+	var notifyChannelReview atomic.Pointer[func(core.Task)]
 	engines.SetOnReview(func(t core.Task) {
 		logger.Info("task waiting for user approval", "task", t.TaskID, "title", t.Title)
-		if notifyChannelReview != nil {
-			notifyChannelReview(t)
+		if fn := notifyChannelReview.Load(); fn != nil && *fn != nil {
+			(*fn)(t)
 		}
 		if pushSvc == nil {
 			return
@@ -367,6 +413,13 @@ func runWeb(args []string) {
 	})
 	defer devMgr.Close()
 
+	sessionStore := sessions.NewStore(filepath.Join(filepath.Dir(cfg.Storage.DBPath), "sessions"))
+	engines.SetPartnerReadHook(func(_ context.Context, keys []string) {
+		if err := sessionStore.MarkPartnerKeysRead(keys); err != nil {
+			logger.Warn("apply partner read receipt", "err", err)
+		}
+	})
+
 	srv := &http.Server{
 		Addr:              addr,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -380,7 +433,7 @@ func runWeb(args []string) {
 			DB:           db,
 			Projects:     memory.NewProjectsWithLimits(cfg.Storage.ProjectsPath, memoryLimits(cfg)),
 			ProjectStore: projectStore,
-			Sessions:     sessions.NewStore(filepath.Join(filepath.Dir(cfg.Storage.DBPath), "sessions")),
+			Sessions:     sessionStore,
 			Worktrees:    openWorktreesBestEffort(cfg.Storage.WorkPath),
 			SkillStore: func() *skills.Store {
 				st := skills.NewStore(skillsPathFor(cfg))
@@ -393,11 +446,55 @@ func runWeb(args []string) {
 			Cfg:        cfg,
 			ConfigPath: resolvedConfigPath(*configPath),
 			OnChannelReviewReady: func(fn func(core.Task)) {
-				notifyChannelReview = fn
+				notifyChannelReview.Store(&fn)
 			},
-			CardPath: *cardPath,
-			Token:    token,
-			Updater:  updateMgr,
+			OnMeshSync: func(sctx context.Context) int {
+				if eng := engines.Engine(); eng != nil {
+					if n := eng.SyncMemoryFromMesh(sctx); n > 0 {
+						return n
+					}
+					if !eng.OwnsNodeRow() {
+						if core.EnqueueMeshSyncRelay(sctx, db) == nil {
+							return 1
+						}
+					}
+				}
+				return 0
+			},
+			OnPeerNoteSend: func(sctx context.Context, note bus.PeerNote, targetPeerID string) (int, error) {
+				if eng := engines.Engine(); eng != nil {
+					n, err := eng.BroadcastPeerNote(sctx, note, targetPeerID)
+					if err == nil && n > 0 {
+						return n, nil
+					}
+					if !eng.OwnsNodeRow() {
+						if rerr := core.EnqueuePeerNoteRelay(sctx, db, note, targetPeerID); rerr == nil {
+							return 0, core.ErrRelayQueued
+						}
+					}
+					return n, err
+				}
+				return 0, nil
+			},
+			OnPeerGroupSend: func(sctx context.Context, event bus.PeerGroupEvent, targetPeerID string) (int, error) {
+				if eng := engines.Engine(); eng != nil {
+					n, err := eng.BroadcastPeerGroupEvent(sctx, event, targetPeerID)
+					if err == nil && n > 0 {
+						return n, nil
+					}
+					if !eng.OwnsNodeRow() {
+						if rerr := core.EnqueuePeerGroupRelay(sctx, db, event, targetPeerID); rerr == nil {
+							return 0, core.ErrRelayQueued
+						}
+					}
+					return n, err
+				}
+				return 0, nil
+			},
+			CardPath:          *cardPath,
+			Token:             token,
+			Updater:           updateMgr,
+			RequireDeviceAuth: !panel.IsLoopbackAddr(addr),
 		}),
 		ErrorLog: stdlog.New(logWriter, "", 0),
 	}
@@ -413,6 +510,277 @@ func runWeb(args []string) {
 		fmt.Println(i18n.Tf(loc, "web.portfallback", "orig", addr, "actual", bound))
 	}
 	guard.Go(nil, "web: panel serve", nil, func() { _ = srv.Serve(ln) })
+
+	// Standalone v0.2.0 passive sensory & single-brain watchdog for `panda web`:
+	// watches local workspace + Open Vault + configured WebWatcher URLs + read-only
+	// IMAP + calendars/*.ics, advances TTL GC, maintains brain lease heartbeat,
+	// and drafts isolated speculative artifacts even without `panda daemon`.
+	webBrain := core.NewBrainLeaseManager(db)
+	webBrainCfg := brainLoopConfigFor(cfg)
+	var webPrimary atomic.Bool
+	webPrimary.Store(false)
+	if lease, initialized, lerr := webBrain.Status(ctx); lerr == nil {
+		if initialized {
+			webPrimary.Store(lease.OwnerNode == cfg.Node.Name)
+		} else {
+			webPrimary.Store(true)
+		}
+	} else {
+		logger.Warn("web: brain lease status failed; starting read-only until lease loop confirms role", "err", lerr)
+	}
+	// Enforce single-brain write guard inside `panda web` just like `panda daemon`.
+	memory.SetDefaultPrimaryFunc(webPrimary.Load)
+	webBrainCfg.OnRoleChange = func(isPrimary bool, _ int64) {
+		webPrimary.Store(isPrimary)
+	}
+	guard.Go(logger, "web: single-brain lease watchdog", nil, func() {
+		webBrain.RunLeaseLoop(ctx, webBrainCfg)
+	})
+	var webBrowser work.BrowserDriver
+	if ego, err := work.NewEgoDriver(""); err == nil {
+		webBrowser = ego
+	}
+	resolveWebCompleter := func() memory.PromptCompleter {
+		var mc config.ModelConfig
+		engines.ReadConfig(func(c *config.Config) {
+			if c != nil {
+				mc = c.Model
+			}
+		})
+		if mc.Model != "" {
+			if c, err := entry.NewClient(mc); err == nil {
+				return c
+			}
+		}
+		return nil
+	}
+	currentAutonomy := func() config.AutonomyConfig {
+		var ac config.AutonomyConfig
+		engines.ReadConfig(func(c *config.Config) {
+			if c != nil {
+				ac = c.Assistant.Autonomy
+			}
+		})
+		return ac
+	}
+	webGate := proactive.NewLiveTempoGate(currentAutonomy)
+	resolveWebRouter := func() *proactive.ModelRouter {
+		var router *proactive.ModelRouter
+		engines.ReadConfig(func(c *config.Config) {
+			if c != nil {
+				mc := c.Model
+				router = proactive.NewModelRouter(db, c.Assistant.Autonomy, autonomyModels(c.Models), resolveWebCompleter, time.Now).
+					WithFallbackLocalCheck(func() bool { return loopbackEndpoint(commander.EffectiveBaseURL(mc)) }).
+					WithTempoGate(webGate)
+			}
+		})
+		return router
+	}
+	webSensoryCfg := sensoryRunnerConfigFor(cfg, nil, webBrowser)
+	webSensoryCfg.ExtraSource = tsyncSignalSource(db)
+	webSensoryCfg.ResolveRouter = resolveWebRouter
+	webSensoryCfg.Primary = webPrimary.Load
+	webSensoryCfg.MinSweepInterval = 90 * time.Second
+	webSensoryCfg.ResolveSweepInterval = func() time.Duration { return currentAutonomy().SweepInterval() }
+	webSensory := proactive.NewSensoryRunner(db, webSensoryCfg).WithTempoGate(webGate)
+	guard.Go(logger, "web: sensory proactive runner", nil, func() {
+		webSensory.Run(ctx, 45*time.Second)
+	})
+
+	var partnerPush func(context.Context, string) error
+	if pushSvc != nil {
+		partnerPush = func(ctx context.Context, key string) error {
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			pushLoc := i18n.Parse(cfg.UI.Locale)
+			if pushLoc == "" {
+				pushLoc = loc
+			}
+			return pushSvc.Notify(ctx, push.Notification{Title: "OpenPanda", Body: i18n.T(pushLoc, "partner.push"), ID: key, Icon: "/icons/icon-192.png", Badge: "/icons/badge-72.png"})
+		}
+	}
+	webSubmitter := dynamicAutonomySubmitter{
+		resolve: func() *core.Core {
+			if eng := engines.Engine(); eng != nil {
+				return eng.CoreNode()
+			}
+			return nil
+		},
+		scratch: cfg.ScratchRoot(),
+	}
+	webExecutor := proactive.NewExecutor(db, proactive.NewLoopStore(db), webSubmitter, time.Now).
+		WithSpeculativeRoot(webSensoryCfg.SpeculativeRoot).
+		WithLocale(cfg.UI.Locale).
+		WithTempoGate(webGate)
+	if eng := engines.Engine(); eng != nil && eng.CoreNode() != nil {
+		eng.CoreNode().EnsureInitialBio(ctx)
+	}
+	var webInnerEmbedder memory.Embedder
+	if webSensoryCfg.EmbeddingEndpoint != "" {
+		if emb, eerr := memory.NewLocalHTTPEmbedder(webSensoryCfg.EmbeddingEndpoint, webSensoryCfg.EmbeddingModel); eerr == nil {
+			memory.SetDefaultEmbedder(emb)
+			webInnerEmbedder = emb
+		}
+	}
+	webJournalRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "journal")
+	webInnerMind := proactive.NewInnerMindRunner(db, proactive.InnerMindRunnerConfig{
+		DraftExecutor: webExecutor, CuriosityFetcher: webSensory.CuriosityNote,
+		Sessions:          sessionStore,
+		NodeID:            selfID,
+		Primary:           webPrimary.Load,
+		LatestIMAPSignals: webSensory.LatestIMAPSignals,
+		Embedder:          webInnerEmbedder,
+		ExternalSignals: func(sctx context.Context, _ time.Time) []proactive.ExternalSignal {
+			if sig, ok := proactive.FetchLocalWeather(sctx, nil, ""); ok {
+				return []proactive.ExternalSignal{sig}
+			}
+			return nil
+		},
+		IsMeshPeer: func(sctx context.Context, peerID string) bool {
+			var hints map[string]string
+			engines.ReadConfig(func(c *config.Config) {
+				if c != nil {
+					hints = c.Network.PeerTrustHints()
+				}
+			})
+			return core.ResolvePeerTrust(sctx, db, peerID, hints) == trust.Mesh
+		},
+		JournalRoot:      webJournalRoot,
+		JournalRetention: cfg.Journal.Retention,
+		ResolveAutonomy:  currentAutonomy,
+		Locale:           cfg.UI.Locale, Push: partnerPush,
+		ResolveRouter: resolveWebRouter,
+		OnProactiveTurn: func(_ context.Context, sess *sessions.Session, turn sessions.Turn) {
+			logger.Info("web: proactive partner message sent", "key", turn.IdempotencyKey, "source", turn.SourceName)
+			notifyProactiveTurn(sess, turn)
+		},
+	}).WithTempoGate(webGate)
+	guard.Go(logger, "web: inner mind proactive runner", nil, func() {
+		webInnerMind.Run(ctx, 60*time.Second)
+	})
+
+	// When `panda web` runs standalone (owns node identity without a separate
+	// daemon), run Dream Consolidation, Collider, and DiscoveryRunner here so
+	// standalone console deployments have full v0.2.0 parity with `panda daemon`.
+	if eng := engines.Engine(); eng != nil && eng.OwnsNodeRow() {
+		vaultRoot := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
+		webVault := memory.NewVault(vaultRoot)
+		webUnresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath).WithIndex(memory.NewLongTermStore(db))
+		webConsolidator := memory.NewConsolidator(db, webVault, memory.NewLazyCompleter(func() memory.PromptCompleter {
+			if r := resolveWebRouter(); r != nil {
+				return r.PurposeClient("dream")
+			}
+			return nil
+		}), "consolidator").WithUnresolved(webUnresolved).WithJournal(memory.NewJournalStore(webJournalRoot).WithRetention(cfg.Journal.Retention))
+		if webInnerEmbedder != nil {
+			webConsolidator.WithEmbedder(webInnerEmbedder)
+		} else if webSensoryCfg.EmbeddingEndpoint != "" {
+			if emb, eerr := memory.NewLocalHTTPEmbedder(webSensoryCfg.EmbeddingEndpoint, webSensoryCfg.EmbeddingModel); eerr == nil {
+				memory.SetDefaultEmbedder(emb)
+				webConsolidator.WithEmbedder(emb)
+			}
+		}
+		webLimits := memoryLimits(cfg)
+		webHermes := memory.NewHermesWithLimits(cfg.Storage.MemoryPath, webLimits)
+		webDaily := memory.NewDaily(webHermes.WarmDir())
+		webProjects := memory.NewProjectsWithLimits(cfg.Storage.ProjectsPath, webLimits)
+		webAudit := security.NewAudit(db)
+		if pub, priv, ok := core.LoadNodeKey(db); ok {
+			webAudit.SetSigner(pub, priv)
+		}
+		webDreamSched := memory.NewScheduler(
+			webConsolidator,
+			memory.NewDreamDiary(filepath.Join(vaultRoot, "DREAMS.md")),
+			func() bool { return store.Idle(ctx) },
+			5*time.Minute,
+		).WithDaily(webDaily).WithProjects(webProjects)
+		webDreamSched.WithTempoAllow(webGate.Allow)
+		webCollider := memory.NewCollider(db, webUnresolved, memory.NewLLMColliderModel(func() memory.PromptCompleter {
+			if r := resolveWebRouter(); r != nil {
+				return r.PurposeClient("collision")
+			}
+			return nil
+		}), memory.ColliderOptions{})
+		webDreamSched.OnDream = func(rep memory.ConsolidationReport) {
+			for _, key := range rep.Promoted {
+				if err := webAudit.Record(ctx, security.Entry{
+					Who:    cfg.Node.Name,
+					What:   core.EvMemoryPromotion,
+					Target: key,
+					Result: "ok",
+					Detail: "consolidation",
+				}); err != nil {
+					logger.Warn("web: record memory promotion failed", "err", err)
+				}
+			}
+			if !webGate.Allow("collision") {
+				return
+			}
+			if proactive.NewBudgetManager(db).CanSpend(ctx, proactive.BucketOrganize, 600) != nil {
+				return
+			}
+			if thr := proactive.NewIdeaQualityGate(db).CurrentExpressionThreshold(ctx); thr > 0 {
+				webCollider.SetMinConfidence(thr)
+			}
+			frags := memory.RecentEventFragments(db, time.Now(), 3, 24)
+			if cNotes, cerr := proactive.NewCuriosityStore(db).ListActive(ctx); cerr == nil {
+				if len(cNotes) > 6 {
+					cNotes = cNotes[:6]
+				}
+				for _, cn := range cNotes {
+					if strings.TrimSpace(cn.Notes) != "" {
+						frags = append(frags, fmt.Sprintf("[curiosity:%s] %s", cn.Topic, cn.Notes))
+					}
+				}
+			}
+			if len(frags) == 0 {
+				return
+			}
+			cctx, ccancel := context.WithTimeout(ctx, 45*time.Second)
+			defer ccancel()
+			if prop, spoke, cerr := webCollider.RunWindow(cctx, frags); cerr == nil && spoke && prop != nil {
+				whyBytes, merr := json.Marshal(map[string]any{
+					"source":        "collider",
+					"proposal_id":   prop.ProposalID,
+					"unresolved_id": prop.UnresolvedID,
+					"confidence":    prop.Confidence,
+					"trigger":       prop.TriggerFragment,
+				})
+				if merr != nil {
+					logger.Warn("web: marshal collider card why_json failed", "proposal_id", prop.ProposalID, "err", merr)
+				}
+				if _, cerr := proactive.NewLoopStore(db).CreateCard(cctx, proactive.ProactiveCard{
+					CardID:  "col-" + prop.ProposalID,
+					Kind:    "collider",
+					Title:   "Cross-domain insight",
+					Summary: prop.InsightMD,
+					WhyJSON: string(whyBytes),
+				}); cerr != nil {
+					logger.Warn("web: create collider card failed", "proposal_id", prop.ProposalID, "err", cerr)
+				}
+			}
+		}
+		guard.Go(logger, "web: dream scheduler", nil, func() { webDreamSched.Run(ctx) })
+
+		webDiscovery := proactive.DiscoveryRunner{
+			DB: db, Unresolved: webUnresolved, Router: resolveWebRouter,
+			Executor: webExecutor, Gate: webGate, Primary: webPrimary.Load,
+		}
+		guard.Go(logger, "web: autonomous planning", nil, func() {
+			ticker := time.NewTicker(2 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if _, derr := webDiscovery.RunOnce(ctx); derr != nil && !errors.Is(derr, proactive.ErrTempoOff) {
+						logger.Warn("web: discovery tick failed", "err", derr)
+					}
+				}
+			}
+		})
+	}
 
 	url := panelURL(ln.Addr().String())
 	if *noBrowser {

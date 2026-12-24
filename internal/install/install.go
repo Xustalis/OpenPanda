@@ -198,29 +198,48 @@ func CopySelf(dst string) error {
 	}
 	defer in.Close()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.tmp")
 	if err != nil {
-		// Windows locks a running destination; move it aside and retry.
-		if runtime.GOOS == "windows" {
-			if renameErr := os.Rename(dst, dst+".old"); renameErr == nil {
-				out, err = os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("install: write %s: %w", tmp, err)
-		}
+		return fmt.Errorf("install: create temp file in %s: %w", filepath.Dir(dst), err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
+	tmpName := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("install: copy: %w", err)
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("install: close %s: %w", tmp, err)
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("install: chmod %s: %w", tmpName, err)
 	}
-	return os.Rename(tmp, dst)
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("install: close %s: %w", tmpName, err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		// Windows locks a running destination; move it aside and roll back if
+		// placing the replacement fails.
+		if runtime.GOOS == "windows" {
+			old := dst + ".old"
+			_ = os.Remove(old)
+			if renameErr := os.Rename(dst, old); renameErr == nil {
+				if err2 := os.Rename(tmpName, dst); err2 != nil {
+					_ = os.Rename(old, dst)
+					return fmt.Errorf("install: rename %s -> %s: %w", tmpName, dst, err2)
+				}
+				_ = os.Remove(old)
+				cleanupTmp = false
+				return nil
+			}
+		}
+		return fmt.Errorf("install: rename %s -> %s: %w", tmpName, dst, err)
+	}
+	cleanupTmp = false
+	return nil
 }
 
 // Verify runs `<bin> version` and returns its trimmed output. This is the
@@ -330,9 +349,9 @@ func ownedConfigRoots(installDir string) []string {
 }
 
 // distributionPrefix resolves the running binary through PATH symlinks and,
-// when it sits in a <prefix>/bin directory with an adapters/ sibling, reports
-// that prefix — the layout install.sh, the self-updater, and the Homebrew
-// formula all produce.
+// when it sits in a <prefix>/bin directory (install.sh, self-updater, Homebrew)
+// or a flat <prefix>/panda.exe directory (Inno Setup) with an adapters/
+// sibling, reports that prefix.
 func distributionPrefix(exePath string) (string, bool) {
 	if exePath == "" {
 		return "", false
@@ -342,10 +361,15 @@ func distributionPrefix(exePath string) (string, bool) {
 		real = resolved
 	}
 	dir := filepath.Dir(real)
-	if filepath.Base(dir) != "bin" {
+	var prefix string
+	switch {
+	case filepath.Base(dir) == "bin":
+		prefix = filepath.Dir(dir)
+	case strings.EqualFold(filepath.Base(real), "panda.exe"):
+		prefix = dir
+	default:
 		return "", false
 	}
-	prefix := filepath.Dir(dir)
 	if st, err := os.Stat(filepath.Join(prefix, "adapters")); err != nil || !st.IsDir() {
 		return "", false
 	}
@@ -708,6 +732,19 @@ func BackupZip(dest string, targets []Target) (int, error) {
 				return fmt.Errorf("walk %s: %w", p, err)
 			}
 			if d.IsDir() {
+				return nil
+			}
+			// Skip live symlinks so BackupZip does not follow links outside the
+			// target tree; dangling symlinks still abort the backup so
+			// ExecuteUninstall never deletes uncaptured state.
+			linfo, err := os.Lstat(p)
+			if err != nil {
+				return fmt.Errorf("lstat %s: %w", p, err)
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				if _, err := os.Stat(p); err != nil {
+					return fmt.Errorf("stat symlink %s: %w", p, err)
+				}
 				return nil
 			}
 			// Pre-write config snapshots are restore aids derived from

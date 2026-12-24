@@ -481,8 +481,8 @@ func reconcileIdentity(db *sql.DB, keepID, kind, identity string) {
 		if _, err := db.Exec(`DELETE FROM employee_cache WHERE id=?`, id); err != nil {
 			return
 		}
-		// Same contract as Remove: the replay mark belongs to the row.
-		_, _ = db.Exec(`DELETE FROM hello_bindings WHERE node_id=?`, id)
+		// Same contract as Remove: the replay marks belong to the row.
+		_ = deleteHelloBindingMarks(db, id)
 	}
 }
 
@@ -796,10 +796,10 @@ func PruneOffline(db *sql.DB, maxAgeSec int64, exclude []string) (int64, error) 
 		}
 		if k, _ := res.RowsAffected(); k > 0 {
 			n += k
-			// The id is gone from the directory, so its binding mark is dead
+			// The id is gone from the directory, so its binding marks are dead
 			// weight: nothing will ever dial under it again and the table has
 			// no other pruner.
-			if _, err := db.Exec(`DELETE FROM hello_bindings WHERE node_id=?`, id); err != nil {
+			if err := deleteHelloBindingMarks(db, id); err != nil {
 				return n, fmt.Errorf("prune hello binding %s: %w", id, err)
 			}
 		}
@@ -821,10 +821,10 @@ func Remove(db *sql.DB, id string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("remove node %s: rows: %w", id, err)
 	}
-	// The hello-binding mark goes with the row. Removal is the operator's
+	// The hello-binding marks go with the row. Removal is the operator's
 	// reset for a peer that was rebuilt or rolled back to a build without
-	// binding; keeping the mark would lock that peer out of this node.
-	if _, err := db.Exec(`DELETE FROM hello_bindings WHERE node_id=?`, id); err != nil {
+	// binding / v2 hello signing; keeping them would lock that peer out.
+	if err := deleteHelloBindingMarks(db, id); err != nil {
 		return n, fmt.Errorf("remove hello binding %s: %w", id, err)
 	}
 	return n, nil
@@ -928,7 +928,7 @@ func ReapKeySiblings(db *sql.DB, keepID, pubKey string, protected ...string) ([]
 		if _, err := db.Exec(`DELETE FROM employee_cache WHERE id=?`, id); err != nil {
 			return stale, fmt.Errorf("reap key sibling %s: %w", id, err)
 		}
-		if _, err := db.Exec(`DELETE FROM hello_bindings WHERE node_id=?`, id); err != nil {
+		if err := deleteHelloBindingMarks(db, id); err != nil {
 			return stale, fmt.Errorf("reap hello binding %s: %w", id, err)
 		}
 	}
@@ -1123,6 +1123,17 @@ func PeerAddrBindings(db *sql.DB) (map[string]string, error) {
 		out[addr] = id
 	}
 	return out, rows.Err()
+}
+
+// HelloV2SettingPrefix keys per-peer v2 hello downgrade-guard markers in settings.
+const HelloV2SettingPrefix = "hello_v2_bound:"
+
+func deleteHelloBindingMarks(db *sql.DB, id string) error {
+	if _, err := db.Exec(`DELETE FROM hello_bindings WHERE node_id=?`, id); err != nil {
+		return err
+	}
+	_, err := db.Exec(`DELETE FROM settings WHERE key=?`, HelloV2SettingPrefix+id)
+	return err
 }
 
 // RecordHelloBinding remembers that nodeID signs its hellos for the receiver

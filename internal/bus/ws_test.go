@@ -421,3 +421,31 @@ func TestDataFrameRoundTrip(t *testing.T) {
 		t.Fatal("data frame never arrived")
 	}
 }
+
+func TestConnCloseReasonNoRace(t *testing.T) {
+	cancel, url := startTestServer(t, func(conn *Conn) {
+		var env Envelope
+		for {
+			if err := conn.ReadJSON(&env); err != nil {
+				return
+			}
+		}
+	})
+	defer cancel()
+
+	client, err := NewClient(url, testLogger()).Dial(context.Background())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			env, _ := NewEnvelope(MsgHeartbeat, "node-a", "hb", HeartbeatPayload{Status: "online"})
+			_ = client.Send(env)
+		}
+	}()
+	time.Sleep(5 * time.Millisecond)
+	client.CloseReason(websocket.ClosePolicyViolation, "policy test")
+	<-done
+}

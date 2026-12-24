@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -77,6 +78,28 @@ func (c *Core) signHello(p *bus.HelloPayload, ts int64, nonce string) {
 	if _, xpub, ok := c.nodeXKey(); ok {
 		p.XPub = hex.EncodeToString(xpub.Bytes())
 	}
+	// Sign the canonical v2 hello AFTER setting XPub so XPub and Caps are
+	// cryptographically bound to the peer's Ed25519 identity.
+	p.EdSigV2 = bus.SignHelloEdV2(priv, p.NodeID, p.To, ts, nonce, p.XPub, p.Caps)
+}
+
+const helloV2SettingPrefix = ledger.HelloV2SettingPrefix
+
+func recordHelloV2(db *sql.DB, nodeID string) error {
+	if db == nil || nodeID == "" {
+		return nil
+	}
+	_, err := db.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO NOTHING`, helloV2SettingPrefix+nodeID)
+	return err
+}
+
+func helloV2Known(db *sql.DB, nodeID string) bool {
+	if db == nil || nodeID == "" {
+		return false
+	}
+	var v string
+	return db.QueryRow(`SELECT value FROM settings WHERE key = ?`, helloV2SettingPrefix+nodeID).Scan(&v) == nil && v != ""
 }
 
 // ErrAuthRejected wraps the reason a peer sent in hello_reject: the link
@@ -284,6 +307,15 @@ func (c *Core) handleHello(ctx context.Context, conn *bus.Conn, env bus.Envelope
 			return
 		}
 	}
+	// Refuse v2->legacy downgrade once a peer has presented a canonical v2
+	// Ed25519 hello signature (mirroring hello_bindings above).
+	if p.EdSigV2 == "" && c.db != nil && !conn.Outbound() && !ledger.SessionRowID(p.NodeID) {
+		if helloV2Known(c.db, p.NodeID) {
+			c.logger.Warn("rejected hello: node that sends v2 hello signature sent a legacy one", "peer", p.NodeID)
+			c.rejectHello(conn, "binding")
+			return
+		}
+	}
 	conn.SetPeerID(p.NodeID)
 	// Wire-feature negotiation: the peer's advertised caps decide whether
 	// data-plane envelopes may leave as binary frames. Old peers send no
@@ -349,6 +381,11 @@ func (c *Core) handleHello(ctx context.Context, conn *bus.Conn, env bus.Envelope
 			c.logger.Debug("record hello binding", "peer", p.NodeID, "err", err)
 		}
 	}
+	if p.EdSigV2 != "" && !conn.Outbound() && !ledger.SessionRowID(p.NodeID) {
+		if err := recordHelloV2(c.db, p.NodeID); err != nil {
+			c.logger.Debug("record hello v2 binding", "peer", p.NodeID, "err", err)
+		}
+	}
 	// The verified reply is itself the reachability proof a probe reports on:
 	// record it before the tie-break below, which may close this conn right
 	// after (the probe's registry entry then gets cleaned up with it).
@@ -404,18 +441,23 @@ func (c *Core) handleHello(ctx context.Context, conn *bus.Conn, env bus.Envelope
 	// the directory (then mint grants "from" it). Signed content downstream —
 	// consent grants, artifact handoffs — verifies against this entry rather
 	// than a key the payload presents, so what lands here must be proven.
-	if p.PubKey != "" && p.EdSig != "" {
-		if pub, err := hex.DecodeString(p.PubKey); err == nil &&
-			bus.VerifyHelloEd(pub, p.NodeID, p.Ts, p.Nonce, p.EdSig) {
-			// x_pub rides inside the same EdSig-verified hello: the sig
-			// covers only NodeID:Ts:Nonce, but recording happens only after
-			// the claimed Ed25519 identity proved itself — so the transit
-			// seal's destination key inherits the same provenance. It is
-			// stored inside the same upsert as pub_key (recordPeerPubKey)
-			// because the binding between them is the security property:
-			// two same-id hellos racing on separate conns must never tear
-			// one hello's key into another's row.
-			c.recordPeerPubKey(ctx, p.NodeID, p.PubKey, p.XPub)
+	if p.PubKey != "" {
+		if pub, err := hex.DecodeString(p.PubKey); err == nil {
+			verified := false
+			switch {
+			case p.EdSigV2 != "":
+				verified = bus.VerifyHelloEdV2(pub, p.NodeID, p.To, p.Ts, p.Nonce, p.XPub, p.Caps, p.EdSigV2)
+			case p.To != "" && p.EdSigB != "":
+				verified = bus.VerifyHelloEdB(pub, p.NodeID, p.To, p.Ts, p.Nonce, p.EdSigB)
+			case p.EdSig != "":
+				verified = bus.VerifyHelloEd(pub, p.NodeID, p.Ts, p.Nonce, p.EdSig)
+			}
+			if verified {
+				// Record pub_key and x_pub atomically in one upsert so racing
+				// same-id hellos can never tear one hello's key into another's
+				// row. Under v2 hellos, x_pub is directly covered by EdSigV2.
+				c.recordPeerPubKey(ctx, p.NodeID, p.PubKey, p.XPub)
+			}
 		}
 	}
 	// Farsky reachability hints: the peer's datagram port plus the IP its

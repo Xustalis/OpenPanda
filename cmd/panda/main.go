@@ -11,17 +11,22 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,6 +36,8 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/configsync"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/defense"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/executil"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
@@ -39,16 +46,20 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/nodecli"
 	"github.com/Xustalis/OpenPanda/internal/nodeidentity"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
 	"github.com/Xustalis/OpenPanda/internal/reminders"
 	"github.com/Xustalis/OpenPanda/internal/scheduler"
 	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/self"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 	"github.com/Xustalis/OpenPanda/internal/skills"
 	"github.com/Xustalis/OpenPanda/internal/storage"
 	"github.com/Xustalis/OpenPanda/internal/taskflow"
+	"github.com/Xustalis/OpenPanda/internal/trust"
 	"github.com/Xustalis/OpenPanda/internal/updater"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
+	"github.com/Xustalis/OpenPanda/internal/work"
 )
 
 var version = versionpkg.Version
@@ -77,8 +88,32 @@ func main() {
 		printUsage(os.Stdout)
 		return
 	}
-	args := extractGlobalFlags(os.Args[1:])
+	// macOS Finder launches .app bundles with a synthetic `-psn_*` argument and
+	// without a controlling TTY. Route directly into `panda tray --with-web`
+	// (starting the embedded console + browser) instead of crashing into TUI REPL.
+	rawArgs := os.Args[1:]
+	launchedFromMacApp := false
+	cleanedArgs := make([]string, 0, len(rawArgs))
+	for _, a := range rawArgs {
+		if strings.HasPrefix(a, "-psn_") {
+			launchedFromMacApp = true
+			continue
+		}
+		cleanedArgs = append(cleanedArgs, a)
+	}
+	if !launchedFromMacApp && runtime.GOOS == "darwin" && len(cleanedArgs) == 0 {
+		if exe, err := os.Executable(); err == nil && strings.Contains(exe, ".app/Contents/MacOS/") {
+			if fi, serr := os.Stdin.Stat(); serr == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+				launchedFromMacApp = true
+			}
+		}
+	}
+	args := extractGlobalFlags(cleanedArgs)
 	sub, args := parseSubcommand(args)
+	if launchedFromMacApp && sub == "" {
+		sub = "tray"
+		args = []string{"start", "--with-web", "--open-browser"}
+	}
 	// An explicit --config pointing at a file that isn't there is a usage
 	// error, not a warning. It used to warn and continue with defaults, which
 	// produced the worst possible failure: reads came from the DEFAULT config
@@ -233,6 +268,12 @@ func runDaemon(args []string) {
 	cfg, err := config.Load(resolvedConfigPath)
 	if err != nil {
 		fatal("load config", err)
+	}
+	if mig, merr := config.MigrateAutonomy(resolvedConfigPath); merr == nil && mig.Changed {
+		fmt.Fprintf(os.Stderr, "panda: merged legacy autonomy model settings into one source; backup saved to %s\n", mig.BackupPath)
+		if reloaded, lerr := config.Load(resolvedConfigPath); lerr == nil {
+			cfg = reloaded
+		}
 	}
 	effectiveIdentity := cfg.Node.EffectiveIdentity()
 	identityLock, err := nodeidentity.Acquire(cfg.Node.Kind, effectiveIdentity)
@@ -497,11 +538,11 @@ func runDaemon(args []string) {
 	coreNode.SetAcceptanceConfig(cfg.Execution.Acceptance)
 	coreNode.SetMessageBudget(cfg.Messages.Budget)
 
-	// Attach the memory layer (docs/memory-lifecycle.md): daily logging that feeds the
-	// Dreaming engine, and skill progressive loading. Project memory is no
-	// longer injected into agent prompts (A1); the injector instead supplies
-	// the A3 memory-file manifest for selective loading. Character caps come
-	// from config memory.limits. Load failures degrade gracefully and are
+	// Attach the memory layer (docs/memory-lifecycle.md): daily logging and
+	// Vault/Consolidator wiring, plus skill progressive loading. Project memory
+	// is no longer injected into agent prompts (A1); the injector instead
+	// supplies the A3 project manifest for selective loading. Character caps
+	// come from config memory.limits. Load failures degrade gracefully and are
 	// logged by the core, not fatal here.
 	limits := memoryLimits(cfg)
 	hermes := memory.NewHermesWithLimits(cfg.Storage.MemoryPath, limits)
@@ -605,49 +646,245 @@ func runDaemon(args []string) {
 		})
 	}
 
-	// Dreaming (docs/memory-lifecycle.md): consolidate the daily logs into long-term memory
-	// in the background — only while the node is idle, at most once per day.
+	// Dream consolidation (docs/memory-lifecycle.md): Consolidator.Sweep promotes
+	// eligible episodic events into curated Vault entries in the background —
+	// only while the node is idle, at most once per day.
 	// The same tick also enforces the daily-log retention windows (A4: the
 	// production wiring of daily.Prune, once per day, independently of the
-	// dream cadence). Promotions land in the audit log (EvMemoryPromotion) so
-	// the Web console can show — and correct or delete — what was memorized.
-	dreamer := memory.NewDreamer(hermes)
-	dreamer.BlockExternalPromotion = cfg.Memory.BlockExternalPromotion
+	// consolidation cadence). Promotions land in the audit log (EvMemoryPromotion)
+	// so the Web console can show — and correct or delete — what was memorized.
+	vaultRoot := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault")
+	vault := memory.NewVault(vaultRoot)
+	autonomy := newAutonomyRuntime(cfg, db, coreNode, resolvedConfigPath)
+	coreNode.SetPostTaskDistillAllowed(func() bool { return autonomy.gate.Allow("dream") })
+	consolidator := memory.NewConsolidator(db, vault, memory.NewLazyCompleter(func() memory.PromptCompleter { return autonomy.router().PurposeClient("dream") }), "consolidator")
+	embEP, embMod := strings.TrimSpace(cfg.Assistant.EmbeddingEndpoint), strings.TrimSpace(cfg.Assistant.EmbeddingModel)
+	if poolEP, poolMod := cfg.Assistant.Autonomy.ResolveEmbeddingPool(cfg.Models); poolEP != "" && poolMod != "" {
+		embEP, embMod = poolEP, poolMod
+	}
+	if embEP != "" {
+		if emb, err := memory.NewLocalHTTPEmbedder(embEP, embMod); err == nil {
+			memory.SetDefaultEmbedder(emb)
+			consolidator.WithEmbedder(emb)
+		}
+	}
+	unresolved := memory.NewUnresolvedStore(cfg.Storage.MemoryPath).WithIndex(memory.NewLongTermStore(db))
+	consolidator.WithUnresolved(unresolved)
+
+	// Autonomous work: every model call it makes goes through the router, so
+	// the schedule's hours, budgets and egress accounting cannot be bypassed.
+
+	if cfg.Assistant.Autonomy.Enabled {
+		for _, slot := range cfg.Assistant.Autonomy.Slots {
+			if _, _, ok := autonomy.router().For(slot.Purpose); !ok {
+				logger.Info("autonomous slot is not available right now", "purpose", slot.Purpose)
+			}
+		}
+		logger.Info("autonomous work schedule loaded", "slots", len(cfg.Assistant.Autonomy.Slots))
+	}
 	audit := security.NewAudit(db)
-	// P2-9: the dreamer's audit records carry the same attestation as the
+	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, audit))
+	// P2-9: the consolidation audit records carry the same attestation as the
 	// kernel's. Install the signer before the scheduler goroutine starts —
 	// an unsigned row written between goroutine launch and signing would
 	// fail VerifyChain's "no unsigned rows after signed" rule.
 	if pub, priv, ok := core.LoadNodeKey(db); ok {
 		audit.SetSigner(pub, priv)
 	}
-	dreamer.OnPromotion = func(entry string, viaWhitelist bool) {
-		channel := "threshold"
-		if viaWhitelist {
-			channel = "whitelist"
-		}
-		target := "MEMORY.md"
-		if fact, err := memory.ClassifyFact(entry, "", ""); err == nil && fact.Target() == "user" {
-			target = "USER.md"
-		}
-		if err := audit.Record(ctx, security.Entry{
-			Who:    cfg.Node.Name,
-			What:   core.EvMemoryPromotion,
-			Target: target,
-			Result: "ok",
-			Detail: channel + ": " + entry,
-		}); err != nil {
-			logger.Warn("record memory promotion", "err", err)
-		}
-	}
+	journalRoot := filepath.Join(filepath.Dir(cfg.Storage.DBPath), "journal")
+	consolidator.WithJournal(memory.NewJournalStore(journalRoot).WithRetention(cfg.Journal.Retention))
 	dreamSched := memory.NewScheduler(
-		dreamer,
-		memory.NewDreamDiary(filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")),
+		consolidator,
+		memory.NewDreamDiary(filepath.Join(vaultRoot, "DREAMS.md")),
 		func() bool { return coreNode.Idle(ctx) },
 		5*time.Minute,
 	).WithDaily(daily).WithProjects(projects)
 	dreamSched.OnError = func(err error) { logger.Warn("dreaming sweep", "err", err) }
+
+	// Presence Collider & Single-Brain Lease Watchdog (v0.2.0):
+	// continuous heartbeat + cross-subnet memory/vault sync loop (30s tick) + background
+	// SensoryRunner (WorkspaceWatcher + WebWatcher + read-only IMAP + ICS + TTL GC).
+	brainCfg := brainLoopConfigFor(cfg)
+	coreNode.SetVaultSyncConfig(brainCfg.VaultRoot, brainCfg.VaultMounts)
+	brainMgr := core.NewBrainLeaseManager(db)
+	// The role decides who may write the event chain: the primary appends, a
+	// replica queues its episodic writes in the outbox. Until a lease exists
+	// this node is the primary of its own database.
+	var primary atomic.Bool
+	primary.Store(true)
+	if lease, initialized, lerr := brainMgr.Status(ctx); lerr == nil && initialized {
+		primary.Store(lease.OwnerNode == cfg.Node.Name)
+	}
+	memory.SetDefaultPrimaryFunc(primary.Load)
+	brainCfg.OnRoleChange = func(isPrimary bool, epoch int64) {
+		primary.Store(isPrimary)
+		if isPrimary {
+			logger.Info("brain lease active", "owner", cfg.Node.Name, "epoch", epoch)
+		} else {
+			logger.Warn("brain lease demoted to read-only replica", "node", cfg.Node.Name, "epoch", epoch)
+		}
+	}
+	guard.Go(logger, "daemon: single-brain lease watchdog", nil, func() {
+		brainMgr.RunLeaseLoop(ctx, brainCfg)
+	})
+	budgets := proactive.NewBudgetManager(db)
+	var sensoryBrowser work.BrowserDriver
+	if ego, err := work.NewEgoDriver(""); err == nil {
+		sensoryBrowser = ego
+	}
+	tempoGate := autonomy.gate
+	// The dream sweep is a model-backed background entry like any other: at
+	// tempo=off it must not run at all, so the consolidator and the post-dream
+	// collider make zero LLM calls. Retention pruning and pending-receipt
+	// repair stay ungated — neither calls a model.
+	dreamSched.WithTempoAllow(tempoGate.Allow)
+	sensoryCfg := sensoryRunnerConfigFor(cfg, nil, sensoryBrowser)
+	sensoryCfg.ExtraSource = tsyncSignalSource(db)
+	sensoryCfg.ResolveRouter = autonomy.router
+	sensoryCfg.Primary = primary.Load
+	sensoryCfg.MinSweepInterval = 90 * time.Second
+	sensoryCfg.ResolveSweepInterval = func() time.Duration { return autonomy.current().SweepInterval() }
+	sensory := proactive.NewSensoryRunner(db, sensoryCfg).WithTempoGate(tempoGate)
+	guard.Go(logger, "daemon: sensory proactive runner", cancel, func() { sensory.Run(ctx, 2*time.Minute) })
+
+	daemonSessions := sessions.NewStore(filepath.Join(filepath.Dir(cfg.Storage.DBPath), "sessions"))
+	// A reminder the user read on another device must stop showing as new
+	// here, so the mesh receipt clears this node's partner badge too.
+	coreNode.SetPartnerReadHook(func(_ context.Context, keys []string) {
+		if err := daemonSessions.MarkPartnerKeysRead(keys); err != nil {
+			logger.Warn("apply partner read receipt", "err", err)
+		}
+	})
+	// Ensure a zero-token capability-derived bio is persisted on first run
+	// (never overwriting user edits).
+	coreNode.EnsureInitialBio(ctx)
+	var innerEmbedder memory.Embedder
+	if sensoryCfg.EmbeddingEndpoint != "" {
+		if emb, eerr := memory.NewLocalHTTPEmbedder(sensoryCfg.EmbeddingEndpoint, sensoryCfg.EmbeddingModel); eerr == nil {
+			innerEmbedder = emb
+		}
+	}
+	innerMind := proactive.NewInnerMindRunner(db, proactive.InnerMindRunnerConfig{
+		DraftExecutor: autonomy.executor, CuriosityFetcher: sensory.CuriosityNote,
+		Locale: cfg.UI.Locale, Sessions: daemonSessions,
+		NodeID:   runtimeNodeID,
+		Primary:  primary.Load,
+		Embedder: innerEmbedder,
+		ExternalSignals: func(sctx context.Context, _ time.Time) []proactive.ExternalSignal {
+			if sig, ok := proactive.FetchLocalWeather(sctx, nil, ""); ok {
+				return []proactive.ExternalSignal{sig}
+			}
+			return nil
+		},
+		IsMeshPeer: func(sctx context.Context, peerID string) bool {
+			return core.ResolvePeerTrust(sctx, db, peerID, cfg.Network.PeerTrustHints()) == trust.Mesh
+		},
+		JournalRoot:       journalRoot,
+		JournalRetention:  cfg.Journal.Retention,
+		ResolveAutonomy:   autonomy.current,
+		ResolveRouter:     autonomy.router,
+		LatestIMAPSignals: sensory.LatestIMAPSignals,
+		OnProactiveTurn: func(_ context.Context, sess *sessions.Session, turn sessions.Turn) {
+			logger.Info("daemon: proactive partner message sent", "key", turn.IdempotencyKey, "source", turn.SourceName)
+			notifyProactiveTurn(sess, turn)
+		},
+	}).WithTempoGate(tempoGate)
+	guard.Go(logger, "daemon: inner mind proactive runner", cancel, func() { innerMind.Run(ctx, 2*time.Minute) })
+
+	// Drain P2P social/sync relay requests queued by borrowed `panda web` or
+	// sidecar processes over this daemon's live AEAD mesh connections.
+	guard.Go(logger, "daemon: mesh relay drain", cancel, func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				coreNode.DrainMeshRelayOnce(ctx)
+			}
+		}
+	})
+
+	colliderModel := memory.NewLLMColliderModel(func() memory.PromptCompleter { return autonomy.router().PurposeClient("collision") })
+	collider := memory.NewCollider(db, unresolved, colliderModel, memory.ColliderOptions{})
+	dreamSched.OnDream = func(rep memory.ConsolidationReport) {
+		for _, key := range rep.Promoted {
+			if err := audit.Record(ctx, security.Entry{
+				Who:    cfg.Node.Name,
+				What:   core.EvMemoryPromotion,
+				Target: key,
+				Result: "ok",
+				Detail: "consolidation",
+			}); err != nil {
+				logger.Warn("record memory promotion", "err", err)
+			}
+		}
+		if !tempoGate.Allow("collision") {
+			logger.Info("collider skipped by tempo gate", "tempo", autonomy.current().EffectiveTempo())
+			return
+		}
+		if err := budgets.CanSpend(ctx, proactive.BucketOrganize, 600); err != nil {
+			logger.Info("collider skipped by organize budget/429 guard", "reason", err)
+			return
+		}
+		// Wire IdeaQualityGate feedback threshold back into Collider.
+		if thr := proactive.NewIdeaQualityGate(db).CurrentExpressionThreshold(ctx); thr > 0 {
+			collider.SetMinConfidence(thr)
+		}
+		frags := memory.RecentEventFragments(db, time.Now(), 3, 24)
+		// Feed autonomous curiosity thread notes into the cross-domain collider.
+		if cNotes, cerr := proactive.NewCuriosityStore(db).ListActive(ctx); cerr == nil {
+			if len(cNotes) > 6 {
+				cNotes = cNotes[:6]
+			}
+			for _, cn := range cNotes {
+				if strings.TrimSpace(cn.Notes) != "" {
+					frags = append(frags, fmt.Sprintf("[curiosity:%s] %s", cn.Topic, cn.Notes))
+				}
+			}
+		}
+		if len(frags) == 0 {
+			return
+		}
+		cctx, ccancel := context.WithTimeout(ctx, 45*time.Second)
+		defer ccancel()
+		prop, spoke, err := collider.RunWindow(cctx, frags)
+		if err != nil {
+			logger.Warn("collider window", "err", err)
+			return
+		}
+
+		if spoke && prop != nil {
+			logger.Info("collider proposal created", "id", prop.ProposalID, "confidence", prop.Confidence)
+			// Surface spoken collider insights into the Proactive Inbox so the
+			// IdeaQualityGate rating loop can evaluate them in the UI.
+			_, _ = proactive.NewLoopStore(db).CreateCard(cctx, proactive.ProactiveCard{
+				CardID:  "col-" + prop.ProposalID,
+				Kind:    "collider",
+				Title:   "Cross-domain insight",
+				Summary: prop.InsightMD,
+				WhyJSON: fmt.Sprintf(`{"source":"collider","proposal_id":%q,"unresolved_id":%q,"confidence":%.2f,"trigger":%q}`,
+					prop.ProposalID, prop.UnresolvedID, prop.Confidence, prop.TriggerFragment),
+			})
+		}
+	}
 	guard.Go(logger, "daemon: dream scheduler", cancel, func() { dreamSched.Run(ctx) })
+	discovery := proactive.DiscoveryRunner{DB: db, Unresolved: unresolved, Router: autonomy.router, Executor: autonomy.executor, Gate: tempoGate, Primary: primary.Load}
+	guard.Go(logger, "daemon: autonomous planning", cancel, func() {
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := discovery.RunOnce(ctx); err != nil && !errors.Is(err, proactive.ErrTempoOff) {
+					logger.Warn("autonomous proposal", "err", err)
+				}
+			}
+		}
+	})
 
 	// Reminders (design P1-28): claim due reminders in the background and
 	// log them. The web panel runs its own scanner with Web Push + SSE
@@ -882,6 +1119,151 @@ func memoryLimits(cfg *config.Config) memory.Limits {
 	}
 }
 
+// autonomyRuntime is what the daemon builds for autonomous work: the router
+// every autonomous model call goes through, and the executor that carries a
+// proposal out at the level it is allowed.
+type autonomyRuntime struct {
+	router   func() *proactive.ModelRouter
+	current  func() config.AutonomyConfig
+	gate     *proactive.TempoGate
+	executor *proactive.Executor
+}
+
+// The execution watcher only reloads foreground settings. Resolve autonomy
+// independently at sweep and model-call boundaries, including atomic YAML
+// replacements by the web process. An unreadable schedule disables spending.
+func newAutonomyRuntime(cfg *config.Config, db *sql.DB, coreNode *core.Core, path string) autonomyRuntime {
+	// Stat-cache config.Load by file mtime+size so repeated gate.Allow() checks
+	// do not re-parse config.yaml dozens of times per sweep while still picking
+	// up atomic YAML writes from `panda web` immediately.
+	var mu sync.Mutex
+	var cached *config.Config
+	var cachedMod time.Time
+	var cachedSize int64
+	var cachedOK bool
+	load := func() *config.Config {
+		mu.Lock()
+		defer mu.Unlock()
+		info, serr := os.Stat(path)
+		if serr == nil && cachedOK && info.ModTime().Equal(cachedMod) && info.Size() == cachedSize {
+			return cached
+		}
+		fresh, err := config.Load(path)
+		if err != nil {
+			// Fail closed: an unreadable config must not inherit the new light
+			// default and keep spending. An explicit TempoOff keeps the gate
+			// shut until the file is fixed.
+			cachedOK = false
+			return &config.Config{Assistant: config.AssistantConfig{Autonomy: config.AutonomyConfig{Tempo: config.TempoOff}}}
+		}
+		cached = fresh
+		if serr == nil {
+			cachedMod = info.ModTime()
+			cachedSize = info.Size()
+			cachedOK = true
+		}
+		return fresh
+	}
+	current := func() config.AutonomyConfig { return load().Assistant.Autonomy }
+	gate := proactive.NewLiveTempoGate(current)
+	return autonomyRuntime{
+		current: current, gate: gate,
+		router: func() *proactive.ModelRouter { return newAutonomyModelRouter(load(), db, coreNode).WithTempoGate(gate) },
+		executor: proactive.NewExecutor(db, proactive.NewLoopStore(db),
+			autonomySubmitter{core: coreNode, scratch: cfg.ScratchRoot()}, time.Now).
+			WithSpeculativeRoot(filepath.Join(filepath.Dir(cfg.Storage.DBPath), "speculative")).
+			WithLocale(cfg.UI.Locale).
+			WithTempoGate(gate),
+	}
+}
+
+// newAutonomyModelRouter builds the router autonomous work calls models
+// through: one completer factory per registry row (by alias or model id) and
+// the primary model as the fallback for slots that name none.
+func newAutonomyModelRouter(cfg *config.Config, db *sql.DB, coreNode *core.Core) *proactive.ModelRouter {
+	return proactive.NewModelRouter(db, cfg.Assistant.Autonomy, autonomyModels(cfg.Models), func() memory.PromptCompleter {
+		if client := coreNode.BusinessModel(); client != nil {
+			return client
+		}
+		return nil
+	}, time.Now).WithFallbackLocalCheck(func() bool {
+		// The work brief goes to the planning model and nowhere else, so a
+		// slot that names no model may fall back only to a model on this
+		// machine.
+		return loopbackEndpoint(commander.EffectiveBaseURL(coreNode.ModelConfig()))
+	})
+}
+
+// loopbackEndpoint reports whether a model endpoint runs on this machine.
+func loopbackEndpoint(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
+}
+
+// autonomySubmitter queues autonomous work on the existing task pipeline. A
+// clean task in a project runs in an isolated copy of the project tree. A
+// tainted task, or one with no project, runs in a private directory of its own
+// instead, so nothing it does can reach the user's tree. The task's token
+// quota is the proposal's estimate; it never carries the user's tier-2
+// consent.
+type autonomySubmitter struct {
+	core    *core.Core
+	scratch string
+}
+
+// EnforcesIsolation reports whether a task this node queues is really
+// confined. Tainted autonomous work has no boundary other than the node's
+// sandbox: without it an agent CLI runs with the user's own access and
+// network, and the executor must not call that sandboxed.
+func (s autonomySubmitter) EnforcesIsolation() bool {
+	p := security.BasePolicy()
+	return (p.Mode == security.ModeStandard || p.Mode == security.ModeStrict) && !p.AllowNetwork
+}
+
+func (s autonomySubmitter) SubmitAutonomous(ctx context.Context, spec proactive.TaskSpec) (string, error) {
+	policy := map[string]any{
+		"autonomous":      true,
+		"tainted":         spec.Tainted,
+		"allowed_actions": append([]string(nil), spec.AllowedActions...),
+	}
+	if spec.Tainted {
+		// Tainted autonomous work is read-only with respect to the host: its
+		// agent may only touch the private work directory, never the shared
+		// tree or an external system. The action list is kept for the record;
+		// the runtime guard still enforces it.
+		policy["permission_mode"] = defense.ModePlan
+	}
+	policyJSON, _ := json.Marshal(policy)
+	in := core.TaskInput{Title: spec.Title, Intent: spec.Prompt, SpecJSON: string(policyJSON)}
+	if spec.Tainted || strings.TrimSpace(spec.Project) == "" {
+		dir := filepath.Join(s.scratch, "autonomy", spec.ProposalID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+		in.WorkDir = dir
+	} else {
+		in.Project = spec.Project
+		in.Isolate = true
+	}
+	task, err := s.core.Enqueue(ctx, in, core.DefaultQueueSpec())
+	if err != nil {
+		return "", err
+	}
+	if spec.BudgetTokens > 0 {
+		if err := s.core.TaskStore().SetTokenBudget(ctx, task.TaskID, spec.BudgetTokens); err != nil {
+			return "", err
+		}
+	}
+	return task.TaskID, nil
+}
+
 func fatal(step string, err error) {
 	if jsonOutput {
 		failJSON(1, step, err.Error())
@@ -1022,4 +1404,29 @@ func printUsage(w *os.File) {
 	line("")
 	line(t("cli.help.globalflags"))
 	line("              " + t("cli.help.globalflags2"))
+}
+
+func autonomyModels(rows []config.ModelConfig) map[string]func() memory.PromptCompleter {
+	models := map[string]func() memory.PromptCompleter{}
+	for _, m := range rows {
+		m := m
+		factory := func() memory.PromptCompleter {
+			client, err := entry.NewClient(m)
+			if err != nil {
+				return nil
+			}
+			return client
+		}
+		name := strings.TrimSpace(m.Name)
+		modelID := strings.TrimSpace(m.Model)
+		if name != "" {
+			models[name] = factory
+		}
+		if modelID != "" {
+			if _, exists := models[modelID]; !exists {
+				models[modelID] = factory
+			}
+		}
+	}
+	return models
 }

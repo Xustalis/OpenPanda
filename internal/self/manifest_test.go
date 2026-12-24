@@ -228,12 +228,15 @@ index 1..2 100644
 		"adapters/claude_code.py", "extensions/voice/tts.py",
 		"drivers/panda-input", "tests/adapter_contract_test.py",
 		"cmd/panda/main.go",
+		"internal/core/x.go", "internal/askengine/x.go",
+		"internal/config/config.go", "internal/install/install.go",
+		"scripts/install.sh", "scripts/install.ps1",
 	} {
 		if !IsCriticalPath(p) {
 			t.Fatalf("%s must be critical", p)
 		}
 	}
-	for _, p := range []string{"internal/core/x.go", "webui/app/src/x.tsx", "docs/x.md"} {
+	for _, p := range []string{"internal/util/x.go", "webui/app/src/x.tsx", "docs/x.md"} {
 		if IsCriticalPath(p) {
 			t.Fatalf("%s must NOT be critical", p)
 		}
@@ -285,6 +288,21 @@ index 1..2 100644
 	}
 	if len(want) != 0 {
 		t.Fatalf("paths missed: %v (got %v)", want, paths)
+	}
+	// Bare --- / rename from / rename to lines (without diff --git) and ./ / ../ cleanup.
+	extra := PatchTouchedPaths([]byte(
+		"--- a/./internal/config/../config/config.go\n" +
+			"+++ /dev/null\n" +
+			"rename from docs/old name.md\n" +
+			"rename to internal/install/new name.go\n"))
+	extraSet := make(map[string]bool, len(extra))
+	for _, p := range extra {
+		extraSet[p] = true
+	}
+	for _, wantPath := range []string{"internal/config/config.go", "docs/old name.md", "internal/install/new name.go"} {
+		if !extraSet[wantPath] {
+			t.Fatalf("extra paths missed %q (got %v)", wantPath, extra)
+		}
 	}
 	crit, hits, err := TouchesCritical(t.TempDir(), nil)
 	if err != nil || crit || len(hits) != 0 {

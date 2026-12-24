@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -74,10 +76,35 @@ const (
 var endpointClient = &http.Client{
 	Timeout: endpointProbeTimeout,
 	Transport: &http.Transport{
-		Proxy:                 security.ProxyForRequest,
-		DisableKeepAlives:     true,
+		Proxy: security.ProxyForRequest,
+		DialContext: security.GuardedDialContext(&net.Dialer{
+			Timeout:   endpointProbeTimeout,
+			KeepAlive: 30 * time.Second,
+		}),
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   endpointProbeTimeout,
 		ResponseHeaderTimeout: endpointProbeTimeout,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("endpoint: too many redirects")
+		}
+		if err := security.CheckModelEndpoint(req.URL.String(), false); err != nil {
+			return err
+		}
+		if err := security.CheckEndpointHost(req.URL.Hostname(), true); err != nil {
+			return err
+		}
+		if security.ProxyTargetMetadata(req.URL.String()) {
+			return errors.New("endpoint: refusing redirect to cloud metadata address")
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+			req.Header.Del("x-api-key")
+		}
+		return nil
 	},
 }
 
@@ -225,16 +252,63 @@ func modelProbe(spec ProbeSpec) ProbeVerdict {
 	return v
 }
 
+// allowedProbeEnvKeys is the explicit allowlist of known LLM provider
+// credential environment variables that an agent config file's env_key may
+// reference during endpoint probing.
+var allowedProbeEnvKeys = map[string]bool{
+	"ANTHROPIC_API_KEY":    true,
+	"ANTHROPIC_AUTH_TOKEN": true,
+	"ARK_API_KEY":          true,
+	"AZURE_OPENAI_API_KEY": true,
+	"BAICHUAN_API_KEY":     true,
+	"BAILIAN_API_KEY":      true,
+	"BYTEDANCE_API_KEY":    true,
+	"CEREBRAS_API_KEY":     true,
+	"COHERE_API_KEY":       true,
+	"DASHSCOPE_API_KEY":    true,
+	"DEEPSEEK_API_KEY":     true,
+	"DOUBAO_API_KEY":       true,
+	"FIREWORKS_API_KEY":    true,
+	"GEMINI_API_KEY":       true,
+	"GLM_API_KEY":          true,
+	"GOOGLE_API_KEY":       true,
+	"GROK_API_KEY":         true,
+	"GROQ_API_KEY":         true,
+	"HERMES_API_KEY":       true,
+	"HUGGINGFACE_API_KEY":  true,
+	"HUNYUAN_API_KEY":      true,
+	"KIMI_API_KEY":         true,
+	"MINIMAX_API_KEY":      true,
+	"MINIMAX_CN_API_KEY":   true,
+	"MISTRAL_API_KEY":      true,
+	"MOONSHOT_API_KEY":     true,
+	"NVIDIA_API_KEY":       true,
+	"OLLAMA_API_KEY":       true,
+	"OPENAI_API_KEY":       true,
+	"OPENCLAW_API_KEY":     true,
+	"OPENCODE_API_KEY":     true,
+	"OPENROUTER_API_KEY":   true,
+	"PERPLEXITY_API_KEY":   true,
+	"PI_API_KEY":           true,
+	"QWEN_API_KEY":         true,
+	"SILICONFLOW_API_KEY":  true,
+	"STEPFUN_API_KEY":      true,
+	"TENCENT_API_KEY":      true,
+	"TOGETHER_API_KEY":     true,
+	"VOLCENGINE_API_KEY":   true,
+	"XAI_API_KEY":          true,
+	"YI_API_KEY":           true,
+	"ZAI_API_KEY":          true,
+	"ZCODE_API_KEY":        true,
+	"ZHIPU_API_KEY":        true,
+}
+
 // probeEnvKeyAllowed reports whether an agent's config file may name this
-// environment variable as its credential. Provider keys are conventionally
-// *_API_KEY; the daemon's own secrets (OPENPANDA_*, cloud *_SECRET_*,
-// GITHUB_TOKEN, AWS keys) are not, and a probe must never read them just
-// because an agent-writable file asked.
+// environment variable as its credential. Only explicitly allowlisted LLM
+// provider variables are honoured; daemon secrets (OPENPANDA_*), cloud keys,
+// and arbitrary *_API_KEY variables are rejected.
 func probeEnvKeyAllowed(name string) bool {
-	if name == "" || name != strings.ToUpper(name) {
-		return false
-	}
-	return strings.HasSuffix(name, "_API_KEY") || strings.HasSuffix(name, "_AUTH_TOKEN")
+	return allowedProbeEnvKeys[name]
 }
 
 // probeModelOnce performs the actual request: a minimal model completion
@@ -251,6 +325,16 @@ func probeModelOnce(spec ProbeSpec) ProbeVerdict {
 	// plaintext endpoint is an API key on the wire.
 	if err := security.CheckModelEndpoint(spec.Endpoint, false); err != nil {
 		return ProbeVerdict{Detail: err.Error()}
+	}
+	pu, perr := url.Parse(strings.TrimSpace(spec.Endpoint))
+	if perr != nil || pu.Hostname() == "" {
+		return ProbeVerdict{Detail: "bad endpoint url"}
+	}
+	if err := security.CheckEndpointHost(pu.Hostname(), true); err != nil {
+		return ProbeVerdict{Detail: err.Error()}
+	}
+	if security.ProxyTargetMetadata(u) {
+		return ProbeVerdict{Detail: "endpoint: refusing to dial cloud metadata address"}
 	}
 	body, headers := minimalModelRequest(spec)
 	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
@@ -718,8 +802,9 @@ func agentConfiguredTarget(adapter string) configuredTarget {
 		)
 		t.Model = yamlNestedValue(home, ".hermes/config.yaml", "model", "default")
 	case "opencode.py":
-		t.Endpoint, t.Model = opencodeConfigTarget(home)
-		t.APIKey = opencodeAuthKey(home) // provider creds may be OAuth — never definitive
+		var prov string
+		t.Endpoint, t.Model, prov = opencodeConfigTarget(home)
+		t.APIKey = opencodeAuthKey(home, prov) // provider creds may be OAuth — never definitive
 	}
 	if t.Hint == "" && t.Endpoint != "" {
 		t.Hint = recordedCredentialFailure(adapter, home, t.Endpoint)
@@ -1076,7 +1161,7 @@ func yamlLineValue(home, rel string, keys ...string) string {
 // preferring the provider named by the "model": "provider/model" field —
 // plus the bare model name (provider prefix stripped: the API request body
 // wants "deepseek-chat", not "deepseek/deepseek-chat").
-func opencodeConfigTarget(home string) (endpoint, model string) {
+func opencodeConfigTarget(home string) (endpoint, model, provider string) {
 	var obj map[string]json.RawMessage
 	for _, rel := range []string{".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"} {
 		if o := readJSONFile(filepath.Join(home, filepath.FromSlash(rel))); o != nil {
@@ -1085,14 +1170,14 @@ func opencodeConfigTarget(home string) (endpoint, model string) {
 		}
 	}
 	if obj == nil {
-		return "", ""
+		return "", "", ""
 	}
 	if prov, m, ok := strings.Cut(jsonFieldString(obj, "model"), "/"); ok {
 		model = m
 		var providers map[string]json.RawMessage
 		if raw, has := obj["provider"]; has && json.Unmarshal(raw, &providers) == nil {
 			if u := providerBaseURL(providers[prov]); u != "" {
-				return u, model
+				return u, model, prov
 			}
 		}
 	} else {
@@ -1100,13 +1185,13 @@ func opencodeConfigTarget(home string) (endpoint, model string) {
 	}
 	var providers map[string]json.RawMessage
 	if raw, ok := obj["provider"]; ok && json.Unmarshal(raw, &providers) == nil {
-		for name := range providers {
+		for _, name := range slices.Sorted(maps.Keys(providers)) {
 			if u := providerBaseURL(providers[name]); u != "" {
-				return u, model
+				return u, model, name
 			}
 		}
 	}
-	return "", model
+	return "", model, ""
 }
 
 // providerBaseURL reads options.baseURL from one provider entry.
@@ -1122,31 +1207,29 @@ func providerBaseURL(raw json.RawMessage) string {
 	return p.Options.BaseURL
 }
 
-// opencodeAuthKey extracts a provider credential from opencode's auth store
-// so the probe can authenticate like the run would. auth.json holds either a
-// flat credential or per-provider entries — try flat keys first, then the
-// first non-empty credential found in any provider object.
-func opencodeAuthKey(home string) string {
+// opencodeAuthKey extracts the selected provider's credential from opencode's
+// auth store so the probe never ships an unrelated provider's key to another
+// provider's base URL.
+func opencodeAuthKey(home, provider string) string {
 	obj := readJSONFile(filepath.Join(home, ".local/share/opencode/auth.json"))
 	if obj == nil {
 		return ""
 	}
-	if v := firstNonEmpty(
-		jsonFieldString(obj, "apiKey"), jsonFieldString(obj, "token"),
-		jsonFieldString(obj, "access_token"), jsonFieldString(obj, "key")); v != "" {
-		return v
-	}
-	for _, raw := range obj {
+	if provider != "" {
+		raw, ok := obj[provider]
+		if !ok {
+			return ""
+		}
 		var entry map[string]json.RawMessage
 		if json.Unmarshal(raw, &entry) != nil {
-			continue
+			return ""
 		}
-		if v := firstNonEmpty(
+		return firstNonEmpty(
 			jsonFieldString(entry, "apiKey"), jsonFieldString(entry, "token"),
 			jsonFieldString(entry, "access_token"), jsonFieldString(entry, "key"),
-			jsonFieldString(entry, "options.apiKey")); v != "" {
-			return v
-		}
+			jsonFieldString(entry, "options.apiKey"))
 	}
-	return ""
+	return firstNonEmpty(
+		jsonFieldString(obj, "apiKey"), jsonFieldString(obj, "token"),
+		jsonFieldString(obj, "access_token"), jsonFieldString(obj, "key"))
 }

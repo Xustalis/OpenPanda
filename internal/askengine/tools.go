@@ -32,6 +32,17 @@ import (
 // Run, after New has (maybe) attached the scheduler.
 func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projects, rem *reminders.Store) *entry.Registry {
 	mem := memory.NewTool(hermes, projects)
+	if e != nil && e.db != nil {
+		mem.WithLongTerm(e.longTermStore())
+	}
+	if dir := e.vaultDir(); dir != "" {
+		mem.WithVault(memory.NewVault(dir))
+	}
+	// A tainted turn is tainted for its memory tools too: the model may not
+	// reach the curated tier through the user_requested assertion in one.
+	memCtx := func(ctx context.Context) context.Context {
+		return memory.WithTaintedTurn(ctx, askTaintedFromContext(ctx))
+	}
 	reg := entry.NewRegistry()
 
 	targetEnum := map[string]any{"type": "string", "enum": []string{"user", "memory", "project"}}
@@ -47,66 +58,73 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 			"properties": map[string]any{"target": targetEnum, "project": projectArg},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolRead, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolRead, args)
 		},
 	})
 
 	reg.Register(entry.Tool{
 		Name:        memory.ToolAdd,
-		Description: "Remember only confirmed, reusable long-term facts; upsert by stable key. No task outcomes, temporary requests or guesses. user: identity/preference/personal; memory: environment/convention; project: project knowledge. Read before correcting legacy entries.",
+		Description: "Remember only confirmed, reusable long-term facts; upsert by stable key. No task outcomes, temporary requests or guesses. user: identity/preference/personal; memory: environment/convention; project: project knowledge. Set user_requested only when the user asked you to remember it; anything else is logged for consolidation instead of written to long-term memory.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target":   targetEnum,
-				"entry":    map[string]any{"type": "string", "description": "Content to remember / 要记住的内容"},
-				"project":  projectArg,
-				"category": map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
-				"key":      map[string]any{"type": "string", "description": "Stable attribute key, independent of value; reuse it for changes (user.name, preference.language, build.command). Required together with category for facts that cannot be inferred."},
+				"target":         targetEnum,
+				"entry":          map[string]any{"type": "string", "description": "Content to remember / 要记住的内容"},
+				"project":        projectArg,
+				"category":       map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
+				"key":            map[string]any{"type": "string", "description": "Stable attribute key, independent of value; reuse it for changes (user.name, preference.language, build.command). Required together with category for facts that cannot be inferred."},
+				"user_requested": map[string]any{"type": "boolean", "description": "True only when the user explicitly asked you to remember this. A true value writes a curated entry; otherwise the request is recorded as an episodic event that waits for consolidation."},
+				"visibility":     map[string]any{"type": "string", "enum": []string{"private", "personal_circle", "shared"}, "description": "Memory sharing boundary: 'private' when the user asks to keep a secret on this device only (hard-locked out of all P2P sync/export); 'personal_circle' (default) for personal mesh peers; 'shared' for group/task collaboration."},
+				"lifecycle":      map[string]any{"type": "string", "enum": []string{"durable", "ephemeral"}, "description": "Use 'ephemeral' for temporary user states (illness, short trip, crunch deadline) that need a gentle check-in later; default 'durable'."},
+				"recheck_at":     map[string]any{"type": "integer", "description": "Optional Unix timestamp (seconds) when an 'ephemeral' memory should be gently rechecked."},
+				"bundle_id":      map[string]any{"type": "string", "description": "Optional causal bundle ID linking this memory to a schedule event/bundle so cancelling the bundle archives it automatically."},
 			},
 			"required": []string{"target", "entry"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolAdd, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolAdd, args)
 		},
 	})
 
 	reg.Register(entry.Tool{
 		Name:        memory.ToolReplace,
-		Description: "Replace an existing memory / 替换一条已有记忆。old: unique substring matching entry / 能唯一匹配待替换条目的子串。",
+		Description: "Replace an existing memory / 替换一条已有记忆。old: unique substring matching entry / 能唯一匹配待替换条目的子串。Set user_requested only when the user asked you to change it; anything else is recorded as an episodic event and the entry is left as it is.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target":   targetEnum,
-				"old":      map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待替换条目的子串"},
-				"new":      map[string]any{"type": "string", "description": "Replacement content / 替换后的内容"},
-				"project":  projectArg,
-				"category": map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
-				"key":      map[string]any{"type": "string", "description": "Stable attribute key; preserve the existing key when correcting its value."},
+				"target":         targetEnum,
+				"old":            map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待替换条目的子串"},
+				"new":            map[string]any{"type": "string", "description": "Replacement content / 替换后的内容"},
+				"project":        projectArg,
+				"category":       map[string]any{"type": "string", "enum": []string{"identity", "preference", "personal", "environment", "convention", "project"}},
+				"key":            map[string]any{"type": "string", "description": "Stable attribute key; preserve the existing key when correcting its value."},
+				"user_requested": map[string]any{"type": "boolean", "description": "True only when the user explicitly asked you to change this entry. A true value rewrites the curated entry; otherwise the request is recorded as an episodic event and the entry is left as it is."},
 			},
 			"required": []string{"target", "old", "new"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolReplace, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolReplace, args)
 		},
 	})
 
 	reg.Register(entry.Tool{
 		Name:        memory.ToolRemove,
-		Description: "Delete a memory entry / 删除一条记忆。old: unique substring matching entry / 能唯一匹配待删除条目的子串。",
+		Description: "Delete a memory entry / 删除一条记忆。old: unique substring matching entry / 能唯一匹配待删除条目的子串。Set user_requested only when the user asked you to forget it; anything else is recorded as an episodic event and the entry is kept.",
 		Tier:        defense.TierReversible,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target":  targetEnum,
-				"old":     map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待删除条目的子串"},
-				"project": projectArg,
+				"target":         targetEnum,
+				"old":            map[string]any{"type": "string", "description": "Unique substring to match / 能唯一匹配待删除条目的子串"},
+				"project":        projectArg,
+				"user_requested": map[string]any{"type": "boolean", "description": "True only when the user explicitly asked you to forget this entry. A true value deletes the curated entry; otherwise the request is recorded as an episodic event and the entry is kept."},
 			},
 			"required": []string{"target", "old"},
 		},
 		Run: func(ctx context.Context, args map[string]any) (string, error) {
-			return mem.ExecuteCtx(ctx, memory.ToolRemove, args)
+			return mem.ExecuteCtx(memCtx(ctx), memory.ToolRemove, args)
 		},
 	})
 
@@ -125,8 +143,15 @@ func buildToolRegistry(e *Engine, hermes *memory.Hermes, projects *memory.Projec
 	// Procedural skills tools: AI autonomous discovery, installation, and inspection of skills.
 	registerSkillTools(reg, e)
 
+	// v0.2.0 Cognitive & Action tools: 10-year memory search, Open Vault CAS
+	// read/edit, unified Intent management, and ego-browser inspection.
+	registerCognitiveTools(reg, e)
+
 	if rem != nil {
 		registerReminderTools(reg, rem)
+	}
+	if e.db != nil {
+		registerTodoTools(reg, e.db)
 	}
 
 	return reg

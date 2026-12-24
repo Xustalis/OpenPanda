@@ -101,6 +101,9 @@ type Turn struct {
 	// task id in Ref so the UI can deep-link.
 	Kind string `json:"kind,omitempty"`
 	Ref  string `json:"ref,omitempty"`
+	// SourceName carries peer attribution (e.g. "阿墨") when a proactive turn
+	// relays a note or observation heard from another Panda in the peer circle.
+	SourceName string `json:"source_name,omitempty"`
 	// Code carries the machine reason of an "error"-kind turn (e.g.
 	// "model_config"), so a reloaded transcript can still offer the matching
 	// fix-it affordance the live stream's error event carried.
@@ -141,6 +144,61 @@ type Turn struct {
 	// CreatedAt/UpdatedAt cannot express. Zero on transcripts written before
 	// the field existed — readers fall back to the session stamps there.
 	TS int64 `json:"ts,omitempty"`
+	// Intelligence holds compact, privacy-safe, display-only attribution for
+	// an assistant reply (recalled memories, active personal context counts,
+	// routing rationale, loaded skills, and optional collision note). Excluded
+	// from model replay and capped before persisting.
+	Intelligence *TurnIntelligence `json:"intelligence,omitempty"`
+}
+
+// TurnIntelligence captures why the assistant answered the way it did on one
+// turn without leaking S0 material or replaying metadata back to the model.
+type TurnIntelligence struct {
+	RecalledMemories []RecalledRef `json:"recalled_memories,omitempty"`
+	ActiveContext    ContextCounts `json:"active_context,omitempty"`
+	RouteRationale   RouteSummary  `json:"route_rationale,omitempty"`
+	SkillsLoaded     []string      `json:"skills_loaded,omitempty"`
+	DeepRecallUsed   bool          `json:"deep_recall_used,omitempty"`
+	MemoryTokens     int           `json:"memory_tokens,omitempty"`
+	CollisionNote    *CollisionRef `json:"collision_note,omitempty"`
+}
+
+// RecalledRef identifies one memory entry that influenced a reply.
+type RecalledRef struct {
+	ID      string  `json:"id"`
+	Title   string  `json:"title"`
+	Subject string  `json:"subject,omitempty"`
+	Kind    string  `json:"kind,omitempty"`
+	Score   float64 `json:"score,omitempty"`
+	Source  string  `json:"source,omitempty"` // fts | vec | trigger | journal | deep | unresolved
+	Private bool    `json:"private,omitempty"`
+}
+
+// ContextCounts summarizes non-message personal context injected into a turn.
+type ContextCounts struct {
+	Commitments  int `json:"commitments,omitempty"`
+	Intents      int `json:"intents,omitempty"`
+	Calendar     int `json:"calendar,omitempty"`
+	PendingCards int `json:"pending_cards,omitempty"`
+	Todos        int `json:"todos,omitempty"`
+	Reminders    int `json:"reminders,omitempty"`
+}
+
+// RouteSummary records which model path answered a turn and why.
+type RouteSummary struct {
+	Model        string `json:"model,omitempty"`
+	Pool         string `json:"pool,omitempty"`
+	FastPath     bool   `json:"fast_path,omitempty"`
+	FallbackFrom string `json:"fallback_from,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// CollisionRef captures an optional cross-domain insight paired with a turn.
+type CollisionRef struct {
+	Trigger    string  `json:"trigger,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
+	Text       string  `json:"text,omitempty"`
+	ProposalID string  `json:"proposal_id,omitempty"`
 }
 
 const (
@@ -231,6 +289,16 @@ type Session struct {
 	// a user-facing ordering flag only — it does not protect the session
 	// from deletion.
 	Pinned bool `json:"pinned,omitempty"`
+	// Kind distinguishes the pinned local partner thread ("primary_partner"),
+	// ordinary work threads ("work_thread"), and multi-Panda group chats ("peer_group").
+	Kind string `json:"kind,omitempty"`
+	// PeerGroupID binds a local peer_group session to the mesh-wide group id.
+	// Every participating node uses the same id while keeping its own local
+	// transcript file, so a group is not identified by a node-local session id.
+	PeerGroupID    string `json:"peer_group_id,omitempty"`
+	InitiatedBy    string `json:"initiated_by,omitempty"` // "user" | "panda"
+	UnreadCount    int    `json:"unread_count,omitempty"`
+	LastReadTurnID string `json:"last_read_turn_id,omitempty"`
 	// Team is the roster of agents (registry/card keys) this thread may hand
 	// work to — the "who works on this" pick the composer makes when a thread
 	// starts. Empty means no restriction: the scheduler routes every task by
@@ -517,6 +585,13 @@ func (s *Store) Get(id string) (*Session, error) {
 func (s *Store) List() ([]*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.listLocked()
+}
+
+// listLocked is List without the mutex: callers that already hold s.mu (and
+// the cross-process store lock) use it to keep a scan and a follow-up write in
+// one critical section.
+func (s *Store) listLocked() ([]*Session, error) {
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -539,10 +614,168 @@ func (s *Store) List() ([]*Session, error) {
 	return out, nil
 }
 
-// Sort orders a session listing the way the rail renders it: pinned threads
-// first, then newest activity first within each group.
+// SessionKind constants classify conversation threads in the JSON store.
+const (
+	SessionKindPrimaryPartner = "primary_partner"
+	SessionKindWorkThread     = "work_thread"
+	SessionKindPeerGroup      = "peer_group"
+)
+
+// DefaultPartnerTitle is the rail label of the pinned partner thread until the
+// node's display name replaces it.
+const DefaultPartnerTitle = "Panda"
+
+// EnsurePrimaryPartner returns this node's pinned partner thread, creating it
+// on first use. It is the only writer of Kind == SessionKindPrimaryPartner, so
+// the quiet-presence viewport has exactly one thread to protect and the rail
+// has exactly one row to pin. Idempotent across processes.
+func (s *Store) EnsurePrimaryPartner(title string) (*Session, error) {
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return nil, fmt.Errorf("sessions: mkdir: %w", err)
+	}
+	// Transcripts hold verbatim user text — including pasted secrets — so a
+	// session root created by an older build keeps its looser mode no longer.
+	_ = os.Chmod(s.root, 0o700)
+	unlock, err := lockStore(s.root)
+	if err != nil {
+		return nil, fmt.Errorf("sessions: lock: %w", err)
+	}
+	defer unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list, err := s.listLocked()
+	if err != nil {
+		return nil, err
+	}
+	for _, sess := range list {
+		if sess.Kind == SessionKindPrimaryPartner {
+			return sess, nil
+		}
+	}
+	if strings.TrimSpace(title) == "" {
+		title = DefaultPartnerTitle
+	}
+	now := time.Now()
+	id, err := s.newIDLocked()
+	if err != nil {
+		return nil, err
+	}
+	sess := &Session{
+		ID:        id,
+		Title:     title,
+		Kind:      SessionKindPrimaryPartner,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.save(sess); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// AppendProactiveTurn files a turn Panda sent on its own initiative and leaves
+// the thread unread. It is the only writer of UnreadCount, so the
+// quiet-presence viewport shows exactly the messages the user has not read.
+func (s *Store) AppendProactiveTurn(id string, turn Turn) (*Session, error) {
+	return s.AppendProactiveTurns(id, turn)
+}
+
+// AppendProactiveTurns files several Panda-initiated turns under one lock, so
+// the unread count never lands without the transcript it counts.
+func (s *Store) AppendProactiveTurns(id string, turns ...Turn) (*Session, error) {
+	sess, _, err := s.persistTurns(id, turns, func(sess *Session, turns []Turn) {
+		sess.InitiatedBy = "panda"
+		for _, t := range turns {
+			if t.Role == "assistant" {
+				sess.UnreadCount++
+			}
+		}
+	})
+	return sess, err
+}
+
+// MarkRead records the read boundary for a local viewer. Older clients omit
+// the key, in which case the current last turn is the boundary.
+func (s *Store) MarkRead(_ context.Context, id, turnID string) error {
+	if key := strings.TrimSpace(turnID); key != "" {
+		return s.MarkKeysRead(id, []string{key})
+	}
+	_, err := s.Update(id, func(sess *Session) error {
+		sess.UnreadCount = 0
+		for i := len(sess.Turns) - 1; i >= 0; i-- {
+			if isInitiative(sess.Turns[i]) {
+				sess.LastReadTurnID = sess.Turns[i].IdempotencyKey
+				break
+			}
+		}
+		return nil
+	})
+	return err
+}
+
+func isInitiative(t Turn) bool {
+	return t.Role == "assistant" && (strings.HasPrefix(t.IdempotencyKey, "proactive:") || t.IdempotencyKey == "partner:icebreaker")
+}
+
+// MarkKeysRead advances through the last matching initiative. Repeated or
+// out-of-order receipts must never resurrect a badge or reorder the rail.
+func (s *Store) MarkKeysRead(id string, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	acked := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k = strings.TrimSpace(k); k != "" {
+			acked[k] = true
+		}
+	}
+	unchanged := errors.New("receipt already applied")
+	_, err := s.Update(id, func(sess *Session) error {
+		newer := 0
+		for i := len(sess.Turns) - 1; i >= 0 && newer < sess.UnreadCount; i-- {
+			t := sess.Turns[i]
+			if !isInitiative(t) {
+				continue
+			}
+			if acked[t.IdempotencyKey] {
+				sess.UnreadCount = newer
+				sess.LastReadTurnID = t.IdempotencyKey
+				return nil
+			}
+			newer++
+		}
+		return unchanged
+	})
+	if errors.Is(err, unchanged) {
+		return nil
+	}
+	return err
+}
+
+// MarkPartnerKeysRead only looks for an existing unread partner. A receipt
+// from another device must not create a local thread or suppress its greeting.
+func (s *Store) MarkPartnerKeysRead(keys []string) error {
+	list, err := s.List()
+	if err != nil {
+		return err
+	}
+	for _, sess := range list {
+		if sess.Kind == SessionKindPrimaryPartner && sess.UnreadCount > 0 {
+			return s.MarkKeysRead(sess.ID, keys)
+		}
+	}
+	return nil
+}
+
+// Sort orders a session listing the way the rail renders it: primary_partner
+// always first, then pinned threads, then newest activity first within each group.
 func Sort(list []*Session) {
 	sort.Slice(list, func(i, j int) bool {
+		ip := list[i].Kind == SessionKindPrimaryPartner
+		jp := list[j].Kind == SessionKindPrimaryPartner
+		if ip != jp {
+			return ip
+		}
 		if list[i].Pinned != list[j].Pinned {
 			return list[i].Pinned
 		}
@@ -628,6 +861,14 @@ func (s *Store) AppendTurns(id string, turns ...Turn) (*Session, error) {
 // PersistTurns atomically writes turns without snapshotting the worktree. A
 // controller holding a database transaction may checkpoint after its commit.
 func (s *Store) PersistTurns(id string, turns ...Turn) (*Session, bool, error) {
+	return s.persistTurns(id, turns, nil)
+}
+
+// persistTurns is PersistTurns with an optional mutation applied to the
+// session inside the same locked read-modify-write, so a caller that must
+// change session metadata together with the transcript (unread count,
+// initiator) never opens a window where one landed without the other.
+func (s *Store) persistTurns(id string, turns []Turn, after func(*Session, []Turn)) (*Session, bool, error) {
 	if len(turns) == 0 {
 		sess, err := s.Get(id)
 		return sess, false, err
@@ -657,7 +898,7 @@ func (s *Store) PersistTurns(id string, turns ...Turn) (*Session, bool, error) {
 			keys[turn.IdempotencyKey] = true
 		}
 	}
-	appended := false
+	start := len(sess.Turns)
 	now := time.Now()
 	for _, turn := range turns {
 		if turn.OperationID != "" && sess.Operation != nil && turn.OperationID == sess.Operation.ID {
@@ -669,7 +910,6 @@ func (s *Store) PersistTurns(id string, turns ...Turn) (*Session, bool, error) {
 			}
 			keys[turn.IdempotencyKey] = true
 		}
-		appended = true
 		if turn.TS == 0 {
 			turn.TS = now.Unix()
 		}
@@ -678,8 +918,11 @@ func (s *Store) PersistTurns(id string, turns ...Turn) (*Session, bool, error) {
 			sess.Title = truncateTitle(turn.Text)
 		}
 	}
-	if !appended {
+	if len(sess.Turns) == start {
 		return sess, false, nil
+	}
+	if after != nil {
+		after(sess, sess.Turns[start:])
 	}
 	sess.UpdatedAt = now
 	if err := s.save(sess); err != nil {

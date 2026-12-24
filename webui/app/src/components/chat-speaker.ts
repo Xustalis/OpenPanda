@@ -332,14 +332,3 @@ export function castPending(state: string): 'picking' | 'waiting' | '' {
   if (state === 'queued' || state === 'dispatched') return 'waiting'
   return ''
 }
-
-/** The turn kinds this module understands, read off a stored turn. */
-export function castTurn(turn: SessionTurn & { streaming?: boolean }): CastTurn {
-  return {
-    role: turn.role,
-    kind: turn.kind,
-    text: turn.text,
-    ref: turn.ref,
-    streaming: turn.streaming,
-  }
-}

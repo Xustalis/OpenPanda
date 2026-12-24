@@ -51,10 +51,11 @@ func writeConfig(t *testing.T, body string) string {
 	return path
 }
 
-// The one-click repair for the screenshot's finding: a pre-0.1.5 config that
-// listens on every interface gets an explicit loopback mode AND the binds
-// written down, so the file says what the daemon will actually bind.
-func TestRepairExposureNarrowsLegacyBinds(t *testing.T) {
+// A repair called without a mode declares the default, lan — the same mode a
+// fresh install gets, and the one that leaves the mesh where the wide legacy
+// bind already had it. A button that silently removed reach would be a
+// surprise dressed as a fix.
+func TestRepairExposureDefaultDeclaresLAN(t *testing.T) {
 	isolatedDoctorEnv(t)
 	path := writeConfig(t, `node:
   name: legacy-wide
@@ -65,6 +66,39 @@ network:
 
 	checks := []Check{{Key: "doctor.network.exposure.legacy", Fix: FixExposure}}
 	res := Repair(checks, path, nil, RepairOptions{Mutate: fileMutate(t, path)})
+	if len(res) != 1 || !res[0].OK {
+		t.Fatalf("repair = %+v, want one success", res)
+	}
+
+	n := readNetwork(t, path)
+	if n.ExposureMode != config.ExposureLAN {
+		t.Fatalf("exposure_mode = %q, want the default lan", n.ExposureMode)
+	}
+	if n.ListenAddr != "0.0.0.0:7836" {
+		t.Fatalf("the default repair moved the mesh bind: %+v", n)
+	}
+	if n.PanelAddr != "127.0.0.1:7840" {
+		t.Fatalf("wide console without a token must be narrowed, got %q", n.PanelAddr)
+	}
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("repaired config does not load: %v", err)
+	}
+}
+
+// Asked for loopback, the repair narrows: a pre-0.1.5 config that listens on
+// every interface gets an explicit loopback mode AND the binds written down,
+// so the file says what the daemon will actually bind.
+func TestRepairExposureLoopbackNarrowsLegacyBinds(t *testing.T) {
+	isolatedDoctorEnv(t)
+	path := writeConfig(t, `node:
+  name: legacy-wide
+network:
+  listen_addr: "0.0.0.0:7836"
+  panel_addr: "0.0.0.0:7840"
+`)
+
+	checks := []Check{{Key: "doctor.network.exposure.legacy", Fix: FixExposure}}
+	res := Repair(checks, path, nil, RepairOptions{Exposure: config.ExposureLoopback, Mutate: fileMutate(t, path)})
 	if len(res) != 1 || !res[0].OK {
 		t.Fatalf("repair = %+v, want one success", res)
 	}

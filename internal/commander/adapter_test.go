@@ -815,6 +815,179 @@ func TestAdapterToolCallCapKillsRunaway(t *testing.T) {
 	}
 }
 
+func TestAdapterToolCallCapKillsRunawayNilSink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "loop.py"), []byte(loopingAdapter), 0o755); err != nil {
+		t.Fatalf("write adapter: %v", err)
+	}
+	oldDir := adapterDir
+	adapterDir = dir
+	defer func() { adapterDir = oldDir }()
+	oldCap := adapterToolCallCap
+	adapterToolCallCap = 4
+	defer func() { adapterToolCallCap = oldCap }()
+
+	res := runAdapterProcess(context.Background(), "loop.py", "p", "", nil)
+	if res.OK || res.ExitCode != 124 || res.Result != toolCallBudgetExhaustedMsg {
+		t.Fatalf("nil-sink one-shot fuse = %+v, want exit 124 and %q", res, toolCallBudgetExhaustedMsg)
+	}
+}
+
+const sessionLoopingAdapter = `#!/usr/bin/env python3
+import json, sys, time
+req = json.loads(sys.stdin.readline())
+sys.stderr.write("diag before loop\n")
+sys.stderr.write(json.dumps({"type": "event", "ev": "session", "id": "ses_loop"}) + "\n")
+sys.stderr.flush()
+i = 0
+while True:
+    sys.stderr.write(json.dumps({"type": "event", "ev": "tool_use", "name": "loop", "id": "c%d" % i}) + "\n")
+    sys.stderr.flush()
+    i += 1
+    time.sleep(0.01)
+`
+
+func TestAdapterSessionToolCallFuseContractAndNilSink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude_code.py"), []byte(sessionLoopingAdapter), 0o755); err != nil {
+		t.Fatalf("write adapter: %v", err)
+	}
+	oldDir := adapterDir
+	adapterDir = dir
+	defer func() { adapterDir = oldDir }()
+	oldCap := adapterToolCallCap
+	adapterToolCallCap = 4
+	defer func() { adapterToolCallCap = oldCap }()
+
+	for _, tc := range []struct {
+		name    string
+		nilSink bool
+	}{
+		{name: "with sink", nilSink: false},
+		{name: "nil sink", nilSink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			poolCtx, pool := WithSessionPool(context.Background())
+			defer pool.CloseAll()
+			ctx := WithAgentName(poolCtx, "claude_code")
+			var seen atomic.Int64
+			if !tc.nilSink {
+				ctx = WithAgentEvents(ctx, func(ev AgentEvent) {
+					if ev.Ev == "tool_use" {
+						seen.Add(1)
+					}
+				})
+			}
+			res, ok := pool.turn(ctx, "claude_code|claude_code.py", "claude_code.py", AdapterRequest{Prompt: "p", TimeoutS: 30, Session: true}, t.TempDir(), nil, func() {})
+			if !ok {
+				t.Fatal("expected session turn to return fuse verdict rather than falling back one-shot")
+			}
+			if res.OK || res.ExitCode != 124 || res.Result != toolCallBudgetExhaustedMsg {
+				t.Fatalf("session fuse = %+v, want exit 124 and %q", res, toolCallBudgetExhaustedMsg)
+			}
+			if !res.WorkObserved {
+				t.Fatalf("session fuse must report WorkObserved=true: %+v", res)
+			}
+			if res.SessionID != "ses_loop" {
+				t.Fatalf("session fuse lost SessionID: %+v", res)
+			}
+			if !strings.Contains(res.Stderr, "diag before loop") {
+				t.Fatalf("session fuse lost Stderr: %q", res.Stderr)
+			}
+			if !tc.nilSink && seen.Load() > 4 {
+				t.Fatalf("events past session cap still forwarded: %d", seen.Load())
+			}
+		})
+	}
+}
+
+const sessionOnceAdapter = `#!/usr/bin/env python3
+import json, sys, time
+_ = json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"ok": True, "result": "done", "exit_code": 0}) + "\n")
+sys.stdout.flush()
+time.sleep(0.5)
+`
+
+func TestAdapterSessionClearsEvSinkOnExit(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude_code.py"), []byte(sessionOnceAdapter), 0o755); err != nil {
+		t.Fatalf("write adapter: %v", err)
+	}
+	oldDir := adapterDir
+	adapterDir = dir
+	defer func() { adapterDir = oldDir }()
+
+	poolCtx, pool := WithSessionPool(context.Background())
+	defer pool.CloseAll()
+	var calls atomic.Int64
+	ctx := WithAgentEvents(WithAgentName(poolCtx, "claude_code"), func(ev AgentEvent) {
+		calls.Add(1)
+	})
+	const key = "claude_code|claude_code.py"
+	res, ok := pool.turn(ctx, key, "claude_code.py", AdapterRequest{Prompt: "p", TimeoutS: 30, Session: true}, t.TempDir(), nil, func() {})
+	if !ok || !res.OK {
+		t.Fatalf("turn failed: ok=%v res=%+v", ok, res)
+	}
+	pool.mu.Lock()
+	s := pool.live[key]
+	pool.mu.Unlock()
+	if s == nil {
+		t.Fatal("expected live session after successful turn")
+	}
+	s.stderr.mu.Lock()
+	sink := s.stderr.evSink
+	s.stderr.mu.Unlock()
+	if sink != nil {
+		t.Fatal("s.stderr.evSink must be cleared when turn exits")
+	}
+	_, _ = s.stderr.Write([]byte(`{"type":"event","ev":"text","text":"late"}` + "\n"))
+	if calls.Load() != 0 {
+		t.Fatalf("finished turn's sink invoked after turn exit: %d calls", calls.Load())
+	}
+}
+
+const sessionFastResultAdapter = `#!/usr/bin/env python3
+import json, sys, time
+_ = json.loads(sys.stdin.readline())
+sys.stderr.write(json.dumps({"type": "event", "ev": "session", "id": "ses-fast-1"}) + "\n")
+sys.stderr.flush()
+sys.stdout.write(json.dumps({"ok": True, "result": "done", "exit_code": 0, "session_id": "ses-fast-1"}) + "\n")
+sys.stdout.flush()
+time.sleep(0.5)
+`
+
+func TestAdapterSessionDeliversEnvelopeSessionBeforeClear(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude_code.py"), []byte(sessionFastResultAdapter), 0o755); err != nil {
+		t.Fatalf("write adapter: %v", err)
+	}
+	oldDir := adapterDir
+	adapterDir = dir
+	defer func() { adapterDir = oldDir }()
+
+	poolCtx, pool := WithSessionPool(context.Background())
+	defer pool.CloseAll()
+	var sessionCalls atomic.Int64
+	ctx := WithAgentEvents(WithAgentName(poolCtx, "claude_code"), func(ev AgentEvent) {
+		if ev.Ev == "session" && ev.ID == "ses-fast-1" {
+			sessionCalls.Add(1)
+		}
+	})
+	const key = "claude_code|claude_code.py"
+	res, ok := pool.turn(ctx, key, "claude_code.py", AdapterRequest{Prompt: "p", TimeoutS: 30, Session: true}, t.TempDir(), nil, func() {})
+	if !ok || !res.OK {
+		t.Fatalf("turn failed: ok=%v res=%+v", ok, res)
+	}
+	if got := sessionCalls.Load(); got != 1 {
+		t.Fatalf("expected session event exactly once before turn exit, got %d", got)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := sessionCalls.Load(); got != 1 {
+		t.Fatalf("expected session event not to duplicate after stderr drain, got %d", got)
+	}
+}
+
 // sessionAnnouncingAdapter announces its minted session as an event (the
 // adapter-side contract for checkpointing a killed run) and then hangs — so
 // only the Go-side kill can end it, and the envelope never gets written.

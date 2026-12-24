@@ -53,10 +53,18 @@ func resolveMemoryTarget(cfg *config.Config, name string) (memoryTarget, error) 
 			load: hermes.LoadMemory, save: hermes.SaveMemory,
 		}, nil
 	case name == "dreams" || name == "DREAMS.md":
+		vaultDreams := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md")
+		legacyDreams := filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")
+		dreamsPath := vaultDreams
+		if _, err := os.Stat(vaultDreams); os.IsNotExist(err) {
+			if _, lerr := os.Stat(legacyDreams); lerr == nil {
+				dreamsPath = legacyDreams
+			}
+		}
 		return memoryTarget{
-			name: "dreams", path: filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"), writable: false,
+			name: "dreams", path: dreamsPath, writable: false,
 			load: func() (memory.MemFile, error) {
-				return loadMemFile(hermes, filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"))
+				return loadMemFile(hermes, dreamsPath)
 			},
 		}, nil
 	case strings.HasPrefix(name, "topic:"):
@@ -131,6 +139,14 @@ func runMemory(args []string) {
 		runMemorySet(rest)
 	case "rm", "delete":
 		runMemoryRm(rest)
+	case "export":
+		runMemoryExport(rest)
+	case "import":
+		runMemoryImport(rest)
+	case "forget":
+		runMemoryForget(rest)
+	case "verify":
+		runMemoryVerify(rest)
 	case "help", "-h", "--help":
 		memoryUsage()
 	default:
@@ -144,6 +160,10 @@ func memoryUsage() {
 	fmt.Fprintln(os.Stderr, "  get <name> [--raw]      print a file's content (renders Markdown automatically on TTY)")
 	fmt.Fprintln(os.Stderr, "  set <name> [--file F]   replace a file (stdin by default; § separates entries)")
 	fmt.Fprintln(os.Stderr, "  rm topic:<name>         delete a topic file")
+	fmt.Fprintln(os.Stderr, "  export [--out F]        export 10-year events/facts/episodes as portable JSON")
+	fmt.Fprintln(os.Stderr, "  import [--file F]       import portable JSON memory bundle")
+	fmt.Fprintln(os.Stderr, "  forget <event-id>       hard-delete event payload via chain-preserving tombstone")
+	fmt.Fprintln(os.Stderr, "  verify                  verify 10-year memory event hash chain integrity")
 	fmt.Fprintln(os.Stderr, "names: user | memory | dreams | topic:<n> | project:<n> | daily:<date>")
 	fmt.Fprintln(os.Stderr, "       (dreams and daily:<date> are read-only)")
 }
@@ -186,9 +206,13 @@ func runMemoryList(args []string) {
 		}
 		rows = append(rows, row{Name: name, Path: f.Path, Entries: f.Entries, Chars: f.Chars, Summary: f.Summary})
 	}
-	// DREAMS.md (dream consolidation output), when present.
-	if m, err := loadMemFile(hermes, filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")); err == nil && len(m.Entries) > 0 {
-		rows = append(rows, row{Name: "dreams", Path: filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md"), Entries: len(m.Entries), Chars: m.Chars(), Summary: summarizeFirst(m.Entries)})
+	// DREAMS.md (dream consolidation output — vault path preferred, legacy fallback).
+	dreamsPath := filepath.Join(filepath.Dir(cfg.Storage.MemoryPath), "vault", "DREAMS.md")
+	if _, err := os.Stat(dreamsPath); os.IsNotExist(err) {
+		dreamsPath = filepath.Join(cfg.Storage.MemoryPath, "DREAMS.md")
+	}
+	if m, err := loadMemFile(hermes, dreamsPath); err == nil && len(m.Entries) > 0 {
+		rows = append(rows, row{Name: "dreams", Path: dreamsPath, Entries: len(m.Entries), Chars: m.Chars(), Summary: summarizeFirst(m.Entries)})
 	}
 	// Project memories.
 	if names, err := projects.List(); err == nil {

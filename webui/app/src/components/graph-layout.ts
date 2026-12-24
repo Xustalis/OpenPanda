@@ -191,6 +191,7 @@ export function visibleCaptions(nodes: Iterable<Placed>, showAll: boolean, hover
   const priority = (p: Placed) => p.id === hover ? 2 : p.id === selected ? 1 : 0
   const candidates = [...nodes].filter(p => showAll || priority(p) > 0).sort((a, b) => priority(b) - priority(a))
   for (const p of candidates) {
+    if (boxes.length >= 200) break
     const lines = labelLines(p.label)
     const half = Math.max(...lines.map(uwidth)) * 10.6 / 2 + 4
     const top = p.y + nodeRadius(p) + 1
@@ -363,7 +364,10 @@ export function layoutGraph(
   // `moved` tracks the largest displacement per iteration; once nothing moves
   // by more than a fraction of a unit the picture has converged — a seeded
   // re-layout typically exits in single-digit iterations instead of 140.
-  for (let it = 0; it < 140; it++) {
+  // Bound iteration count on unusually large graphs so the synchronous O(n^2)
+  // repulsion pass cannot freeze the main thread (normal API graphs stay <= 160).
+  const maxIters = list.length <= 160 ? 140 : list.length <= 320 ? 60 : list.length <= 600 ? 20 : 0
+  for (let it = 0; it < maxIters; it++) {
     let moved = 0
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {

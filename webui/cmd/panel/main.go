@@ -17,13 +17,16 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/guard"
 	"github.com/Xustalis/OpenPanda/internal/log"
 	"github.com/Xustalis/OpenPanda/internal/memory"
@@ -39,6 +42,13 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "panda-webui: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	var (
 		configPath = flag.String("config", "", fmt.Sprintf("path to config.yaml (default %s)", config.SystemConfigPath()))
 		staticDir  = flag.String("static", "", "serve a directory instead of the embedded web app (dev override)")
@@ -70,7 +80,13 @@ func main() {
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		fatal("load config", err)
+		return fmt.Errorf("load config: %w", err)
+	}
+	if mig, merr := config.MigrateAutonomy(config.ResolvePath(*configPath)); merr == nil && mig.Changed {
+		fmt.Fprintf(os.Stderr, "panda-webui: merged legacy autonomy model settings into one source; backup saved to %s\n", mig.BackupPath)
+		if reloaded, lerr := config.Load(*configPath); lerr == nil {
+			cfg = reloaded
+		}
 	}
 	// Zero-config convenience: default to loopback, and generate an
 	// ephemeral token when none is configured (printed below). A
@@ -102,21 +118,22 @@ func main() {
 
 	db, err := storage.Open(cfg.Storage.DBPath)
 	if err != nil {
-		fatal("open database", err)
+		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
 	if err := storage.Migrate(db); err != nil {
-		fatal("migrate database", err)
+		return fmt.Errorf("migrate database: %w", err)
 	}
+	entry.SetDefaultEgressPolicy(security.NewEgressPolicy(db, security.NewAudit(db)))
 
 	store := core.NewSigningTaskStore(db, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Keep the model-free task/queue surface alive on worker-only nodes.
-	// New accepts an empty model; only ask reports ErrNoModel until configured.
-	engine, err := askengine.New(ctx, cfg, askengine.Options{
+	// Keep the model-free task/queue surface alive on worker-only nodes behind
+	// a reloadable EngineHolder so runtime model saves hot-reload without restart.
+	engines, err := panel.NewEngineHolder(cfg, askengine.Options{
 		CardPath: *cardPath, MCPCommand: *mcpCommand, QueueTasks: true,
 		// MeshNode + HoldIdentityLock: the sidecar serves the node for as long
 		// as it runs, so it must own the identity lock — that is the signal
@@ -125,15 +142,43 @@ func main() {
 		MeshNode: true, HoldIdentityLock: true, ConfigPath: *configPath, Logger: logger,
 	})
 	if err != nil {
-		fatal("init ask engine", err)
+		return fmt.Errorf("init ask engine: %w", err)
 	}
-	defer engine.Close()
+	defer engines.Close()
+
+	// Mirror daemon/web primary-brain fence so replicas never mutate curated
+	// memory silently through the sidecar HTTP surface.
+	var panelPrimary atomic.Bool
+	panelPrimary.Store(true)
+	memory.SetDefaultPrimaryFunc(panelPrimary.Load)
+	{
+		brainMgr := core.NewBrainLeaseManager(db)
+		refreshPrimary := func() {
+			lease, found, berr := brainMgr.Status(ctx)
+			if berr == nil {
+				panelPrimary.Store(!found || lease.OwnerNode == "" || lease.OwnerNode == cfg.Node.Name)
+			}
+		}
+		refreshPrimary()
+		guard.Go(logger, "panel: brain role watcher", nil, func() {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					refreshPrimary()
+				}
+			}
+		})
+	}
 
 	var pushSvc *push.Service
 	if cfg.Push.Enabled {
 		keys, err := push.LoadOrCreateVAPIDKeys(cfg.Push.VAPIDKeyPath, cfg.Push.VAPIDSubject)
 		if err != nil {
-			fatal("load vapid keys", err)
+			return fmt.Errorf("load vapid keys: %w", err)
 		}
 		pushSvc = push.NewService(keys, push.NewStore(db), logger)
 		notifyReview := func(t core.Task) {
@@ -156,9 +201,7 @@ func main() {
 		// the former is why the notification never fired — a task could wait
 		// for approval with nobody told. Both are wired now.
 		store.SetOnReview(notifyReview)
-		if engine != nil {
-			engine.SetOnReview(notifyReview)
-		}
+		engines.SetOnReview(notifyReview)
 	}
 
 	// Reminders (P1-28): the sidecar is long-lived, so it runs the scanner —
@@ -181,15 +224,23 @@ func main() {
 	}, logger)
 	guard.Go(logger, "panel: reminder scan", nil, func() { reminderScan.Run(ctx) })
 
+	sessionStore := sessions.NewStore(filepath.Join(filepath.Dir(cfg.Storage.DBPath), "sessions"))
+	engines.SetPartnerReadHook(func(_ context.Context, keys []string) {
+		if err := sessionStore.MarkPartnerKeysRead(keys); err != nil {
+			logger.Warn("apply partner read receipt", "err", err)
+		}
+	})
+
 	srv := &http.Server{
 		Addr:              cfg.Network.PanelAddr,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		Handler: panel.New(panel.Deps{
-			Store:     store,
-			Artifacts: artifact.NewStore(cfg.Storage.ArtifactPath, cfg.Storage.ArtifactExtraPaths...),
-			Engine:    engine,
-			DB:        db,
+			RequireDeviceAuth: !panel.IsLoopbackAddr(cfg.Network.PanelAddr),
+			Store:             store,
+			Artifacts:         artifact.NewStore(cfg.Storage.ArtifactPath, cfg.Storage.ArtifactExtraPaths...),
+			EngineHolder:      engines,
+			DB:                db,
 			Projects: memory.NewProjectsWithLimits(cfg.Storage.ProjectsPath, memory.Limits{
 				User:    cfg.Memory.Limits.User,
 				Memory:  cfg.Memory.Limits.Memory,
@@ -200,7 +251,7 @@ func main() {
 			// are first-class views; without these the standalone sidecar
 			// (what `make run-local` launches) served their API routes as
 			// 404 and every thread click landed on a blank error.
-			Sessions:  sessions.NewStore(filepath.Join(filepath.Dir(cfg.Storage.DBPath), "sessions")),
+			Sessions:  sessionStore,
 			Worktrees: openWorktreesBestEffort(cfg.Storage.WorkPath),
 			SkillStore: func() *skills.Store {
 				st := skills.NewStore(cfg.Storage.SkillsPath)
@@ -212,9 +263,52 @@ func main() {
 			Todos:      todos.NewStore(db),
 			Cfg:        cfg,
 			ConfigPath: configPathOrDefault(*configPath),
-			CardPath:   *cardPath,
-			StaticDir:  *staticDir,
-			Token:      cfg.Network.PanelToken,
+			OnMeshSync: func(sctx context.Context) int {
+				if eng := engines.Engine(); eng != nil {
+					if n := eng.SyncMemoryFromMesh(sctx); n > 0 {
+						return n
+					}
+					if !eng.OwnsNodeRow() {
+						if core.EnqueueMeshSyncRelay(sctx, db) == nil {
+							return 1
+						}
+					}
+				}
+				return 0
+			},
+			OnPeerNoteSend: func(sctx context.Context, note bus.PeerNote, targetPeerID string) (int, error) {
+				if eng := engines.Engine(); eng != nil {
+					n, err := eng.BroadcastPeerNote(sctx, note, targetPeerID)
+					if err == nil && n > 0 {
+						return n, nil
+					}
+					if !eng.OwnsNodeRow() {
+						if rerr := core.EnqueuePeerNoteRelay(sctx, db, note, targetPeerID); rerr == nil {
+							return 0, core.ErrRelayQueued
+						}
+					}
+					return n, err
+				}
+				return 0, nil
+			},
+			OnPeerGroupSend: func(sctx context.Context, event bus.PeerGroupEvent, targetPeerID string) (int, error) {
+				if eng := engines.Engine(); eng != nil {
+					n, err := eng.BroadcastPeerGroupEvent(sctx, event, targetPeerID)
+					if err == nil && n > 0 {
+						return n, nil
+					}
+					if !eng.OwnsNodeRow() {
+						if rerr := core.EnqueuePeerGroupRelay(sctx, db, event, targetPeerID); rerr == nil {
+							return 0, core.ErrRelayQueued
+						}
+					}
+					return n, err
+				}
+				return 0, nil
+			},
+			CardPath:  *cardPath,
+			StaticDir: *staticDir,
+			Token:     cfg.Network.PanelToken,
 			// This process's executable is panda-webui, not the panda install
 			// target a self-merge swap replaces. Refuse those approvals here.
 			Sidecar: true,
@@ -239,14 +333,17 @@ func main() {
 		if err := srv.Shutdown(sctx); err != nil {
 			logger.Warn("panel: HTTP shutdown incomplete", "err", err)
 		}
-		if err := storage.Checkpoint(sctx, db, "TRUNCATE"); err != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
+		if err := storage.Checkpoint(cctx, db, "TRUNCATE"); err != nil {
 			logger.Warn("panel: WAL checkpoint incomplete", "err", err)
 		}
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
-			fatal("panel server", err)
+			return fmt.Errorf("panel server: %w", err)
 		}
 	}
+	return nil
 }
 
 // openWorktreesBestEffort mirrors `panda web`: worktree isolation is an
@@ -258,11 +355,6 @@ func openWorktreesBestEffort(workPath string) *sessions.Worktrees {
 		return nil
 	}
 	return wt
-}
-
-func fatal(step string, err error) {
-	fmt.Fprintf(os.Stderr, "panda-webui: %s: %v\n", step, err)
-	os.Exit(1)
 }
 
 // configPathOrDefault mirrors config.Load's path resolution so the settings

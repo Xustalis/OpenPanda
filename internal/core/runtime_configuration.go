@@ -10,6 +10,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/ledger"
+	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/version"
 	"strings"
 )
@@ -292,6 +293,10 @@ func (c *Core) rebuildRouterLocked() {
 	c.router.SetAgentBlocked(func(name string) bool { return c.breaker.Blocked("agent:" + name) })
 	c.router.SetMCPPassthrough(c.mcpPassthrough)
 	c.router.SetSelfConfigPath(c.selfConfigPath)
+	if c.db != nil {
+		c.router.SetBriefCompiler(commander.NewBriefCompiler(memory.NewLongTermStore(c.db)).WithAuditDB(c.db))
+		c.router.SetAgentEmpirical(empiricalAgentMultiplier(c.db))
+	}
 }
 
 // SetSuperviseRounds bounds the execute → judge → re-delegate loop for agent

@@ -106,7 +106,14 @@ func saveGitRef(workDir, taskID, branch, msg string, roots []string) (string, er
 		// plumbing rather than writing an index into the wrong place.
 		return "", nil
 	}
-	tmpIndex := filepath.Join(gitDir, "panda-idx-"+safeBranchRE.ReplaceAllString(taskID, "-"))
+	tmpFile, err := os.CreateTemp(gitDir, "panda-idx-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp shadow index: %w", err)
+	}
+	tmpIndex := tmpFile.Name()
+	_ = tmpFile.Close()
+	// Remove the 0-byte stub so git initializes a fresh index file cleanly.
+	_ = os.Remove(tmpIndex)
 	defer os.Remove(tmpIndex)
 
 	// Seed the temporary index from HEAD before staging: an empty index would
@@ -205,7 +212,7 @@ func MergeGitShadow(workDir, taskID string) (restored, conflicts []string, err e
 	// conflicted path's shadow version lives solely on this ref, and deleting
 	// it here would discard that copy before anyone can resolve the merge.
 	defer func() {
-		if len(conflicts) == 0 {
+		if err == nil && len(conflicts) == 0 {
 			_ = exec.Command(gitExe, "-C", workDir, "update-ref", "-d", ref).Run()
 		}
 	}()

@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { PandaLockup, PandaMark } from './brand/panda'
-import { api, clearToken, currentToken, displayVersion, isHeaderSafeToken, onUnauthorized, setToken, type UpdateStatus } from './api/client'
+import { api, clearToken, currentToken, displayVersion, isHeaderSafeToken, onUnauthorized, setToken, type SelfInfo, type Session, type UpdateStatus } from './api/client'
+import { loadPartnerSession } from './utils/partner-session'
 import { onLocaleChange, t } from './i18n'
-import { useAsync, useChangeSignal, useTeamFeature } from './hooks'
+import { busSubscribeChange, useAsync, useChangeSignal, useTeamFeature } from './hooks'
 import { isSelfNodeUp } from './format/node-status'
 import { isTeamRoute, navigate, parseHash, type Route } from './nav'
 import { onTeamFeatureChange } from './features'
@@ -23,6 +24,8 @@ const DetailView = lazy(() => import('./views/detail').then((m) => ({ default: m
 const WorkspaceView = lazy(() => import('./views/workspace').then((m) => ({ default: m.WorkspaceView })))
 const TeamView = lazy(() => import('./views/team').then((m) => ({ default: m.TeamView })))
 const MemoryView = lazy(() => import('./views/memory').then((m) => ({ default: m.MemoryView })))
+const ProactiveInbox = lazy(() => import('./components/proactive-inbox.tsx').then((m) => ({ default: m.ProactiveInbox })))
+const MobilePeerCircleView = lazy(() => import('./views/mobile/peer-circle.tsx').then((m) => ({ default: m.MobilePeerCircleView })))
 const ProfileView = lazy(() => import('./views/profile').then((m) => ({ default: m.ProfileView })))
 const SettingsView = lazy(() => import('./views/settings').then((m) => ({ default: m.SettingsView })))
 // The same chunks, warm. A lazy view is fetched the instant the reader picks a
@@ -38,6 +41,8 @@ const ROUTE_CHUNKS: Array<() => Promise<unknown>> = [
   () => import('./views/control'),
   () => import('./views/workspace'),
   () => import('./views/memory'),
+  () => import('./components/proactive-inbox.tsx'),
+  () => import('./views/mobile/peer-circle.tsx'),
   () => import('./views/profile'),
   () => import('./views/settings'),
   () => import('./views/detail'),
@@ -50,6 +55,7 @@ import { chordOf, shortcutFor, shortcutKeys, useBindings } from './shortcuts'
 import { PaletteHost, openPalette } from './components/palette'
 import { NotificationBell, openNotifications } from './components/notifications'
 import { PairRequestHost } from './components/pair-request-host'
+import { AutonomyInvite } from './components/autonomy-invite'
 
 /** Re-render the subtree on locale change (the whole shell is cheap). */
 function useLocaleRerender(): void {
@@ -113,6 +119,22 @@ export function App() {
   // already stripped — unable to retry, unable to get in.
   const [authed, setAuthed] = useState<boolean>(currentToken() !== '')
   const [onboarding, setOnboarding] = useOnboardingState(authed)
+  const hadModel = useRef<boolean | undefined>(undefined)
+  useEffect(() => {
+    const configured = onboarding?.model_configured
+    const firstSave = hadModel.current === false && configured === true
+    hadModel.current = configured
+    if (!firstSave || !authed) return
+    const here = location.hash
+    let alive = true
+    api.partnerSession().then((s) => {
+      if (!alive || here !== location.hash || !s?.id || s.kind !== 'primary_partner') return
+      if (s.turns?.length === 1 && s.turns[0]?.idempotency_key === 'partner:icebreaker') {
+        navigate({ view: 'sessions', id: s.id }, true)
+      }
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [authed, onboarding?.model_configured])
   const [gateError, setGateError] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const gitOperationRef = useRef<SessionGitOperation | null>(null)
@@ -161,6 +183,7 @@ export function App() {
   // and prevent the sheet's close button from reopening it.
   if (!teamEnabled && isTeamRoute(lastView.current)) lastView.current = { view: 'sessions', id: null }
   const base: Route = route.view === 'settings' ? lastView.current : route
+  const { data: selfInfo } = useAsync<SelfInfo>(() => api.self(), [authed])
 
   useEffect(() => onUnauthorized(() => setAuthed(false)), [])
   // A route change means the reader picked a destination; the mobile panel
@@ -195,7 +218,7 @@ export function App() {
     const path = location.hash.replace(/^#\/?/, '')
     if (!path.startsWith('reminders') && !path.startsWith('notifications')) return
     history.replaceState(null, '', '#/chat')
-    requestAnimationFrame(openNotifications)
+    requestAnimationFrame(() => openNotifications())
   }, [route, authed])
 
 
@@ -297,7 +320,7 @@ export function App() {
           </div>
         </div>
         <div class="sidebar-panel" id="sidebar-panel">
-        <div class="nav-quick">
+        <nav class="nav-quick" aria-label={t('nav.quickAria')}>
           <button
             type="button"
             class={`nav-item nav-new-chat${newChatActive ? ' active' : ''}`}
@@ -374,7 +397,20 @@ export function App() {
             <Icon name="orbit" />
             <span class="nav-label">{t('nav.memory')}</span>
           </a>
-        </div>
+          <a
+            href="#/circle"
+            class={`nav-item${active === 'circle' ? ' active' : ''}`}
+            aria-current={active === 'circle' ? 'page' : undefined}
+          >
+            <Icon name="message" />
+            <span class="nav-label">{t('partner.circleTitle')}</span>
+          </a>
+        </nav>
+
+        <SidebarPartner
+          activeId={route.view === 'sessions' ? route.id : null}
+          onOpen={(id) => navigate({ view: 'sessions', id })}
+        />
 
         <nav class="primary-nav" aria-label={t('nav.aria')}>
           {/* The rail's tail, not a row inside it. The history is what the rail
@@ -402,9 +438,9 @@ export function App() {
               run" read as one block. The no-model card is the same kind of
               standing fact and stacks there too, above the update chip. */}
           <ModelNotice state={onboarding} />
-          <UpdateNotice />
+          <UpdateNotice self={selfInfo} />
           <div class="sidebar-foot">
-            <SidebarNode current={active === 'profile'} />
+            <SidebarNode self={selfInfo} current={active === 'profile'} />
             <NotificationBell />
             <a
               href="#/settings"
@@ -421,6 +457,7 @@ export function App() {
       </aside>
       <main class="main">
         <OnboardingBanner state={onboarding} onState={setOnboarding} onPhase={setTourPhase} />
+        <AutonomyInvite visible={!!onboarding?.model_configured && tourPhase === null} />
         <Suspense fallback={<div class="view-loading" aria-busy="true" />}>
         {base.view === 'sessions' && (
           <SessionsView
@@ -471,6 +508,8 @@ export function App() {
         {teamEnabled && base.view === 'team' && <TeamView tab={base.tab || 'spaces'} />}
         {teamEnabled && base.view === 'work' && <TeamView taskKey={base.key} connection={base.connection} />}
         {base.view === 'memory' && <MemoryView />}
+        {base.view === 'inbox' && <ProactiveInbox tab={base.tab} />}
+        {base.view === 'circle' && <MobilePeerCircleView />}
         {base.view === 'workspace' && <WorkspaceView />}
         {base.view === 'profile' && <ProfileView />}
         {route.view === 'settings' && (
@@ -499,8 +538,7 @@ export function App() {
  *  competing with the page the way a top banner was, and a notice that hides
  *  on its own is a notice nobody reads — so it stays until dismissed, and
  *  设置 → 系统 still owns the full state either way. */
-function UpdateNotice() {
-  const { data: self } = useAsync(() => api.self(), [])
+function UpdateNotice({ self }: { self: SelfInfo | null }) {
   const [dismissed, setDismissed] = useState(false)
   const up: UpdateStatus | undefined = self?.update
   if (!up || dismissed) return null
@@ -522,7 +560,7 @@ function UpdateNotice() {
           {close}
         </div>
         <p class="rail-update-sub">{up.error || t('ui.update.degraded.sub')}</p>
-        <a class="rail-update-cta" href="#/system">{t('ui.update.degraded.cta')}</a>
+        <a class="rail-update-cta" href="#/settings?tab=system">{t('ui.update.degraded.cta')}</a>
       </div>
     )
   }
@@ -541,7 +579,7 @@ function UpdateNotice() {
         {close}
       </div>
       <p class="rail-update-sub">{t('ui.update.available.sub')}</p>
-      <a class="rail-update-cta" href="#/system">{t('ui.update.available.cta')}</a>
+      <a class="rail-update-cta" href="#/settings?tab=system">{t('ui.update.available.cta')}</a>
     </div>
   )
 }
@@ -553,9 +591,129 @@ function UpdateNotice() {
  *  calendar. It used to point at Settings → System, which answered "what am
  *  I on" but buried the identity two tabs deep and had nothing to say about
  *  what this node had actually been doing. */
-function SidebarNode({ current }: { current: boolean }) {
+/** Permanently pinned standalone Panda Assistant window entry in the sidebar,
+ *  kept outside project-grouped history so it never lands under "未归属项目" and
+ *  never scrolls out of reach. */
+function SidebarPartner({
+  activeId,
+  onOpen,
+}: {
+  activeId: string | null
+  onOpen(id: string): void
+}) {
   useLocaleRerender()
-  const { data: self } = useAsync(() => api.self(), [])
+  const [partner, setPartner] = useState<Session | null>(null)
+  const [name, setName] = useState('Panda')
+  const [bio, setBio] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    loadPartnerSession()
+      .then((s) => {
+        if (alive && s?.id) setPartner(s)
+      })
+      .catch(() => {})
+    api.nodeProfile()
+      .then((res) => {
+        if (!alive) return
+        if (res.profile?.display_name) setName(res.profile.display_name)
+        if (res.profile?.bio) setBio(res.profile.bio)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    let lastSessionFP: string | undefined
+    let lastAsstFP: string | undefined
+    const stop = busSubscribeChange((ev) => {
+      const reconnect = ev.kinds.includes('reconnect')
+      if (!reconnect && lastSessionFP === undefined && lastAsstFP === undefined) {
+        lastSessionFP = ev.sessionFP
+        lastAsstFP = ev.assistantFP
+        return
+      }
+      const sessionFPChanged = lastSessionFP !== undefined && ev.sessionFP !== lastSessionFP
+      const sessionChanged = reconnect || sessionFPChanged
+      const asstChanged = reconnect || ev.assistantFP !== lastAsstFP
+      lastSessionFP = ev.sessionFP
+      lastAsstFP = ev.assistantFP
+      if (sessionChanged) {
+        loadPartnerSession(sessionFPChanged)
+          .then((s) => {
+            if (alive && s?.id) setPartner(s)
+          })
+          .catch(() => {})
+      }
+      if (asstChanged) {
+        api.nodeProfile()
+          .then((res) => {
+            if (!alive) return
+            if (res.profile?.display_name) setName(res.profile.display_name)
+            if (res.profile?.bio !== undefined) setBio(res.profile.bio)
+          })
+          .catch(() => {})
+      }
+    })
+    return () => {
+      alive = false
+      stop()
+    }
+  }, [])
+
+  async function openPartner() {
+    if (partner?.id) {
+      onOpen(partner.id)
+      return
+    }
+    try {
+      const s = await api.partnerSession()
+      if (s?.id) {
+        setPartner(s)
+        onOpen(s.id)
+      }
+    } catch {
+      /* ignore transient fetch failure */
+    }
+  }
+
+  const isActive = Boolean(partner?.id && activeId === partner.id)
+  const unread = partner?.unread_count ?? 0
+  const label = name || partner?.title || 'Panda'
+
+  return (
+    <div class="sidebar-partner">
+      <button
+        type="button"
+        class={`nav-partner${isActive ? ' active' : ''}`}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => void openPartner()}
+      >
+        <span class="nav-partner-avatar" aria-hidden="true">
+          <PandaMark size={16} />
+          <span class="nav-partner-dot" />
+        </span>
+        <span class="nav-partner-text">
+          <span class="nav-partner-name">{label}</span>
+          <span class="nav-partner-sub">{bio || t('partner.quietLine')}</span>
+        </span>
+        {unread > 0 ? (
+          <span class="nav-partner-unread" aria-label={t('partner.unread', { count: unread })}>
+            {unread > 9 ? '9+' : unread}
+          </span>
+        ) : (
+          <Icon name="pin" size={12} class="nav-partner-pin" />
+        )}
+      </button>
+    </div>
+  )
+}
+
+function SidebarNode({ self, current }: { self: SelfInfo | null; current: boolean }) {
+  useLocaleRerender()
   if (!self) return null
   const name = self.node_name || self.hostname
   if (!name) return null

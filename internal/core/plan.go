@@ -1186,6 +1186,7 @@ func (c *Core) DispatchChild(ctx context.Context, child Task, in TaskInput) erro
 		}
 		if in.Authorized {
 			payload.AuthHops = defaultConsentHops
+			payload.AuthMaxHops = defaultConsentHops
 			c.signConsentGrant(&payload)
 		}
 		if err := c.forwardDelegated(ctx, child.TaskID, decision.Target, payload, child.Chain); err != nil {

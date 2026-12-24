@@ -3,13 +3,13 @@
 package core
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
 	"github.com/Xustalis/OpenPanda/internal/skills"
+	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
 
 // TestAgentPromptOmitsProjectMemory verifies the A1 decision at the core
@@ -258,17 +258,30 @@ func TestWithSkillsAlwaysOn(t *testing.T) {
 // TestLogTask verifies that a completed task writes a daily-log line feeding
 // the Dreaming engine.
 func TestLogTask(t *testing.T) {
-	root := t.TempDir()
-	daily := memory.NewDaily(root + "/daily")
-	c := &Core{logger: testLogger(), daily: daily}
+	db := testdb.Open(t)
+	c := &Core{logger: testLogger(), db: db}
 	c.logTask("deploy panda", true)
 
-	entries, err := os.ReadDir(root + "/daily")
-	if err != nil {
-		t.Fatalf("list daily: %v", err)
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_events`).Scan(&count); err != nil {
+		t.Fatalf("count events: %v", err)
 	}
-	if len(entries) == 0 {
-		t.Errorf("logTask should write a daily log line")
+	if count != 1 {
+		t.Fatalf("events = %d, want 1", count)
+	}
+	var origin, subject, payload string
+	if err := db.QueryRow(`SELECT origin_class, subject, payload_json FROM memory_events LIMIT 1`).
+		Scan(&origin, &subject, &payload); err != nil {
+		t.Fatalf("read event: %v", err)
+	}
+	if origin != "untrusted" {
+		t.Errorf("task outcome origin = %q, want untrusted (the title is external text)", origin)
+	}
+	if subject != "self" {
+		t.Errorf("subject = %q, want self", subject)
+	}
+	if !strings.Contains(payload, "deploy panda") {
+		t.Errorf("payload = %q", payload)
 	}
 }
 
@@ -305,20 +318,25 @@ func TestBuildAgentPromptBudgetAccommodatesLargeChineseIntent(t *testing.T) {
 }
 
 func TestProjectTaskHistoryStaysOutsidePersonalDaily(t *testing.T) {
-	root := t.TempDir()
-	daily := memory.NewDaily(filepath.Join(root, "personal", "daily"))
-	projectsRoot := filepath.Join(root, "projects")
-	c := &Core{logger: testLogger(), daily: daily, projectsRoot: projectsRoot}
+	db := testdb.Open(t)
+	c := &Core{logger: testLogger(), db: db}
 	c.logProjectTask("deploy panda", true, "alpha")
-	if _, err := os.Stat(filepath.Join(root, "personal", "daily")); !os.IsNotExist(err) {
-		t.Fatal("project task touched personal daily")
+
+	var scope, origin string
+	if err := db.QueryRow(`SELECT scope, origin_class FROM memory_events LIMIT 1`).Scan(&scope, &origin); err != nil {
+		t.Fatalf("read event: %v", err)
 	}
-	files, err := filepath.Glob(filepath.Join(projectsRoot, "alpha", "daily", "*.md"))
-	if err != nil || len(files) != 1 {
-		t.Fatalf("project history: %v %v", files, err)
+	if scope != "project:alpha" {
+		t.Fatalf("scope = %q, want project:alpha", scope)
 	}
-	data, err := os.ReadFile(files[0])
-	if err != nil || !strings.Contains(string(data), memory.ExternalMarker) || !strings.Contains(string(data), "deploy panda") {
-		t.Fatalf("task history: %s %v", data, err)
+	if origin != "untrusted" {
+		t.Fatalf("origin = %q, want untrusted", origin)
+	}
+	var personal int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_events WHERE scope = 'user'`).Scan(&personal); err != nil {
+		t.Fatalf("count personal events: %v", err)
+	}
+	if personal != 0 {
+		t.Fatalf("project task touched the personal scope: %d events", personal)
 	}
 }

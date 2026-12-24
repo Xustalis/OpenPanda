@@ -5,6 +5,7 @@ package askengine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -448,15 +449,20 @@ func TestCompactConvergenceTranscriptIsBounded(t *testing.T) {
 func TestAskTurnsRecoversOnCompactConvergence(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
-	largeRejected, compactAnswered := 0, 0
+	largeRejected, compactAnswered, toolSeq := 0, 0, 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		bodies = append(bodies, string(b))
+		toolSeq++
+		seq := toolSeq
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(string(b), `"tools"`) {
-			_, _ = io.WriteString(w, toolCallResponse)
+			// Emit distinct arguments per round so this test exercises the
+			// compact-convergence overflow path rather than the duplicate
+			// tool-call loop guard.
+			_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c%d","type":"function","function":{"name":"dump","arguments":"{\"step\":%d}"}}]}}]}`, seq, seq)
 			return
 		}
 		// The full replay is huge and rejected; the compact retry is small
@@ -510,5 +516,86 @@ func TestAskTurnsRecoversOnCompactConvergence(t *testing.T) {
 	}
 	if !nudged {
 		t.Fatal("convergence nudge was never sent before the round ceiling")
+	}
+}
+
+func TestAskTurnsMutatingAndFailingLoopGuard(t *testing.T) {
+	// 1. Repeated identical mutating call hits loop guard on 3rd attempt,
+	//    while still allowing a post-mutation re-read of an earlier read-only call.
+	var mu sync.Mutex
+	round := 0
+	mutRuns, readRuns := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		round++
+		n := round
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(b), `"tools"`) {
+			switch n {
+			case 1, 2, 4: // 2 reads, then mut, then re-read after mut should run (readRuns == 3)
+				_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"r%d","type":"function","function":{"name":"ro","arguments":"{}"}}]}}]}`, n)
+			case 3, 5, 6: // mut runs twice (3, 5); 3rd identical mut (6) hits loop guard (mutRuns == 2)
+				_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"m%d","type":"function","function":{"name":"mut","arguments":"{}"}}]}}]}`, n)
+			}
+			return
+		}
+		writeAnswer(w, "done")
+	}))
+	defer srv.Close()
+
+	reg := entry.NewRegistry()
+	reg.Register(entry.Tool{
+		Name: "ro", ReadOnly: true, Tier: defense.TierReversible, Schema: map[string]any{"type": "object"},
+		Run: func(context.Context, map[string]any) (string, error) {
+			readRuns++
+			return "ok", nil
+		},
+	})
+	reg.Register(entry.Tool{
+		Name: "mut", ReadOnly: false, Tier: defense.TierReversible, Schema: map[string]any{"type": "object"},
+		Run: func(context.Context, map[string]any) (string, error) {
+			mutRuns++
+			return "mutated", nil
+		},
+	})
+	e := newGuardTestEngine(t, srv, reg, 16000)
+	if _, err := e.AskTurns(context.Background(), nil, "test mutating loop guard", "", true, StreamCallbacks{}); err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if mutRuns != 2 {
+		t.Fatalf("mutRuns=%d, want 2 (3rd identical mutating call must hit loop guard)", mutRuns)
+	}
+	if readRuns != 3 {
+		t.Fatalf("readRuns=%d, want 3 (post-mutation re-read must remain allowed)", readRuns)
+	}
+
+	// 2. Repeated identical failing call hits loop guard on 3rd attempt.
+	failRuns := 0
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(b), `"tools"`) {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"f1","type":"function","function":{"name":"bad","arguments":"{}"}}]}}]}`)
+			return
+		}
+		writeAnswer(w, "done")
+	}))
+	defer failSrv.Close()
+	failReg := entry.NewRegistry()
+	failReg.Register(entry.Tool{
+		Name: "bad", ReadOnly: true, Tier: defense.TierReversible, Schema: map[string]any{"type": "object"},
+		Run: func(context.Context, map[string]any) (string, error) {
+			failRuns++
+			return "", errors.New("boom")
+		},
+	})
+	e2 := newGuardTestEngine(t, failSrv, failReg, 16000)
+	if _, err := e2.AskTurns(context.Background(), nil, "test failing loop guard", "", true, StreamCallbacks{}); err != nil {
+		t.Fatalf("ask failing: %v", err)
+	}
+	if failRuns != 2 {
+		t.Fatalf("failRuns=%d, want 2 (3rd identical failing call must hit loop guard)", failRuns)
 	}
 }

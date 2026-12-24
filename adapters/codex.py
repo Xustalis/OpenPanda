@@ -85,7 +85,7 @@ def main():
         if base_url:
             cmd += [
                 "-c", 'model_provider="custom"',
-                "-c", f'model_providers.custom.base_url="{base_url}"',
+                "-c", f"model_providers.custom.base_url={json.dumps(base_url)}",
                 "-c", 'model_providers.custom.name="OpenPanda"',
                 "-c", 'model_providers.custom.wire_api="responses"',
             ]
@@ -98,14 +98,14 @@ def main():
                 os.environ["PANDA_CODEX_TOKEN"] = api_key
                 cmd += ["-c", 'model_providers.custom.env_key="PANDA_CODEX_TOKEN"']
         if inj_model:
-            cmd += ["-c", f'model="{inj_model}"']
+            cmd += ["-c", f"model={json.dumps(inj_model)}"]
     else:
         # Model selection is Codex-specific; Anthropic variables must not leak
         # into this provider contract.
         model = harness.selected_model(os.environ.get("CODEX_MODEL") or os.environ.get("OPENAI_MODEL", ""))
         if model:
             cmd += ["--model", model]
-    cmd.append(prompt)
+    cmd += harness.prompt_argv(prompt)
 
     # Stream the JSONL output live: tool/command items become progress
     # notes on stderr (see the Go harness progressWriter), so the task
@@ -155,8 +155,15 @@ def main():
         harness.emit(False, f"provider failure: {e}", 1,
                      session_id=getattr(e, "session_id", "") or None)
         return
+    except harness.UnsafeShimCommand as ex:
+        harness.emit(False, str(ex), 126)
+        return
     except FileNotFoundError:
         harness.emit(False, "codex binary not found", 127)
+        return
+    except (PermissionError, ValueError, OSError) as ex:
+        diag, code = harness.spawn_error(ex, "codex", cmd)
+        harness.emit(False, diag, code)
         return
     if timed_out:
         # Report the checkpoint: the session and the tokens already spent

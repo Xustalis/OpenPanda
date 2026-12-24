@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test } from 'node:test'
-import { navigate, parseHash, visibleNavViews } from './nav.ts'
+import { navigate, navigateView, parseHash, visibleNavViews } from './nav.ts'
 import { setTeamFeatureEnabled } from './features.ts'
 
 let previousStorage: PropertyDescriptor | undefined
@@ -48,6 +48,31 @@ test('navigation and routes immediately follow both directions of the opt-in', (
   setTeamFeatureEnabled(false)
   assert.equal(visibleNavViews().some(([view]) => view === 'team'), false)
   assert.deepEqual(parseHash(), { view: 'settings', tab: 'team' })
+})
+
+test('no palette destination silently falls back to the thread list', () => {
+  // ⌘K and the rail jump by bare view name, and navigate() writes the view's hash.
+  // A destination parseHash cannot read therefore lands on the thread list
+  // instead of failing loudly — which is how 承诺账本 shipped reachable only as
+  // a 设置 tab. Every destination must survive the round trip; a redirect to
+  // another real view (autonomy → 设置) is fine, a fall-through is not.
+  for (const [view] of visibleNavViews()) {
+    navigateView(view)
+    const parsed = parseHash()
+    if (view === 'sessions') {
+      assert.equal(parsed.view, 'sessions', view)
+      continue
+    }
+    assert.notEqual(parsed.view, 'sessions', view + ' fell through to the thread list')
+  }
+  location.hash = '#/commitments'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
+  location.hash = '#/settings?tab=commitments'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
+  location.hash = '#/inbox'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'cards' })
+  location.hash = '#/inbox?tab=commitments'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
 })
 
 test('business details retain full account-scoped keys and execution bookmarks', () => {

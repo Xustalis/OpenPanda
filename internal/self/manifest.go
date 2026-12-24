@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -191,10 +192,18 @@ var CriticalPathPrefixes = []string{
 	"internal/defense/",
 	"internal/bus/",
 	"internal/storage/",
-	// The self-evolution pipeline itself: a patch that weakens the gate, the
-	// manifest checks, or the swap guard is exactly the change a human must
-	// look at.
+	// The self-evolution pipeline itself and v0.2.0 constitutional guardrails:
+	// a patch that weakens the gate, eval corpus, budgets, decision invariants,
+	// or manifest checks must always require explicit human diff confirmation.
 	"internal/self/",
+	"internal/eval/",
+	"internal/proactive/",
+	"internal/decision/",
+	"internal/intent/",
+	"internal/core/",
+	"internal/askengine/",
+	"internal/config/",
+	"internal/install/",
 	// Executable payloads that leave this project's Go build: the Python
 	// adapters, voice sidecars and hardware drivers are installed next to the
 	// binary and run on every task, tests/ is executed by the gate itself,
@@ -208,24 +217,36 @@ var CriticalPathPrefixes = []string{
 	"go.mod", "go.sum",
 	".github/",
 	"scripts/package.sh", "scripts/sign",
+	"scripts/install.sh", "scripts/install.ps1",
 }
 
 // PatchTouchedPaths extracts the file paths a unified diff touches. It reads
-// BOTH the `diff --git a/… b/…` header and `+++ b/…` lines: relying on `+++`
-// alone misses deletions (`+++ /dev/null`), pure renames (no +++ line), and
-// anything git quotes because the path carries spaces or non-ASCII bytes.
+// `diff --git a/… b/…`, `--- a/…`, `+++ b/…`, and `rename from`/`rename to`
+// headers so deletions, pure renames, and quoted paths cannot evade checks.
 func PatchTouchedPaths(patch []byte) []string {
 	seen := make(map[string]bool)
 	var out []string
 	add := func(p string) {
+		p = filepath.ToSlash(p)
+		p = strings.TrimPrefix(p, "./")
 		p = strings.TrimPrefix(p, "a/")
 		p = strings.TrimPrefix(p, "b/")
-		p = strings.TrimPrefix(filepath.ToSlash(p), "./")
-		if p == "" || p == "/dev/null" || seen[p] {
+		if p == "" || p == "/dev/null" {
+			return
+		}
+		p = path.Clean(p)
+		if p == "" || p == "." || p == "/dev/null" || seen[p] {
 			return
 		}
 		seen[p] = true
 		out = append(out, p)
+	}
+	scanRename := func(rest string) string {
+		if strings.HasPrefix(rest, `"`) {
+			tok, _ := scanGitArg(rest, 0)
+			return tok
+		}
+		return rest
 	}
 	for _, raw := range bytes.Split(patch, []byte("\n")) {
 		line := strings.TrimSuffix(string(raw), "\r")
@@ -234,10 +255,18 @@ func PatchTouchedPaths(patch []byte) []string {
 			for _, tok := range scanGitArgs(strings.TrimPrefix(line, "diff --git ")) {
 				add(tok)
 			}
+		case strings.HasPrefix(line, "--- "):
+			if tok, _ := scanGitArg(strings.TrimPrefix(line, "--- "), 0); tok != "" {
+				add(tok)
+			}
 		case strings.HasPrefix(line, "+++ "):
 			if tok, _ := scanGitArg(strings.TrimPrefix(line, "+++ "), 0); tok != "" {
 				add(tok)
 			}
+		case strings.HasPrefix(line, "rename from "):
+			add(scanRename(strings.TrimPrefix(line, "rename from ")))
+		case strings.HasPrefix(line, "rename to "):
+			add(scanRename(strings.TrimPrefix(line, "rename to ")))
 		}
 	}
 	return out

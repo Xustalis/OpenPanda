@@ -12,11 +12,6 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/util"
 )
 
-// conversationMemoryK is the maximum number of world-note (MEMORY.md) entries
-// injected into the entry model's prompt for a given query. The user profile
-// (USER.md) is always injected in full — it is small and always relevant.
-const conversationMemoryK = 5
-
 // BM25 tuning constants (Robertson & Zaragoza defaults). Entries carry binary
 // term frequencies (tokenize yields a set), so k1 only shapes the length
 // normalization term; b controls how much an entry's length dilutes a match.

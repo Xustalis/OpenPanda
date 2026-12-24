@@ -71,6 +71,7 @@ def model_patch(model):
     fd, path = tempfile.mkstemp(prefix="panda-dsh-model-", suffix=".yml")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
+    harness.at_cleanup(os.unlink, path)
     return path
 
 

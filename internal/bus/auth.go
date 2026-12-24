@@ -157,7 +157,7 @@ func VerifyHelloP(secret, receiverID string, p HelloPayload, now time.Time) bool
 			return false
 		}
 	}
-	if p.PubKey == "" && p.EdSig == "" && p.EdSigB == "" {
+	if p.PubKey == "" && p.EdSig == "" && p.EdSigB == "" && p.EdSigV2 == "" {
 		return true // legacy identity-less peer: membership is all it proves
 	}
 	if p.PubKey == "" {
@@ -166,6 +166,15 @@ func VerifyHelloP(secret, receiverID string, p HelloPayload, now time.Time) bool
 	pub, err := hex.DecodeString(p.PubKey)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		return false
+	}
+	if p.EdSigV2 != "" {
+		if !VerifyHelloEdV2(pub, p.NodeID, p.To, p.Ts, p.Nonce, p.XPub, p.Caps, p.EdSigV2) {
+			return false
+		}
+		if p.To != "" && p.EdSigB != "" && !VerifyHelloEdB(pub, p.NodeID, p.To, p.Ts, p.Nonce, p.EdSigB) {
+			return false
+		}
+		return true
 	}
 	if p.To != "" {
 		if p.EdSigB == "" {

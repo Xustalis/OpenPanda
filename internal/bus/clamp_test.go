@@ -146,3 +146,38 @@ func TestContextAckPayloadClamped(t *testing.T) {
 		t.Errorf("expected OK to become false on oversized Data")
 	}
 }
+
+func TestTaskDelegateWorstCaseClampedUnderReadLimit(t *testing.T) {
+	ctxData := make([]byte, MaxContextDataBytes)
+	projPack := make([]byte, MaxProjectPackBytes)
+	for i := range ctxData {
+		ctxData[i] = byte(i)
+	}
+	for i := range projPack {
+		projPack[i] = byte(i * 3)
+	}
+	env, err := NewEnvelope(MsgTaskDelegate, "origin-node-with-long-id", "msg-worst-case", TaskDelegatePayload{
+		TaskID:       "task-worst-case",
+		ParentID:     "parent-worst-case",
+		Project:      "project-alpha",
+		Title:        "worst case inline delegate payload",
+		ContextType:  "snapshot",
+		ContextHash:  strings.Repeat("a", 64),
+		ContextLevel: "full",
+		ContextData:  ctxData,
+		ProjectPack:  projPack,
+		Intent:       strings.Repeat("x", 16<<10),
+		SpecJSON:     strings.Repeat("s", 16<<10),
+		Chain:        []string{"n1", "n2", "n3"},
+	})
+	if err != nil {
+		t.Fatalf("new envelope: %v", err)
+	}
+	wire, err := marshalEnvelope(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	if len(wire) >= readLimit {
+		t.Fatalf("worst-case clamped TaskDelegate envelope is %d bytes >= readLimit %d", len(wire), readLimit)
+	}
+}

@@ -73,6 +73,9 @@ type Client struct {
 	stderr      stderrTail
 	mu          sync.Mutex
 	writeMu     sync.Mutex
+	ioMu        sync.Mutex
+	closed      bool
+	ioWG        sync.WaitGroup
 	closeOnce   sync.Once
 	nextID      int
 	callTimeout time.Duration
@@ -161,11 +164,14 @@ func NewStdioClient(ctx context.Context, command string, env []string, args ...s
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("mcp: stdout pipe: %w", err)
 	}
 	stderr := &tailBuffer{}
 	cmd.Stderr = stderr // stderr is not part of the JSON-RPC stream, but it is the only evidence when a server dies
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutPipe.Close()
 		return nil, fmt.Errorf("mcp: start %s: %w", command, err)
 	}
 	c := &Client{cmd: cmd, stdin: stdin, stdoutPipe: stdoutPipe,
@@ -273,7 +279,7 @@ func (c *Client) CallTool(ctx context.Context, name string, args map[string]any)
 		if text == "" {
 			return "", fmt.Errorf("mcp: tool %q reported an error", name)
 		}
-		return "", fmt.Errorf("mcp: tool %q reported an error: %s", name, clipText(text, maxErrorText))
+		return "", fmt.Errorf("mcp: tool %q reported an error: %s", name, clipText(security.Redact(text), maxErrorText))
 	}
 	if text == "" && len(other) > 0 {
 		// MCP also defines image/audio/resource blocks. This client returns a
@@ -298,8 +304,13 @@ func clipText(s string, max int) string {
 
 // Close terminates the child server and waits for it to exit. It kills the
 // whole process group so orphaned grandchildren are cleaned up (P1-17 / A4).
+// Pipe readers/writers spawned by call are drained before Wait so Wait never
+// races an active pipe read.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		c.ioMu.Lock()
+		c.closed = true
+		c.ioMu.Unlock()
 		_ = c.kill()
 		if c.stdin != nil {
 			_ = c.stdin.Close()
@@ -307,6 +318,7 @@ func (c *Client) Close() error {
 		if c.stdoutPipe != nil {
 			_ = c.stdoutPipe.Close()
 		}
+		c.ioWG.Wait()
 		if c.cmd != nil && c.cmd.Process != nil {
 			_ = c.cmd.Wait()
 		}
@@ -363,13 +375,47 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	if err != nil {
 		return fmt.Errorf("mcp: marshal request: %w", err)
 	}
-	if err := c.writeLine(b); err != nil {
-		c.broken = err
-		return c.decorate(fmt.Errorf("mcp: write request: %w", err))
-	}
-
 	callCtx, cancel := context.WithTimeout(ctx, c.callTimeout)
 	defer cancel()
+
+	c.ioMu.Lock()
+	if c.closed {
+		c.ioMu.Unlock()
+		closedErr := errors.New("mcp: client closed")
+		c.broken = closedErr
+		return closedErr
+	}
+	c.ioWG.Add(1)
+	c.ioMu.Unlock()
+
+	writeCh := make(chan error, 1)
+	guard.Go(nil, "mcp: request writer", nil, func() {
+		defer c.ioWG.Done()
+		writeCh <- c.writeLine(b)
+	})
+	select {
+	case <-callCtx.Done():
+		_ = c.Close()
+		<-writeCh
+		timeoutErr := fmt.Errorf("mcp: call %s timed out after %s: %w", method, c.callTimeout, callCtx.Err())
+		c.broken = timeoutErr
+		return c.decorate(timeoutErr)
+	case err := <-writeCh:
+		if err != nil {
+			c.broken = err
+			return c.decorate(fmt.Errorf("mcp: write request: %w", err))
+		}
+	}
+
+	c.ioMu.Lock()
+	if c.closed {
+		c.ioMu.Unlock()
+		closedErr := errors.New("mcp: client closed")
+		c.broken = closedErr
+		return closedErr
+	}
+	c.ioWG.Add(1)
+	c.ioMu.Unlock()
 
 	type result struct {
 		resp rpcResponse
@@ -377,6 +423,7 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	}
 	respCh := make(chan result, 1)
 	guard.Go(nil, "mcp: response reader", nil, func() {
+		defer c.ioWG.Done()
 		r, e := c.readResponse(id)
 		respCh <- result{resp: r, err: e}
 	})

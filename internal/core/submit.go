@@ -393,6 +393,7 @@ func (c *Core) Submit(ctx context.Context, in TaskInput) (Task, bus.TaskResultPa
 		// must reject (P2-8).
 		if in.Authorized {
 			payload.AuthHops = defaultConsentHops
+			payload.AuthMaxHops = defaultConsentHops
 			c.signConsentGrant(&payload)
 		}
 		// Last line of the file-context guard: the attach above legitimately
@@ -776,6 +777,18 @@ func (c *Core) resumeApproved(ctx context.Context, taskID string, relayUpstream 
 		result.TaskID = final.TaskID
 		result.AttemptID = final.AttemptID
 		result.State = final.State
+		if err == nil {
+			target, terr := c.store.DispatchTarget(ctx, taskID)
+			if terr != nil {
+				c.logger.Warn("dispatch target lookup", "task", taskID, "err", terr)
+			} else if target == "" || scheduler.SameRuntimeIdentity(target, c.nodeID) {
+				c.logProjectTaskWithEvidence(final.Title, true, final.Project, TaskLessonEvidence{
+					Outcome:      "success",
+					FilesChanged: result.FilesChanged,
+				})
+				trackTask(c, final.Project, final.Requires, final.Title, true)
+			}
+		}
 		// Mirror the decision to the sibling copy parked on the other node
 		// (or park it for the peer's next link): approving only the local
 		// copy left the executor's parked copy in review forever.
@@ -798,8 +811,10 @@ func (c *Core) resumeApproved(ctx context.Context, taskID string, relayUpstream 
 	}
 	// A remote executor's refusal parks both copies in review; the consent —
 	// and therefore the re-run — belongs to the executor.
-	if target, terr := c.store.DispatchTarget(ctx, taskID); terr == nil &&
-		target != "" && !scheduler.SameRuntimeIdentity(target, c.nodeID) {
+	target, terr := c.store.DispatchTarget(ctx, taskID)
+	if terr != nil {
+		c.logger.Warn("dispatch target lookup", "task", taskID, "err", terr)
+	} else if target != "" && !scheduler.SameRuntimeIdentity(target, c.nodeID) {
 		return c.resumeRemote(ctx, cur, target, answer)
 	}
 	// Claim consent and foreground execution atomically. The persisted owner may
@@ -887,8 +902,9 @@ func (c *Core) ContinueReviewed(ctx context.Context, taskID, note string) (Task,
 	if !cur.NeedsFollowup() {
 		return cur, fmt.Errorf("%w: task %s is not parked for follow-up", ErrConflict, taskID)
 	}
-	if target, terr := c.store.DispatchTarget(ctx, taskID); terr == nil &&
-		target != "" && !scheduler.SameRuntimeIdentity(target, c.nodeID) {
+	if target, terr := c.store.DispatchTarget(ctx, taskID); terr != nil {
+		c.logger.Warn("dispatch target lookup", "task", taskID, "err", terr)
+	} else if target != "" && !scheduler.SameRuntimeIdentity(target, c.nodeID) {
 		return cur, fmt.Errorf("continue: task %s executed on %s — continuation belongs to that node", taskID, target)
 	}
 	if !scheduler.SameRuntimeIdentity(cur.OwnerNode, c.nodeID) {

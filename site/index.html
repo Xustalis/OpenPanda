@@ -94,7 +94,7 @@
       "downloadUrl": "https://github.com/Xustalis/OpenPanda/releases",
       "codeRepository": "https://github.com/Xustalis/OpenPanda",
       "license": "https://www.gnu.org/licenses/agpl-3.0.html",
-      "softwareVersion": "0.1.7",
+      "softwareVersion": "0.2.0",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "CNY" },
       "author": { "@type": "Person", "name": "Xustalis", "url": "https://github.com/Xustalis" }
     }
@@ -281,59 +281,18 @@
       <p class="lede reveal" data-i18n="s2.lede">一个 MainAgent 拆任务、派活、等汇报。它同时是调度器、消息总线和单点故障。</p>
     </div>
 
-    <div class="topo-grid">
-      <figure class="topo star reveal">
-        <div class="topo-head"><span class="mono-label" data-i18n="s2.star">星状</span><span class="mono-label">STAR</span></div>
-        <div class="topo-stage">
-          <!-- Labels live inside the SVG, not as absolutely-positioned spans:
-               the old tags drifted off their nodes at every width, and the centre
-               one overflowed its circle. Coordinates here scale with the figure. -->
-          <svg viewBox="0 0 440 320" class="topo-svg" role="img" aria-label="星状拓扑：四个阶段的消息都要经中心 MainAgent 转达" data-i18n-aria="s2.star.aria">
-            <path class="topo-dash" d="M88 74 Q 220 8 352 74" />
-            <text class="tl-note" x="220" y="34" data-i18n="s2.star.hop">上报 → 转达 · 两跳延迟</text>
-            <path class="topo-line" d="M220 160 L88 74 M220 160 L352 74 M220 160 L88 246 M220 160 L352 246" />
-            <circle class="topo-node" cx="88" cy="74" r="21" />
-            <circle class="topo-node" cx="352" cy="74" r="21" />
-            <circle class="topo-node" cx="88" cy="246" r="21" />
-            <circle class="topo-node" cx="352" cy="246" r="21" />
-            <circle class="topo-warn-ring" cx="220" cy="160" r="54" />
-            <circle class="topo-center" cx="220" cy="160" r="40" />
-            <text class="tl-in" x="220" y="164">MainAgent</text>
-            <text class="tl" x="88" y="116" data-i18n="s2.stage.a">阶段 A</text>
-            <text class="tl" x="352" y="116" data-i18n="s2.stage.b">阶段 B</text>
-            <text class="tl" x="88" y="288" data-i18n="s2.stage.c">阶段 C</text>
-            <text class="tl" x="352" y="288" data-i18n="s2.stage.d">阶段 D</text>
-          </svg>
-        </div>
-        <figcaption data-i18n="s2.star.note">中心 = 调度器 · 消息总线 · 单点故障</figcaption>
-      </figure>
-
-      <figure class="topo graph reveal">
-        <div class="topo-head"><span class="mono-label" data-i18n="s2.graph">图状</span><span class="mono-label">GRAPH</span></div>
-        <div class="topo-stage">
-          <svg viewBox="0 0 440 320" class="topo-svg" role="img" aria-label="图状拓扑：兄弟节点直接互发消息，不必经过中心" data-i18n-aria="s2.graph.aria">
-            <path class="topo-edge" d="M220 88 L88 158 M220 88 L352 158 M88 158 L352 158 M88 158 L148 262 M352 158 L322 262 M148 262 L322 262" />
-            <circle class="topo-node jade" cx="220" cy="58" r="30" />
-            <text class="tl-inv" x="220" y="62" data-i18n="s2.graph.root">发起节点</text>
-            <circle class="topo-node" cx="88" cy="158" r="21" />
-            <circle class="topo-node" cx="352" cy="158" r="21" />
-            <circle class="topo-node" cx="148" cy="262" r="21" />
-            <circle class="topo-node" cx="322" cy="262" r="21" />
-            <!-- A label riding the wire it describes: the sibling hop never
-                 touches the root, so it never pays the centre's queue. -->
-            <rect class="tl-chip" x="146" y="146" width="148" height="24" rx="12" />
-            <text class="tl-note" x="220" y="162" data-i18n="s2.graph.chip">沟通成本不进中心</text>
-            <circle class="topo-packet"><animateMotion dur="3.4s" repeatCount="indefinite" path="M220 88 L88 158" /></circle>
-            <circle class="topo-packet"><animateMotion dur="4.2s" begin="1.1s" repeatCount="indefinite" path="M220 88 L352 158" /></circle>
-            <circle class="topo-packet"><animateMotion dur="4.8s" begin="0.5s" repeatCount="indefinite" path="M322 262 L148 262" /></circle>
-            <text class="tl" x="88" y="200" data-i18n="s2.stage.a">阶段 A</text>
-            <text class="tl" x="352" y="200" data-i18n="s2.stage.b">阶段 B</text>
-            <text class="tl" x="148" y="304" data-i18n="s2.graph.sub">子任务</text>
-            <text class="tl" x="322" y="304" data-i18n="s2.graph.sub">子任务</text>
-          </svg>
-        </div>
-        <figcaption data-i18n="s2.graph.note">兄弟直接说话 · 节点可继续向下委派</figcaption>
-      </figure>
+    <div class="sim-stage reveal" id="graph-sim-stage">
+      <div class="sim-toolbar">
+        <span class="sim-toolbar-title"><i class="sim-live-dot" aria-hidden="true"></i><span data-i18n="s2.sim.title">多跳派发 · 经中继跨机重连 · macOS / Win / Linux 已实测</span></span>
+        <button id="btn-sim-fault" class="sim-toggle" type="button" aria-pressed="false" data-i18n="s2.sim.btn">模拟节点断开</button>
+      </div>
+      <div class="sim-canvas-box">
+        <canvas id="graph-sim-canvas" role="img" aria-label="中心化星状架构与 OpenPanda 跨机协同网的实时对比仿真：点击可模拟云端离线时的内网自治与 DTN 暂存" data-i18n-aria="s2.sim.aria"></canvas>
+      </div>
+      <div class="sim-status-bar">
+        <div id="sim-status-left" class="sim-status-cell" data-i18n="s2.sim.left">传统星状：单点云中心，离线则全网停摆</div>
+        <div id="sim-status-right" class="sim-status-cell is-jade" data-i18n="s2.sim.right">OpenPanda：同网直连 + 跨网经云中继（断线 DTN 暂存）</div>
+      </div>
     </div>
 
     <div class="graph-copy">
@@ -532,7 +491,7 @@
     <div class="section-label reveal"><span data-i18n="s8.label">TRAJECTORY</span><span>08 / 11</span></div>
     <div class="section-head">
       <h2 class="h2 reveal" data-i18n="s8.title">飞行计划。</h2>
-      <p class="lede reveal" data-i18n="s8.lede">v0.1.7 Constellation 稳定版，发布于 2026-11-23。安装器从最新稳定版渠道取包；升级保留个人配置与数据。</p>
+      <p class="lede reveal" data-i18n="s8.lede">v0.2.0 Cynosure 稳定版，发布于 2026-12-25。安装器从最新稳定版渠道取包；升级保留个人配置与数据。</p>
     </div>
     <div class="track">
       <article class="mile done reveal">
@@ -547,17 +506,17 @@
         <p data-i18n="s8.m2.d">会话 AEAD、蓝牙式配对、信任三档、多跳中继、computer-use。</p>
         <span class="mile-state" data-i18n="s8.m2.state">稳定版</span>
       </article>
-      <article class="mile current reveal">
-        <span class="mile-ver">v0.1.4</span>
-        <h3 data-i18n="s8.m3.name">Constellation</h3>
-        <p data-i18n="s8.m3.d">发布级这条线的当前版本：跨网组网、同项目并行、审计收口、控制台一体化，加上原生方言、终端名册与任务级工作目录。</p>
-        <span class="mile-state" data-i18n="s8.m3.state">稳定版已发布</span>
-      </article>
-      <article class="mile reveal">
+      <article class="mile done reveal">
         <span class="mile-ver">v0.1.x</span>
-        <h3 data-i18n="s8.m4.name">Assistant</h3>
-        <p data-i18n="s8.m4.d">桌面薄壳（托盘常驻、全局热键、自更新）、稠密网格层、现状如实呈现。</p>
-        <span class="mile-state" data-i18n="s8.m4.state">计划中</span>
+        <h3 data-i18n="s8.m3.name">Constellation</h3>
+        <p data-i18n="s8.m3.d">发布级 0.1.0–0.1.7 系列：跨网组网、同项目并行、目标与计划模式、审计收口、控制台一体化、原生方言与精简 MCP。</p>
+        <span class="mile-state" data-i18n="s8.m3.state">已发布</span>
+      </article>
+      <article class="mile current reveal">
+        <span class="mile-ver">v0.2.0</span>
+        <h3 data-i18n="s8.m4.name">Cynosure</h3>
+        <p data-i18n="s8.m4.d">个人认知与行动引擎：Vault 分层记忆与混合检索、节奏门控的自主工作、因果日历与承诺台账、活态伙伴与桌面安装包。</p>
+        <span class="mile-state" data-i18n="s8.m4.state">稳定版已发布</span>
       </article>
     </div>
     <p class="roadmap-note reveal" data-i18n="s8.note">一键安装默认取 GitHub Releases 上已发布的最新稳定版；指定版本须等对应 tag 和产物公开后，再使用 --version（Windows 用 -Version）。</p>
@@ -680,7 +639,7 @@
             <span class="faq-q" data-i18n="faq.q5.q">现在能用在生产环境吗？</span>
             <span class="faq-icon" aria-hidden="true"></span>
           </summary>
-          <div class="faq-body"><p data-i18n="faq.q5.a">v0.1.7 已通过发布级门禁，可用于自用与内部工具。更新到本版后可使用会话恢复与交付报告等修复；真实多机和跨网测试的范围、时间及未完成项见 <a href="https://github.com/Xustalis/OpenPanda/blob/main/docs/status.md" target="_blank" rel="noopener">status.md</a>，历史通过不等于本轮重跑。尚不建议直接对外托管。</p></div>
+          <div class="faq-body"><p data-i18n="faq.q5.a">v0.2.0 已通过发布级门禁，可用于自用与内部工具。更新到本版后可使用分层记忆、混合检索、节奏门控自主工作、因果日历与桌面通知等功能；真实多机和跨网测试的范围、时间及未完成项见 <a href="https://github.com/Xustalis/OpenPanda/blob/main/docs/status.md" target="_blank" rel="noopener">status.md</a>，历史通过不等于本轮重跑。尚不建议直接对外托管。</p></div>
         </details>
 
         <details class="faq reveal">
@@ -704,7 +663,7 @@
             <span class="faq-q" data-i18n="faq.q8.q">会出桌面 App 吗？</span>
             <span class="faq-icon" aria-hidden="true"></span>
           </summary>
-          <div class="faq-body"><p data-i18n="faq.q8.a">v0.1.7 继续把内核做成发布级：CLI 加本地控制台已经可以日常用，配置、数据与协议向前兼容。桌面薄壳排在 v0.1.x 线上——托盘常驻、全局热键、原生通知、自更新，配上稠密网格层。</p></div>
+          <div class="faq-body"><p data-i18n="faq.q8.a">v0.2.0 已提供桌面分发包：macOS 为 .app 与 .dmg，Windows 为 Inno Setup 安装器，panda daemon 与 panda web 均支持主动桌面通知。发布环境未配置签名凭据时，macOS 包为 ad-hoc 签名、Windows 安装器未签名；CLI 与本地控制台仍共用同一内核。</p></div>
         </details>
       </div>
     </div>
@@ -787,7 +746,7 @@
       <a class="hub-card" href="changelog.html">
         <span class="hub-num">03 / RELEASE NOTES</span>
         <h3 data-i18n="hub.cl.t">发布记录</h3>
-        <p data-i18n="hub.cl.d">0.1.x 8 个版本的逐条改动，以及版本兼容承诺。</p>
+        <p data-i18n="hub.cl.d">0.1.x 与 0.2.x 共 9 个版本的逐条改动，以及版本兼容承诺。</p>
         <span class="hub-go" aria-hidden="true">→</span>
       </a>
       <a class="hub-card" href="status.html">
@@ -834,7 +793,7 @@
         <span>Open<b>Panda</b></span>
       </a>
       <p class="footer-tag" data-i18n="foot.tag">Local-first, forever.</p>
-      <p class="footer-version"><b>v0.1.7 Constellation</b> <span data-i18n="foot.channel">· 稳定版</span></p>
+      <p class="footer-version"><b>v0.2.0 Cynosure</b> <span data-i18n="foot.channel">· 稳定版</span></p>
     </div>
     <div class="footer-col">
       <h4 data-i18n="foot.product">产品</h4>
@@ -871,7 +830,7 @@
     <span class="status-pill"><i aria-hidden="true"></i><span data-i18n="foot.green">main 分支全绿才允许合并</span></span>
     <span class="status-sep" aria-hidden="true">·</span>
     <span data-i18n="foot.checks">10 项必过检查 · 6 个发布目标 · 每周安全扫描</span>
-    <a class="status-link" href="download.html" data-i18n="foot.latest">v0.1.7 稳定版 <span aria-hidden="true">→</span></a>
+    <a class="status-link" href="download.html" data-i18n="foot.latest">v0.2.0 稳定版 <span aria-hidden="true">→</span></a>
   </div>
   <div class="wrap footer-bottom">
     <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布；闭源嵌入与托管修改可另行授权。</p>

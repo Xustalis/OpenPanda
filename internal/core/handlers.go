@@ -244,12 +244,20 @@ func (c *Core) handleDelegate(ctx context.Context, env bus.Envelope) {
 	if p.Authorized {
 		stripConsent, stripWhy := c.foreignConsentStripped(ctx, chain, env.From)
 		switch {
+		case p.AuthHops < 0 || p.AuthMaxHops < 0 || (p.AuthMaxHops > 0 && p.AuthHops <= 0):
+			p.Authorized = false
+			c.logger.Warn("delegate consent hop budget spent or tampered; dropping authorized flag",
+				"task", t.TaskID, "from", env.From, "auth_hops", p.AuthHops, "auth_max_hops", p.AuthMaxHops)
+			c.audit(ctx, t.TaskID, "consent:hops_invalid", env.From, "rejected",
+				"consent hop budget spent or inconsistent with signed auth_max_hops")
 		case !c.consentGrantValid(p, env.From):
+			p.Authorized = false
 			c.logger.Warn("delegate consent grant failed verification; dropping authorized flag",
 				"task", t.TaskID, "from", env.From)
 			c.audit(ctx, t.TaskID, "consent:forged", "", "rejected",
 				"invalid Ed25519 consent grant on delegate")
 		case stripConsent:
+			p.Authorized = false
 			// A foreign consent is genuine but not ours: their user
 			// approving the intent cannot silently stand in for THIS node's
 			// operator approving an irreversible step on this machine —
@@ -265,6 +273,9 @@ func (c *Core) handleDelegate(ctx context.Context, env bus.Envelope) {
 				"task", t.TaskID, "from", env.From)
 			c.audit(ctx, t.TaskID, "consent:stripped", env.From, "applied", stripWhy)
 		default:
+			if p.AuthMaxHops > 0 && p.AuthHops > p.AuthMaxHops {
+				p.AuthHops = p.AuthMaxHops
+			}
 			if err := c.store.SetAuthorizedGrant(ctx, t.TaskID, p.AuthSig, p.AuthPub, p.AuthTs); err != nil {
 				// Recorded, not fatal. The task row already exists, so returning
 				// here would strand it: nothing would ever answer the delegator.
@@ -451,10 +462,19 @@ func (c *Core) handleDelegate(ctx context.Context, env bus.Envelope) {
 		// consent it was never granted. A payload with AuthHops == 0 is a
 		// legacy/unlimited sender and keeps propagating as before.
 		forward := p
-		if forward.Authorized && forward.AuthHops > 0 {
-			forward.AuthHops--
-			if forward.AuthHops == 0 {
-				forward.Authorized = false
+		if forward.Authorized {
+			if forward.AuthMaxHops > 0 {
+				if forward.AuthHops <= 0 {
+					forward.Authorized = false
+				} else if forward.AuthHops > forward.AuthMaxHops {
+					forward.AuthHops = forward.AuthMaxHops
+				}
+			}
+			if forward.Authorized && forward.AuthHops > 0 {
+				forward.AuthHops--
+				if forward.AuthHops == 0 {
+					forward.Authorized = false
+				}
 			}
 		}
 		if err := c.forwardDelegated(ctx, t.TaskID, decision.Target, forward, chain); err != nil {

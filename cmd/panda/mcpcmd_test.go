@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
+	"github.com/Xustalis/OpenPanda/internal/mcpserve"
 	"github.com/Xustalis/OpenPanda/internal/skills"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
@@ -222,5 +224,51 @@ func TestSelfToolsSubtaskAwait(t *testing.T) {
 	}
 	if !strings.Contains(out.Result, "test result output") {
 		t.Fatalf("missing result content in: %s", out.Result)
+	}
+}
+
+func TestSelfToolsQueueAndStatusProjectIsolationAndErrorScrub(t *testing.T) {
+	d := selfDeps(t)
+	ctx := context.Background()
+
+	alpha, err := d.tasks.Create(ctx, "", "alpha", "alpha work", "test-node", []string{"test-node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beta, err := d.tasks.Create(ctx, "", "beta", "beta secret work", "test-node", []string{"test-node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PANDA_TASK_ID", alpha.TaskID)
+
+	qOut, err := d.toolQueue(ctx, nil)
+	if err != nil {
+		t.Fatalf("toolQueue: %v", err)
+	}
+	if !strings.Contains(qOut, alpha.TaskID) || strings.Contains(qOut, beta.TaskID) {
+		t.Fatalf("toolQueue leaked foreign project task: %s", qOut)
+	}
+	if _, err := d.toolTaskStatus(ctx, map[string]any{"task_id": beta.TaskID}); err == nil {
+		t.Fatal("toolTaskStatus exposed foreign project task")
+	}
+	if got, err := d.toolTaskStatus(ctx, map[string]any{"task_id": alpha.TaskID}); err != nil || !strings.Contains(got, alpha.TaskID) {
+		t.Fatalf("toolTaskStatus(alpha) = %q, err=%v", got, err)
+	}
+
+	wrapped := scrubMCPToolsOutput([]mcpserve.Tool{{
+		Name: "err_tool",
+		Handle: func(context.Context, map[string]any) (string, error) {
+			return "", errors.New("boom sk-1234567890abcdefghijklmnop")
+		},
+	}})
+	if _, err := wrapped[0].Handle(ctx, nil); err == nil || strings.Contains(err.Error(), "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("scrubMCPToolsOutput leaked secret in error: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Node.CardPath = "custom-card.yaml"
+	gotCard := cardPathForDeps(cfg, "/tmp/mycfg/config.yaml")
+	if gotCard != filepath.Join("/tmp/mycfg", "custom-card.yaml") {
+		t.Fatalf("cardPathForDeps = %q", gotCard)
 	}
 }

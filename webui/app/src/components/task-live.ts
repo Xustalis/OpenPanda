@@ -43,7 +43,9 @@ export function recentAttemptSteps(events: LiveEvent[], attempt: string): LiveSt
   if (!attempt) return []
   const steps: LiveStep[] = []
   for (const event of events) {
-    if (event.type !== 'agent_event' && event.type !== 'progress' && event.type !== 'agent_switch') continue
+    if (event.type !== 'agent_event' && event.type !== 'progress' && event.type !== 'agent_switch' &&
+        event.type !== 'supervise' && event.type !== 'verdict' && event.type !== 'clarification' &&
+        event.type !== 'context_overflow' && event.type !== 'model_injection') continue
     const data = eventData(event)
     if (data.attempt_id !== attempt) continue
     if (event.type === 'agent_event' && !['thinking', 'tool_use', 'tool_result', 'progress'].includes(String(data.ev))) continue
@@ -64,10 +66,15 @@ const LIVE_TYPES = new Set([
   'progress',
   'agent_event',
   'supervision_round',
+  'supervise',
   'agent_usage',
   'agent_fallback',
   'agent_switch',
   'judge_start',
+  'verdict',
+  'clarification',
+  'context_overflow',
+  'model_injection',
   'delegate_request',
   'result',
   'review',

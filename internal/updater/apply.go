@@ -69,6 +69,9 @@ func applyRelease(ctx context.Context, m *Manager, s *stagedRelease) error {
 	if err := installVoiceScripts(s); err != nil {
 		m.opts.Logger.Warn("update: voice sidecar install failed", "err", err)
 	}
+	if err := installDrivers(s); err != nil {
+		m.opts.Logger.Warn("update: drivers install failed", "err", err)
+	}
 
 	// The file swap alone leaves a service-managed `panda daemon` and the
 	// console's own unit running the old image: a service restart is what makes
@@ -222,8 +225,7 @@ func checkStagedSchema(ctx context.Context, m *Manager, newBin string) error {
 	}
 	floor, err := m.opts.SchemaFloor(ctx)
 	if err != nil {
-		m.opts.Logger.Warn("update: schema floor unavailable; skipping compatibility check", "err", err)
-		return nil
+		return fmt.Errorf("check schema floor: %w (use --force to override)", err)
 	}
 	if floor <= 0 {
 		return nil
@@ -262,6 +264,9 @@ const adapterManifest = ".adapters.manifest"
 // voiceManifest plays the same role for extensions/voice.
 const voiceManifest = ".voice.manifest"
 
+// driversManifest tracks installed reference actuator drivers under drivers/.
+const driversManifest = ".drivers.manifest"
+
 // installAdapters copies the release's adapters/*.py over the adapter dir the
 // running process resolves scripts from, so the updated binary and its adapters
 // stay in lock-step. A missing release adapters dir (or an unresolvable target)
@@ -297,12 +302,50 @@ func installVoiceScripts(s *stagedRelease) error {
 	return installResourceDir(s, filepath.Join("extensions", "voice"), dst, filepath.Join("extensions", "voice"), voiceManifest)
 }
 
+// installDrivers syncs the release's drivers/ directory over the installed
+// drivers directory, tracking installed filenames in .drivers.manifest.
+func installDrivers(s *stagedRelease) error {
+	dst := install.BundledDir("drivers")
+	if st, err := os.Stat(dst); err != nil || !st.IsDir() {
+		dst = ""
+		if exe := runningBinary(); exe != "" && filepath.Base(filepath.Dir(exe)) == "bin" {
+			cand := filepath.Join(filepath.Dir(filepath.Dir(exe)), "drivers")
+			if st, err := os.Stat(filepath.Dir(cand)); err == nil && st.IsDir() {
+				dst = cand
+			}
+		}
+	}
+	if dst == "" {
+		return nil
+	}
+	include := func(e os.DirEntry) bool {
+		return !e.IsDir() && !strings.HasPrefix(e.Name(), ".")
+	}
+	modeOf := func(e os.DirEntry) os.FileMode {
+		if info, err := e.Info(); err == nil {
+			if perm := info.Mode().Perm(); perm != 0 {
+				return perm
+			}
+		}
+		return 0o755
+	}
+	return installResourceDirWith(s, "drivers", dst, "drivers", driversManifest, include, modeOf)
+}
+
 // installResourceDir syncs one resource dir (adapters/, extensions/voice/)
 // from the staged release over dst, tracking installed filenames in manifest
 // so files a new release dropped are removed instead of lingering.
 // relFallback is the unresolved relative name the resolver returns when no
 // installed dir exists; dst equal to it means "nothing to update".
 func installResourceDir(s *stagedRelease, srcRel, dst, relFallback, manifest string) error {
+	return installResourceDirWith(s, srcRel, dst, relFallback, manifest,
+		func(e os.DirEntry) bool { return !e.IsDir() && filepath.Ext(e.Name()) == ".py" },
+		func(os.DirEntry) os.FileMode { return 0o644 },
+	)
+}
+
+func installResourceDirWith(s *stagedRelease, srcRel, dst, relFallback, manifest string,
+	include func(os.DirEntry) bool, modeOf func(os.DirEntry) os.FileMode) error {
 	src := filepath.Join(s.root, srcRel)
 	if dst == "" || dst == relFallback {
 		return nil
@@ -319,11 +362,11 @@ func installResourceDir(s *stagedRelease, srcRel, dst, relFallback, manifest str
 	}
 	keep := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".py" {
+		if !include(e) {
 			continue
 		}
 		keep[e.Name()] = true
-		if err := copyFile(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()), 0o644); err != nil {
+		if err := copyFile(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()), modeOf(e)); err != nil {
 			return err
 		}
 	}
@@ -351,17 +394,23 @@ func installResourceDir(s *stagedRelease, srcRel, dst, relFallback, manifest str
 	return os.WriteFile(filepath.Join(dst, manifest), []byte(strings.Join(names, "\n")+"\n"), 0o644)
 }
 
-// copyFile streams src to dst via a temp file + rename so a partial copy never
-// sits at the destination.
+// copyFile streams src to dst via an exclusive random temp file + rename so a
+// partial copy never sits at the destination and predictable temp names cannot
+// be pre-created as symlinks.
 func copyFile(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	if err := os.Chmod(tmp, mode); err != nil {
+		out.Close()
+		os.Remove(tmp)
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {

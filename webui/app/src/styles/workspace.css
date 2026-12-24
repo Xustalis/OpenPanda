@@ -39,17 +39,15 @@
   box-shadow: var(--shadow-xs);
   overflow: hidden;
 }
-/* 20 (bar padding) + 360 (either card) — the same lane the chat reserves. */
-.ws-page.panel-open {
-  --panel-lane: 380px;
-}
-/* A selected device's card is wider than the fleet list (it carries facts,
-   agents and history), so the lane the composer keeps clear follows it. */
-.ws-page.panel-open.detail-open {
-  /* Same lane as the fleet list and the orchestration card: the three cards
-     that hang off this corner are one family, and switching between them must
-     not resize the composer underneath. */
-  --panel-lane: 380px;
+/* 20 (bar padding) + 360 (either card) — reserved only when the viewport
+   leaves the composer a comfortable width beside the floating card. */
+@media (min-width: 1280px) {
+  .ws-page.panel-open {
+    --panel-lane: 380px;
+  }
+  .ws-page.panel-open.detail-open {
+    --panel-lane: 380px;
+  }
 }
 
 /* Header: the page's mark, its name, the key for the drawing beside it, and
@@ -337,29 +335,6 @@
 @media (prefers-reduced-motion: reduce) {
   .ws-status.busy {
     animation: none;
-  }
-}
-@keyframes ws-say-in {
-  from {
-    opacity: 0;
-    transform: translateY(3px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-@keyframes ws-say-pulse {
-  50% {
-    opacity: 0.35;
-  }
-}
-@keyframes ws-peek-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
   }
 }
 
@@ -781,11 +756,26 @@
    `.chat`); keep the two in step. */
 .ws-page .composer {
   flex: none;
+  min-width: 0;
   padding: 26px calc(var(--sp-6) + var(--panel-lane)) var(--sp-5) 52px;
   /* The lane is the same for both header cards, so swapping one for the other
      moves nothing; this transition only ever runs when a card opens or closes,
      and it is what makes the box slide rather than jump. */
   transition: padding-right var(--dur-med) var(--ease-standard);
+}
+.ws-page .composer-foot {
+  flex-wrap: wrap;
+  row-gap: var(--sp-2);
+}
+.ws-page .composer-actions {
+  min-width: 0;
+}
+@media (max-width: 1279px) {
+  .ws-page .orch-flyout,
+  .ws-page .ws-rail,
+  .ws-page .ws-connect {
+    max-height: min(62vh, calc(100vh - 260px));
+  }
 }
 /* The chat gives that lane back below 760px — a phone has no prompt rail to
    keep clear (chat.css, `.chat`) — so the bench gives it back too, or the two
@@ -1213,7 +1203,8 @@
 .ws-panel-hd {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
 }
 .ws-panel-glyph {
@@ -1245,13 +1236,12 @@
   text-overflow: ellipsis;
 }
 .ws-panel-meta {
+  flex: 0 0 auto;
   font-family: var(--font-mono);
   font-size: 9.5px;
   letter-spacing: 0.06em;
   color: var(--text-tertiary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .ws-panel-tag {
   flex: none;

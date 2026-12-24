@@ -110,6 +110,29 @@ func TestSeatbeltDenyRead(t *testing.T) {
 	}
 }
 
+func TestSeatbeltStrictProfileKeepsDenyWriteReadable(t *testing.T) {
+	workDir := t.TempDir()
+	denyWrite := t.TempDir()
+	denyRead := t.TempDir()
+	profile := seatbeltProfile(Policy{
+		Mode:           ModeStrict,
+		WorkDir:        workDir,
+		DenyWritePaths: []string{denyWrite},
+		DenyReadPaths:  []string{denyRead},
+	})
+	canonDenyWrite := canonicalPaths([]string{denyWrite})[0]
+	canonDenyRead := canonicalPaths([]string{denyRead})[0]
+	if !strings.Contains(profile, `(deny file-write* (literal "`+canonDenyWrite+`")`) {
+		t.Fatalf("expected DenyWritePaths write-denied in strict profile:\n%s", profile)
+	}
+	if strings.Contains(profile, `(deny file-read* file-write* (literal "`+canonDenyWrite+`")`) {
+		t.Fatalf("DenyWritePaths must stay readable under ModeStrict:\n%s", profile)
+	}
+	if !strings.Contains(profile, `(deny file-read* file-write* (literal "`+canonDenyRead+`")`) {
+		t.Fatalf("expected DenyReadPaths read+write-denied in strict profile:\n%s", profile)
+	}
+}
+
 func TestSeatbeltDenyWrite(t *testing.T) {
 	protected := t.TempDir()
 	out, _ := runSandboxed(t, Policy{

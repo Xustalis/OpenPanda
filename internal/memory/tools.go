@@ -30,19 +30,42 @@ const (
 // ErrNoStore reports a tool targeting a layer whose store was not configured.
 var ErrNoStore = errors.New("memory: no store configured for target")
 
-// Tool executes whitelisted memory tools against the Hermes and project stores.
-// It is the Go-side executor the entry model's tool_call output lands in; the
+// Tool executes whitelisted memory tools against the curated entry layer, or
+// against the legacy Hermes and project stores when no Vault is attached. It
+// is the Go-side executor the entry model's tool_call output lands in; the
 // model never touches the files directly (docs/memory-lifecycle.md: Go core validates and
 // executes, the model emits only the request).
 type Tool struct {
 	hermes   *Hermes
 	projects *Projects
+	longTerm *LongTermStore
+	vault    *Vault
 }
 
 // NewTool builds a tool executor. Either store may be nil to disable its layer.
 func NewTool(hermes *Hermes, projects *Projects) *Tool {
 	return &Tool{hermes: hermes, projects: projects}
 }
+
+// WithLongTerm attaches the unified SQLite LongTermStore so memory_add,
+// memory_replace, and memory_remove automatically mirror to (and forget from)
+// the indexed 10-year memory store without split-brain drift.
+func (t *Tool) WithLongTerm(lt *LongTermStore) *Tool {
+	t.longTerm = lt
+	return t
+}
+
+// WithVault attaches the curated Vault. Together with a LongTermStore it moves
+// the tool onto the entry layer (memory-and-autonomy-redesign.md, "写入路径与来源"): a model write reaches the
+// curated tier only as an explicit user request in a clean turn; everything
+// else is an episodic event. Without a Vault the legacy file stores stay in
+// use for the one release cycle the Hermes importer is kept.
+func (t *Tool) WithVault(v *Vault) *Tool {
+	t.vault = v
+	return t
+}
+
+func (t *Tool) onEntryLayer() bool { return t.longTerm != nil && t.vault != nil }
 
 // Execute runs one tool call and returns a short, user-facing result. name must
 // be a Tool* constant; args is the model-supplied argument map, validated here
@@ -71,12 +94,24 @@ func (t *Tool) ExecuteCtx(ctx context.Context, name string, args map[string]any)
 	}
 	switch name {
 	case ToolRead:
+		if t.onEntryLayer() {
+			return t.readEntries(ctx, args)
+		}
 		return t.read(ctx, args)
 	case ToolAdd:
+		if t.onEntryLayer() {
+			return t.addEntry(ctx, args)
+		}
 		return t.add(ctx, args)
 	case ToolReplace:
+		if t.onEntryLayer() {
+			return t.replaceEntry(ctx, args)
+		}
 		return t.replace(ctx, args)
 	case ToolRemove:
+		if t.onEntryLayer() {
+			return t.removeEntry(ctx, args)
+		}
 		return t.remove(ctx, args)
 	default:
 		return "", fmt.Errorf("memory: unknown tool %q", name)
@@ -178,11 +213,15 @@ func (t *Tool) add(ctx context.Context, args map[string]any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var stored Fact
+	var priorText string
 	if target != targetProject && t.hermes != nil && (target == targetUser || target == targetMemory) {
 		fact, err := toolFact(entry, target, args)
 		if err != nil {
 			return "", err
 		}
+		stored = fact
+		priorText = t.findPriorPersonalFact(fact.ID())
 		if err := t.hermes.Remember(fact, target, ""); err != nil {
 			return "", err
 		}
@@ -191,12 +230,63 @@ func (t *Tool) add(ctx context.Context, args map[string]any) (string, error) {
 		if err != nil {
 			return err
 		}
+		stored = fact
+		for _, existing := range m.Entries {
+			if old, err := ClassifyFact(existing, "", ""); err == nil && old.ID() == fact.ID() {
+				priorText = old.Text
+			}
+		}
 		_, err = m.UpsertFact(fact)
 		return err
 	}); err != nil {
 		return "", err
 	}
+	t.mirrorFact(ctx, target, args, stored)
+	if priorText != "" && priorText != stored.Text {
+		return fmt.Sprintf("已更新（%s，替换了「%s」）：%s", target, priorText, stored.Text), nil
+	}
 	return fmt.Sprintf("已记住（%s）：%s", target, entry), nil
+}
+
+func (t *Tool) findPriorPersonalFact(factID string) string {
+	if t.hermes == nil {
+		return ""
+	}
+	for _, loader := range []func() (MemFile, error){t.hermes.LoadUser, t.hermes.LoadMemory} {
+		mf, err := loader()
+		if err != nil {
+			continue
+		}
+		for _, e := range mf.Entries {
+			if old, err := ClassifyFact(e, "", ""); err == nil && old.ID() == factID {
+				return old.Text
+			}
+		}
+	}
+	return ""
+}
+
+func (t *Tool) mirrorFact(ctx context.Context, target string, args map[string]any, fact Fact) {
+	if t.longTerm == nil || fact.Text == "" {
+		return
+	}
+	scope := "user"
+	if target == targetProject {
+		if proj, err := t.projectFor(ctx, args); err == nil && proj != "" {
+			scope = "project:" + proj
+		} else {
+			return
+		}
+	}
+	shareable := fact.Category == "convention" || fact.Category == "environment" || fact.Category == "project"
+	_, _ = t.longTerm.UpsertFact(ctx, LongTermFact{
+		Scope:             scope,
+		AttrKey:           fact.ID(),
+		Content:           fact.Text,
+		Confidence:        0.92,
+		ProvenanceTier:    "user_direct",
+		ShareableToAgents: shareable,
+	})
 }
 
 // replace swaps an entry identified by a unique substring match (Hermes
@@ -255,6 +345,7 @@ func (t *Tool) replace(ctx context.Context, args map[string]any) (string, error)
 	}); err != nil {
 		return "", err
 	}
+	t.mirrorFact(ctx, target, args, fact)
 	return fmt.Sprintf("已更新（%s）：%s", target, new), nil
 }
 
@@ -268,28 +359,55 @@ func (t *Tool) remove(ctx context.Context, args map[string]any) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	var removeErr error
 	if (target == targetUser || target == targetMemory) && t.hermes != nil {
-		if err := t.hermes.Forget(target, old); err != nil {
-			return "", err
-		}
-	} else if err := t.mutate(ctx, target, args, func(m *MemFile) error {
-		idx, ok := matchAssertion(*m, old)
-		if !ok {
-			return fmt.Errorf("memory: %q matches no unique entry", old)
-		}
-		selected, selectedErr := ClassifyFact(m.Entries[idx], "", "")
-		var keep []string
-		for i, entry := range m.Entries {
-			fact, err := ClassifyFact(entry, "", "")
-			if i == idx || (selectedErr == nil && err == nil && fact.ID() == selected.ID()) {
-				continue
+		removeErr = t.hermes.Forget(target, old)
+	} else {
+		removeErr = t.mutate(ctx, target, args, func(m *MemFile) error {
+			idx, ok := matchAssertion(*m, old)
+			if !ok {
+				return fmt.Errorf("memory: %q matches no unique entry", old)
 			}
-			keep = append(keep, entry)
+			selected, selectedErr := ClassifyFact(m.Entries[idx], "", "")
+			var keep []string
+			for i, entry := range m.Entries {
+				fact, err := ClassifyFact(entry, "", "")
+				if i == idx || (selectedErr == nil && err == nil && fact.ID() == selected.ID()) {
+					continue
+				}
+				keep = append(keep, entry)
+			}
+			m.Entries = keep
+			return nil
+		})
+	}
+	var subjects []string
+	scopeOK := true
+	switch target {
+	case targetUser:
+		subjects = []string{"user"}
+	case targetMemory:
+		subjects = []string{"world"}
+	case targetProject:
+		if proj, perr := t.projectFor(ctx, args); perr == nil && proj != "" {
+			subjects = []string{"project:" + proj}
+		} else {
+			scopeOK = false
 		}
-		m.Entries = keep
-		return nil
-	}); err != nil {
-		return "", err
+	default:
+		scopeOK = false
+	}
+	if t.longTerm != nil && scopeOK {
+		removedLT, ltErr := t.longTerm.ForgetFactsMatchingScoped(ctx, old, t.vault, subjects, false)
+		if errors.Is(ltErr, ErrNotPrimaryBrain) {
+			return "", ltErr
+		}
+		if removeErr != nil && removedLT > 0 {
+			return fmt.Sprintf("已删除（%s）：%s", target, old), nil
+		}
+	}
+	if removeErr != nil {
+		return "", removeErr
 	}
 	return fmt.Sprintf("已删除（%s）：%s", target, old), nil
 }

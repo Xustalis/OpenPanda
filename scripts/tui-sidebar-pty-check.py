@@ -74,6 +74,8 @@ def make_workspace():
             "  artifact_path: %s\n"
             "  context_path: %s\n"
             "  memory_path: %s\n"
+            "  projects_path: %s\n"
+            "  skills_path: %s\n"
             "ui:\n"
             "  onboarded: true\n"
             "  terms_accepted: true\n"
@@ -84,6 +86,8 @@ def make_workspace():
                 os.path.join(tmp, "artifacts"),
                 os.path.join(tmp, "context"),
                 os.path.join(tmp, "memory"),
+                os.path.join(tmp, "projects"),
+                os.path.join(tmp, "skills"),
                 version,
             )
         )
@@ -97,7 +101,7 @@ def seed_tasks(cfg, tmp):
     a migration list this check has no business knowing. So the binary is asked
     to initialise by running `panda status` (read-only, and it opens the store).
     """
-    env = dict(os.environ, XDG_STATE_HOME=tmp, OPENPANDA_LANG="en")
+    env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, XDG_DATA_HOME=tmp, OPENPANDA_LANG="en")
     subprocess.run(
         [BIN, "--config", cfg, "status"],
         env=env, cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -157,7 +161,8 @@ def run(cfg, tmp):
     import fcntl
 
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-    env = dict(os.environ, TERM="xterm-256color", OPENPANDA_LANG="en", XDG_STATE_HOME=tmp)
+    env = dict(os.environ, TERM="xterm-256color", OPENPANDA_LANG="en",
+               HOME=tmp, XDG_STATE_HOME=tmp, XDG_DATA_HOME=tmp)
     env.pop("PANDA_MOUSE", None)
     proc = subprocess.Popen(
         [BIN, "--config", cfg],

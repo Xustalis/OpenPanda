@@ -2,10 +2,7 @@
 
 package memory
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestRankRelevantFirst(t *testing.T) {
 	entries := []string{
@@ -62,35 +59,6 @@ func TestRankIgnoresStopwords(t *testing.T) {
 	got = Retriever{}.Rank("deploy the app", entries, 5)
 	if len(got) != 1 || got[0] != entries[0] {
 		t.Fatalf("rank = %v, want the deploy entry", got)
-	}
-}
-
-func TestConversationRetrievesByQuery(t *testing.T) {
-	root := t.TempDir()
-	h := NewHermes(root)
-	if err := h.SaveUser(MemFile{Entries: []string{"用户偏好暗色主题"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.SaveMemory(MemFile{Entries: []string{
-		"这台服务器是 Debian 12",
-		"构建走 make release",
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	inj := NewInjector(h, nil)
-
-	got, err := inj.Conversation("服务器是什么系统")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(got, "Debian 12") {
-		t.Errorf("conversation should surface the Debian fact, got %q", got)
-	}
-	if strings.Contains(got, "make release") {
-		t.Errorf("conversation should drop the irrelevant build note, got %q", got)
-	}
-	if !strings.Contains(got, "暗色主题") {
-		t.Errorf("conversation should always include the user profile, got %q", got)
 	}
 }
 

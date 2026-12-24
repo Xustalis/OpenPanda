@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   displayVersion,
+  type AssistantOrphanSegment,
   type AuditEntry,
   type DelegationMetric,
   type DoctorFixResult,
@@ -13,6 +14,11 @@ import {
 } from '../api/client'
 import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
 import { t } from '../i18n'
+import { EvalDiagnostics } from '../components/eval-diagnostics'
+import { Icon } from '../components/icons'
+import { EgressLedgerTab } from './memory'
+import { DevicePairCard } from './device-pair'
+import { PrivacyEgressCard } from './privacy-egress'
 
 /** The system view: version, delegation metrics (`panda metrics`), and the
  *  tamper-evident audit log with chain verification (`panda audit verify`) —
@@ -68,6 +74,26 @@ export function SystemView() {
       <DoctorCard />
       <CostCard />
       <ContextCard />
+      <DevicePairCard />
+
+      <div class="detail-block">
+        <h2 class="block-title">{t('system.egressTitle')}</h2>
+        <EgressLedgerTab refreshKey={change} />
+      </div>
+
+      <div class="detail-block">
+        <PrivacyEgressCard />
+      </div>
+
+      <div class="detail-block">
+        <h2 class="block-title">{t('system.diagnosticsTitle')}</h2>
+        <details class="card memory-card system-diagnostics">
+          <summary>{t('system.diagnosticsSummary')}</summary>
+          <p class="dim">{t('system.diagnosticsHint')}</p>
+          <EvalDiagnostics />
+          <OrphanSegmentsCard refreshKey={change} />
+        </details>
+      </div>
 
       <div class="detail-block">
         <h2 class="block-title">{t('system.metrics')}</h2>
@@ -371,10 +397,14 @@ function DoctorCard() {
         )}
         <div class="doctor-actions">
           {fixable.size > 0 && (
+            // Fix all has to pick an exposure mode on the operator's behalf
+            // when a legacy row is among the failures: it declares lan, the
+            // default, which leaves the mesh where the wide bind already had
+            // it. The row's own buttons still offer the narrowing.
             <button
               class="btn small primary"
               disabled={busy}
-              onClick={() => void fix([], 'loopback', 'all')}
+              onClick={() => void fix([], 'lan', 'all')}
             >
               {fixing === 'all'
                 ? t('system.doctorFixing')
@@ -415,12 +445,12 @@ function DoctorCard() {
             return (
               <li key={`${c.key}-${i}`} class={`doctor-check ${c.ok ? 'ok' : 'bad'}`}>
                 <span class={`doctor-mark ${c.ok ? 'ok' : 'bad'}`} aria-hidden="true">
-                  {c.ok ? '✓' : '✗'}
+                  <Icon name={c.ok ? 'check' : 'x'} size={13} />
                 </span>
                 <span class="doctor-label">{t(c.key, c.key)}</span>
                 {c.pairs && c.pairs.length > 0 && (
                   <span class="doctor-pairs dim mono">
-                    {c.pairs.filter((_, j) => j % 2 === 1).join(' · ')}
+                    {c.pairs.filter((_, j) => j % 2 === 1).map(pairValueLabel).join(' · ')}
                   </span>
                 )}
                 {!c.ok && c.fix && (
@@ -563,6 +593,46 @@ function fmtNum(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 10_000) return `${Math.round(n / 1000)}k`
   return n.toLocaleString()
+}
+
+function pairValueLabel(v: string): string {
+  if (v === 'loopback' || v === 'manual') return t(`system.doctorFixMode.${v}`, v)
+  if (v === 'organize' || v === 'work') return t(`autonomy.bucket.${v}`, v)
+  return v
+}
+
+function OrphanSegmentsCard({ refreshKey }: { refreshKey: number }) {
+  const [orphans, setOrphans] = useState<AssistantOrphanSegment[] | null>(null)
+  useEffect(() => {
+    let alive = true
+    api.assistantBrainOrphans()
+      .then((res) => { if (alive) setOrphans(res.orphans ?? []) })
+      .catch(() => { if (alive) setOrphans([]) })
+    return () => { alive = false }
+  }, [refreshKey])
+
+  if (!orphans) return null
+  return (
+    <div class="eval-diagnostics">
+      <div class="memory-card-head">
+        <span class="memory-card-name">{t('system.orphansTitle')}</span>
+        <span class="memory-card-count mono">{orphans.length}</span>
+      </div>
+      <p class="dim">{t('system.orphansDesc')}</p>
+      {orphans.length === 0 ? (
+        <p class="dim">{t('system.orphansEmpty')}</p>
+      ) : (
+        <ul class="memory-entries">
+          {orphans.map((o) => (
+            <li key={o.orphan_id} class="memory-entry memory-kv-row">
+              <span class="memory-entry-text">{o.summary || o.orphan_id}</span>
+              <span class="mono dim">{o.node_name} · #{o.epoch} [{o.start_seq}–{o.end_seq}]</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
 }
 
 function MetricRow({ m }: { m: DelegationMetric }) {

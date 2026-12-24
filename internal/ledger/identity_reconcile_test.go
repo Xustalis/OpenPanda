@@ -26,6 +26,9 @@ func TestUpsertReconcilesRenamedIdentity(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO hello_bindings (node_id, bound_at) VALUES ('old-name', 1)`); err != nil {
 		t.Fatalf("seed binding: %v", err)
 	}
+	if _, err := db.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')`, HelloV2SettingPrefix+"old-name"); err != nil {
+		t.Fatalf("seed v2 binding: %v", err)
+	}
 
 	if err := Register(db, Card{Device: "new-name", NodeKind: "physical", NodeIdentity: "machine-abc"}, "new-name", 1); err != nil {
 		t.Fatalf("register: %v", err)
@@ -63,6 +66,55 @@ func TestUpsertReconcilesRenamedIdentity(t *testing.T) {
 	}
 	if bindings != 0 {
 		t.Fatal("the retired row's replay mark should go with it")
+	}
+	var v2Bindings int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM settings WHERE key=?`, HelloV2SettingPrefix+"old-name").Scan(&v2Bindings); err != nil {
+		t.Fatalf("count v2 bindings: %v", err)
+	}
+	if v2Bindings != 0 {
+		t.Fatal("the retired row's v2 hello mark should go with it")
+	}
+}
+
+func TestRemoveAndReapClearHelloV2Marks(t *testing.T) {
+	db := openLedgerDB(t)
+	seed := func(id, pub string) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO employee_cache (id, name, pub_key, status, last_seen) VALUES (?, ?, ?, 'offline', 1)`, id, id, pub); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+		if err := RecordHelloBinding(db, id); err != nil {
+			t.Fatalf("RecordHelloBinding %s: %v", id, err)
+		}
+		if _, err := db.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')`, HelloV2SettingPrefix+id); err != nil {
+			t.Fatalf("seed v2 %s: %v", id, err)
+		}
+	}
+	seed("peer-rm", "pub-rm")
+	seed("peer-old", "pub-dup")
+	seed("peer-new", "pub-dup")
+
+	if _, err := Remove(db, "peer-rm"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, err := ReapKeySiblings(db, "peer-new", "pub-dup"); err != nil {
+		t.Fatalf("ReapKeySiblings: %v", err)
+	}
+	for _, id := range []string{"peer-rm", "peer-old"} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM settings WHERE key=?`, HelloV2SettingPrefix+id).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", id, err)
+		}
+		if n != 0 {
+			t.Fatalf("expected %s%s removed", HelloV2SettingPrefix, id)
+		}
+	}
+	var kept int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM settings WHERE key=?`, HelloV2SettingPrefix+"peer-new").Scan(&kept); err != nil {
+		t.Fatalf("count kept: %v", err)
+	}
+	if kept != 1 {
+		t.Fatal("expected surviving peer's v2 hello mark kept")
 	}
 }
 

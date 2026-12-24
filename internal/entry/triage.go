@@ -23,7 +23,7 @@ var actionKeywords = []string{
 	"运行", "执行", "创建", "删除", "修改", "部署", "编译", "测试", "重构",
 	"写入", "保存", "下载", "克隆", "配置", "排查", "修复", "安装",
 	"调度", "派发", "唤起", "呼叫", "启动", "委派",
-	"记住", "忘记", "记下来",
+	"记住", "忘记", "记下来", "添加", "新增", "更新", "设置", "发送", "查一下", "搜索", "查看", "提醒我",
 }
 var actionWords = []string{
 	"run", "exec", "create", "delete", "remove", "modify", "edit",
@@ -31,9 +31,24 @@ var actionWords = []string{
 	"fix", "install", "git", "bash", "curl", "docker", "make",
 	"dispatch", "schedule", "launch", "start",
 	"remember", "memorize", "forget",
+	"add", "update", "set", "send", "search", "fetch", "remind",
 }
 
 var actionWordsRe = regexp.MustCompile(`\b(?:` + strings.Join(actionWords, "|") + `)\b`)
+
+// statefulQuestionPatterns match first-turn questions about the user's own
+// live system, queue, memory or configuration. The fast path runs with no
+// tools and a minimal prompt, so these must reach the full pipeline.
+var statefulQuestionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?:我的|我们的|我这边|咱的|当前的|现在的|目前的).{0,16}(?:队列|任务|待办|承诺|意图|目标|草稿|邮件|订阅|笔记|服务|进程|端口|节点|设备|模型|记忆|提醒|日程|日历|会话|配置|设置|日志|状态|文件|目录|项目|工作区|磁盘|用量|预算|token)`),
+	regexp.MustCompile(`(?:队列|任务列表|待办列表|任务队列|承诺|待办|日程|邮件).{0,10}(?:还有|剩|多少|几个|几条|什么|有哪些|查看|看看|怎么样|如何|正常吗|状态|情况|进度|列表)`),
+	regexp.MustCompile(`(?:还有|剩|共有|有多少|有哪些)\s*(?:多少|几个|几条)?\s*(?:个)?(?:任务|待办|承诺|意图|目标|草稿|提醒|日程|邮件|文档|文件|节点|模型|会话)`),
+	regexp.MustCompile(`(?:几个|多少|多久|什么时候|为什么|怎么|如何|哪些|有没有).{0,16}(?:任务|队列|待办|承诺|意图|目标|草稿|邮件|服务|模型|记忆|提醒|日程|日历|会话|配置|日志|节点|设备|进程|端口|项目|文件|目录|工作区|用量|预算|余额)`),
+	regexp.MustCompile(`(?:为什么|为啥|怎么).{0,20}(?:起不来|打不开|失败|报错|挂了|没反应|不工作|不动了|连不上|登不上|启动不了)`),
+	regexp.MustCompile(`(?i)\b(?:my|our)\s+(?:\w+\s+){0,3}(?:queue|tasks?|todos?|to-dos?|commitments?|intents?|goals?|drafts?|emails?|mails?|feeds?|notes?|obsidian|service|server|daemon|model|memory|reminders?|calendar|schedule|sessions?|config|logs?|status|files?|projects?|workspace|node|device|disk|usage|budget|tokens?)\b`),
+	regexp.MustCompile(`(?i)\b(?:how many|how much|what(?:'s| is) in|show|list|check|inspect|status of|why (?:is|does|did|can't))\b.{0,40}\b(?:queue|tasks?|todos?|commitments?|intents?|goals?|drafts?|emails?|service|server|model|memory|reminders?|calendar|sessions?|logs?|node|device)\b`),
+	regexp.MustCompile(`(?i)\b(?:current|latest|today's|live)\s+(?:\w+\s+){0,2}(?:price|weather|news|status|rate|score)\b`),
+}
 
 // Prompts that need the engine's built-in tools (clock, weather, reminders)
 // rather than a pure conversational answer. A false veto merely costs one
@@ -80,6 +95,15 @@ func FastTriage(prompt string) TriageResult {
 		return TriageResult{IsFastPath: false, Reason: "file reference"}
 	}
 
+	// Recall questions need lane two (deep recall) and live-state questions
+	// need tools; neither exists on the fast path.
+	if RecallIntentLikely(trimmed) {
+		return TriageResult{IsFastPath: false, Reason: "recall intent"}
+	}
+	if needsNodeState(lower) {
+		return TriageResult{IsFastPath: false, Reason: "stateful question"}
+	}
+
 	// Action or tool intent always falls back to the full pipeline, which is
 	// the only path that can execute tools or delegate tasks.
 	if hasActionIntent(lower) {
@@ -115,6 +139,15 @@ func hasActionIntent(lower string) bool {
 		return true
 	}
 	return actionWordsRe.MatchString(lower)
+}
+
+func needsNodeState(lower string) bool {
+	for _, p := range statefulQuestionPatterns {
+		if p.MatchString(lower) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsAny(s string, needles []string) bool {

@@ -11,6 +11,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/version"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -73,7 +74,7 @@ func (c *Core) broadcastHeartbeat(ctx context.Context) {
 	if len(conns) == 0 {
 		return
 	}
-	// The payload is identical for every peer (msg_id dedup is per-receiver,
+	// The base payload is identical for every peer (msg_id dedup is per-receiver,
 	// so a shared id is safe), and it is built once: link metrics and the
 	// neighbor set used to be recomputed inside the per-peer loop.
 	lms := c.linkMetrics()
@@ -91,28 +92,79 @@ func (c *Core) broadcastHeartbeat(ctx context.Context) {
 	// a single mismatch costs one dir_pull exchange, converging both sides.
 	c.refreshSelfDirRow(ctx)
 	dirDigest := c.dirDigest(ctx)
+	brainEpoch, brainOwner, brainSeq, brainHash, vaultDigest := c.brainSyncHeartbeatMeta(ctx)
 	msgID, err := newUUID()
 	if err != nil {
 		c.logger.Warn("mint heartbeat id", "err", err)
 		return
 	}
-	env, err := bus.NewEnvelope(bus.MsgHeartbeat, c.nodeID, msgID, bus.HeartbeatPayload{
+	prof, _ := c.GetNodeProfile(ctx)
+	payload := bus.HeartbeatPayload{
 		Status: status, Load: load, Capacity: capJSON,
 		BlockedAgents: c.blockedAgents(),
 		Neighbors:     c.livePeerIDs(), Links: wireLinks,
 		Contacts: c.wireContacts(), Projects: projects,
 		Ver: version.Version, Prov: wireProvenance(),
 		DirDigest: dirDigest, EdgeLoad: len(conns),
-	})
+		BrainEpoch: brainEpoch, BrainOwner: brainOwner,
+		BrainSeq: brainSeq, BrainHash: brainHash, VaultDigest: vaultDigest,
+		DisplayName: prof.DisplayName, Bio: prof.Bio,
+	}
+	env, err := bus.NewEnvelope(bus.MsgHeartbeat, c.nodeID, msgID, payload)
 	if err != nil {
 		c.logger.Warn("build heartbeat", "err", err)
 		return
+	}
+	// The schedule and its receipts are this owner's private state: only the
+	// same-owner mesh variant carries them, and only when it changed or the
+	// periodic re-statement is due.
+	var meshEnv bus.Envelope
+	// A fresh connection may have missed a previous delivery claim even if
+	// every other device is up to date. Send a full beat on that edge.
+	mesh := make(map[string]*bus.Conn)
+	for id, conn := range conns {
+		if conn != nil && conn.Encrypted() && conn.PeerID() == id && c.receiptPeer(ctx, id) {
+			mesh[id] = conn
+		}
+	}
+	c.memSync.mu.Lock()
+	previous := c.memSync.partnerConns
+	c.memSync.partnerConns = mesh
+	c.memSync.mu.Unlock()
+	if len(mesh) > 0 {
+		receipts := c.partnerReceipts(ctx)
+		calendar, calendarComplete := c.partnerCalendar(ctx)
+		private := c.partnerStateChanged(receipts, calendar, calendarComplete)
+		if !private {
+			for id, conn := range mesh {
+				if previous[id] != conn {
+					private = true
+					break
+				}
+			}
+		}
+		if private {
+			payload.DeliveryReceipts = receipts
+			payload.Calendar = calendar
+			payload.CalendarComplete = calendarComplete
+			if enriched, eerr := bus.NewEnvelope(bus.MsgHeartbeat, c.nodeID, msgID, payload); eerr == nil {
+				meshEnv = enriched
+			} else {
+				c.logger.Warn("build mesh heartbeat", "err", eerr)
+			}
+		}
 	}
 	// Fan out concurrently: Send blocks until the conn's writer places the
 	// frame (bounded by writeWait), so one wedged peer would otherwise delay
 	// every later peer's heartbeat — every tick — by that bound.
 	for id, conn := range conns {
 		e := env
+		if conn == nil {
+			continue
+		}
+		if meshEnv.MsgID != "" && mesh[id] == conn {
+			e = meshEnv
+		}
 		e.To = id
 		c.goGuarded("heartbeat send "+id, func() {
 			if err := conn.Send(e); err != nil {
@@ -217,6 +269,10 @@ func sanitizeSummary(s ledger.CapabilitySummary) ledger.CapabilitySummary {
 // upserts the sender's slot wholesale, and Route's freshness weight — not the
 // heartbeat cadence — decides how much the data is worth.
 func (c *Core) handleHeartbeat(ctx context.Context, env bus.Envelope) {
+	c.handleWireHeartbeat(ctx, nil, env)
+}
+
+func (c *Core) handleWireHeartbeat(ctx context.Context, conn *bus.Conn, env bus.Envelope) {
 	var p bus.HeartbeatPayload
 	if err := env.PayloadInto(&p); err != nil {
 		c.logger.Warn("bad heartbeat", "err", err)
@@ -231,6 +287,30 @@ func (c *Core) handleHeartbeat(ctx context.Context, env bus.Envelope) {
 	// peerFreshnessSec keeps it well under the 90s ExpireStale horizon.
 	if err := ledger.HeartbeatIfChanged(c.db, env.From, status, clampCapacity(p.Capacity), peerFreshnessSec); err != nil {
 		c.logger.Warn("apply heartbeat", "from", env.From, "err", err)
+	}
+	// Sync remote peer's personalized identity card (display_name + bio) into
+	// local node_profile cache so Peer Circle renders friendly names and bios.
+	// Never overwrite a previously cached custom display_name with DefaultDisplayName
+	// when a beat carries only a bio update.
+	if name, bio := strings.TrimSpace(p.DisplayName), strings.TrimSpace(p.Bio); name != "" || bio != "" {
+		_, _ = c.db.ExecContext(ctx,
+			`INSERT INTO node_profile(node_id, display_name, bio, updated_at)
+			 VALUES(?, COALESCE(NULLIF(?, ''), ?), ?, ?)
+			 ON CONFLICT(node_id) DO UPDATE SET
+			   display_name=CASE WHEN ? != '' THEN ? ELSE node_profile.display_name END,
+			   bio=CASE WHEN excluded.bio != '' THEN excluded.bio ELSE node_profile.bio END,
+			   updated_at=excluded.updated_at`,
+			env.From, name, DefaultDisplayName, bio, time.Now().UTC().Unix(),
+			name, name,
+		)
+	}
+	if conn != nil && conn.Encrypted() && conn.PeerID() == env.From && env.To == c.nodeID && (len(p.DeliveryReceipts) > 0 || len(p.Calendar) > 0 || p.CalendarComplete) {
+		if err := c.mergePartnerCalendar(ctx, env.From, p.Calendar, p.CalendarComplete); err != nil && c.logger != nil {
+			c.logger.Warn("merge peer calendar", "from", env.From, "err", err)
+		}
+		if err := c.mergePartnerReceipts(ctx, env.From, p.DeliveryReceipts); err != nil && c.logger != nil {
+			c.logger.Warn("merge peer reminder receipts", "from", env.From, "err", err)
+		}
 	}
 	// Version gossip (Track 3): every beat re-stamps the sender's software
 	// version, so a mid-release upgrade refreshes the skew display without
@@ -306,6 +386,11 @@ func (c *Core) handleHeartbeat(ctx context.Context, env bus.Envelope) {
 	// so the digest compare runs after every write above — a mismatch then
 	// reflects the post-apply state, not a stale snapshot.
 	c.maybeDirPull(ctx, env.From, p.DirDigest)
+	// v0.2.0 cross-subnet personal memory & Open Vault replication check (mesh-tier only).
+	c.maybeMemorySyncPull(ctx, env.From, p)
+	if status == "online" && conn != nil && conn.Encrypted() {
+		c.maybeSocialPull(ctx, env.From, time.Now())
+	}
 }
 
 // summary reduces this node's capability card to the compact profile it

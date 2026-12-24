@@ -235,7 +235,7 @@
   padding: var(--sp-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-sunken, var(--bg-raised));
+  background: var(--bg-inset);
 }
 /* A grid, not a wrapping flex row: a hint under one field must not push that
    field's label out of line with its neighbours. */
@@ -265,7 +265,7 @@
   -webkit-appearance: none;
   margin: 0;
 }
-.icon-btn {
+.wizard-modal .icon-btn {
   padding: 4px 6px;
 }
 .modal-actions.spread {

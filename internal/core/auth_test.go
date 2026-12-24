@@ -217,8 +217,14 @@ func TestRejectReplayedHello(t *testing.T) {
 	}
 	workerAddr := startListener(t, worker, "127.0.0.1:0")
 
+	// One timestamp per test run: the three presentations must share it (that
+	// is what makes the later ones replays), and it must still be inside
+	// MaxHelloAge when this run executes. A package-level timestamp taken at
+	// process start is not — under -race the core package runs longer than the
+	// five-minute window, so a later iteration signs a hello that is already
+	// stale and gets rejected on its first, legitimate presentation.
+	ts := time.Now().Unix()
 	mkHello := func(msgID string) bus.Envelope {
-		ts := replayHelloTS
 		env, err := bus.NewEnvelope(bus.MsgHello, "attacker", msgID, bus.HelloPayload{
 			NodeID: "attacker", Ver: "t", Ts: ts, Nonce: "n-replay",
 			Sig: bus.HelloSigN(testSharedSecret, "attacker", ts, "n-replay"),
@@ -262,11 +268,6 @@ func TestRejectReplayedHello(t *testing.T) {
 		t.Fatalf("msgid-rewritten replay reject reason = %q, want replay (dedup key must not include msg_id)", reason)
 	}
 }
-
-// replayHelloTS is the fixed timestamp the replay test signs with. A fixed ts
-// keeps the two replay frames byte-identical to the original presentation;
-// VerifyHello only needs it inside MaxHelloAge of the check, which "now" is.
-var replayHelloTS = time.Now().Unix()
 
 // TestRejectSpoofedSender verifies that once a connection is authenticated as
 // one node id, a message claiming a different sender is dropped and the

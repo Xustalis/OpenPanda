@@ -686,31 +686,6 @@
   line-height: 1.45;
 }
 
-/* The task rail was built as an absolute column of its own. Inside the dock it
-   is one panel among four, so it gives up its geometry and keeps its body. */
-.dock-body .task-rail {
-  position: static;
-  width: 100%;
-  top: auto;
-  right: auto;
-  bottom: auto;
-  border-left: 0;
-  box-shadow: none;
-  animation: none;
-  flex: 1;
-  min-height: 0;
-}
-/* Its head is a second title bar saying what the dock head already says: the
-   tab that is lit is the task list, and the count rides that tab as a badge.
-   Leaving it in put a "任务栏 ✕" row under a row that had the same word and a
-   fold control of its own — the clearest case of a control drawn twice. */
-.dock-body .task-rail-head {
-  display: none;
-}
-.dock-body .task-rail-body {
-  padding-top: 10px;
-}
-
 /* ---- Changes -------------------------------------------------------------
    A file list and, behind one click, that file's own diff. The list is the
    answer to "what did this thread touch"; the diff is the answer to "where".

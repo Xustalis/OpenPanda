@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
 // sseMaxEventBytes bounds one line of a server-sent-event stream. A single
@@ -155,27 +156,51 @@ func (e *usageEmitter) emit(u Usage, force bool) {
 // accumulated and returned at the end. It is the streaming counterpart of
 // CompleteTurnsWithTools and dispatches on the configured api type.
 func (c *Client) StreamTurnsWithTools(ctx context.Context, system string, turns []Turn, tools []ToolSpec, onDelta func(string), onReasoning func(string), opts ...StreamOption) (Response, error) {
+	if err := c.checkEgress(ctx, classifyPayload(system, turns), c.willRedact()); err != nil {
+		return Response{}, err
+	}
+	system, turns, mapping, meta := c.sanitizeOutboundRequest(system, turns)
+	beforeUsage := c.Usage()
+	liveDelta := onDelta
+	var restorer *security.StreamRestorer
+	if onDelta != nil && len(mapping) > 0 {
+		restorer = security.NewStreamRestorer(mapping, onDelta)
+		liveDelta = restorer.Write
+	}
 	var so streamOptions
 	for _, o := range opts {
 		o(&so)
 	}
+	var (
+		resp Response
+		err  error
+	)
 	switch c.apiType {
 	case config.APITypeOpenAI:
-		return c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
+		resp, err = c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
 			return c.streamOpenAI(ctx, system, turns, tools, on, onR, em)
-		}, onDelta, onReasoning, so.onUsage)
+		}, liveDelta, onReasoning, so.onUsage)
 	case config.APITypeResponses:
-		return c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
+		resp, err = c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
 			return c.streamResponses(ctx, system, turns, tools, on, onR, em)
-		}, onDelta, onReasoning, so.onUsage)
+		}, liveDelta, onReasoning, so.onUsage)
 	case config.APITypeGoogle:
-		return c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
+		resp, err = c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
 			return c.streamGoogle(ctx, system, turns, tools, on, onR, em)
-		}, onDelta, onReasoning, so.onUsage)
+		}, liveDelta, onReasoning, so.onUsage)
+	default:
+		resp, err = c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
+			return c.streamAnthropic(ctx, system, turns, tools, on, onR, em)
+		}, liveDelta, onReasoning, so.onUsage)
 	}
-	return c.streamWithRetry(ctx, func(on, onR func(string), em *usageEmitter) (Response, error) {
-		return c.streamAnthropic(ctx, system, turns, tools, on, onR, em)
-	}, onDelta, onReasoning, so.onUsage)
+	if restorer != nil {
+		restorer.Flush()
+	}
+	if err == nil {
+		c.recordEgressCall(ctx, c.Usage().Sub(beforeUsage), meta)
+		restoreResponsePlaceholders(&resp, mapping)
+	}
+	return resp, err
 }
 
 // streamWithRetry gives the streaming path the transport resilience the
@@ -221,6 +246,7 @@ func (c *Client) streamWithRetry(ctx context.Context, stream func(onDelta, onRea
 			return resp, nil
 		}
 		lastErr = err
+		c.checkRateLimitError(ctx, err)
 		delivered = delivered || guard.delivered
 		if delivered || ctx.Err() != nil || !retryable(err) {
 			break

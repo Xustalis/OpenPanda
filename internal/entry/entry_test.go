@@ -180,6 +180,21 @@ func TestParseOutputFencedJSON(t *testing.T) {
 	}
 }
 
+// TestParseOutputPreservesFencedCodeAnswer guards against treating every
+// fence-opened response as a wrapped directive: a normal answer that starts
+// with a code block must keep its language tag, closing fence and trailing
+// explanation.
+func TestParseOutputPreservesFencedCodeAnswer(t *testing.T) {
+	raw := "```python\ndef add(a, b):\n    return a + b\n```\n\n调用 add(1, 2) 即可得到 3。"
+	out, err := ParseOutput(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if out.Kind != KindAnswer || out.Answer != raw {
+		t.Fatalf("fenced code answer was corrupted: kind=%s answer=%q", out.Kind, out.Answer)
+	}
+}
+
 // TestParseOutputPreservesComplexity verifies the C-02 MVP chain: a model-emitted
 // complexity survives ParseOutput and passes ValidateTaskSpec with the value
 // intact (the core persists it; here we assert the entry side records it).

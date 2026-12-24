@@ -94,3 +94,76 @@ func TestRegressionDirectiveBufferIsBounded(t *testing.T) {
 		g.Flush()
 	}
 }
+
+func TestRegressionOversizedJSONProseDeliveredAndDirectiveSuppressed(t *testing.T) {
+	prose := `{"data":"` + strings.Repeat("a", directiveStreamMaxBytes+512) + `"}`
+	for _, step := range []int{len(prose), 513} {
+		var streamed strings.Builder
+		got, err := guardedStreamClassification(func(s string) { streamed.WriteString(s) }, func(write func(string)) (entry.Output, error) {
+			for i := 0; i < len(prose); i += step {
+				write(prose[i:min(i+step, len(prose))])
+			}
+			return entry.Output{Kind: entry.KindAnswer, Answer: prose}, nil
+		})
+		if err != nil {
+			t.Fatalf("step=%d: oversized JSON prose returned unexpected error: %v", step, err)
+		}
+		if got.Answer != prose || streamed.String() != prose {
+			t.Fatalf("step=%d: oversized JSON prose altered: gotLen=%d streamLen=%d want=%d", step, len(got.Answer), streamed.Len(), len(prose))
+		}
+	}
+
+	// Directive whose "kind" field arrives after the 16 KiB boundary (including
+	// split across 1-byte chunks) must stay suppressed with ErrDirectiveProse.
+	directive := `{"padding":"` + strings.Repeat("x", directiveStreamMaxBytes+128) + `","kind":"task"}`
+	for _, step := range []int{len(directive), 1} {
+		var streamed strings.Builder
+		_, err := guardedStreamClassification(func(s string) { streamed.WriteString(s) }, func(write func(string)) (entry.Output, error) {
+			for i := 0; i < len(directive); i += step {
+				write(directive[i:min(i+step, len(directive))])
+			}
+			return entry.Output{Kind: entry.KindAnswer, Answer: directive}, nil
+		})
+		if !errors.Is(err, entry.ErrDirectiveProse) || streamed.Len() != 0 {
+			t.Fatalf("step=%d: oversized directive must be rejected: streamLen=%d err=%v", step, streamed.Len(), err)
+		}
+	}
+
+	// Oversized (>16 KiB) JSON prose discussing "kind":"user" IS delivered.
+	proseWithKind := `{"kind":"user","data":"` + strings.Repeat("u", directiveStreamMaxBytes+256) + `"}`
+	for _, step := range []int{len(proseWithKind), 513} {
+		var streamed strings.Builder
+		got, err := guardedStreamClassification(func(s string) { streamed.WriteString(s) }, func(write func(string)) (entry.Output, error) {
+			for i := 0; i < len(proseWithKind); i += step {
+				write(proseWithKind[i:min(i+step, len(proseWithKind))])
+			}
+			return entry.Output{Kind: entry.KindAnswer, Answer: proseWithKind}, nil
+		})
+		if err != nil {
+			t.Fatalf("step=%d: oversized prose containing \"kind\":\"user\" rejected: %v", step, err)
+		}
+		if got.Answer != proseWithKind || streamed.String() != proseWithKind {
+			t.Fatalf("step=%d: oversized prose mismatch: gotLen=%d streamLen=%d", step, len(got.Answer), streamed.Len())
+		}
+	}
+
+	// Oversized leading whitespace followed by normal answer IS delivered;
+	// followed by a real directive stays suppressed.
+	wsAnswer := strings.Repeat(" ", directiveStreamMaxBytes+128) + "hello after whitespace"
+	var wsStreamed strings.Builder
+	gotWS, err := guardedStreamClassification(func(s string) { wsStreamed.WriteString(s) }, func(write func(string)) (entry.Output, error) {
+		write(wsAnswer)
+		return entry.Output{Kind: entry.KindAnswer, Answer: wsAnswer}, nil
+	})
+	if err != nil || gotWS.Answer != wsAnswer || wsStreamed.String() != wsAnswer {
+		t.Fatalf("oversized whitespace KindAnswer rejected: err=%v streamLen=%d", err, wsStreamed.Len())
+	}
+	wsDirective := strings.Repeat(" ", directiveStreamMaxBytes+128) + `{"kind":"task","task":{"title":"x"}}`
+	var wsDirStreamed strings.Builder
+	if _, err := guardedStreamClassification(func(s string) { wsDirStreamed.WriteString(s) }, func(write func(string)) (entry.Output, error) {
+		write(wsDirective)
+		return entry.Output{Kind: entry.KindAnswer, Answer: wsDirective}, nil
+	}); !errors.Is(err, entry.ErrDirectiveProse) || wsDirStreamed.Len() != 0 {
+		t.Fatalf("oversized whitespace directive leaked: err=%v streamLen=%d", err, wsDirStreamed.Len())
+	}
+}

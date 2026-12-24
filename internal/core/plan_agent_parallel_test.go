@@ -35,7 +35,13 @@ barrier = pathlib.Path(%q)
 if stage in ("left", "right"):
     other = "right" if stage == "left" else "left"
     assert pathlib.Path("seed.txt").is_file()
-    (barrier / stage).write_text(str(os.getpid()))
+    # Publish the PID atomically. The peer polls for this file's existence and
+    # then reads it, so a file that exists but is still being written makes it
+    # parse an empty string — which is what failed under -race, where the
+    # window between create and write is wide enough to hit.
+    tmp = barrier / (stage + ".pid.tmp")
+    tmp.write_text(str(os.getpid()))
+    os.replace(tmp, barrier / stage)
     deadline = time.monotonic() + 10
     for marker in [other, other + ".overlap"]:
         while not (barrier / marker).exists():

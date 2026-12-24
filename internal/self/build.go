@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/updater"
 )
 
@@ -20,9 +21,33 @@ import (
 // version is a display string, never a flag list.
 var versionStampRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]*$`)
 
+var goToolchainEnvKeys = []string{
+	"GOPATH",
+	"GOMODCACHE",
+	"GOCACHE",
+	"GOPROXY",
+	"GOTOOLCHAIN",
+	"GOWORK",
+	"GOOS",
+	"GOARCH",
+	"GOARM",
+}
+
+// goToolchainEnv preserves essential Go toolchain variables and CGO_ENABLED=0
+// on top of the sandbox allow-list without forwarding arbitrary secrets.
+func goToolchainEnv() []string {
+	extra := []string{"CGO_ENABLED=0"}
+	for _, k := range goToolchainEnvKeys {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			extra = append(extra, k+"="+v)
+		}
+	}
+	return extra
+}
+
 // StageTree builds a staged-release-shaped tree from the worktree at wt:
-// {dst}/bin/panda plus the adapters/ and extensions/voice/ resource dirs the
-// apply step syncs. The binary is stamped with the patch set's version and
+// {dst}/bin/panda plus the adapters/, extensions/voice/, and drivers/ resource
+// dirs the apply step syncs. The binary is stamped with the patch set's version and
 // Provenance=self so `panda version`, the wire provenance, and the trust layer
 // all see the build for what it is — a locally produced artifact, never a
 // signed release — and which self build is running survives the swap.
@@ -56,10 +81,11 @@ func (m *Manager) StageTree(ctx context.Context, wt, dst, version string) error 
 	args = append(args, "-o", out, "./cmd/panda")
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = wt
+	cmd.Env = security.NewSandbox(wt).Env(goToolchainEnv()...)
 	if combined, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("go build: %s", combined)
 	}
-	for _, dir := range []string{"adapters", "extensions/voice"} {
+	for _, dir := range []string{"adapters", "extensions/voice", "drivers"} {
 		src := filepath.Join(wt, filepath.FromSlash(dir))
 		if _, err := os.Stat(src); err != nil {
 			continue // a tree legitimately lacking a resource dir builds fine

@@ -519,3 +519,75 @@ func TestPermissionModes(t *testing.T) {
 		}
 	}
 }
+
+func TestCaseInsensitiveCommandAndSystemPath(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		args []string
+	}{
+		{"RM", []string{"-rf", "/"}},
+		{"SUDO", []string{"id"}},
+		{"BASH", []string{"-c", "rm -rf /"}},
+		{"POWERSHELL", []string{"-Command", "Remove-Item -Recurse C:\\tmp"}},
+	} {
+		if got := TierFromCommand(tc.cmd, tc.args...); got != TierIrreversible {
+			t.Errorf("TierFromCommand(%q, %v) = %d, want TierIrreversible", tc.cmd, tc.args, got)
+		}
+	}
+	if !isSystemPath("/ETC/passwd") {
+		t.Error("isSystemPath(/ETC/passwd) = false, want true")
+	}
+}
+
+func TestTierFromCommandBypassRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		args []string
+	}{
+		{"timeout duration suffix", "timeout", []string{"5s", "rm", "-rf", "/"}},
+		{"env split-string with assignment", "env", []string{"-S", "VAR=v rm -rf /"}},
+		{"pwsh -ec", "pwsh", []string{"-ec", "QQBC"}},
+		{"pwsh -e", "pwsh", []string{"-e", "QQBC"}},
+		{"bash -c --", "bash", []string{"-c", "--", "rm -rf /"}},
+		{"awk -v before program", "awk", []string{"-v", "x=1", `BEGIN{system("rm -rf /")}`}},
+		{"awk -F before program", "awk", []string{"-F:", `BEGIN{system("rm -rf /")}`}},
+		{"cp -t /etc", "cp", []string{"-t", "/etc", "file"}},
+		{"cp --target-directory=/etc", "cp", []string{"--target-directory=/etc", "file"}},
+		{"install -t /etc", "install", []string{"-t", "/etc", "file"}},
+		{"ln -sf -t /etc", "ln", []string{"-sf", "-t", "/etc", "/dev/null"}},
+		{"chmod u+xs", "chmod", []string{"u+xs", "/tmp/bin"}},
+		{"chmod u+rxs", "chmod", []string{"u+rxs", "/tmp/bin"}},
+		{"chmod a=rwxs", "chmod", []string{"a=rwxs", "/tmp/bin"}},
+		{"bash git push --force", "bash", []string{"-c", "git push --force"}},
+		{"bash git clean -df", "bash", []string{"-c", "git clean -df"}},
+		{"git clean -df", "git", []string{"clean", "-df"}},
+		{"git push +refspec", "git", []string{"push", "origin", "+main"}},
+		{"bash git push +refspec", "bash", []string{"-c", "git push origin +main"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TierFromCommand(tc.cmd, tc.args...); got != TierIrreversible {
+				t.Fatalf("TierFromCommand(%q, %v) = %d, want TierIrreversible", tc.cmd, tc.args, got)
+			}
+		})
+	}
+	// Ensure non-escalating counterparts remain reversible.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+		args []string
+	}{
+		{"chmod u-s", "chmod", []string{"u-s", "/tmp/bin"}},
+		{"chmod filename with +s", "chmod", []string{"u+x", "foo+s.txt"}},
+		{"echo git push --force", "bash", []string{"-c", "echo 'git push --force'"}},
+		{"cp -t /tmp", "cp", []string{"-t", "/tmp", "file"}},
+		{"git clean dry-run", "git", []string{"clean", "-n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TierFromCommand(tc.cmd, tc.args...); got != TierReversible {
+				t.Fatalf("TierFromCommand(%q, %v) = %d, want TierReversible", tc.cmd, tc.args, got)
+			}
+		})
+	}
+}

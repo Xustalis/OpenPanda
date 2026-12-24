@@ -15,9 +15,13 @@ network:
   # exposure_mode is the single switch for who may reach this node. It
   # rewrites listen_addr, panel_addr, udp_listen and discovery_* at load time,
   # so `panda doctor` and the sockets always agree. Values:
-  #   loopback — nothing leaves this machine (default for new installs).
-  #   lan      — mesh reachable from the private network; the console stays
-  #              on 127.0.0.1 unless you set panel_addr yourself.
+  #   lan      — mesh reachable from the local network (default for new
+  #              installs): devices on the same LAN can discover and pair
+  #              with this node. The console stays on 127.0.0.1 unless you
+  #              set panel_addr yourself.
+  #   loopback — nothing leaves this machine: the bus answers on 127.0.0.1
+  #              only and LAN discovery is off. Opt in for a node that must
+  #              stay to itself.
   #   public   — reachable from a public interface. Requires an explicit
   #              shared_secret, refuses cleartext dials, disables LAN
   #              discovery, and requires a stable panel_token if the console
@@ -25,18 +29,23 @@ network:
   #              a security group instead of exposing the port to the internet.
   #   legacy   — keep every bind exactly as written below (pre-0.1.5 behaviour).
   # A config that already declares listen_addr/panel_addr/udp_listen but has
-  # no exposure_mode is treated as `legacy` automatically — upgrading never
-  # moves an existing node's sockets.
-  exposure_mode: "loopback"
+  # no exposure_mode is treated as `legacy` automatically, and a file that
+  # says loopback stays loopback — upgrading never moves an existing node's
+  # sockets.
+  exposure_mode: "lan"
   # PUBLIC-HOST WARNING: a wildcard bind listens on every interface, including
-  # a cloud host's public IP. The AEAD session cipher (capability "sessaead",
-  # keyed by the shared secret + both hello nonces) makes frames unreadable to
-  # a passive listener, but it authenticates membership, not devices: anyone
-  # holding shared_secret is a fully trusted mesh member and may delegate
-  # tasks (remote execution). See SECURITY.md ("云服务器 / 公网 IP 部署").
-  # With exposure_mode: loopback the host below is rewritten to 127.0.0.1;
-  # for lan use a private interface (e.g. "192.168.1.10:7836").
-  listen_addr: "127.0.0.1:7836"  # WebSocket listener (kernel daemon)
+  # a cloud host's public IP — and it is the default, so a cloud host must
+  # choose: `exposure_mode: public` for its hardening, loopback plus an
+  # overlay, or a listen_addr on the overlay interface. The AEAD session
+  # cipher (capability "sessaead", keyed by the shared secret + both hello
+  # nonces) makes frames unreadable to a passive listener, but it
+  # authenticates membership, not devices: anyone holding shared_secret is a
+  # fully trusted mesh member and may delegate tasks (remote execution). See
+  # SECURITY.md ("云服务器 / 公网 IP 部署").
+  # lan keeps the host as written: 0.0.0.0 is every interface (the default),
+  # or name one private interface (e.g. "192.168.1.10:7836") to stay off the
+  # rest. loopback rewrites it to 127.0.0.1.
+  listen_addr: "0.0.0.0:7836"  # WebSocket listener (kernel daemon)
   # ── Transport security: sessaead seals the wire; ws:// is NOT public-safe ──
   # Peers too old to negotiate sessaead fall back to plaintext, which the
   # cleartext policy still gates: loopback, Tailscale hosts, and
@@ -519,6 +528,12 @@ injection:
 #     memory: 10000            # MEMORY.md (environment notes)
 #     project: 30000           # per-project MEMORY.md
 
+# This node's own first-person diary. It lives under data/journal, outside Open
+# Vault, so one node's journal never P2P-replicates onto another.
+# journal:
+#   retention: compress        # compress (default) | prune | keep — what happens
+#                              # to the daily files once their month is distilled
+
 # Task approval gate.
 #   always      every task needs explicit approval before execution
 #   on-request  only tasks the entry model flags as risky need approval
@@ -776,3 +791,81 @@ channels:
   telegram:
     enabled: false
     bot_token: ""    # or OPENPANDA_TELEGRAM_BOT_TOKEN
+
+# Personal Cognitive & Action Engine (v0.2.0):
+# Passive sensing, external Obsidian vault mounts, macro worldview RSS feeds,
+# read-only web/IMAP watchers, and single-brain peer sync endpoints.
+# assistant:
+#   watch_dirs:
+#     - "~/Documents/Projects"
+#   calendar_dir: "./data/calendars"   # drop read-only *.ics files here
+#   vault_mounts:
+#     - path: "~/Documents/ObsidianVault"
+#       mode: "read_only"              # read_only (default) | read_write
+#       label: "MainVault"
+#       sync: false                    # set true on both devices (with mode: read_write + matching label) to cross-sync
+#   rss_feeds:
+#     - url: "https://arxiv.org/rss/cs.AI"
+#       label: "arXiv AI"
+#       topic: "ai_research"
+#   watch_urls:
+#     - url: "https://go.dev/doc/devel/release"
+#       label: "Go Releases"
+#   imap_accounts:
+#     - host: "imap.example.com"
+#       port: 993
+#       username: "you@example.com"
+#       password_env: "OPENPANDA_IMAP_PASS"   # env var name only, never plaintext
+#   # Foreground semantic learning after an owner turn. On by default even when
+#   # autonomy.tempo is off (bounded by the organize budget); set false to disable.
+#   semantic_distillation: true
+#   # Real semantic vectors come from a loopback embedding endpoint; without one the
+#   # n-gram fallback embedder is used and its vectors are tagged as such.
+#   embedding_endpoint: "http://127.0.0.1:11434/api/embeddings"
+#   embedding_model: "nomic-embed-text"
+#   # Expand each message into retrieval angles when a `models:` row is named
+#   # "light" (or a fast/background pool is configured). Deep recall falls back
+#   # to the primary model when no light slot is configured.
+#   query_expansion: true
+#   # Cross-subnet memory & Open Vault replication peers (Tailscale/WireGuard/HTTPS/LAN).
+#   # Paired P2P mesh peers also sync automatically over WS/UDP/Blind Relay when trust tier is "mesh".
+#   brain_peers:
+#     - name: "home-server"
+#       url: "https://panda.home.ts.net:7788"
+#       token_env: "OPENPANDA_PEER_TOKEN"     # optional if nodes already share network.shared_secret
+#   brain_peer_urls: []
+#   brain_sync_token_env: ""                  # optional fallback Bearer token env for brain_peer_urls
+#   # Autonomous work: one slot per purpose. level is draft | enqueue | execute; a tainted
+#   # source is always capped at sandboxed execution, and execute without every Grant in
+#   # allowed_actions falls back to draft. model is a name from `models:` (empty = primary).
+#   autonomy:
+#     # off      = foreground replies and explicit reminders only; zero background model calls
+#     # light    = key schedule preparation + ephemeral state rechecks (default)
+#     # balanced = adds daily care, journal, moderate roaming and consolidation
+#     # abundant = every autonomous purpose, including code_fix and active P2P sharing
+#     # The default when tempo is omitted is light. A node with no registered model
+#     # is forced to off, and one with a single model is capped at light (simple mode).
+#     # Set tempo: off explicitly for zero background model calls.
+#     tempo: light
+#     # Optional pools use names from models. Background work stops at the daily limit.
+#     # Slots include primary, fast, background, consolidator, embedding and multimodal.
+#     model_pools:
+#       background:
+#         members: [{model: light}]
+#         strategy: priority
+#         daily_limit_tokens: 20000
+#     slots:
+#       - purpose: sense_summarize            # sense_summarize | speculative_prep | campaign_pave | collision | code_fix | research | weekly_review | dream | ephemeral_recheck | journal | curiosity
+#         model: light
+#         level: draft
+#         allowed_actions: []                 # registered action classes only, e.g. browser.read
+#         bucket: organize                    # organize | work
+#         daily_limit_tokens: 20000
+#         active_hours: "09:00-23:00"
+#       - purpose: code_fix
+#         model: ""
+#         level: execute
+#         allowed_actions: [fs.write.worktree, test.run]
+#         bucket: work
+#         daily_limit_tokens: 100000
+

@@ -3,9 +3,11 @@
 package bus
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -52,9 +54,10 @@ type HelloPayload struct {
 	// Empty means the sender predates binding, or could not resolve the
 	// address it dialed to a node id; such a hello is verified the legacy way
 	// and SigB/EdSigB carry nothing.
-	To     string `json:"to,omitempty"`
-	SigB   string `json:"sig_b,omitempty"`    // HMAC over NodeID:To:Ts:Nonce
-	EdSigB string `json:"ed_sig_b,omitempty"` // Ed25519 over the same bytes
+	To      string `json:"to,omitempty"`
+	SigB    string `json:"sig_b,omitempty"`     // HMAC over NodeID:To:Ts:Nonce
+	EdSigB  string `json:"ed_sig_b,omitempty"`  // Ed25519 over the same bytes
+	EdSigV2 string `json:"ed_sig_v2,omitempty"` // Canonical v2 Ed25519 covering XPub and Caps
 	// XPub is the node's X25519 identity key (hex) — the second half of the
 	// dual-key identity (docs/protocol.md): Ed25519 signs,
 	// X25519 agrees transit keys. It is self-asserted like UDPPort: only
@@ -174,6 +177,50 @@ type HeartbeatPayload struct {
 	// a node carrying forty edges is a worse redundancy pick than one
 	// carrying four. Absent on old nodes; receivers treat it as unknown.
 	EdgeLoad int `json:"edge_load,omitempty"`
+	// v0.2.0 single-brain memory & Open Vault replication hints: zero extra
+	// frames flow when converged; any epoch/seq/hash/vault_digest mismatch
+	// triggers a mesh-tier memory_sync_pull automatically.
+	BrainEpoch       int64             `json:"brain_epoch,omitempty"`
+	BrainOwner       string            `json:"brain_owner,omitempty"`
+	BrainSeq         int64             `json:"brain_seq,omitempty"`
+	BrainHash        string            `json:"brain_hash,omitempty"`
+	VaultDigest      string            `json:"vault_digest,omitempty"`
+	DeliveryReceipts []DeliveryReceipt `json:"delivery_receipts,omitempty"`
+	// Calendar is this node's statement of the schedule rows it authored.
+	// CalendarComplete says the list was not truncated, which is the only
+	// case in which a receiver may prune rows the sender no longer lists.
+	Calendar         []CalendarShare `json:"calendar,omitempty"`
+	CalendarComplete bool            `json:"calendar_complete,omitempty"`
+	// DisplayName and Bio carry the sender's personalized Living Partner
+	// identity card (node_profile) so peer circles show real names and bios
+	// instead of raw node IDs.
+	DisplayName string `json:"display_name,omitempty"`
+	Bio         string `json:"bio,omitempty"`
+}
+
+// DeliveryReceipt identifies an occurrence without sending its text. The
+// claimed writer must match the authenticated peer on the encrypted link.
+type DeliveryReceipt struct {
+	Key  string `json:"key"`
+	By   string `json:"by"`
+	Read bool   `json:"read,omitempty"`
+}
+
+// CalendarShare is one schedule row a same-owner mesh device states it holds.
+// The receiver keeps the higher revision and never compares remote clocks.
+type CalendarShare struct {
+	EventID     string `json:"event_id"`
+	BundleID    string `json:"bundle_id,omitempty"`
+	OwnerPeerID string `json:"owner_peer_id,omitempty"`
+	Title       string `json:"title"`
+	StartAt     int64  `json:"start_at"`
+	EndAt       int64  `json:"end_at"`
+	Kind        string `json:"kind"`
+	NodeKind    string `json:"node_kind"`
+	Status      string `json:"status"`
+	PrepState   string `json:"prep_state"`
+	PrepSummary string `json:"prep_summary,omitempty"`
+	Revision    int64  `json:"revision"`
 }
 
 // LinkMetric is the wire form of one measured edge weight (docs/protocol.md): the round-
@@ -383,10 +430,13 @@ type TaskDelegatePayload struct {
 	// hops are spent has its consent cleared, so the executor's defense layer
 	// asks for fresh approval instead of running irreversible work under a
 	// consent minted several nodes away. Zero alongside Authorized means
-	// "legacy/unlimited" — senders from before this field never set it, and
-	// the network's behavior for them is unchanged. New senders always set
-	// it; direct re-dispatches (decline re-route, queue forward) use 1.
-	AuthHops int `json:"auth_hops,omitempty"`
+	// "legacy/unlimited" only when AuthMaxHops is also 0 — when AuthMaxHops
+	// (bound by optional AuthHopsSig, outside v1 ConsentDigest for v0.1.7
+	// interoperability) is positive, relays may never exceed it and
+	// AuthHops == 0 is rejected as spent/tampered.
+	AuthHops    int    `json:"auth_hops,omitempty"`
+	AuthMaxHops int    `json:"auth_max_hops,omitempty"`
+	AuthHopsSig string `json:"auth_hops_sig,omitempty"`
 	// Plan-plane fields (v0.0.6). A delegated stage carries its place in the
 	// plan and the artifacts it consumes: PlanID/StageID identify it for the
 	// orchestrator's audit trail, and Inputs names each predecessor's packed
@@ -465,12 +515,12 @@ type TaskDelegatePayload struct {
 // change the digest, because a digest mismatch across versions drops consent
 // mid-mesh (fail closed, but needlessly).
 //
-// The clamp mirrors clampForWire exactly: the signer computes this digest
-// before marshal and the verifier after unmarshal, so the digest must cover
-// what actually crossed the wire — clamped-off inline blobs are nil on both
-// sides.
+// The clamp uses legacyMaxContextDataBytes (v0.1.7's 2 MiB threshold) so an
+// intact 1.5–2.0 MiB ContextData frame from a v0.1.7 origin still verifies its
+// ConsentDigest here. Outbound v0.2.0 senders call ClampForWire() before
+// signing so both sides agree on the smaller 1.5 MiB wire budget.
 func (p TaskDelegatePayload) ConsentDigest() string {
-	if len(p.ContextData) > MaxContextDataBytes {
+	if len(p.ContextData) > legacyMaxContextDataBytes {
 		p.ContextData = nil
 		if p.ContextLevel == "full" {
 			p.ContextLevel = "pointer"
@@ -554,13 +604,32 @@ func (p TaskDelegatePayload) ConsentDigest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// clampForWire bounds the inline blobs a delegate can carry. An oversized
-// ContextData or ProjectPack is not merely wasteful: it can push the frame past
-// readLimit and get the link closed at the far end, taking the task with it.
-// Dropping the inline data degrades the delegation to a fetchable context (the
-// hash still travels, and handleContextFetch will serve it in chunks), which is
-// strictly better than a message that never lands.
-func (p TaskDelegatePayload) clampForWire() any {
+func authMaxHopsMsgBytes(digest string, authMaxHops int) []byte {
+	return []byte("authmaxhops-v1|" + digest + "|" + strconv.Itoa(authMaxHops))
+}
+
+// SignAuthMaxHops signs an origin's AuthMaxHops cap bound to the v1
+// ConsentDigest so v0.1.7 peers keep verifying v1 AuthSig unchanged while
+// v0.2.0 peers reject tampered or partially stripped hop caps.
+func SignAuthMaxHops(privKey ed25519.PrivateKey, digest string, authMaxHops int) string {
+	return hex.EncodeToString(ed25519.Sign(privKey, authMaxHopsMsgBytes(digest, authMaxHops)))
+}
+
+// VerifyAuthMaxHops checks an AuthHopsSig against pubKey, digest, and authMaxHops.
+func VerifyAuthMaxHops(pubKey ed25519.PublicKey, digest string, authMaxHops int, sigHex string) bool {
+	if authMaxHops <= 0 || digest == "" {
+		return false
+	}
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(pubKey, authMaxHopsMsgBytes(digest, authMaxHops), sig)
+}
+
+// ClampForWire bounds inline blobs in place to the outbound wire budget so
+// signers can hash the exact bytes that will cross the wire.
+func (p *TaskDelegatePayload) ClampForWire() {
 	if len(p.ContextData) > MaxContextDataBytes {
 		p.ContextData = nil
 		if p.ContextLevel == "full" {
@@ -570,6 +639,16 @@ func (p TaskDelegatePayload) clampForWire() any {
 	if len(p.ProjectPack) > MaxProjectPackBytes {
 		p.ProjectPack = nil
 	}
+}
+
+// clampForWire bounds the inline blobs a delegate can carry. An oversized
+// ContextData or ProjectPack is not merely wasteful: it can push the frame past
+// readLimit and get the link closed at the far end, taking the task with it.
+// Dropping the inline data degrades the delegation to a fetchable context (the
+// hash still travels, and handleContextFetch will serve it in chunks), which is
+// strictly better than a message that never lands.
+func (p TaskDelegatePayload) clampForWire() any {
+	p.ClampForWire()
 	return p
 }
 
@@ -799,14 +878,15 @@ func (p TaskResultPayload) clampForWire() any {
 }
 
 // MaxContextDataBytes bounds one inline context snapshot — whether it travels
-// as ContextAckPayload.Data or TaskDelegatePayload.ContextData. A snapshot is
-// bounded by the packing side's context store (entry cap, not byte cap), so a
-// peer that let its store grow could ship a blob whose base64 encoding pushes
-// the frame past readLimit: the message would send fine and the receiver's
-// read limit would close the connection instead of delivering it. The cap sits
-// under what a 4 MiB frame can base64-hold so a single context message still
-// lands.
-const MaxContextDataBytes = 2 << 20 // 2 MiB
+// as ContextAckPayload.Data or TaskDelegatePayload.ContextData. Together with
+// MaxProjectPackBytes (1 MiB), the combined inline raw budget is 2.5 MiB
+// (~3.33 MiB after base64 expansion), leaving comfortable headroom inside the
+// 4 MiB readLimit for the JSON envelope and other fields.
+const MaxContextDataBytes = 1536 << 10 // 1.5 MiB
+
+// legacyMaxContextDataBytes matches v0.1.7's ContextData cap so ConsentDigest
+// accepts intact 1.5–2.0 MiB snapshots originated by v0.1.7 peers.
+const legacyMaxContextDataBytes = 2 << 20 // 2 MiB
 
 // clampText shortens s to at most max bytes, keeping its head and its tail. A
 // long log's useful parts are its beginning (what it set out to do) and its end
@@ -1205,4 +1285,18 @@ type PairSecretPayload struct {
 type PairRejectPayload struct {
 	Session string `json:"session"`
 	Reason  string `json:"reason"`
+}
+
+// MemorySyncPullPayload carries an opaque JSON-encoded memory.SyncPullRequest
+// from a replica to its trusted mesh primary Brain so internal/bus stays
+// decoupled from internal/memory.
+type MemorySyncPullPayload struct {
+	Continuation bool            `json:"continuation,omitempty"`
+	Data         json.RawMessage `json:"data"`
+}
+
+// MemorySyncPushPayload carries an opaque JSON-encoded memory.SyncPushBundle
+// from the primary Brain back to a trusted mesh replica.
+type MemorySyncPushPayload struct {
+	Data json.RawMessage `json:"data"`
 }

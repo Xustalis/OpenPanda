@@ -34,6 +34,19 @@ describe('i18n parity', () => {
       const extra = Object.keys(dict).filter((k) => !enKeys.has(k))
       assert.deepEqual(extra, [])
     })
+
+    it(`${name} preserves interpolation placeholders`, () => {
+      const vars = (s: string) => [...new Set([...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!))].sort()
+      const mismatches: string[] = []
+      for (const k of enKeys) {
+        const expected = vars(en[k]!)
+        const actual = vars(dict[k] ?? '')
+        if (expected.join(',') !== actual.join(',')) {
+          mismatches.push(`${k}: expected {${expected.join(',')}}, got {${actual.join(',')}}`)
+        }
+      }
+      assert.deepEqual(mismatches, [])
+    })
   }
 
   it('every message is a non-empty string', () => {

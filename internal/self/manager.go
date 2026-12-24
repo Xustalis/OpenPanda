@@ -294,6 +294,13 @@ func (m *Manager) Import(src string) (Set, error) {
 // Mint assembles a patch set from the worktree's diff against baseRef, signs
 // it with the node key, and queues it — the producing half of the pipeline.
 func (m *Manager) Mint(ctx context.Context, baseRef, title, version string, pub ed25519.PublicKey, priv ed25519.PrivateKey, gate GateDigest) (Set, error) {
+	// v0.2.0 runtime anti-hijacking gate: a sensing or tainted session may never
+	// mint or enqueue L3 kernel self-modification patches.
+	if domain, tainted := SessionTaintFromContext(ctx); domain != "" || tainted {
+		if err := CheckProposalEligibility(domain, tainted); err != nil {
+			return Set{}, err
+		}
+	}
 	release, err := m.AcquireWorktreeLock(ctx)
 	if err != nil {
 		return Set{}, err
@@ -311,6 +318,9 @@ func (m *Manager) mintLocked(ctx context.Context, baseRef, title, version string
 	// the set look current forever (SameRef resolves it to the moving head), so
 	// the rebase sweep would never carry it forward and git apply would later
 	// reset to a different tree than the diff was produced against.
+	if strings.HasPrefix(strings.TrimSpace(baseRef), "-") {
+		return Set{}, fmt.Errorf("invalid base ref %q", baseRef)
+	}
 	base, err := gitOut(ctx, wt, "rev-parse", baseRef)
 	if err != nil {
 		return Set{}, fmt.Errorf("resolve base %s: %s", baseRef, base)
@@ -443,6 +453,19 @@ func (m *Manager) EnsureWorktree(ctx context.Context) error {
 	}
 	wt := m.WorktreePath()
 	if _, err := os.Stat(filepath.Join(wt, ".git")); err == nil {
+		wtCommon, err1 := gitOut(ctx, wt, "rev-parse", "--git-common-dir")
+		repoCommon, err2 := gitOut(ctx, m.repo, "rev-parse", "--git-common-dir")
+		if err1 != nil {
+			return fmt.Errorf("verify worktree %s: %s", wt, wtCommon)
+		}
+		if err2 != nil {
+			return fmt.Errorf("verify repo %s: %s", m.repo, repoCommon)
+		}
+		wtDir := resolveGitDir(wt, strings.TrimSpace(wtCommon))
+		repoDir := resolveGitDir(m.repo, strings.TrimSpace(repoCommon))
+		if !sameDir(wtDir, repoDir) {
+			return fmt.Errorf("worktree %s belongs to %s, not %s", wt, wtDir, repoDir)
+		}
 		return nil
 	}
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
@@ -534,6 +557,9 @@ func (m *Manager) rebaseOntoLocked(ctx context.Context, id, newBase string, pub 
 	// will move out from under the archived manifest. Check the resolved sha
 	// BEFORE the worktree is rewritten, so a repo format the manifest cannot
 	// express (e.g. SHA-256) fails without leaving a half-rewritten set.
+	if strings.HasPrefix(strings.TrimSpace(newBase), "-") {
+		return fmt.Errorf("invalid base ref %q", newBase)
+	}
 	if out, err := gitOut(ctx, wt, "rev-parse", newBase); err != nil {
 		return fmt.Errorf("resolve base %s: %s", newBase, out)
 	} else {
@@ -558,14 +584,19 @@ func (m *Manager) rebaseOntoLocked(ctx context.Context, id, newBase string, pub 
 		return fmt.Errorf("rebased set is empty against %s", newBase)
 	}
 	patch := "0001-rebased.patch"
-	for _, f := range set.Manifest.Files {
-		os.Remove(filepath.Join(set.Dir, f))
+	for _, old := range set.Manifest.Files {
+		if old == patch {
+			patch = fmt.Sprintf("0001-rebased-%s.patch", shortBase(newBase))
+			break
+		}
 	}
-	if err := os.WriteFile(filepath.Join(set.Dir, patch), []byte(diff), 0o644); err != nil {
+	patchPath := filepath.Join(set.Dir, patch)
+	if err := writeFileAtomic(patchPath, []byte(diff), 0o644); err != nil {
 		return err
 	}
 	digests, err := patchDigests(set.Dir, []string{patch})
 	if err != nil {
+		_ = os.Remove(patchPath)
 		return err
 	}
 	mf := set.Manifest
@@ -589,16 +620,24 @@ func (m *Manager) rebaseOntoLocked(ctx context.Context, id, newBase string, pub 
 		"; orig " + shortBase(strings.TrimPrefix(set.Manifest.Producer, "k:")) + ")"
 	crit, _, cerr := TouchesCritical(set.Dir, mf.Files)
 	if cerr != nil {
+		_ = os.Remove(patchPath)
 		return cerr
 	}
 	mf.TouchesCritical = crit
 	if err := mf.Validate(); err != nil {
+		_ = os.Remove(patchPath)
 		return fmt.Errorf("rebased manifest: %w", err)
 	}
 	mf.Sign(priv)
 	body, _ := json.MarshalIndent(mf, "", "  ")
-	if err := os.WriteFile(filepath.Join(set.Dir, "manifest.json"), body, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(set.Dir, "manifest.json"), body, 0o644); err != nil {
+		_ = os.Remove(patchPath)
 		return err
+	}
+	for _, f := range set.Manifest.Files {
+		if f != patch {
+			_ = os.Remove(filepath.Join(set.Dir, f))
+		}
 	}
 	// Read the set back through the same path the queue uses: a manifest that
 	// does not load (bad base form, patch digest mismatch) must fail the
@@ -645,6 +684,69 @@ func shortBase(b string) string {
 	return b
 }
 
+func resolveGitDir(base, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(base, raw)
+	}
+	if abs, err := filepath.Abs(raw); err == nil {
+		raw = abs
+	}
+	if real, err := filepath.EvalSymlinks(raw); err == nil {
+		raw = real
+	}
+	return filepath.Clean(raw)
+}
+
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if ai, err1 := os.Stat(a); err1 == nil {
+		if bi, err2 := os.Stat(b); err2 == nil {
+			return os.SameFile(ai, bi)
+		}
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // GitHead resolves repo's HEAD commit — the base a rebase sweep targets.
 func GitHead(ctx context.Context, repo string) (string, error) {
 	out, err := gitOut(ctx, repo, "rev-parse", "HEAD")
@@ -658,6 +760,9 @@ func GitHead(ctx context.Context, repo string) (string, error) {
 // a patch set minted against a tag/branch name stays current while that ref
 // still points at the same sha.
 func SameRef(ctx context.Context, repo, ref, head string) bool {
+	if strings.HasPrefix(strings.TrimSpace(ref), "-") {
+		return false
+	}
 	out, err := gitOut(ctx, repo, "rev-parse", ref)
 	return err == nil && strings.TrimSpace(out) == head
 }
