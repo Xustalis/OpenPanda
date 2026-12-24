@@ -947,6 +947,47 @@ func TestAdapterSessionClearsEvSinkOnExit(t *testing.T) {
 	}
 }
 
+const sessionFastResultAdapter = `#!/usr/bin/env python3
+import json, sys, time
+_ = json.loads(sys.stdin.readline())
+sys.stderr.write(json.dumps({"type": "event", "ev": "session", "id": "ses-fast-1"}) + "\n")
+sys.stderr.flush()
+sys.stdout.write(json.dumps({"ok": True, "result": "done", "exit_code": 0, "session_id": "ses-fast-1"}) + "\n")
+sys.stdout.flush()
+time.sleep(0.5)
+`
+
+func TestAdapterSessionDeliversEnvelopeSessionBeforeClear(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude_code.py"), []byte(sessionFastResultAdapter), 0o755); err != nil {
+		t.Fatalf("write adapter: %v", err)
+	}
+	oldDir := adapterDir
+	adapterDir = dir
+	defer func() { adapterDir = oldDir }()
+
+	poolCtx, pool := WithSessionPool(context.Background())
+	defer pool.CloseAll()
+	var sessionCalls atomic.Int64
+	ctx := WithAgentEvents(WithAgentName(poolCtx, "claude_code"), func(ev AgentEvent) {
+		if ev.Ev == "session" && ev.ID == "ses-fast-1" {
+			sessionCalls.Add(1)
+		}
+	})
+	const key = "claude_code|claude_code.py"
+	res, ok := pool.turn(ctx, key, "claude_code.py", AdapterRequest{Prompt: "p", TimeoutS: 30, Session: true}, t.TempDir(), nil, func() {})
+	if !ok || !res.OK {
+		t.Fatalf("turn failed: ok=%v res=%+v", ok, res)
+	}
+	if got := sessionCalls.Load(); got != 1 {
+		t.Fatalf("expected session event exactly once before turn exit, got %d", got)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := sessionCalls.Load(); got != 1 {
+		t.Fatalf("expected session event not to duplicate after stderr drain, got %d", got)
+	}
+}
+
 // sessionAnnouncingAdapter announces its minted session as an event (the
 // adapter-side contract for checkpointing a killed run) and then hangs — so
 // only the Go-side kill can end it, and the envelope never gets written.

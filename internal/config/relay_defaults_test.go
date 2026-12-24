@@ -5,6 +5,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/trust"
@@ -73,6 +74,9 @@ func TestUpdateSectionsCreateMissingParentDir(t *testing.T) {
 }
 
 func TestHardenSecretPermsCoversExtendedSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits are best-effort on Windows")
+	}
 	cases := []struct {
 		name string
 		body string

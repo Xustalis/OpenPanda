@@ -268,7 +268,7 @@ if [ "$HOST_OS" = darwin ]; then
     want="$SERVICE_PREFIX/bin/panda</string>"
 else
     unit="$HOME_DIR/.config/systemd/user/openpanda.service"
-    want="$SERVICE_PREFIX/bin/panda daemon"
+    want="\"$SERVICE_PREFIX/bin/panda\" daemon"
 fi
 if [ -f "$unit" ]; then
     ok "service definition written to $(basename "$unit")"

@@ -45,8 +45,12 @@ func TestPDFRenderURLFromHTMLPath(t *testing.T) {
 	if u.Host != "" {
 		t.Fatalf("expected no host in %q", got)
 	}
-	if u.Path != filepath.ToSlash(abs) {
-		t.Fatalf("expected path %q, got %q", filepath.ToSlash(abs), u.Path)
+	wantPath := filepath.ToSlash(abs)
+	if !strings.HasPrefix(wantPath, "/") {
+		wantPath = "/" + wantPath
+	}
+	if u.Path != wantPath {
+		t.Fatalf("expected path %q, got %q", wantPath, u.Path)
 	}
 	if !strings.Contains(got, "%20") {
 		t.Fatalf("expected the space in the file name to be escaped, got %q", got)

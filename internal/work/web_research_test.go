@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -153,6 +154,9 @@ func TestWebResearchHardenedSSRFLinksAndS0Checks(t *testing.T) {
 }
 
 func TestEgoDriverInteractiveActionGuardrails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub used in contract test")
+	}
 	// Fake ego-browser CLI script echoing structured JSON.
 	tmp := t.TempDir()
 	fakeBin := filepath.Join(tmp, "ego-browser")

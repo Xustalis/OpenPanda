@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -129,7 +130,7 @@ func (c *FileCalDAVCredentials) load() error {
 	if err != nil {
 		return fmt.Errorf("intake/caldav: credential file: %w", err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("intake/caldav: credential file %s must not be group or world readable", c.path)
 	}
 	raw, err := os.ReadFile(c.path)

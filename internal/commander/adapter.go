@@ -2073,7 +2073,23 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 	// cannot spin until the hard timeout. Always detach the sink on exit so
 	// late stray events between turns cannot invoke a finished turn's sink.
 	var fuseTripped atomic.Bool
-	wrappedEvSink := wrapToolCallFuse(AgentEvents(ctx), toolCallBudget(req), func() {
+	var seenSessionMu sync.Mutex
+	var seenSession string
+	baseSink := AgentEvents(ctx)
+	wrappedEvSink := wrapToolCallFuse(func(ev AgentEvent) {
+		if ev.Ev == "session" && ev.ID != "" {
+			seenSessionMu.Lock()
+			dup := seenSession == ev.ID
+			seenSession = ev.ID
+			seenSessionMu.Unlock()
+			if dup {
+				return
+			}
+		}
+		if baseSink != nil {
+			baseSink(ev)
+		}
+	}, toolCallBudget(req), func() {
 		fuseTripped.Store(true)
 		s.cancel()
 	})
@@ -2129,6 +2145,19 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 	turnCtx, cancel := context.WithTimeout(ctx, hard)
 	defer cancel()
 	res := s.await(turnCtx, deliver)
+	// Deliver the result envelope's session id before the deferred sink detach:
+	// stderr is drained by a separate copier goroutine, so a fast result on
+	// stdout can finish turn() before the matching stderr "session" event is
+	// copied (dropping adapter_session_mint under scheduler load or -race).
+	if res.SessionID != "" && baseSink != nil {
+		seenSessionMu.Lock()
+		dup := seenSession == res.SessionID
+		seenSession = res.SessionID
+		seenSessionMu.Unlock()
+		if !dup {
+			baseSink(AgentEvent{Ev: "session", ID: res.SessionID, Adapter: adapter})
+		}
+	}
 	res.Injected = s.profile.ModelInjection
 	toolCalls := s.stderr.toolCalls.Load()
 	if res.OK || res.hasWorkEvidence() || toolCalls > toolCallsBeforeTurn {

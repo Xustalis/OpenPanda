@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -41,8 +42,10 @@ func TestMigrateV88AndPreV020Backup(t *testing.T) {
 	if err != nil || st.Size() == 0 {
 		t.Fatalf("expected non-empty pre-v0.2.0 backup at %s: err=%v", bakPath, err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected backup mode 0600, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected backup mode 0600, got %o", perm)
+		}
 	}
 
 	// Verify key v0.2.0 tables and FTS5 exist.
