@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -361,6 +362,9 @@ func TestCalDAVFileCredentialsLoadAndRevoke(t *testing.T) {
 }
 
 func TestCalDAVFileCredentialsRejectLoosePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits are best-effort on Windows")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "caldav.json")
 	if err := os.WriteFile(path, []byte(`{"username":"alice","password":"pw"}`), 0o644); err != nil {
