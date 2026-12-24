@@ -2,7 +2,7 @@
 ; Inno Setup script for the OpenPanda Windows installer.
 ;
 ; Built by scripts/build-windows-installer.ps1, which passes:
-;   /DSourceDir=<staging dir with panda.exe, adapters\, drivers\, extensions\>
+;   /DSourceDir=<staging dir with panda.exe, adapters\, drivers\, extensions\, legal files>
 ;   /DMyVersion=<version>   /DMyArch=<amd64|arm64>
 ;
 ; The installer's AppId is OpenPandaNode, the same identifier the logon task
@@ -29,8 +29,13 @@ AppVersion={#MyVersion}
 AppPublisher=OpenPanda
 DefaultDirName={autopf}\OpenPanda
 DefaultGroupName={#MyAppName}
+#if MyArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 PrivilegesRequired=lowest
 OutputDir=.
 OutputBaseFilename=panda-{#MyVersion}-windows-{#MyArch}-setup
@@ -50,8 +55,13 @@ Name: "autostart"; Description: "登录时自动启动 OpenPanda 托盘"; GroupD
 [Files]
 Source: "{#SourceDir}\panda.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\adapters\*"; DestDir: "{app}\adapters"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#SourceDir}\drivers\*"; DestDir: "{app}\drivers"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\drivers\*"; DestDir: "{app}\drivers"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#SourceDir}\extensions\*"; DestDir: "{app}\extensions"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\COMMERCIAL.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\LICENSING.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\OpenPanda 控制台"; Filename: "{app}\{#MyAppExeName}"; Parameters: "web"

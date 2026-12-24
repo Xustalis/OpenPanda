@@ -57,6 +57,8 @@ try {
     $Stage = Join-Path $Work "stage/openpanda"
     New-Item -ItemType Directory -Path (Join-Path $Stage "bin") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $Stage "adapters") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $Stage "extensions/voice") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $Stage "drivers") -Force | Out-Null
     New-Item -ItemType Directory -Path $Dist -Force | Out-Null
 
     $Archive = "panda-$Version-windows-$arch.zip"
@@ -67,10 +69,15 @@ try {
     if ($LASTEXITCODE -ne 0) { Write-Host "test-installers: go build failed" -ForegroundColor Red; exit 1 }
 
     Copy-Item adapters/*.py (Join-Path $Stage "adapters") -Force
+    Copy-Item extensions/voice/*.py (Join-Path $Stage "extensions/voice") -Force
+    Get-ChildItem -Path "drivers" -File -Filter "panda-*" |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName (Join-Path $Stage "drivers") -Force }
     Copy-Item config.example.yaml $Stage -Force
     Get-ChildItem config/capabilities.example-*.yaml -ErrorAction SilentlyContinue |
         ForEach-Object { Copy-Item $_.FullName $Stage -Force }
-    Copy-Item LICENSE $Stage -Force
+    foreach ($legal in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "COMMERCIAL.md", "LICENSING.md")) {
+        Copy-Item -LiteralPath $legal $Stage -Force
+    }
 
     # ── Zip it with forward-slash entry names ──────────────────────────────
     Add-Type -AssemblyName System.IO.Compression
@@ -125,6 +132,16 @@ try {
 
     $adapterCount = @(Get-ChildItem (Join-Path $Prefix "adapters") -ErrorAction SilentlyContinue).Count
     if ($adapterCount -gt 0) { Ok "adapters/ extracted ($adapterCount files)" } else { Bad "adapters/ empty" }
+
+    $driverCount = @(Get-ChildItem (Join-Path $Prefix "drivers") -ErrorAction SilentlyContinue).Count
+    if ($driverCount -gt 0) { Ok "drivers/ extracted ($driverCount files)" } else { Bad "drivers/ empty" }
+
+    $voiceCount = @(Get-ChildItem (Join-Path $Prefix "extensions/voice") -ErrorAction SilentlyContinue).Count
+    if ($voiceCount -gt 0) { Ok "extensions/voice/ extracted ($voiceCount files)" } else { Bad "extensions/voice/ empty" }
+
+    foreach ($legal in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "COMMERCIAL.md", "LICENSING.md")) {
+        if (Test-Path (Join-Path $Prefix $legal)) { Ok "$legal extracted" } else { Bad "$legal missing" }
+    }
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $binDir = Join-Path $Prefix "bin"

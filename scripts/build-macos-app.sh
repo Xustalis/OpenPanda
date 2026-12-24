@@ -50,8 +50,14 @@ chmod 755 "$APP/Contents/MacOS/panda"
 for dir in adapters drivers extensions; do
   [ -d "$dir" ] || continue
   cp -R "$dir" "$APP/Contents/Resources/$dir"
+  find "$APP/Contents/Resources/$dir" -type d -name '__pycache__' -exec rm -rf {} +
+  find "$APP/Contents/Resources/$dir" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
   # The runtime looks for these next to the binary and one level above it.
   ln -s "Resources/$dir" "$APP/Contents/$dir"
+done
+
+for legal in LICENSE NOTICE THIRD_PARTY_NOTICES.md COMMERCIAL.md LICENSING.md; do
+  cp "$legal" "$APP/Contents/Resources/$legal"
 done
 
 sed "s/__VERSION__/$VERSION/g" desktop/macos/Info.plist > "$APP/Contents/Info.plist"

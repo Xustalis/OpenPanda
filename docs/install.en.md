@@ -9,9 +9,9 @@ directory with no root required.
 
 | Platform | Method                        |
 | -------- | ----------------------------- |
-| macOS    | `curl … \| sh` (or Homebrew)  |
+| macOS    | `curl … \| sh`, Homebrew, or `.dmg` (`.app` bundle) |
 | Linux    | `curl … \| sh`                |
-| Windows  | PowerShell one-liner          |
+| Windows  | PowerShell one-liner or Inno Setup installer (`.exe`) |
 
 The installer does five things: **download** the release archive for
 your platform/architecture → **SHA-256 verify** → **verify the release
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/ins
 Equivalent explicit invocations:
 
 ```bash
-sh scripts/install.sh --version 0.1.7           # install a specific version (default `latest` = newest stable; pre-releases must be pinned)
+sh scripts/install.sh --version 0.2.0           # install a specific version (default `latest` = newest stable; pre-releases must be pinned)
 sh scripts/install.sh --prefix /opt/openpanda  # custom install directory
 sh scripts/install.sh --lite                   # lite build: no embedded Web console/TUI (Linux only)
 sh scripts/install.sh --yes                    # also register auto-start (no prompt)
@@ -37,7 +37,7 @@ sh scripts/install.sh --no-service             # do not touch auto-start
 sh scripts/install.sh --force                  # force a version older than the data directory's schema
 ```
 
-The current stable is `0.1.7`; the previous stable, `0.1.6`, is still installable by naming it (`--version 0.1.6`), as is any pre-release — `latest` only ever resolves the newest stable.
+The target release is `0.2.0` (Cynosure); the previous stable, `0.1.7`, is still installable by naming it (`--version 0.1.7`), as is any pre-release — `latest` only ever resolves the newest stable.
 
 Default prefix (aligned with Go's XDG/user-directory convention):
 
@@ -46,6 +46,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 ├── bin/panda            # the real binary
 ├── adapters/*.py        # agent adapters (required for daemon-delegated tasks)
 ├── drivers/panda-*      # reference actuator drivers (servo/mic/camera/serial/screen/GUI input)
+├── extensions/voice/    # voice extension scripts (stt.py / tts.py / wake.py)
 ├── config.example.yaml
 └── capabilities.example-*.yaml
 ```
@@ -95,7 +96,7 @@ differently, and are unblocked differently.
   value is the full URL up to and including the version directory:
 
   ```powershell
-  $env:OPENPANDA_UPDATE_BASE = "https://<mirror>/Xustalis/OpenPanda/releases/download/v0.1.7"
+  $env:OPENPANDA_UPDATE_BASE = "https://<mirror>/Xustalis/OpenPanda/releases/download/v0.2.0"
   panda upgrade
   ```
 
@@ -164,6 +165,10 @@ The formula `deploy/homebrew/openpanda.rb` pulls the binary and adapters
 from the GitHub Release and adapts to Apple Silicon (arm64) and Intel
 (amd64).
 
+Desktop installer: macOS also ships an `OpenPanda.app` bundle and `.dmg`
+(built by `scripts/build-macos-app.sh`; ad-hoc signed when release signing and
+notarization credentials are not configured).
+
 ## 3. Windows one-line install
 
 In **PowerShell (5.1+)**:
@@ -176,7 +181,7 @@ irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps
 Or download first and run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.7 -Yes
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -Yes
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # deliberate downgrade (skips the schema guard)
 ```
 
@@ -186,6 +191,11 @@ a **logon scheduled task** (`schtasks /SC ONLOGON`) running
 `panda daemon` in the background. Its switches mirror `install.sh`
 option for option: `-Version` / `-Prefix` / `-Yes` / `-NoService` /
 `-Force`, with the same `OPENPANDA_*` environment variables.
+
+Desktop installer: Windows also ships an Inno Setup installer
+(`deploy/windows/openpanda.iss`, built by `scripts/build-windows-installer.ps1`,
+bundling `panda.exe`, `adapters/`, `drivers/` and `extensions/`; unsigned when
+signing credentials are not configured).
 
 ## 4. From source / Go
 
@@ -386,7 +396,7 @@ existing node; per-node authorization and verifiable admission are outside
 ## Publishing a new release
 
 1. Merge the change into `main`, confirm that commit's **Gate is green**,
-   then tag: `git tag v0.1.7 && git push origin v0.1.7` (two caveats:
+   then tag: `git tag v0.2.0 && git push origin v0.2.0` (two caveats:
    the CHANGELOG must already contain a section for that version or the
    release pipeline refuses to publish; the release pipeline checks the
    Gate conclusion for **the same commit** — if there is no push-triggered

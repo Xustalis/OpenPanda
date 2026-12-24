@@ -4,7 +4,7 @@
 #
 # Usage (on Windows):
 #   pwsh -File scripts/build-windows-installer.ps1
-#   pwsh -File scripts/build-windows-installer.ps1 -Version 0.1.7 -Arch amd64
+#   pwsh -File scripts/build-windows-installer.ps1 -Version 0.2.0 -Arch amd64
 #
 # Input:  dist\panda-<version>-windows-<arch>.exe  (make release-windows-<arch>, or the
 #         cross-compiled artifact copied here)
@@ -70,8 +70,14 @@ try {
   foreach ($dir in @('adapters', 'drivers', 'extensions')) {
     $src = Join-Path $repo $dir
     if (Test-Path -LiteralPath $src) {
-      Copy-Item -LiteralPath $src -Destination (Join-Path $stage $dir) -Recurse
+      $dst = Join-Path $stage $dir
+      Copy-Item -LiteralPath $src -Destination $dst -Recurse
+      Get-ChildItem -Path $dst -Recurse -Force -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+      Get-ChildItem -Path $dst -Recurse -Force -File | Where-Object { $_.Extension -in '.pyc', '.pyo' } | Remove-Item -Force
     }
+  }
+  foreach ($legal in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'COMMERCIAL.md', 'LICENSING.md')) {
+    Copy-Item -LiteralPath (Join-Path $repo $legal) -Destination (Join-Path $stage $legal)
   }
 
   $dist = Join-Path $repo 'dist'

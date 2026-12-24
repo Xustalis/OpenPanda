@@ -2,7 +2,7 @@
 # Authenticode-sign one Windows file with the certificate in the environment.
 #
 # Usage:
-#   pwsh -File scripts/sign-windows.ps1 -Path dist\panda-0.1.7-windows-amd64-setup.exe
+#   pwsh -File scripts/sign-windows.ps1 -Path dist\panda-0.2.0-windows-amd64-setup.exe
 #
 # Env:
 #   OPENPANDA_WIN_CERT_PFX       the signing certificate as a .pfx, base64-encoded

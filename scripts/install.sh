@@ -4,7 +4,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.sh | sh
-#   sh install.sh --version 0.1.7             # pin a release (default: newest stable)
+#   sh install.sh --version 0.2.0             # pin a release (default: newest stable)
 #   sh install.sh --prefix /opt/openpanda    # custom install dir
 #   sh install.sh --lite                     # lite build (no web console/TUI; Pi & CLI nodes)
 #   sh install.sh --yes                      # also register auto-start (no prompt)
@@ -493,6 +493,20 @@ service_path() {
     printf '%s' "$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.grok/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 }
 
+xml_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+systemd_quote() {
+    printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')"
+}
+
+# WorkingDirectory= is not unquoted by systemd and rejects double quotes as a
+# non-absolute path; only % specifiers need escaping.
+systemd_escape_specifiers() {
+    printf '%s' "$1" | sed -e 's/%/%%/g'
+}
+
 register_service() {
     if [ "$OS" = darwin ]; then
         launch_agent="$HOME/Library/LaunchAgents/com.openpanda.node.plist"
@@ -510,20 +524,20 @@ register_service() {
     <key>Label</key><string>com.openpanda.node</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$BINDIR/panda</string>
+        <string>$(xml_escape "$BINDIR/panda")</string>
         <string>daemon</string>
     </array>
-    <key>WorkingDirectory</key><string>$PREFIX</string>
+    <key>WorkingDirectory</key><string>$(xml_escape "$PREFIX")</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>$(service_path)</string>
+        <string>$(xml_escape "$(service_path)")</string>
     </dict>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ProcessType</key><string>Background</string>
-    <key>StandardOutPath</key><string>$HOME/Library/Logs/openpanda/daemon.out.log</string>
-    <key>StandardErrorPath</key><string>$HOME/Library/Logs/openpanda/daemon.err.log</string>
+    <key>StandardOutPath</key><string>$(xml_escape "$HOME/Library/Logs/openpanda/daemon.out.log")</string>
+    <key>StandardErrorPath</key><string>$(xml_escape "$HOME/Library/Logs/openpanda/daemon.err.log")</string>
 </dict>
 </plist>
 EOF
@@ -549,9 +563,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=PATH=$(service_path)
-ExecStart=$BINDIR/panda daemon
-WorkingDirectory=$PREFIX
+Environment=$(systemd_quote "PATH=$(service_path)")
+ExecStart=$(systemd_quote "$BINDIR/panda") daemon
+WorkingDirectory=$(systemd_escape_specifiers "$PREFIX")
 Restart=on-failure
 RestartSec=5
 

@@ -40,7 +40,11 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
-### 新增
+## [0.2.0] - 2026-12-25 — "Cynosure"
+
+记忆、自主工作与活人感伙伴版本——代号 **Cynosure**：带来源门禁的策展记忆分层、混合检索、分级自主工作（默认 `tempo: light`，显式 `off` 保证 0 后台 Token）、因果日历束、活人感伙伴在场、朋友圈与跨节点群聊、智能升级深度召回、安全与平台加固，以及 schema V105。
+
+### 新增功能
 - **活人感伙伴。** 每台设备有名字和一句话介绍。置顶伙伴对话以安静在场模式打开，不暴露更早轮次；主动消息带来源署名和日程操作。
 - **因果日历束。** 文字与截图日程会拆成绑定同一因果束的事件、提醒和准备任务。改期与取消在单事务中完成，检查冲突，并可在 24 小时内撤销。
 - **朋友圈与群聊。** 单跳 PeerNote、同意式脱敏分享、防重复提醒和直接的多 Panda 群组事件都走现有加密 bus。手机端提供伙伴名片、提醒、审批、群消息和语音输入。
@@ -54,16 +58,19 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 - **自主工作触达增强。** 后台生成的草稿、提案与洞察现在会通过伙伴对话和桌面通知主动告诉用户；即将到期的确认承诺成为高置信提醒源；用户自己的活跃意图到期后会作为 `user_wish` 触发自主规划，规划完成后自动顺延下次回顾时间。
 - **模型辅助承诺提取。** 当调度路由到可用模型且 tempo 允许 `ephemeral_recheck` 时，定期承诺扫描还会让模型找出正则漏掉的隐式承诺（如“回头把报价单发给老李”），清洗后一律记为待确认，并跳过已跟踪的重复项。信源文本按数据围栏发送、S0 凭据先脱敏，遵守信源暂停与逐源隐私档位；未变化的文本按内容哈希缓存，不会重复计费，模型失败或被拒则在后续扫描重试。`panda doctor` 现在会报告逾期、待确认与未完成的承诺，并在未配置模型槽位或池时说明仅做确定性提取。
-### 变更
-- **tempo 与模型池。** 自主工作改为默认关闭的四档 tempo 和 6 个语义模型池槽位。单模型节点可以使用「轻度」档，均衡与充裕仍需要第二个模型；旧 `enabled` 不再绕过档位白名单，background 池绝不升级到 primary。
+- **智能升级与深度召回。** 新增 `session_transcript_fts`（V105，基于时间戳的增量同步与汉字母二元组分词）、`TurnIntelligence` 信息胶囊（按类别路由的遗忘操作、路由理由与碰撞注记）、`skill_task_history` 工作流聚类、不触发负向策略衰减的主动卡片稍后提醒（`snoozed_until`）、基于 `harness_attempt_result` 事件的经验型执行器路由（含结构化 `fuse_tripped`），以及受个人记忆门禁约束的 `todo_add`/`todo_list`/`todo_update` 工具。
+- **频道审批与控制命令。** `channelcmd` 新增经内核路由的 IM 审批以及 `/nodes` 与 `/cancel` 命令，并改进桌面打包与运行诊断。
+
+### 优化改进
+- **tempo 与模型池。** 自主工作改为默认 `light` 的四档 tempo 和 6 个语义模型池槽位。无已注册模型时由 `NormalizeForModels` 收敛为 `off`；单模型节点可运行 `light` 档，而 `balanced` 与 `abundant` 收敛为 `light`（仍需要第二个模型）；显式 `off` 保持 0 后台工作；旧 `enabled` 不再绕过档位白名单，background 池绝不升级到 primary。
 - **主动触达、记忆与模型配置的界面重做。** 主动收件箱降级为从通知弹窗和主对话进入的静默收件箱；通知栏列出未读主动消息；朋友圈改为手机端入口并展示本机 Panda 的日记与内在状态；记忆页按「关于你的 / 关于它自己的 / 关于项目的」组织，内联 USER.md / MEMORY.md 编辑，出域与预算移到系统页；设置 → 模型提供默认模型与主/快速/后台角色选择、生效预览和高级六槽位编辑；旧的槽位与池配置启动时合并一次并先备份；首次配置后提供一次轻度主动邀请；自主工作页说明为什么安静，并提供零 token 的「现在找我一下」测试按钮。
-- **数据库结构。** v0.2.0 现已到 V104。V96 增加投递与同意状态，V97 记录日历作者节点，V98 持久化跨节点群组事件，V99 为 `tasks`、`task_events`、`memory_vectors` 与 `memory_entries` 增加热路径索引，V100 为 `peer_consents`、`partner_push`、`partner_jobs`、`delivery_ledger`、`peer_notes` 与 `curiosity_threads` 增加热路径索引，V101 增加出域暂停与逐源隐私档位，V102 增加设备会话令牌，V103 增加采纳率事件与盲评扩展，V104 为承诺账本增加方向、来源、等待回复与跟进字段。
+- **数据库结构。** v0.2.0 现已到 V105。V96 增加投递与同意状态，V97 记录日历作者节点，V98 持久化跨节点群组事件，V99 为 `tasks`、`task_events`、`memory_vectors` 与 `memory_entries` 增加热路径索引，V100 为 `peer_consents`、`partner_push`、`partner_jobs`、`delivery_ledger`、`peer_notes` 与 `curiosity_threads` 增加热路径索引，V101 增加出域暂停与逐源隐私档位，V102 增加设备会话令牌，V103 增加采纳率事件与盲评扩展，V104 为承诺账本增加方向、来源、等待回复与跟进字段，V105（`intelligence_upgrade`）增加 `proactive_cards.snoozed_until`、`skill_task_history` 与 `session_transcript_fts`。
 
 - **工具链下限。** 最低 Go 版本升到 1.26.12：五个标准库安全公告（GO-2026-7052、GO-2026-7051、GO-2026-7049、GO-2026-7039、GO-2026-7037）在该版本修复。
 - **记忆工具。** `memory_add` 只在干净轮次里作为用户显式要求才写策展层，其余一律写情节事件。给 Agent 的简报按与任务的相关度从策展条目编译。
 - **Hermes 文件。** `USER.md`、`MEMORY.md` 与 `topics/` 在启动时迁入 Vault；旧导入器保留一个发布周期。
 
-### 修复
+### 问题修复
 - **Soft-Undo 所有权。** 撤销只还原仍符合本次变更的行。撤销窗口内完成或编辑的工作会被保留，最新的安全撤销令牌在重开提醒页后仍可用。
 - **日程解析。** 日期和时间必须从行首开始，无效日期与倒置时间段会被拒绝，中文、英文、日文、西班牙文和德文日期共用一套校验。
 - **路由与信任。** fast 与 consolidator 池在组内失败后可回退 primary，background 池直接停止。控制台在提供群聊收件人前使用与网格相同的有效信任解析。
@@ -72,6 +79,8 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 - **删除与导出。** 删除事件会级联删除它产生的条目。导出带事件、条目与情节，导入不带导出设备的密钥并重新链接。
 - **未解决清单。** 失败任务、用户纠正、矛盾与反复主题现在会写入清单，梦境后的碰撞窗口有了输入。
 - **硬匹配。** 意图匹配、每轮蒸馏与记忆分类不再靠关键词表判定。
+- **安全、协议与路由加固。** 新增覆盖 `XPub` 与 `Caps` 的 `EdSigV2` 握手签名（含降级防护与 v0.1.7 兼容）、DTN 包认证/过期/信任门禁、`AuthMaxHops` 跳数上限校验、`memcrypt` 分块边界校验、`MetadataHost` IPv6 zone-ID / CGNAT `PrivateHost` / `IsLocalModelURL` 加固、`defense.TierFromCommand` 绕过修复、`auth.Store` 损坏 JSON 防护与 `fslock`、`web_research`/`browser`/`push` 的 SSRF 与重定向防护、`mcp`/`rpc` 项目隔离与脱敏、Vault `lockRoot` 与事务化事实编辑，以及整合器的来源/信源/私有守卫。
+- **频道、语音、安装器与适配器加固。** 加固各 IM 驱动（Telegram、Weixin、DingTalk、WeCom、Feishu 及 protobuf 溢出检查），修复语音脚本音频 API 调用，并收紧 Windows/Unix 安装器与适配器错误处理。
 
 ## [0.1.7] - 2026-11-23 — "Constellation"
 

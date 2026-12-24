@@ -4,9 +4,9 @@
 
 | 平台      | 方式                         |
 | ------- | -------------------------- |
-| macOS   | `curl … \| sh`（或 Homebrew） |
+| macOS   | `curl … \| sh`、Homebrew 或 `.dmg`（`.app` 包） |
 | Linux   | `curl … \| sh`             |
-| Windows | PowerShell 一键脚本            |
+| Windows | PowerShell 一键脚本或 Inno Setup 安装器（`.exe`） |
 
 安装器会做五件事：**下载**对应平台/架构的 release 包 → **SHA-256 校验** → **验签**（`checksums.txt.sig`，本机 openssl 支持 Ed25519 时）→ **解压到前缀目录** → **软链/加入 PATH**；随后（交互式）询问是否**注册开机自启服务**。
 
@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/ins
 等效的显式写法：
 
 ```bash
-sh scripts/install.sh --version 0.1.7           # 安装指定版本（默认 latest，即最新稳定版；预发布版必须显式指定）
+sh scripts/install.sh --version 0.2.0           # 安装指定版本（默认 latest，即最新稳定版；预发布版必须显式指定）
 sh scripts/install.sh --prefix /opt/openpanda  # 自定义安装目录
 sh scripts/install.sh --lite                   # lite 构建：无内嵌 Web 控制台/TUI（仅 Linux）
 sh scripts/install.sh --yes                    # 额外注册开机自启（不询问）
@@ -27,7 +27,7 @@ sh scripts/install.sh --no-service             # 不碰开机自启
 sh scripts/install.sh --force                  # 强制安装：跳过“版本低于数据目录 schema”的拒绝
 ```
 
-当前稳定版是 `0.1.7`；上一支稳定版 `0.1.6` 仍可按版本号显式安装（`--version 0.1.6`），预发布版同理，`latest` 永远只指最新稳定版。
+目标版本是 `0.2.0`（Cynosure）；上一支稳定版 `0.1.7` 仍可按版本号显式安装（`--version 0.1.7`），预发布版同理，`latest` 永远只指最新稳定版。
 
 默认前缀（与 Go 的 XDG/用户目录约定对齐）：
 
@@ -36,6 +36,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 ├── bin/panda            # 真实二进制
 ├── adapters/*.py        # 智能体适配器（daemon 委派任务必需）
 ├── drivers/panda-*      # 参考执行器驱动（舵机/麦克风/摄像头/串口/截屏/GUI 输入）
+├── extensions/voice/    # 语音扩展脚本（stt.py / tts.py / wake.py）
 ├── config.example.yaml
 └── capabilities.example-*.yaml
 ```
@@ -55,7 +56,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 - **自更新器**：报 `fetch checksums: … net/http: TLS handshake timeout`。用 `OPENPANDA_UPDATE_BASE` 把下载指向镜像，值就是"到版本目录为止"的完整 URL：
 
   ```powershell
-  $env:OPENPANDA_UPDATE_BASE = "https://<镜像>/Xustalis/OpenPanda/releases/download/v0.1.7"
+  $env:OPENPANDA_UPDATE_BASE = "https://<镜像>/Xustalis/OpenPanda/releases/download/v0.2.0"
   panda upgrade
   ```
 
@@ -87,6 +88,8 @@ brew install Xustalis/openpanda/openpanda
 
 配方 `deploy/homebrew/openpanda.rb` 从 GitHub Release 拉取二进制与适配器，自适应 Apple Silicon（arm64）与 Intel（amd64）。
 
+桌面安装包：macOS 另提供 `OpenPanda.app` 与 `.dmg`（由 `scripts/build-macos-app.sh` 构建；发布环境未配置签名/公证凭据时为 ad-hoc 签名）。
+
 ## 3. Windows 一键安装
 
 在 **PowerShell (5.1+)** 里执行：
@@ -99,11 +102,13 @@ irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps
 或下载后运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.7 -Yes
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -Yes
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # 强制降级（跳过 schema 守卫）
 ```
 
 安装到 `%LOCALAPPDATA%\OpenPanda\`，并把 `bin` 加入**用户 PATH**（持久化）。交互式运行时询问是否注册**登录计划任务**（`schtasks /SC ONLOGON`）在后台跑 `panda daemon`。参数与 `install.sh` 一一对应：`-Version` / `-Prefix` / `-Yes` / `-NoService` / `-Force`，环境变量 `OPENPANDA_*` 同样生效。
+
+桌面安装包：Windows 另提供 Inno Setup 安装器（`deploy/windows/openpanda.iss`，由 `scripts/build-windows-installer.ps1` 构建，打包 `panda.exe`、`adapters/`、`drivers/` 与 `extensions/`；未配置签名凭据时为未签名）。
 
 ## 4. 从源码 / Go
 
@@ -241,7 +246,7 @@ daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的
 
 ## 发布一个新版本
 
-1. 变更合入 `main`，确认该 commit 的 **Gate 已经跑绿**，再打标签：`git tag v0.1.7 && git push origin v0.1.7`（注意两点：CHANGELOG 必须先有该版本章节，否则 release 流水线会拒绝发布；release 流水线会向 Gate 查验**同一个 commit** 的结论，没有 push 触发的 Gate 运行记录、或结论不是 success，都会直接拒绝发布并报错）。
+1. 变更合入 `main`，确认该 commit 的 **Gate 已经跑绿**，再打标签：`git tag v0.2.0 && git push origin v0.2.0`（注意两点：CHANGELOG 必须先有该版本章节，否则 release 流水线会拒绝发布；release 流水线会向 Gate 查验**同一个 commit** 的结论，没有 push 触发的 Gate 运行记录、或结论不是 success，都会直接拒绝发布并报错）。
 2. `.github/workflows/release.yml` 自动跨平台构建 → 打包 `.tar.gz`/`.zip` → 生成 `checksums.txt` → 发布 GitHub Release。
 3. 预发布（带连字符的标签，如 `v0.0.9-beta`、`v0.0.8-alpha`、`v1.0.0-rc1`）会自动标记为 **pre-release**：它不会成为仓库的 Latest，`releases/latest` 仍指向最后一个稳定版，一键安装脚本也只装稳定版；同时**不会**同步 Homebrew tap。
 4. 落地后可用：

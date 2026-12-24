@@ -17,7 +17,7 @@ expensive to notice in production.
   3. SEO declarations: one canonical per page, matching og:url, no hreflang,
      structured data on the landing page only.
   4. Content stays in step with the repository: version literals agree with the
-     newest CHANGELOG heading, changelog.html lists every 0.1.x release,
+     newest CHANGELOG heading, changelog.html lists every 0.1.x and 0.2.x release,
      download.html lists every release target, and the capability / security /
      FAQ / community pages keep their item counts above the floor that makes
      them worth a standalone URL.
@@ -303,12 +303,15 @@ future = sorted(v for v in all_versions if semver(v) > semver(latest)) if latest
 check('no version literal newer than the newest release', not future,
       'unexpected: ' + ', '.join(future))
 
-md_releases = {v for v in re.findall(r'^## \[(\d+\.\d+\.\d+)\]', changelog, re.M)
-               if v.startswith('0.1.')}
+md_01_releases = {v for v in re.findall(r'^## \[(\d+\.\d+\.\d+)\]', changelog, re.M)
+                  if v.startswith('0.1.')}
+md_02_releases = {v for v in re.findall(r'^## \[(\d+\.\d+\.\d+)\]', changelog, re.M)
+                  if v.startswith('0.2.')}
+md_releases = md_01_releases | md_02_releases
 site_releases = set(re.findall(r'class="pg-release-ver">v(\d+\.\d+\.\d+)<',
                                pages['changelog.html']))
-check('changelog.html lists every 0.1.x release in CHANGELOG.md',
-      bool(md_releases) and site_releases == md_releases,
+check('changelog.html lists every 0.1.x and 0.2.x release in CHANGELOG.md',
+      bool(md_01_releases) and bool(md_02_releases) and site_releases == md_releases,
       f'site={sorted(site_releases)} changelog={sorted(md_releases)}')
 
 # Keep the development summary in step with the canonical changelog as a
@@ -348,13 +351,14 @@ check('security.html states all five deployment red lines', redlines == 5,
 faq_items = len(re.findall(r'<details class="pg-faq">', pages['faq.html']))
 check('faq.html carries all 30 questions', faq_items == 30, f'found {faq_items}')
 # The landing page's site-map cards restate two counts that actually live on
-# other pages: the 0.1.x release list and the FAQ. Editing only the target
-# page leaves the hub card claiming a stale number, which no other check sees
-# (the release card read "five" while changelog.html listed eight). Pin the
-# restatements to the facts derived above.
+# other pages: the 0.1.x and 0.2.x release list and the FAQ. Editing only the
+# target page leaves the hub card claiming a stale number, which no other check
+# sees (the release card read "five" while changelog.html listed eight). Pin
+# the restatements to the facts derived above.
 hub = pages['index.html']
-check('the hub release card restates the real 0.1.x release count',
-      f'0.1.x {len(md_releases)} 个版本' in hub, f'releases={len(md_releases)}')
+check('the hub release card restates the real 0.1.x and 0.2.x release count',
+      f'0.1.x 与 0.2.x 共 {len(md_releases)} 个版本' in hub,
+      f'0.1.x={len(md_01_releases)} 0.2.x={len(md_02_releases)} total={len(md_releases)}')
 check('the hub FAQ card restates the real FAQ count',
       f'{faq_items} 个高频问题' in hub, f'faq={faq_items}')
 adapter_rows = re.findall(r'<code>([a-z_]+\.py)</code>', pages['docs.html'])

@@ -372,7 +372,7 @@ if ($Version -eq "latest") {
         }
         if ($tag -and $tag -match '/tag/(v?[0-9][^/?#]*)') { $tag = $Matches[1] } else { $tag = $null }
     }
-    if (-not $tag) { Fail "Unable to resolve the latest release (network/API issue? Pin it: -Version 0.0.10)" }
+    if (-not $tag) { Fail "Unable to resolve the latest release (network/API issue? Pin it: -Version 0.2.0)" }
     $Version = $tag.TrimStart("v")
     Info "Latest version: v$Version"
 } else {
@@ -465,7 +465,26 @@ try {
     }
 
     New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
-    Copy-Item -Path (Join-Path $root "*") -Destination $Prefix -Recurse -Force
+    $oldExe = "$Exe.old"
+    $movedOld = $false
+    try {
+        if (Test-Path $oldExe) {
+            Remove-Item -Force $oldExe -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $Exe) {
+            Move-Item -Path $Exe -Destination $oldExe -Force
+            $movedOld = $true
+        }
+        Copy-Item -Path (Join-Path $root "*") -Destination $Prefix -Recurse -Force
+    } catch {
+        if ($movedOld -and (Test-Path $oldExe) -and -not (Test-Path $Exe)) {
+            Move-Item -Path $oldExe -Destination $Exe -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if ($movedOld -and (Test-Path $oldExe)) {
+        Remove-Item -Force $oldExe -ErrorAction SilentlyContinue
+    }
 
     if (-not (Test-Path $Exe)) {
         Fail "Release archive is missing $Exe"
@@ -554,6 +573,16 @@ function Register-AutoStart {
         Warn "Register it manually: schtasks /Create /TN OpenPandaNode /SC ONLOGON /RL LIMITED /TR '$tr' /F"
         return
     }
+    # One auto-start per name: deploy/windows/openpanda.iss removes the
+    # scheduled task when enabling its Run entry; mirror that here so switching
+    # from the Inno Setup installer to install.ps1 does not start two daemons.
+    try {
+        $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (Get-ItemProperty -Path $runKeyPath -Name "OpenPandaNode" -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -Path $runKeyPath -Name "OpenPandaNode" -ErrorAction SilentlyContinue
+            Info "Removed conflicting HKCU Run entry OpenPandaNode"
+        }
+    } catch {}
     Ok "Registered logon task OpenPandaNode. Remove with: schtasks /Delete /TN OpenPandaNode /F"
     if (-not $hasConfig) {
         Warn "No config exists yet. Run 'panda init' before starting the daemon."

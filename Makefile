@@ -41,7 +41,7 @@ NPM_INSTALL ?= npm ci --no-fund --no-audit
 
 .PHONY: all build web web-test web-gate build-webui build-darwin-amd64 build-darwin-arm64 build-linux-arm64 build-linux-amd64 build-windows-amd64 build-windows-arm64 \
         release-darwin-amd64 release-darwin-arm64 release-linux-arm64 release-linux-amd64 release-windows-amd64 release-windows-arm64 \
-        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local package-macos-app notarize-macos package-windows-installer
+        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check repo-checks site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local package-macos-app notarize-macos package-windows-installer
 
 all: build
 
@@ -173,8 +173,32 @@ package:
 # print what they skipped when OPENPANDA_CODESIGN_IDENTITY /
 # OPENPANDA_NOTARY_PROFILE are not set; they never read a credential from the
 # repository.
-package-macos-app: build
-	./scripts/build-macos-app.sh $(VERSION)
+package-macos-app: fmt-check vet
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "package-macos-app: macOS only" >&2; exit 1; \
+	fi; \
+	bin="$${OPENPANDA_APP_BINARY:-}"; \
+	if [ -z "$$bin" ]; then \
+		case "$$(uname -m)" in \
+			arm64) arch=arm64 ;; \
+			x86_64) arch=amd64 ;; \
+			*) echo "package-macos-app: unsupported architecture: $$(uname -m)" >&2; exit 1 ;; \
+		esac; \
+		ldflags="-s -w -X github.com/Xustalis/OpenPanda/internal/version.Version=$(VERSION) -X github.com/Xustalis/OpenPanda/internal/version.Provenance=release"; \
+		pubkey=""; \
+		if [ -n "$${OPENPANDA_RELEASE_KEY:-}" ]; then \
+			pubkey=$$($(GO) run ./scripts/sign-release -pub) || exit 1; \
+		elif [ -n "$${OPENPANDA_RELEASE_PUBKEY:-}" ]; then \
+			pubkey="$$OPENPANDA_RELEASE_PUBKEY"; \
+		fi; \
+		if [ -n "$$pubkey" ]; then \
+			ldflags="$$ldflags -X github.com/Xustalis/OpenPanda/internal/version.ReleasePubKey=$$pubkey"; \
+		fi; \
+		mkdir -p dist; \
+		bin="dist/panda-$(VERSION)-darwin-$$arch"; \
+		GOOS=darwin GOARCH="$$arch" $(GO) build -ldflags "$$ldflags" -o "$$bin" ./cmd/panda || exit 1; \
+	fi; \
+	OPENPANDA_APP_BINARY="$$bin" ./scripts/build-macos-app.sh $(VERSION)
 
 notarize-macos: package-macos-app
 	@if [ -n "$$OPENPANDA_NOTARY_PROFILE" ]; then \
@@ -307,6 +331,12 @@ fmt-check:
 		echo "gofmt needed:"; echo "$$unformatted"; exit 1; \
 	fi
 
+# Repository hygiene checks mirrored from gate.yml's lint job.
+repo-checks:
+	$(GO) mod tidy -diff
+	sh scripts/check-docs.sh
+	sh scripts/check-actions-pinned.sh
+
 # The marketing site has no build step: Pages publishes site/ verbatim. This is
 # the publish gate in .github/workflows/pages.yml and the local equivalent. It
 # stays out of `gate`, which is a Go-only pipeline by design.
@@ -372,11 +402,11 @@ race-dirsync:
 # ============================================================================
 gate: fmt-check vet staticcheck vuln build build-variants eval-assistant test race-focused
 
-# gate-all is gate + the web pipeline (one install, then typecheck + ui build +
-# web tests) + the TUI pty check. CI runs these as separate jobs (see
-# .github/workflows/gate.yml); gate-all is the local equivalent for a pre-merge
-# pass.
-gate-all: gate web-gate tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
+# gate-all is gate + repo-checks + the web pipeline (one install, then
+# typecheck + ui build + web tests) + the TUI pty checks. CI runs these as
+# separate jobs (see .github/workflows/gate.yml); gate-all is the local
+# equivalent for a pre-merge pass.
+gate-all: gate repo-checks web-gate tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
 
 # Regenerate the PWA icon set (webui/app/public/icons/) from the stdlib-only generator.
 icons:
