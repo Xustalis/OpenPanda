@@ -14,6 +14,7 @@ v0.2.0「Cynosure」的发布日期为 2026-12-25，最低工具链为 Go 1.26.1
 | `scripts/test-installers.sh` 断言未加引号的 systemd `ExecStart` | 与 `scripts/install.sh` 中 `systemd_quote` 产出的引号格式不一致，已对齐并覆盖 Ubuntu CI（`88e7e717`） |
 | `TestAcceptMirrors*` 等测试在 `startPair` 建连后再播种任务对 | 对端重连对账 goroutine 抢先回推判决导致 `UNIQUE constraint failed`；已改为先播种任务再建连 |
 | Windows 下 POSIX 权限位 / shell stub 测试与 `file:///C:/...` 断言 | 补齐 `relay_defaults_test.go`、`v020_migration_test.go`、`web_research_test.go`、`caldav_test.go` 的平台跳过或条件断言，并修正 `pdf_test.go` 对 RFC 8089 前导 `/` 的预期（`88e7e717`、`954ad2b9`） |
+| Inno Setup 6.7.1 未自带 `Languages\ChineseSimplified.isl` | Windows 安装器打包在发布流水线中中止；已改为 `#ifdef HaveChineseSimplified` 条件引入，仅在检测到该语言包时启用中文向导，否则使用内置 `Default.isl` 英文向导（同时为 `openpanda.iss` 补充 UTF-8 BOM 防乱码） |
 
 ## 升级说明与兼容性
 
