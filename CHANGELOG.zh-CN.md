@@ -40,6 +40,11 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
+### Fixed
+- **日历：ICS 的 TZID/浮时/全天时间被当作 UTC 解析。** `parseICSTime` 把所有值交给 `time.Parse`（默认 UTC），且 `ParseICS` 丢弃 `TZID` 参数——`TZID=America/New_York` 的 09:00 事件变成 UTC 09:00；全天 `DTSTART;VALUE=DATE` 落在 UTC 零点，在负偏移主机上会把 `FindFreeSlots` 的忙碌块错放到前一天。现在 TZID、浮时与全天值都在日历所属时区解析（`ParseICSInLocation`，默认主机时区）；无法解析的 TZID 回退到该时区而不是丢弃事件；嵌入 `time/tzdata` 使静态二进制也能解析时区；全天事件在 `FindFreeSlots` 中遮挡整天（RFC 5545 §3.6.1）而不只是第一个小时。
+
+- **日历：ICS 文本反转义损坏字面反斜杠。** `unescapeICSText` 先替换 `\n` 再折叠 `\\`，转义过的 Windows 路径 `C:\\new` 会变成 `C:<LF>ew`，且转义/反转义不再互逆。现在按 RFC 5545 §3.3.11 的单遍从左到右处理。
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 记忆、自主工作与活人感伙伴版本——代号 **Cynosure**：带来源门禁的策展记忆分层、混合检索、分级自主工作（默认 `tempo: light`，显式 `off` 保证 0 后台 Token）、因果日历束、活人感伙伴在场、朋友圈与跨节点群聊、智能升级深度召回、安全与平台加固，以及 schema V105。

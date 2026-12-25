@@ -46,6 +46,11 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Fixed
+- **Calendar: ICS TZID/floating/all-day times were parsed as UTC.** `parseICSTime` ran every value through `time.Parse`, whose default zone is UTC, and `ParseICS` discarded the `TZID` parameter — a 09:00 `TZID=America/New_York` event surfaced as 09:00 UTC, and an all-day `DTSTART;VALUE=DATE` landed at UTC midnight, which on negative-offset hosts placed the busy block on the previous day in `FindFreeSlots`. TZID-qualified, floating and all-day values now parse in the feed's zone (`ParseICSInLocation`, default the host zone), an unresolvable TZID falls back to that zone instead of dropping the event, `time/tzdata` is embedded so static binaries resolve zones, and an all-day event blocks its whole day in `FindFreeSlots` (RFC 5545 §3.6.1) rather than its first hour.
+
+- **Calendar: ICS text unescaping corrupted literal backslashes.** `unescapeICSText` replaced `\n` before collapsing `\\`, so an escaped Windows path `C:\\new` became `C:<LF>ew` and the escape/unescape pair was not an inverse. It is now the RFC 5545 §3.3.11 single left-to-right pass.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 The memory, autonomy and living-partner release — codename **Cynosure**: curated memory tiers with origin gating, hybrid retrieval, tiered autonomous work (`tempo: light` default, explicit `off` for zero background work), causal calendar bundles, living-partner presence, peer circle and group chat, intelligence upgrade deep recall, security and platform hardening, and schema V105.

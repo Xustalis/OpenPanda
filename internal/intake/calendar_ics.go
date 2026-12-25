@@ -12,6 +12,12 @@ import (
 	"strings"
 	"time"
 
+	// Embedded tz database: time.LoadLocation resolves through $GOROOT/lib/
+	// time or the system zoneinfo, and a static binary on a bare host has
+	// neither — TZID-qualified DTSTARTs would then always take the fallback
+	// zone. ~450KB once, per RFC 5545 calendar correctness on such hosts.
+	_ "time/tzdata"
+
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
@@ -35,6 +41,14 @@ type TimeSlot struct {
 // ParseICS parses a standard RFC 5545 iCalendar (ICS) payload into CalendarEvents
 // using pure Go stdlib with zero CGO or external dependencies.
 func ParseICS(raw string) []CalendarEvent {
+	return ParseICSInLocation(raw, time.Local)
+}
+
+// ParseICSInLocation is ParseICS with an explicit zone for the feed's local
+// times: TZID-qualified and floating DATE-TIME values, and all-day DATEs, are
+// interpreted there instead of UTC (RFC 5545 §3.3.4/§3.3.5). Callers that know
+// the feed's zone pass it; the default is the host's local zone.
+func ParseICSInLocation(raw string, loc *time.Location) []CalendarEvent {
 	// Unfold RFC 5545 folded lines (CRLF/LF followed by space or tab).
 	raw = strings.ReplaceAll(raw, "\r\n ", "")
 	raw = strings.ReplaceAll(raw, "\r\n\t", "")
@@ -65,8 +79,22 @@ func ParseICS(raw string) []CalendarEvent {
 		}
 		key := strings.ToUpper(line[:colon])
 		val := strings.TrimSpace(line[colon+1:])
+		tzid := ""
 		if semi := strings.IndexByte(key, ';'); semi != -1 {
+			// RFC 5545 params are semicolon-separated KEY=VALUE pairs; the TZID
+			// value may itself contain no colon unquoted, so the first-colon
+			// split above already kept this intact for the common
+			// DTSTART;TZID=Area/City form. Quoted param values containing a
+			// colon are an edge this parser still does not split correctly —
+			// the value before the colon then fails to parse and the property
+			// is skipped, which is the pre-existing behavior for such lines.
+			params := line[:colon][semi+1:]
 			key = key[:semi]
+			for _, p := range strings.Split(params, ";") {
+				if kv := strings.SplitN(p, "=", 2); len(kv) == 2 && strings.EqualFold(strings.Trim(kv[0], `"`), "TZID") {
+					tzid = strings.Trim(kv[1], `"`)
+				}
+			}
 		}
 		switch key {
 		case "UID":
@@ -78,11 +106,11 @@ func ParseICS(raw string) []CalendarEvent {
 		case "LOCATION":
 			cur.Location = unescapeICSText(val)
 		case "DTSTART":
-			if ts, ok := parseICSTime(val); ok {
+			if ts, ok := parseICSTimeIn(val, tzid, loc); ok {
 				cur.Start = ts
 			}
 		case "DTEND":
-			if ts, ok := parseICSTime(val); ok {
+			if ts, ok := parseICSTimeIn(val, tzid, loc); ok {
 				cur.End = ts
 			}
 		}
@@ -113,14 +141,25 @@ func CalendarEventsToSignals(events []CalendarEvent, now time.Time) []SensorySig
 	return out
 }
 
-func parseICSTime(v string) (time.Time, bool) {
-	layouts := []string{
-		"20060102T150405Z",
-		"20060102T150405",
-		"20060102",
+// parseICSTimeIn parses one RFC 5545 §3.3.5 DATE-TIME (or §3.3.4 DATE) value.
+// A trailing Z is UTC. Otherwise the time is interpreted in tz when the
+// property carried a TZID the loader can resolve, and in loc (the feed's
+// zone) for floating values and all-day DATEs — never in UTC, which shifted
+// every downstream instant (DueAt, FindFreeSlots day placement) by the zone
+// offset. An unresolvable TZID falls back to loc rather than failing the
+// property: a wrong-but-local instant beats dropping the event.
+func parseICSTimeIn(v, tzid string, loc *time.Location) (time.Time, bool) {
+	zone := loc
+	if tzid != "" {
+		if z, err := time.LoadLocation(tzid); err == nil {
+			zone = z
+		}
 	}
-	for _, layout := range layouts {
-		if ts, err := time.Parse(layout, v); err == nil {
+	if ts, err := time.Parse("20060102T150405Z", v); err == nil {
+		return ts.UTC(), true
+	}
+	for _, layout := range []string{"20060102T150405", "20060102"} {
+		if ts, err := time.ParseInLocation(layout, v, zone); err == nil {
 			return ts, true
 		}
 	}
@@ -217,7 +256,15 @@ func FindFreeSlots(day time.Time, events []CalendarEvent, startHour, endHour, mi
 		es := ev.Start.In(loc)
 		ee := ev.End.In(loc)
 		if ev.End.IsZero() || !ee.After(es) {
-			ee = es.Add(time.Hour)
+			// RFC 5545 §3.6.1: a DATE-valued DTSTART (all-day) has no DTEND
+			// and occupies the whole day — midnight at the window's zone marks
+			// that. Everything else defaults to one hour of busy time.
+			allDay := es.Hour() == 0 && es.Minute() == 0 && ev.End.IsZero()
+			if allDay {
+				ee = time.Date(es.Year(), es.Month(), es.Day(), 24, 0, 0, 0, loc)
+			} else {
+				ee = es.Add(time.Hour)
+			}
 		}
 		if !ee.After(winStart) || !es.Before(winEnd) {
 			continue
@@ -277,9 +324,35 @@ func escapeICSText(s string) string {
 }
 
 func unescapeICSText(s string) string {
-	s = strings.ReplaceAll(s, `\n`, "\n")
-	s = strings.ReplaceAll(s, `\,`, ",")
-	s = strings.ReplaceAll(s, `\;`, ";")
-	s = strings.ReplaceAll(s, `\\`, `\`)
-	return strings.TrimSpace(s)
+	// RFC 5545 §3.3.11 is a single left-to-right pass: \\ collapses first,
+	// then \n \, \;. The previous order (\n before \\) corrupted any text
+	// containing a literal backslash before n/,/; — "C:\\new" (an escaped
+	// Windows path) became "C:<LF>ew" because its \n substring was consumed
+	// as a line break before the \\ collapse could protect it, and the
+	// escape/unescape pair was no longer an inverse.
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch s[i+1] {
+		case '\\':
+			b.WriteByte('\\')
+			i++
+		case 'n', 'N':
+			b.WriteByte('\n')
+			i++
+		case ',':
+			b.WriteByte(',')
+			i++
+		case ';':
+			b.WriteByte(';')
+			i++
+		default:
+			b.WriteByte('\\')
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

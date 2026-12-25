@@ -40,6 +40,11 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Corregido
+- **Calendario: las horas ICS con TZID, flotantes y de día completo se interpretaban como UTC.** `parseICSTime` pasaba todos los valores por `time.Parse` (zona por defecto UTC) y `ParseICS` descartaba el parámetro `TZID`: un evento a las 09:00 con `TZID=America/New_York` aparecía como 09:00 UTC, y un `DTSTART;VALUE=DATE` de día completo caía en la medianoche UTC, lo que en hosts con offset negativo colocaba el bloque ocupado de `FindFreeSlots` en el día anterior. Los valores con TZID, flotantes y de día completo se interpretan ahora en la zona del calendario (`ParseICSInLocation`, por defecto la del host); un TZID no resoluble recurre a esa zona en lugar de descartar el evento; se incrusta `time/tzdata` para que los binarios estáticos resuelvan zonas; y un evento de día completo bloquea el día entero en `FindFreeSlots` (RFC 5545 §3.6.1), no solo su primera hora.
+
+- **Calendario: la desescapado de texto ICS corrompía barras invertidas literales.** `unescapeICSText` reemplazaba `\n` antes de colapsar `\\`, así que la ruta Windows escapada `C:\\new` se convertía en `C:<LF>ew` y escapar/desescapar ya no eran inversos. Ahora aplica la única pasada de izquierda a derecha de RFC 5545 §3.3.11.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 La versión de memoria, trabajo autónomo y compañero vivo — nombre en clave **Cynosure**: niveles de memoria curada con compuerta de origen, recuperación híbrida, trabajo autónomo escalonado (`tempo: light` por defecto, `off` explícito para cero tokens en segundo plano), grupos de calendario causal, presencia del compañero vivo, círculo de pares y chat grupal, recuperación profunda de la mejora de inteligencia, endurecimiento de seguridad y plataforma, y esquema V105.
