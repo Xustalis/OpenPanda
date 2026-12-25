@@ -69,6 +69,10 @@ type Host struct {
 	once    sync.Once
 }
 
+// hostShutdownGrace bounds the graceful half of ServeHost's teardown before
+// srv.Close() forces any remaining conns shut.
+const hostShutdownGrace = 2 * time.Second
+
 // ServeHost runs until ctx is canceled, the host is closed by a `close` op,
 // or it has been idle for the configured period.
 func ServeHost(ctx context.Context, o HostOptions) error {
@@ -143,9 +147,18 @@ func ServeHost(ctx context.Context, o HostOptions) error {
 	case <-ctx.Done():
 	case <-h.shut:
 	}
-	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Give in-flight requests a short grace period, then force it. A
+	// keep-alive client that dialed but has not sent a request yet parks the
+	// conn in StateNew, and net/http's quiescence poll deliberately leaves
+	// fresh StateNew conns alone for 5 seconds (Issue 22682 slow-client
+	// grace) — waiting that out here stalled host exit, and the idle-exit
+	// test's own deadline, on roughly every tenth ping. Two seconds bounds
+	// the wait; Close reaps whatever is still parked.
+	sctx, cancel := context.WithTimeout(context.Background(), hostShutdownGrace)
 	defer cancel()
-	_ = srv.Shutdown(sctx)
+	if err := srv.Shutdown(sctx); err != nil {
+		_ = srv.Close()
+	}
 	return nil
 }
 
