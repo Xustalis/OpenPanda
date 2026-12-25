@@ -46,6 +46,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Fixed
+- **Scheduler: DTN custody no longer flaps between equal-cost relays.** `ContactNextHop`'s earliest-arrival scan had no tie-break, while the three sibling Dijkstra loops in `route.go` deliberately take the lowest node id on equal cost (map iteration order is random, and outbox/DTN re-evaluate the choice fresh on every flush or retry). A bundle with two equal-earliest relays alternated custody between them across attempts. The contact scan now applies the same rule, verified by a 500-run test that failed with a b/z split before the fix.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 The memory, autonomy and living-partner release — codename **Cynosure**: curated memory tiers with origin gating, hybrid retrieval, tiered autonomous work (`tempo: light` default, explicit `off` for zero background work), causal calendar bundles, living-partner presence, peer circle and group chat, intelligence upgrade deep recall, security and platform hardening, and schema V105.

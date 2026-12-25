@@ -40,6 +40,9 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
+### Fixed
+- **Scheduler：DTN 保管权不再在等代价中继之间摆动。** `ContactNextHop` 的最早到达扫描没有并列裁决，而 `route.go` 里三个同类 Dijkstra 循环都刻意在等代价时取最小节点 id（map 遍历顺序随机，且 outbox/DTN 每次 flush 或重试都会重新计算）。拥有两条等最早到达路径的 bundle 会在多次尝试间来回换中继。联系扫描现在采用相同规则，并由 500 次运行的测试验证（修复前该测试以 b/z 分裂失败）。
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 记忆、自主工作与活人感伙伴版本——代号 **Cynosure**：带来源门禁的策展记忆分层、混合检索、分级自主工作（默认 `tempo: light`，显式 `off` 保证 0 后台 Token）、因果日历束、活人感伙伴在场、朋友圈与跨节点群聊、智能升级深度召回、安全与平台加固，以及 schema V105。
