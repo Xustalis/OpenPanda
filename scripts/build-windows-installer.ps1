@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # Build the OpenPanda Windows installer: an Inno Setup package around the
 # release .exe, the adapters, the drivers and the voice scripts.
 #
@@ -82,7 +82,16 @@ try {
 
   $dist = Join-Path $repo 'dist'
   $iss = Join-Path $repo 'deploy\windows\openpanda.iss'
-  & $iscc "/DSourceDir=$stage" "/DMyVersion=$Version" "/DMyArch=$Arch" "/O$dist" $iss
+  $isccArgs = @("/DSourceDir=$stage", "/DMyVersion=$Version", "/DMyArch=$Arch", "/O$dist")
+  $isccDir = Split-Path -Parent $iscc
+  $zhIsl = if ($isccDir) { Join-Path $isccDir 'Languages\ChineseSimplified.isl' } else { '' }
+  if ($zhIsl -and (Test-Path -LiteralPath $zhIsl)) {
+    $isccArgs += '/DHaveChineseSimplified=1'
+  } else {
+    Write-Host "build-windows-installer: ChineseSimplified.isl not bundled — using English wizard"
+  }
+  $isccArgs += $iss
+  & $iscc @isccArgs
   if ($LASTEXITCODE -ne 0) {
     Write-Error "build-windows-installer: ISCC failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE

@@ -14,6 +14,7 @@ v0.2.0 “Cynosure” is dated 2026-12-25, raises the toolchain floor to Go 1.26
 | `scripts/test-installers.sh` grepped for an unquoted systemd `ExecStart` path | Aligned the assertion with the quoted path produced by `systemd_quote` in `scripts/install.sh`; verified green on Ubuntu CI (`88e7e717`) |
 | `TestAcceptMirrors*` and isolated approval tests seeded tasks after `startPair` | Reconnect verdict reconciliation could push the task row before the second store insert, hitting `UNIQUE constraint failed`. Tests now seed both rows before `startPair` |
 | Windows POSIX-mode / shell-stub tests and `file:///C:/...` assertion | Added Windows skips or guards to `relay_defaults_test.go`, `v020_migration_test.go`, `web_research_test.go` and `caldav_test.go`, and updated `pdf_test.go` for the RFC 8089 leading `/` (`88e7e717`, `954ad2b9`) |
+| Inno Setup 6.7.1 does not bundle `Languages\ChineseSimplified.isl` | Windows installer compilation aborted in release CI. Guarded the entry behind `#ifdef HaveChineseSimplified` so builds use `ChineseSimplified.isl` when installed and fall back to built-in `Default.isl` otherwise (with UTF-8 BOM on `openpanda.iss`) |
 
 ## Upgrade notes and compatibility
 
