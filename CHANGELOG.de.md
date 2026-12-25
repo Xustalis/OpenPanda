@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Behoben
+- **Scheduler: DTN-Verwahrung schwankt nicht mehr zwischen gleichwertigen Relays.** Der früheste-Ankunft-Scan von `ContactNextHop` hatte kein Tie-Break, während die drei Dijkstra-Schleifen in `route.go` bei Gleichstand bewusst die kleinste Knoten-ID nehmen (die Map-Iterationsreihenfolge ist zufällig, und outbox/DTN bewerten die Wahl bei jedem Flush oder Retry neu). Ein Bundle mit zwei gleich frühen Relays hat die Verwahrung zwischen Versuchen hin und her gereicht. Der Kontakt-Scan wendet jetzt dieselbe Regel an, verifiziert durch einen Test mit 500 Läufen, der vor der Korrektur mit b/z-Split scheiterte.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 Das Release für Speicher, autonomes Arbeiten und lebendigen Partner — Codename **Cynosure**: kuratierte Speicherebenen mit Herkunfts-Gate, hybride Suche, gestuftes autonomes Arbeiten (Standard `tempo: light`, explizites `off` für null Hintergrund-Tokens), kausale Kalenderbündel, lebendige Partnerpräsenz, Peer-Kreis und Gruppenchat, Tiefensuche des Intelligenz-Upgrades, Sicherheits- und Plattformhärtung sowie Schema V105.

@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Corregido
+- **Scheduler: la custodia DTN ya no oscila entre relés de igual coste.** El barrido de llegada más temprana de `ContactNextHop` no tenía desempate, mientras que los tres bucles Dijkstra hermanos de `route.go` toman deliberadamente el id de nodo más bajo en caso de empate (el orden de iteración del map es aleatorio, y outbox/DTN recalculan la elección en cada flush o reintento). Un bundle con dos relés de llegada igual de temprana alternaba la custodia entre ellos entre intentos. El barrido de contactos aplica ahora la misma regla, verificado con una prueba de 500 ejecuciones que fallaba con reparto b/z antes del arreglo.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 La versión de memoria, trabajo autónomo y compañero vivo — nombre en clave **Cynosure**: niveles de memoria curada con compuerta de origen, recuperación híbrida, trabajo autónomo escalonado (`tempo: light` por defecto, `off` explícito para cero tokens en segundo plano), grupos de calendario causal, presencia del compañero vivo, círculo de pares y chat grupal, recuperación profunda de la mejora de inteligencia, endurecimiento de seguridad y plataforma, y esquema V105.
