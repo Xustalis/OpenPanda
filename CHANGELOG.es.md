@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Corregido
+- **La salida del host del navegador se atascaba cinco segundos en una de cada diez detenciones.** `ServeHost` daba a `srv.Shutdown` un contexto de cinco segundos, pero un cliente keep-alive que marcaba sin haber enviado aún una petición dejaba su conexión en `StateNew`, y el sondeo de quietud de net/http deja pasar deliberadamente cinco segundos sin tocar conexiones `StateNew` recientes (gracia para clientes lentos del problema 22682 de Go). Así Shutdown agotaba siempre su ventana completa. Ahora la parte graceful se limita a dos segundos y `srv.Close` recoge lo que siga aparcado: la salida del host no arrastra una cola de cinco segundos.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 La versión de memoria, trabajo autónomo y compañero vivo — nombre en clave **Cynosure**: niveles de memoria curada con compuerta de origen, recuperación híbrida, trabajo autónomo escalonado (`tempo: light` por defecto, `off` explícito para cero tokens en segundo plano), grupos de calendario causal, presencia del compañero vivo, círculo de pares y chat grupal, recuperación profunda de la mejora de inteligencia, endurecimiento de seguridad y plataforma, y esquema V105.

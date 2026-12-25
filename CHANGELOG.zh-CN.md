@@ -40,6 +40,9 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
+### 修正
+- **浏览器主机退出在约十分之一的关闭中卡满五秒。** `ServeHost` 给 `srv.Shutdown` 五秒的 context，但一个已拨号却还没发请求的 keep-alive 客户端会把连接停在 `StateNew`，而 net/http 的静默轮询刻意放过新鲜的 `StateNew` 连接五秒（Go issue 22682 的慢客户端宽限）。于是 Shutdown 在这种情况下总是跑满整个窗口。现在优雅关闭部分以两秒为限，仍停着的连接由 `srv.Close` 收割，主机退出不再拖五秒尾巴。
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 记忆、自主工作与活人感伙伴版本——代号 **Cynosure**：带来源门禁的策展记忆分层、混合检索、分级自主工作（默认 `tempo: light`，显式 `off` 保证 0 后台 Token）、因果日历束、活人感伙伴在场、朋友圈与跨节点群聊、智能升级深度召回、安全与平台加固，以及 schema V105。

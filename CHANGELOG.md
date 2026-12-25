@@ -46,6 +46,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Fixed
+- **Browser host exit stalled for five seconds on roughly every tenth shutdown.** `ServeHost` gave `srv.Shutdown` a five-second context, but a keep-alive client that dialed without yet sending a request parks its connection in `StateNew`, and net/http's quiescence poll deliberately leaves fresh `StateNew` connections alone for five seconds (Go issue 22682 slow-client grace). Shutdown therefore always ran its full window when that happened. The graceful half is now bounded at two seconds and `srv.Close` reaps whatever is still parked, so host exit has no five-second tail.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 The memory, autonomy and living-partner release — codename **Cynosure**: curated memory tiers with origin gating, hybrid retrieval, tiered autonomous work (`tempo: light` default, explicit `off` for zero background work), causal calendar bundles, living-partner presence, peer circle and group chat, intelligence upgrade deep recall, security and platform hardening, and schema V105.

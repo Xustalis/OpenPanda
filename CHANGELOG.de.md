@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Behoben
+- **Das Beenden des Browser-Hosts blieb bei etwa jedem zehnten Herunterfahren fünf Sekunden hängen.** `ServeHost` gab `srv.Shutdown` einen Fünf-Sekunden-Kontext, aber ein Keep-alive-Client, der gewählt hatte, ohne bereits eine Anfrage zu senden, ließ seine Verbindung in `StateNew` stehen, und net/http ruft frische `StateNew`-Verbindungen bewusst fünf Sekunden nicht ab (Gnadenfrist für langsame Clients aus Go-Issue 22682). Shutdown lief dadurch immer über das volle Fenster. Die elegante Hälfte ist jetzt auf zwei Sekunden begrenzt, `srv.Close` räumt den Rest ab — das Beenden des Hosts hat keinen Fünf-Sekunden-Schwanz mehr.
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 Das Release für Speicher, autonomes Arbeiten und lebendigen Partner — Codename **Cynosure**: kuratierte Speicherebenen mit Herkunfts-Gate, hybride Suche, gestuftes autonomes Arbeiten (Standard `tempo: light`, explizites `off` für null Hintergrund-Tokens), kausale Kalenderbündel, lebendige Partnerpräsenz, Peer-Kreis und Gruppenchat, Tiefensuche des Intelligenz-Upgrades, Sicherheits- und Plattformhärtung sowie Schema V105.
