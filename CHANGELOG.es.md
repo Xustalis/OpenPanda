@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Corregido
+- **Web: la prueba de versión de la página de agentes ya no mata CLIs de `--version` con arranque lento.** Un agente sano cuyo `--version` arranca despacio (p. ej. la comprobación de actualizaciones de Hermes, ~15 s en el equipo del reportero) recibía un SIGKILL a los 5 s, se mostraba como `signal: killed` y ese veredicto quedaba en caché 5 minutos. Ahora la prueba dispone de 20 s; el timeout se informa como `version check timed out` y no se almacena en caché (la siguiente comprobación vuelve a preguntar al CLI), y un `WaitDelay` acota la espera de vaciado de tuberías para que un proceso hijo huérfano no retenga al llamante más allá del presupuesto. (Issue #213)
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 La versión de memoria, trabajo autónomo y compañero vivo — nombre en clave **Cynosure**: niveles de memoria curada con compuerta de origen, recuperación híbrida, trabajo autónomo escalonado (`tempo: light` por defecto, `off` explícito para cero tokens en segundo plano), grupos de calendario causal, presencia del compañero vivo, círculo de pares y chat grupal, recuperación profunda de la mejora de inteligencia, endurecimiento de seguridad y plataforma, y esquema V105.

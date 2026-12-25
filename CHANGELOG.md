@@ -46,6 +46,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Fixed
+- **web: the agents settings probe no longer kills slow `--version` CLIs.** A working agent whose `--version` cold-starts slowly (e.g. Hermes' update check, ~15s on the reporter's host) was SIGKILLed at 5s, reported as `signal: killed`, and had that verdict cached for 5 minutes. The probe budget is now 20s, a timeout is reported as `version check timed out` and is never cached (so the next check re-asks the CLI), and a `WaitDelay` bounds the pipe-drain wait so an orphaned probe child cannot hold the caller past the budget. (Issue #213)
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 The memory, autonomy and living-partner release — codename **Cynosure**: curated memory tiers with origin gating, hybrid retrieval, tiered autonomous work (`tempo: light` default, explicit `off` for zero background work), causal calendar bundles, living-partner presence, peer circle and group chat, intelligence upgrade deep recall, security and platform hardening, and schema V105.

@@ -5,6 +5,7 @@ package panel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -117,6 +118,25 @@ func (c *agentListCache) get(force bool, probe func() []agentJSON) []agentJSON {
 // shows up without a restart — and the explicit test button always bypasses it.
 const versionTTL = 5 * time.Minute
 
+// versionProbeTimeout bounds one `<cli> --version` run. 20s because the point
+// of the probe is to learn an agent's version, not to police its startup: a
+// Python-venv CLI doing an update check legitimately spends well over the old
+// 5s budget answering (issue #213 measured ~15s for a working hermes). Slow
+// answers now succeed instead of being reported — and cached — as
+// "signal: killed"; genuinely wedged CLIs still hit the ceiling and get a
+// timeout verdict instead of a kill signal (see probeVersion). A var, not a
+// const, so tests can shorten the ceiling instead of sleeping 20s.
+var versionProbeTimeout = 20 * time.Second
+
+// versionProbeWaitDelay bounds the pipe-drain wait after the probe process is
+// already gone. Some CLIs fork a child (an update checker, a daemon hand-off)
+// that inherits stdout/stderr; without the bound, Output blocks until that
+// grandchild exits — a probe killed at the deadline once held its caller for
+// the full lifetime of an orphaned `sleep`, long past the budget itself.
+// Two seconds of grace is ample for a version banner, so a wedged probe is
+// bounded near its budget instead of its budget plus one child lifetime.
+const versionProbeWaitDelay = 2 * time.Second
+
 // versionCache is keyed by resolved executable path, not by agent name: an
 // agent that was missing from PATH and has since been installed resolves to a
 // path it did not have before, which is a miss by construction. Failures are
@@ -137,9 +157,13 @@ type versionProbe struct {
 // force skips the read cache and always writes the result back, which is how
 // the explicit connectivity test refreshes the roster for the next open.
 //
-// The 5s ceiling is the reason for caching at all: a probe that hits it has
-// cost the caller five seconds to learn "this CLI does not answer", and the
-// roster is fetched by four views.
+// The probe budget is deliberately generous (20s): some CLIs answer --version
+// only after a slow cold start (a Python venv, an update check — Hermes took
+// ~15s on the reporter's host). A deadline there means "version unknown", not
+// "agent unusable": a banner that arrived before the deadline still counts as
+// an answer, and only a banner-less kill is reported — uncached — as a
+// timeout. The roster is fetched by four views, which is the reason for
+// caching at all.
 func probeVersion(path string, force bool) (string, error) {
 	if !force {
 		versionCacheMu.Lock()
@@ -149,12 +173,35 @@ func probeVersion(path string, force bool) (string, error) {
 			return cached.version, cached.err
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
 	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	// A killed probe's orphaned children can hold the output pipes open; the
+	// WaitDelay caps that drain wait so the budget above is the real ceiling
+	// (see versionProbeWaitDelay).
+	cmd.WaitDelay = versionProbeWaitDelay
 	// A --version banner goes to stderr for some CLIs, so both streams count as
 	// output; the error still decides whether the probe is reported as failed.
-	out, err := exec.CommandContext(ctx, path, "--version").Output()
+	out, err := cmd.Output()
 	line := firstLine(string(out))
+	if err != nil && ctx.Err() == context.DeadlineExceeded && line != "" {
+		// Our budget SIGKILLed the CLI after it answered — not an agent
+		// failure (issue #213). Output() returns the bytes the killed process
+		// had already written, so the probe's actual question was answered:
+		// cache the banner as a success. Surfacing the exec error instead
+		// would report a working agent as "signal: killed" — the exact bug.
+		versionCacheMu.Lock()
+		versionCache[path] = versionProbe{version: line, at: time.Now()}
+		versionCacheMu.Unlock()
+		return line, nil
+	}
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		// Killed before any answer: the verdict is genuinely "unknown".
+		// Reported as a timeout and deliberately not cached, so the next
+		// probe re-asks the CLI instead of repeating a verdict the probe
+		// never reached.
+		return "", fmt.Errorf("version check timed out after %s", versionProbeTimeout)
+	}
 	var exit *exec.ExitError
 	if line == "" && errors.As(err, &exit) {
 		// Some CLIs print the banner on stderr and exit non-zero; the roster

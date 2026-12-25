@@ -40,6 +40,9 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
+### Fixed
+- **Web：Agent 设置页的版本探针不再杀掉启动慢的 `--version` CLI。** 冷启动慢（如 Hermes 的更新检查，报告者主机上约 15 秒）的正常 Agent 原先在 5 秒时被 SIGKILL，报 `signal: killed`，且该结论被缓存 5 分钟。现在探针预算为 20 秒；超时报 `version check timed out` 且不写入缓存（下次检查会重新询问 CLI）；并加 `WaitDelay` 限制管道排空等待，使探针遗留的孤儿子进程无法把调用方拖过预算。（Issue #213）
+
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
 记忆、自主工作与活人感伙伴版本——代号 **Cynosure**：带来源门禁的策展记忆分层、混合检索、分级自主工作（默认 `tempo: light`，显式 `off` 保证 0 后台 Token）、因果日历束、活人感伙伴在场、朋友圈与跨节点群聊、智能升级深度召回、安全与平台加固，以及 schema V105。
