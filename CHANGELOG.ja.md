@@ -41,7 +41,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 ## [Unreleased]
 
 ### 修正
-- **ブラウザホストの終了が約10回に1回、5秒間停止していました。** `ServeHost` は `srv.Shutdown` に5秒の context を与えていましたが、ダイヤルしたもののまだリクエストを送っていない keep-alive クライアントは接続を `StateNew` のままにし、net/http の静穏ポーリングは新しい `StateNew` 接続を意図的に5秒間見逃します（Go issue 22682 のスロークライアント猶予）。そのため Shutdown は常に全窗口を使い切っていました。 graceful な部分は2秒で打ち切り、残った接続は `srv.Close` が回収するため、ホストの終了に5秒の尾は付かなくなりました。
+- **ブラウザホストの終了が約10回に1回、5秒間停止していました。** `ServeHost` は `srv.Shutdown` に5秒の context を与えていましたが、ダイヤルしたもののまだリクエストを送っていない keep-alive クライアントは接続を `StateNew` のままにし、net/http の静穏ポーリングは新しい `StateNew` 接続を意図的に5秒間見逃します（Go issue 22682 のスロークライアント猶予）。そのため Shutdown は常に全ウィンドウを使い切っていました。 graceful な部分は2秒で打ち切り、残った接続は `srv.Close` が回収するため、ホストの終了に5秒の尾は付かなくなりました。
 
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 

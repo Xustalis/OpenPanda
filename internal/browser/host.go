@@ -443,6 +443,10 @@ func (c *Client) healthy(ctx context.Context, base, token string) bool {
 	if err != nil {
 		return false
 	}
+	// Drain before closing: an undrained body makes net/http drop the
+	// keep-alive connection, so the /op call that follows dials a second one
+	// (and that half-open conn is exactly what parks the host in StateNew).
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
 }
