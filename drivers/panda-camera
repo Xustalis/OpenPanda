@@ -16,7 +16,9 @@ set -eu
 
 out=""
 device="0"
+device_set=0
 res="1280x720"
+res_set=0
 
 usage() {
     cat >&2 <<'EOF'
@@ -30,16 +32,28 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --out)    [ $# -ge 2 ] || { usage; exit 2; }; out="$2"; shift 2 ;;
-        --device) [ $# -ge 2 ] || { usage; exit 2; }; device="$2"; shift 2 ;;
-        --res)    [ $# -ge 2 ] || { usage; exit 2; }; res="$2"; shift 2 ;;
+        --device) [ $# -ge 2 ] || { usage; exit 2; }; device="$2"; device_set=1; shift 2 ;;
+        --res)    [ $# -ge 2 ] || { usage; exit 2; }; res="$2"; res_set=1; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
 done
 
+case "$res" in
+    *[!0-9x]*|""|x*|*x|*x*x*) echo "panda-camera: bad --res '$res' (want WxH)" >&2; exit 2 ;;
+    *x*) ;;
+    *) echo "panda-camera: bad --res '$res' (want WxH)" >&2; exit 2 ;;
+esac
+case "$device" in
+    -*|""|*..* ) echo "panda-camera: bad --device '$device'" >&2; exit 2 ;;
+esac
+
 if [ -z "$out" ]; then
     out="snap-$(date +%Y%m%d-%H%M%S).jpg"
 fi
+case "$out" in
+    -*) out="./$out" ;;
+esac
 
 os=$(uname -s 2>/dev/null || echo unknown)
 
@@ -53,8 +67,21 @@ if command -v fswebcam >/dev/null 2>&1; then
         echo "panda-camera: fswebcam capture failed" >&2; exit 1
     fi
 elif [ "$os" = "Darwin" ] && command -v imagesnap >/dev/null 2>&1; then
-    if ! imagesnap -w 1 "$out"; then
-        echo "panda-camera: imagesnap capture failed" >&2; exit 1
+    if [ "$device_set" -eq 1 ]; then
+        case "$device" in
+            *[!0-9]*)
+                if ! imagesnap -w 1 -d "$device" "$out"; then
+                    echo "panda-camera: imagesnap capture failed" >&2; exit 1
+                fi ;;
+            *)
+                if ! imagesnap -w 1 "$out"; then
+                    echo "panda-camera: imagesnap capture failed" >&2; exit 1
+                fi ;;
+        esac
+    else
+        if ! imagesnap -w 1 "$out"; then
+            echo "panda-camera: imagesnap capture failed" >&2; exit 1
+        fi
     fi
 elif command -v ffmpeg >/dev/null 2>&1; then
     # The device index stays a quoted argv element in both branches — an
@@ -62,10 +89,18 @@ elif command -v ffmpeg >/dev/null 2>&1; then
     # ffmpeg arguments.
     if [ "$os" = "Darwin" ]; then
         ok=0
-        ffmpeg -loglevel error -y -f avfoundation -framerate 30 -i "$device:none" -frames:v 1 "$out" || ok=$?
+        if [ "$res_set" -eq 1 ]; then
+            ffmpeg -loglevel error -y -f avfoundation -framerate 30 -video_size "$res" -i "$device:none" -frames:v 1 "$out" || ok=$?
+        else
+            ffmpeg -loglevel error -y -f avfoundation -framerate 30 -i "$device:none" -frames:v 1 "$out" || ok=$?
+        fi
     else
         ok=0
-        ffmpeg -loglevel error -y -f v4l2 -i "$vdev" -frames:v 1 "$out" || ok=$?
+        if [ "$res_set" -eq 1 ]; then
+            ffmpeg -loglevel error -y -f v4l2 -video_size "$res" -i "$vdev" -frames:v 1 "$out" || ok=$?
+        else
+            ffmpeg -loglevel error -y -f v4l2 -i "$vdev" -frames:v 1 "$out" || ok=$?
+        fi
     fi
     if [ "$ok" -ne 0 ]; then
         echo "panda-camera: ffmpeg capture failed" >&2; exit 1

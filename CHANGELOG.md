@@ -47,9 +47,26 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 ## [Unreleased]
 
 ### Fixed
+- **A model answer cut off mid-stream is no longer filed as a complete reply.** Every dialect now requires the provider's completion marker (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, a Gemini `finishReason`); a body that ends without one is reported as truncated instead of returning the half-written text as the assistant's whole answer. A drop that arrives after text was already streamed surfaces as a cut-off turn instead of being treated as a dead provider — no circuit-breaker cooldown, and no second full answer streamed into the same bubble through a fallback.
 - **Calendar: ICS TZID/floating/all-day times were parsed as UTC.** `parseICSTime` ran every value through `time.Parse`, whose default zone is UTC, and `ParseICS` discarded the `TZID` parameter — a 09:00 `TZID=America/New_York` event surfaced as 09:00 UTC, and an all-day `DTSTART;VALUE=DATE` landed at UTC midnight, which on negative-offset hosts placed the busy block on the previous day in `FindFreeSlots`. TZID-qualified, floating and all-day values now parse in the feed's zone (`ParseICSInLocation`, default the host zone), an unresolvable TZID falls back to that zone instead of dropping the event, `time/tzdata` is embedded (except in `-tags lite` builds) so static binaries resolve zones, and an all-day event blocks its whole day in `FindFreeSlots` (RFC 5545 §3.6.1) rather than its first hour.
-
 - **Calendar: ICS text unescaping corrupted literal backslashes.** `unescapeICSText` replaced `\n` before collapsing `\\`, so an escaped Windows path `C:\\new` became `C:<LF>ew` and the escape/unescape pair was not an inverse. It is now the RFC 5545 §3.3.11 single left-to-right pass.
+
+## [0.2.1] - 2026-12-26 — "Cynosure"
+
+Conversational onboarding, redesigned collaboration workflows, autonomous work visibility, and scheduler stability.
+
+### Added
+- **Living-agent onboarding studio.** First-run setup opens with a paced splash animation and cohesive stepped shell, then transitions into a split-canvas co-creation studio powered by `GET /api/onboarding/context` and SSE `POST /api/onboarding/interview/stream` (`StreamTurnsWithTools`). Panda perceives your local OS, architecture, active model and installed Agent CLIs, streams live reasoning and replies, updates a live configuration blueprint via tool calls (`confirmed` vs. `inferred` with rationale), switches appearance themes live, offers dynamic quick replies, and wraps up with a cancellable 5-second auto-enter card (with automatic JSON fallback for relays without tool calling and zero-placeholder input).
+- **Onboarding policy persistence.** `/api/onboarding` now reads and writes `sandbox_mode` (`off`/`standard`/`strict`) and `autonomy_tempo` (`off`/`light`/`balanced`, clamped cleanly to `light` on single-model nodes).
+
+### Changed
+- **Tasks & collaboration UI.** Replaces the flat readiness list with a collapsible multi-column Agent Readiness card grid reusing official vendor marks, per-agent status pills and inline check results, semantic "Check" actions, and a footer bar for optional installs. Upgrades overview chips to metric cards, merges tabs and "New Task" into one control row, and enhances the empty board state.
+- **Autonomous work.** The sidebar opens prepared drafts, upcoming events and commitments. Chat and the inbox publish local files before recording acceptance. Failed copies remain pending.
+- **Exploration.** Review unverified excerpts separately from hypotheses and see the daily background pool usage. Topics refresh independently and withdrawn interests disappear from the active list. Schema V106 (`curiosity_topic_consent`) adds `curiosity_threads.source_entry_id` and archives legacy active rows with unknown provenance.
+- **TSync snapshots & handoffs.** Completed and cancelled tasks stop generating deadline signals. A date without a time includes the entire local day. Accepting a draft saves files locally, and tasks keep their goals across supported harness handoffs.
+
+### Fixed
+- **Scheduler: DTN custody no longer flaps between equal-cost relays.** `ContactNextHop`'s earliest-arrival scan had no tie-break, while the three sibling Dijkstra loops in `route.go` deliberately take the lowest node id on equal cost (map iteration order is random, and outbox/DTN re-evaluate the choice fresh on every flush or retry). A bundle with two equal-earliest relays alternated custody between them across attempts. The contact scan now applies the same rule, verified by a 500-run test that failed with a b/z split before the fix.
 
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 

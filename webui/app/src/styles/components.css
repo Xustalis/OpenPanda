@@ -952,7 +952,8 @@ dialog.confirm-modal::backdrop {
   z-index: 120;
   max-width: min(420px, calc(100vw - 32px));
 }
-.toast-host-top-center {
+.toast-host-top-center,
+.toast-host:has(> .toast-memory:only-child) {
   --toast-offset: -5px;
   top: 72px;
   bottom: auto;
@@ -986,6 +987,31 @@ dialog.confirm-modal::backdrop {
 }
 .toast-error { border-color: var(--semantic-danger-border); }
 .toast-success { border-color: var(--semantic-good-border); }
+.toast-memory {
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius-pill);
+  border-color: var(--border-soft);
+  color: var(--text);
+  font-size: var(--text-lg);
+  font-weight: 550;
+  padding: 10px 18px;
+}
+svg.ico.memory-bulb {
+  color: light-dark(#996000, #ffd46b);
+  fill: light-dark(#ffe28b, #875c13);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .toast-memory .memory-bulb {
+    animation: memory-light 680ms ease-out;
+  }
+  @keyframes memory-light {
+    0% { transform: scale(.75) rotate(-15deg); }
+    40% { transform: scale(1.22) rotate(8deg); filter: drop-shadow(0 0 5px #ffc536); }
+    70% { transform: scale(.98) rotate(-3deg); }
+    100% { transform: none; filter: none; }
+  }
+}
 .toast-msg { flex: 1; min-width: 0; }
 .toast-close {
   color: var(--text-tertiary);

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 	"github.com/Xustalis/OpenPanda/internal/ledger"
+	"github.com/Xustalis/OpenPanda/internal/objectives"
 )
 
 // classificationCacheNS is the DiskCache namespace for intent classification
@@ -248,7 +249,7 @@ func ClassifyTurnsWithTools(ctx context.Context, c *Client, devices []ledger.Nod
 	if err != nil {
 		return Output{}, err
 	}
-	if err := ValidateGeneratedObjectives(out); err != nil {
+	if err := completeGeneratedObjectives(out); err != nil {
 		return Output{}, err
 	}
 	storeClassification(ctx, c, po, registry, out)
@@ -295,7 +296,7 @@ func ClassifyStreamWithTools(ctx context.Context, c *Client, devices []ledger.No
 	if err != nil {
 		return Output{}, err
 	}
-	if err := ValidateGeneratedObjectives(out); err != nil {
+	if err := completeGeneratedObjectives(out); err != nil {
 		return Output{}, err
 	}
 	storeClassification(ctx, c, po, registry, out)
@@ -387,4 +388,39 @@ func ValidateGeneratedObjectives(out Output) error {
 		return fmt.Errorf("entry: newly generated plan requires objectives")
 	}
 	return nil
+}
+
+// DeliveryObjectives preserves an explicit success definition when an entry
+// model omitted the structured envelope. It cannot confer acceptance.
+func DeliveryObjectives(target, success string) (*objectives.Policy, error) {
+	p := &objectives.Policy{Version: objectives.Version, Revision: 1, Dimensions: []objectives.Dimension{{Dimension: "delivery", Weight: 1, Priority: objectives.Normal, Requirement: target, Reason: "Explicit task success definition", Criteria: []string{success}}}}
+	if err := objectives.Validate(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func completeGeneratedObjectives(out Output) error {
+	if out.Kind == KindTask && out.Task != nil && out.Task.Spec.Objectives == nil && strings.TrimSpace(out.Task.Spec.SuccessDefinition) != "" {
+		spec := &out.Task.Spec
+		policy, err := DeliveryObjectives(spec.Target, spec.SuccessDefinition)
+		if err != nil {
+			return err
+		}
+		spec.Objectives = policy
+	}
+	if out.Kind == KindPlan && out.Plan != nil && out.Plan.Objectives == nil && out.Plan.FinalStage != "" {
+		for _, stage := range out.Plan.Stages {
+			if stage.ID != out.Plan.FinalStage || strings.TrimSpace(stage.SuccessDefinition) == "" {
+				continue
+			}
+			policy, err := DeliveryObjectives(out.Plan.Goal, stage.SuccessDefinition)
+			if err != nil {
+				return err
+			}
+			out.Plan.Objectives = policy
+			break
+		}
+	}
+	return ValidateGeneratedObjectives(out)
 }

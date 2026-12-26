@@ -55,6 +55,11 @@ file; each row is self-contained so a retrieved fragment is enough to act on.
 - **Memory graph, graph layout, label overlap** →
   `webui/panel/graph.go`, `webui/app/src/components/graph-layout.ts`,
   `webui/app/src/components/memory-graph.tsx`.
+- **First-run onboarding studio, live blueprint, Tasks & Collaboration UI** →
+  `webui/panel/onboarding.go`, `webui/panel/onboarding_interview.go`,
+  `webui/app/src/views/setup-flow.tsx`,
+  `webui/app/src/views/setup-interview.tsx`,
+  `webui/app/src/utils/onboarding.ts`, `webui/app/src/views/team.tsx`.
 - **Memory tiers, origin gate, consolidator, hybrid retrieval** →
   `docs/design/v0.2.0/memory-and-autonomy-redesign.md`,
   `internal/memory/entries.go`, `consolidate.go`, `search.go`,
@@ -242,8 +247,12 @@ packages by subsystem.
   The published site lives in `site/`.
 - `webui/app/` — Preact console (vite build, embedded via go:embed into
   `webui/panel/`; `webui/cmd/panel/` is the sidecar binary,
-  `webui/push/` the Web Push/VAPID service). `views/execution-settings.tsx`
-  edits per-agent models and concurrency; `components/graph-layout.ts` and
+  `webui/push/` the Web Push/VAPID service). `views/setup-flow.tsx` and
+  `views/setup-interview.tsx` implement the living-agent onboarding studio
+  (paired with `GET /api/onboarding/context` and SSE
+  `POST /api/onboarding/interview/stream`); `views/team.tsx` renders the
+  Tasks & Collaboration view; `views/execution-settings.tsx` edits per-agent
+  models and concurrency; `components/graph-layout.ts` and
   `memory-graph.tsx` render the memory graph.
 - `config.example.yaml` / `config.example.local.yaml` (repo root) —
   config schema samples. `config/` holds the committed
@@ -321,7 +330,9 @@ packages by subsystem.
   adoption events and blind-eval columns; V104 adds direction, provenance,
   waiting and follow-up columns to the commitment ledger; V105
   (`intelligence_upgrade`) adds `proactive_cards.snoozed_until`,
-  `skill_task_history`, and `session_transcript_fts`), `ctxstore`,
+  `skill_task_history`, and `session_transcript_fts`; V106
+  (`curiosity_topic_consent`) adds `curiosity_threads.source_entry_id` and
+  archives legacy active rows with unknown provenance), `ctxstore`,
   `sessions`, `projects`, `config` (plus `execution.go` for per-agent
   model and concurrency defaults), `configsync` (polls the shared config
   and database so a model change in one process reaches the others —

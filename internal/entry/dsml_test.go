@@ -384,3 +384,82 @@ func TestUnparsableDSMLAloneStillFails(t *testing.T) {
 		t.Errorf("sample is %d bytes, want it bounded", len(got))
 	}
 }
+
+func TestStripAndParseDSMLCallsWithJSONArray(t *testing.T) {
+	raw := `<｜｜DSML｜｜calls>
+<｜｜DSML｜｜invoke name="suggest_replies">
+<｜｜DSML｜｜parameter name="chips" string="false">["就这样，开始吧", "提醒我复习进度", "考试科目帮我排一下"]</｜｜DSML｜｜parameter>
+</｜｜DSML｜｜invoke>
+</｜｜DSML｜｜calls>`
+	if got := StripDSMLToolCalls(raw); got != "" {
+		t.Fatalf("StripDSMLToolCalls(calls) = %q, want empty", got)
+	}
+	if got := StripDSMLToolCalls(raw + "\n收尾说明"); got != "收尾说明" {
+		t.Fatalf("StripDSMLToolCalls trailing prose = %q, want 收尾说明", got)
+	}
+	uses, clean := ExtractTextualToolCalls("好的！\n" + raw)
+	if clean != "好的！" {
+		t.Fatalf("clean text = %q, want 好的！", clean)
+	}
+	if len(uses) != 1 || uses[0].Name != "suggest_replies" {
+		t.Fatalf("uses = %+v", uses)
+	}
+	chips, ok := uses[0].Input["chips"].([]any)
+	if !ok || len(chips) != 3 || chips[0] != "就这样，开始吧" {
+		t.Fatalf("chips = %#v, want 3-element JSON array", uses[0].Input["chips"])
+	}
+	objUses, _ := ExtractTextualToolCalls(`<｜DSML｜calls><｜DSML｜invoke name="meta"><｜DSML｜parameter name="cfg" string="false">{"a":1}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>`)
+	if len(objUses) != 1 {
+		t.Fatalf("objUses = %+v", objUses)
+	}
+	if obj, ok := objUses[0].Input["cfg"].(map[string]any); !ok || obj["a"] != float64(1) {
+		t.Fatalf("cfg = %#v, want JSON object", objUses[0].Input["cfg"])
+	}
+}
+
+func TestExtractTextualToolCallsXML(t *testing.T) {
+	raw := "先看目录。\n<tool_call>workspace_list<arg_key>path</arg_key><arg_value>docs</arg_value></tool_call>"
+	uses, clean := ExtractTextualToolCalls(raw)
+	if len(uses) != 1 || uses[0].Name != "workspace_list" || uses[0].Input["path"] != "docs" {
+		t.Fatalf("xml uses = %+v", uses)
+	}
+	if clean != "先看目录。" {
+		t.Fatalf("xml clean = %q", clean)
+	}
+}
+
+func TestTextToolStreamGuardRuneByRune(t *testing.T) {
+	for name, tc := range map[string]struct {
+		input string
+		want  string
+	}{
+		"dsml_calls": {
+			input: "好的，记下了。<｜｜DSML｜｜calls><｜｜DSML｜｜invoke name=\"suggest_replies\"></｜｜DSML｜｜invoke></｜｜DSML｜｜calls>",
+			want:  "好的，记下了。",
+		},
+		"dsml_close_only": {
+			input: "完成</｜DSML｜calls>",
+			want:  "完成",
+		},
+		"xml_tool_call": {
+			input: "稍等<tool_call>foo</tool_call>",
+			want:  "稍等",
+		},
+		"stray_lt": {
+			input: "a < b 且 c < 3",
+			want:  "a < b 且 c < 3",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out strings.Builder
+			g := NewTextToolStreamGuard(func(s string) { out.WriteString(s) })
+			for _, r := range tc.input {
+				g.Write(string(r))
+			}
+			g.Flush()
+			if got := out.String(); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

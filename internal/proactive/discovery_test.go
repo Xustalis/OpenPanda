@@ -22,11 +22,12 @@ func TestDiscoveryDispatchesOnceAndRespectsConfig(t *testing.T) {
 	}
 	slot := codeFixSlot()
 	slot.Purpose = "research"
+	slot.Model = "cheap"
 	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced, Slots: []config.AutonomySlot{slot}}
 	model := &plannerStub{reply: plannerReply}
 	gate := NewLiveTempoGate(func() config.AutonomyConfig { return cfg })
 	runner := DiscoveryRunner{DB: x.db, Executor: x, Gate: gate, Router: func() *ModelRouter {
-		return NewModelRouter(x.db, cfg, nil, func() memory.PromptCompleter { return model }, x.now).WithFallbackLocalCheck(func() bool { return true })
+		return NewModelRouter(x.db, cfg, map[string]func() memory.PromptCompleter{"cheap": func() memory.PromptCompleter { return model }}, nil, x.now).WithFallbackLocalCheck(func() bool { return true })
 	}}
 	check := func(want bool) {
 		t.Helper()
@@ -107,6 +108,7 @@ func TestDiscoveryDeadLettersPoisonCandidateAndInfersProject(t *testing.T) {
 
 	slot := codeFixSlot()
 	slot.Purpose = "research"
+	slot.Model = "cheap"
 	slot.DailyLimitTokens = 20000
 	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced, Slots: []config.AutonomySlot{slot}}
 	for _, a := range slot.AllowedActions {
@@ -126,7 +128,7 @@ func TestDiscoveryDeadLettersPoisonCandidateAndInfersProject(t *testing.T) {
 	now := x.now()
 	badModel := &plannerStub{reply: "not valid json"}
 	runner := DiscoveryRunner{DB: x.db, Executor: x, Gate: NewTempoGate(cfg), Router: func() *ModelRouter {
-		return NewModelRouter(x.db, cfg, nil, func() memory.PromptCompleter { return badModel }, func() time.Time { return now }).WithFallbackLocalCheck(func() bool { return true })
+		return NewModelRouter(x.db, cfg, map[string]func() memory.PromptCompleter{"cheap": func() memory.PromptCompleter { return badModel }}, nil, func() time.Time { return now }).WithFallbackLocalCheck(func() bool { return true })
 	}}
 	for i := 0; i < maxDiscoveryFailures; i++ {
 		if _, err := runner.RunOnce(ctx); err == nil {
@@ -148,7 +150,7 @@ func TestDiscoveryDeadLettersPoisonCandidateAndInfersProject(t *testing.T) {
 	_ = ledger.Confirm(ctx, good.CommitmentID, "")
 	goodModel := &plannerStub{reply: plannerReply}
 	runner.Router = func() *ModelRouter {
-		return NewModelRouter(x.db, cfg, nil, func() memory.PromptCompleter { return goodModel }, func() time.Time { return now }).WithFallbackLocalCheck(func() bool { return true })
+		return NewModelRouter(x.db, cfg, map[string]func() memory.PromptCompleter{"cheap": func() memory.PromptCompleter { return goodModel }}, nil, func() time.Time { return now }).WithFallbackLocalCheck(func() bool { return true })
 	}
 	if ok, err := runner.RunOnce(ctx); err != nil || !ok {
 		t.Fatalf("expected good commitment dispatched, ok=%v err=%v", ok, err)
@@ -166,11 +168,12 @@ func TestDiscoveryDispatchesDueUserIntentAsUserWish(t *testing.T) {
 	ctx := t.Context()
 	slot := codeFixSlot()
 	slot.Purpose = "research"
+	slot.Model = "cheap"
 	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced, Slots: []config.AutonomySlot{slot}}
 	model := &plannerStub{reply: plannerReply}
 	gate := NewTempoGate(cfg)
 	runner := DiscoveryRunner{DB: x.db, Executor: x, Gate: gate, Router: func() *ModelRouter {
-		return NewModelRouter(x.db, cfg, nil, func() memory.PromptCompleter { return model }, x.now).WithFallbackLocalCheck(func() bool { return true })
+		return NewModelRouter(x.db, cfg, map[string]func() memory.PromptCompleter{"cheap": func() memory.PromptCompleter { return model }}, nil, x.now).WithFallbackLocalCheck(func() bool { return true })
 	}}
 	it, err := intent.NewStore(x.db).Create(ctx, intent.Intent{
 		Kind: intent.KindCampaign, Owner: "user", Title: "准备比赛资料",

@@ -329,19 +329,26 @@ func (s *LongTermStore) outboxCandidates(ctx context.Context, query string, quer
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	type rawOutboxRow struct {
+		key, opKind, raw string
+		createdAt        int64
+	}
+	var rawRows []rawOutboxRow
+	for rows.Next() {
+		var r rawOutboxRow
+		if rows.Scan(&r.key, &r.opKind, &r.raw, &r.createdAt) == nil {
+			rawRows = append(rawRows, r)
+		}
+	}
+	_ = rows.Close()
 
 	var queryTokens []string
 	for _, tok := range ftsQueryTokens(query) {
 		queryTokens = append(queryTokens, strings.Trim(tok, `"`))
 	}
 	docs := make(map[string]docMeta)
-	for rows.Next() {
-		var key, opKind, raw string
-		var createdAt int64
-		if rows.Scan(&key, &opKind, &raw, &createdAt) != nil {
-			continue
-		}
+	for _, r := range rawRows {
+		key, opKind, raw, createdAt := r.key, r.opKind, r.raw, r.createdAt
 		var body outboxEvent
 		if opKind == "quick_capture" {
 			body = outboxEvent{
@@ -498,6 +505,7 @@ func ftsQueryTokens(query string) []string {
 	if len(kept) == 0 {
 		kept = raw
 	}
+	const maxFTSQueryTokens = 32
 	seen := make(map[string]struct{})
 	var out []string
 	for _, tok := range kept {
@@ -506,6 +514,9 @@ func ftsQueryTokens(query string) []string {
 		}
 		seen[tok] = struct{}{}
 		out = append(out, `"`+strings.ReplaceAll(tok, `"`, `""`)+`"`)
+		if len(out) >= maxFTSQueryTokens {
+			break
+		}
 	}
 	sort.Strings(out)
 	return out

@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type { ProactiveDiagnosticsResponse, ProactiveSilenceReason } from '../api/client'
+import type { ExplorationSnapshot, ProactiveDiagnosticsResponse, ProactiveSilenceReason } from '../api/client'
+
+export function explorationSummary(snapshot: ExplorationSnapshot, runnerActive?: boolean) {
+  const observed = snapshot.topics.filter(item => item.observation?.trim()).length
+  const status = snapshot.source_paused ? 'sourcePaused' : !snapshot.allowed ? 'off'
+    : runnerActive === false ? 'offline' : 'scheduled'
+  return { observed, status }
+}
 
 /** Pure logic of the quiet inbox.
  *
@@ -81,7 +88,7 @@ export function groupCards(cards: InboxCard[], nowSeconds: number): CardGroups {
 }
 
 export interface InboxActions {
-  accept(cardId: string): Promise<void>
+  accept(cardId: string): Promise<string>
   dismiss(cardId: string): Promise<void>
   snooze(cardId: string, seconds: number): Promise<void>
   setPaused(paused: boolean): Promise<void>
@@ -134,7 +141,8 @@ function required(text: string, what: string): string {
 export function createInboxActions(api: InboxApi): InboxActions {
   return {
     async accept(cardId) {
-      await api.assistantResolveCard(cardId, 'accept')
+      const result = await api.assistantResolveCard(cardId, 'accept') as { applied_path?: string } | undefined
+      return result?.applied_path || ''
     },
     async dismiss(cardId) {
       await api.assistantResolveCard(cardId, 'dismiss')

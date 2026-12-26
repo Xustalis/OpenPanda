@@ -299,7 +299,7 @@ func (c *Core) rerouteDeclined(ctx context.Context, taskID string) bool {
 	if ev, err := c.store.EvictedExecutors(ctx, taskID); err == nil {
 		evicted = ev
 	}
-	eligible := c.eligibleForSend(ctx, needsForTask(t), c.onlineEmployees(ctx))
+	eligible := c.eligibleExecutors(ctx, needsForTask(t), t.SpecJSON)
 	resReq := resourceRequirement(t.ResourceJSON)
 
 	decision := scheduler.RouteP(c.nodeID, append(slices.Clone(seenChain), evicted...),

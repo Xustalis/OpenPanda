@@ -16,6 +16,10 @@ func (h *handler) retryTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, errors.New("task is not a reviewed execution failure"))
 		return
 	}
+	if q := r.URL.Query(); q.Has("installed_agent") && (info.InstallAgent == "" || info.InstallAgent != q.Get("installed_agent") || info.InstallAttempt != q.Get("attempt_id")) {
+		writeErr(w, http.StatusConflict, errors.New("installation no longer matches this task"))
+		return
+	}
 	eng := h.currentEngine()
 	if eng == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("task execution engine is unavailable"))

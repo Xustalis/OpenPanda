@@ -60,3 +60,18 @@ func TestGeneratedObjectivesRequiredButLegacyTasksRemainReadable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecoverOnlyExplicitAcceptance(t *testing.T) {
+	out := Output{Kind: KindTask, Task: &TaskSpec{Spec: TaskSpecDetail{Target: "render page"}}}
+	if completeGeneratedObjectives(out) == nil {
+		t.Fatal("invented acceptance criteria")
+	}
+	out.Task.Spec.SuccessDefinition = "page passes render check"
+	if err := completeGeneratedObjectives(out); err != nil {
+		t.Fatal(err)
+	}
+	d := out.Task.Spec.Objectives.Dimensions[0]
+	if d.Requirement != "render page" || d.Criteria[0] != "page passes render check" {
+		t.Fatalf("lost delivery contract %+v", d)
+	}
+}

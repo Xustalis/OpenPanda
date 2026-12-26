@@ -30,6 +30,16 @@ const (
 	PlatformTelegram = "telegram"
 )
 
+// IsValidPlatform reports whether p is one of the six IM channel platforms.
+func IsValidPlatform(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case PlatformWeixin, PlatformFeishu, PlatformWeCom, PlatformQQ, PlatformDingTalk, PlatformTelegram:
+		return true
+	default:
+		return false
+	}
+}
+
 // Card severity constants drive platform-specific styling (e.g. Feishu header
 // template color, Telegram/WeCom emoji prefix).
 const (

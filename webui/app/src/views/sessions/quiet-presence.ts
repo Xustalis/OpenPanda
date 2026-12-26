@@ -25,6 +25,11 @@ export interface QuietPresenceTurn {
   idempotency_key?: string
   source_name?: string
   ref?: string
+  urgency?: 'quiet' | 'gentle' | 'urgent'
+  category?: string
+  suggested_replies?: string[]
+  snoozed_until?: number
+  ts?: number
 }
 
 export interface ScrollDampingState {
@@ -123,4 +128,22 @@ export function partnerSchedule<T extends {status: string; bundle_id: string; st
   return events.find(e => e.status === 'active' && e.kind === 'human_block' &&
     (e.node_kind === 'event' || e.node_kind === 'reminder') && Date.parse(e.start_at) > now &&
     (!message || (e.bundle_id === message.ref && e.delivery_key === message.idempotency_key))) ?? null
+}
+
+/** Collect unread, non-snoozed proactive turns ordered newest-first so the
+ *  partner page can stack multiple arrivals cleanly without exposing user turns. */
+export function activeUnreadProactiveTurns(
+  turns: readonly QuietPresenceTurn[],
+  unreadCount: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): QuietPresenceTurn[] {
+  if (unreadCount <= 0 || turns.length === 0) return []
+  const collected: QuietPresenceTurn[] = []
+  for (let i = turns.length - 1; i >= 0 && collected.length < unreadCount; i--) {
+    const turn = turns[i]
+    if (!turn || !isProactiveTurn(turn)) continue
+    if (turn.snoozed_until && turn.snoozed_until > nowSec) continue
+    collected.push(turn)
+  }
+  return collected
 }

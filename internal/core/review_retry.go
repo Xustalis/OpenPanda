@@ -22,6 +22,8 @@ type ReviewFailure struct {
 	Reason         string
 	Cause          string
 	RetryAvailable bool
+	InstallAgent   string
+	InstallAttempt string
 }
 
 // ReviewFailureFromEvents is shared by the store and both panel read paths.
@@ -32,6 +34,8 @@ func ReviewFailureFromEvents(disposition ApprovalDisposition, reviewRaw, outcome
 	var review struct {
 		Reason          string `json:"reason"`
 		ExecutionFailed bool   `json:"execution_failed"`
+		InstallAgent    string `json:"install_agent"`
+		Attempt         string `json:"attempt_id"`
 	}
 	var outcome struct {
 		Failed string `json:"failed"`
@@ -39,12 +43,16 @@ func ReviewFailureFromEvents(disposition ApprovalDisposition, reviewRaw, outcome
 	_ = json.Unmarshal([]byte(reviewRaw), &review)
 	_ = json.Unmarshal([]byte(outcomeRaw), &outcome)
 	reason := strings.TrimSpace(review.Reason)
-	return ReviewFailure{
+	info := ReviewFailure{
 		Reason: security.Redact(reason),
 		Cause:  ReviewFailureCause(reason),
 		RetryAvailable: disposition == ApprovalNeedsChangedInput && reason != "" &&
 			(review.ExecutionFailed || (outcomeType == EvResult && strings.TrimSpace(outcome.Failed) == reason)),
 	}
+	if info.RetryAvailable && review.ExecutionFailed && review.InstallAgent != "" && review.Attempt != "" {
+		info.InstallAgent, info.InstallAttempt = review.InstallAgent, review.Attempt
+	}
+	return info
 }
 
 // ReviewFailureCause labels short execution diagnostics, not phrases quoted in
@@ -120,6 +128,15 @@ func (s *TaskStore) ReviewFailure(ctx context.Context, taskID string) (ReviewFai
 	return readReviewFailure(ctx, s.db, task)
 }
 
+type installResumeKey struct{}
+type installResume struct{ attempt, agent string }
+
+// WithInstallResume binds the user's install-and-continue action to the
+// pre-launch review they actually saw, including across the detached worker.
+func WithInstallResume(ctx context.Context, attempt, agent string) context.Context {
+	return context.WithValue(ctx, installResumeKey{}, installResume{attempt, agent})
+}
+
 // claimReviewRetry rotates the failed attempt and claims its execution in the
 // same transaction. The permission flags and the original task payload stay
 // intact. The version fence also prevents re-playing a newly changed review.
@@ -135,6 +152,9 @@ func (s *TaskStore) claimReviewRetry(ctx context.Context, task Task) error {
 		}
 		if !info.RetryAvailable {
 			return fmt.Errorf("%w: task is not a reviewed execution failure", ErrConflict)
+		}
+		if grant, ok := ctx.Value(installResumeKey{}).(installResume); ok && (grant.attempt == "" || grant.agent == "" || grant.attempt != task.AttemptID || grant.attempt != info.InstallAttempt || grant.agent != info.InstallAgent) {
+			return fmt.Errorf("%w: installation no longer matches the pending task", ErrConflict)
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE tasks SET state=?,attempt_id=?,scheduled=0,
 			result_json=NULL,approval_disposition=NULL,verification='',lease_expires_at=NULL,

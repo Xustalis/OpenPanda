@@ -113,6 +113,20 @@ func TestAssistantPersonalityAndSensoryEndpoints(t *testing.T) {
 		t.Fatalf("card edit failed: status=%d body=%s", recEdit.Code, recEdit.Body.String())
 	}
 
+	// A conflicting delivery path must not consume the pending decision.
+	dest := filepath.Join(workDir, "deliverables", filepath.Base(pulse2.Cards[0].ArtifactPath))
+	if err := os.MkdirAll(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	conflict := httptest.NewRecorder()
+	h.ServeHTTP(conflict, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/cards/"+cardID+"/accept", nil)))
+	var status string
+	if err := db.QueryRow("SELECT status FROM proactive_cards WHERE card_id=?", cardID).Scan(&status); err != nil || conflict.Code < 400 || status != "pending" {
+		t.Fatalf("conflict: %d %s %v", conflict.Code, status, err)
+	}
+	if err := os.Remove(dest); err != nil {
+		t.Fatal(err)
+	}
 	recAcc := httptest.NewRecorder()
 	h.ServeHTTP(recAcc, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/cards/"+cardID+"/accept", nil)))
 	if recAcc.Code != http.StatusOK {
@@ -128,6 +142,12 @@ func TestAssistantPersonalityAndSensoryEndpoints(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(accResp.AppliedPath, "PREP_DRAFT.md")); err != nil {
 		t.Fatalf("expected materialized PREP_DRAFT.md at %s: %v", accResp.AppliedPath, err)
+	}
+
+	replay := httptest.NewRecorder()
+	h.ServeHTTP(replay, auth(httptest.NewRequest(http.MethodPost, "/api/assistant/cards/"+cardID+"/accept", nil)))
+	if replay.Code != 200 || !strings.Contains(replay.Body.String(), `"already_resolved":true`) {
+		t.Fatalf("replay %s", replay.Body.String())
 	}
 
 	// 5. Decision outcome HTTP endpoint updates weights when clean and blocks when tainted (403).

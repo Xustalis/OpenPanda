@@ -51,7 +51,7 @@ func TestStagnationReviewOffersExplicitContinuation(t *testing.T) {
 	task, result, err := c.SubmitLocal(ctx, TaskInput{
 		Title: "make an output file", ContextType: "command", Intent: "create a PNG", Requires: []string{"coding"},
 	})
-	if err != nil || calls != 2 || task.State != StateReview || !result.NeedsFollowup || !task.NeedsFollowup() {
+	if err != nil || calls != 3 || task.State != StateReview || !result.NeedsFollowup || !task.NeedsFollowup() {
 		t.Fatalf("run: state=%s calls=%d followup=%v err=%v", task.State, calls, result.NeedsFollowup, err)
 	}
 	failure, err := c.store.ReviewFailure(ctx, task.TaskID)
@@ -59,7 +59,7 @@ func TestStagnationReviewOffersExplicitContinuation(t *testing.T) {
 		t.Fatalf("review cause: %+v, err=%v", failure, err)
 	}
 	resumed, err := c.ContinueReviewed(ctx, task.TaskID, "Try a different way")
-	if err != nil || resumed.State != StateQueued || resumed.NeedsFollowup() || calls != 2 {
+	if err != nil || resumed.State != StateQueued || resumed.NeedsFollowup() || calls != 3 {
 		t.Fatalf("continue: state=%s calls=%d err=%v", resumed.State, calls, err)
 	}
 }

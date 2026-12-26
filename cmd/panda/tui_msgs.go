@@ -53,6 +53,7 @@ type (
 	resumedMsg struct {
 		stream *askStream
 		out    *askengine.Result
+		err    error
 	}
 	// droppedMsg reports that a pump's ask was released while it was parked.
 	// It carries no data: there is nothing to fold into the model, and the
@@ -121,6 +122,14 @@ func (s *askStream) send(ctx context.Context, m tea.Msg) {
 	select {
 	case s.events <- m:
 	case <-ctx.Done():
+	case <-s.dropped:
+	}
+}
+
+func (s *askStream) sendFinal(m tea.Msg) {
+	select {
+	case s.events <- m:
+	case <-s.dropped:
 	}
 }
 
@@ -186,9 +195,9 @@ func startAsk(engine *askengine.Engine, history []entry.Turn, prompt, workDir, s
 	s, ctx, cb := newAskStream()
 	guard.Go(nil, "tui: ask worker", func() {
 		// A panicking worker must still land a doneMsg: without it the pump
-		// parks on events forever and the turn hangs on the spinner. The
-		// deferred cancel already ran, so send needs an uncancelled ctx.
-		s.send(context.Background(), doneMsg{stream: s, err: errors.New("ask worker panicked (see log)")})
+		// parks on events forever and the turn hangs on the spinner. Use
+		// sendFinal so a detached stream whose buffer filled never deadlocks.
+		s.sendFinal(doneMsg{stream: s, err: errors.New("ask worker panicked (see log)")})
 	}, func() {
 		defer s.cancel()
 		// Ambient fallback keeps parity with the classic REPL path — a
@@ -227,7 +236,7 @@ func startAsk(engine *askengine.Engine, history []entry.Turn, prompt, workDir, s
 func startSideAsk(engine *askengine.Engine, history, sideTurns []entry.Turn, prompt, workDir, sessionID string, agents []string, node string, authorize bool) (*askStream, tea.Cmd) {
 	s, ctx, cb := newAskStream()
 	guard.Go(nil, "tui: side worker", func() {
-		s.send(context.Background(), doneMsg{stream: s, err: errors.New("side ask worker panicked (see log)")})
+		s.sendFinal(doneMsg{stream: s, err: errors.New("side ask worker panicked (see log)")})
 	}, func() {
 		defer s.cancel()
 		out, err := engine.AskTurnsScoped(ctx, history, prompt, askengine.AskScope{
@@ -283,7 +292,7 @@ func startResume(engine *askengine.Engine, taskID, planID, workDir string, answe
 		},
 	}
 	guard.Go(nil, "tui: resume worker", func() {
-		s.send(context.Background(), doneMsg{stream: s, err: errors.New("resume worker panicked (see log)")})
+		s.sendFinal(resumedMsg{stream: s, err: errors.New("resume worker panicked (see log)")})
 	}, func() {
 		defer cancel()
 		out := engine.ResumeApproved(ctx, taskID, workDir, cb, answers...)

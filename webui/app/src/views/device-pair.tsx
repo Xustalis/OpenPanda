@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, clearDeviceToken, currentDeviceToken, setDeviceToken } from '../api/client'
 import { t } from '../i18n'
-import { useLocaleRerender } from '../hooks'
+import { restartEventBus, useLocaleRerender } from '../hooks'
 import { toast, toastError } from '../components/toast'
 import { Icon } from '../components/icons'
 
@@ -68,6 +68,7 @@ export function DevicePairCard() {
       const res = await api.claimDevicePair(clean, label.trim() || undefined)
       if (!alive.current) return
       setDeviceToken(res.token)
+      restartEventBus()
       setPaired(true)
       setClaimCode('')
       setLabel('')

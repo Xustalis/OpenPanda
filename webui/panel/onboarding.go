@@ -15,9 +15,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/agents"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/security"
@@ -44,6 +46,13 @@ type onboardingState struct {
 	TermsAcceptedAt string `json:"terms_accepted_at"`
 	Onboarded       bool   `json:"onboarded"`
 	ApprovalMode    string `json:"approval_mode"`
+	// SandboxMode reports the configured subprocess sandbox mode (off/standard/strict).
+	SandboxMode string `json:"sandbox_mode"`
+	// AutonomyTempo reports the effective autonomous background cadence.
+	AutonomyTempo string `json:"autonomy_tempo"`
+	// ModelCount lets the UI expose balanced autonomy only when multiple
+	// models are registered.
+	ModelCount int `json:"model_count"`
 	// ModelConfigured tells the wizard whether the model step can be
 	// skipped without leaving chat unusable.
 	ModelConfigured bool `json:"model_configured"`
@@ -72,8 +81,90 @@ func (h *handler) onboardingState() onboardingState {
 		st.TermsAcceptedAt = c.UI.TermsAcceptedAt
 		st.Onboarded = c.UI.Onboarded
 		st.ApprovalMode = c.Approval.NormalizedMode()
+		if parsed, err := config.ParseSandboxMode(c.Sandbox.Mode); err == nil {
+			st.SandboxMode = parsed
+		} else {
+			st.SandboxMode = config.SandboxModeOff
+		}
+		st.AutonomyTempo = string(c.Assistant.Autonomy.EffectiveTempo())
+		st.ModelCount = len(c.Models)
 	})
 	return st
+}
+
+type onboardingAgentSummary struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+}
+
+type onboardingContext struct {
+	OS              string                   `json:"os"`
+	Arch            string                   `json:"arch"`
+	ModelName       string                   `json:"model_name"`
+	ModelCount      int                      `json:"model_count"`
+	InstalledAgents []onboardingAgentSummary `json:"installed_agents"`
+	ApprovalMode    string                   `json:"approval_mode"`
+	SandboxMode     string                   `json:"sandbox_mode"`
+	AutonomyTempo   string                   `json:"autonomy_tempo"`
+}
+
+func (h *handler) buildOnboardingContext() onboardingContext {
+	osLabel := runtime.GOOS
+	switch runtime.GOOS {
+	case "darwin":
+		osLabel = "macOS"
+	case "linux":
+		osLabel = "Linux"
+	case "windows":
+		osLabel = "Windows"
+	}
+	archLabel := runtime.GOARCH
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		archLabel = "Apple Silicon"
+	}
+	mc := h.engineModel()
+	modelName := strings.TrimSpace(mc.Alias())
+	if modelName == "" {
+		modelName = strings.TrimSpace(mc.Model)
+	}
+	st := h.onboardingState()
+	probed := h.agentList.get(false, func() []agentJSON {
+		known := agents.Registry()
+		entries := make([]agentJSON, 0, len(known))
+		for _, k := range known {
+			entries = append(entries, probeAgent(k))
+		}
+		return entries
+	})
+	installed := make([]onboardingAgentSummary, 0, len(probed))
+	for _, a := range probed {
+		if !a.Installed {
+			continue
+		}
+		label := strings.TrimSpace(a.DisplayName)
+		if label == "" {
+			label = a.Name
+		}
+		installed = append(installed, onboardingAgentSummary{Name: a.Name, DisplayName: label})
+	}
+	return onboardingContext{
+		OS:              osLabel,
+		Arch:            archLabel,
+		ModelName:       modelName,
+		ModelCount:      st.ModelCount,
+		InstalledAgents: installed,
+		ApprovalMode:    st.ApprovalMode,
+		SandboxMode:     st.SandboxMode,
+		AutonomyTempo:   st.AutonomyTempo,
+	}
+}
+
+func (h *handler) getOnboardingContext(w http.ResponseWriter, r *http.Request) {
+	if h.cfg == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("config unavailable"))
+		return
+	}
+	writeJSON(w, h.buildOnboardingContext())
 }
 
 type onboardingRequest struct {
@@ -81,6 +172,8 @@ type onboardingRequest struct {
 	TermsAccepted *bool   `json:"terms_accepted,omitempty"`
 	Onboarded     *bool   `json:"onboarded,omitempty"`
 	ApprovalMode  *string `json:"approval_mode,omitempty"`
+	SandboxMode   *string `json:"sandbox_mode,omitempty"`
+	AutonomyTempo *string `json:"autonomy_tempo,omitempty"`
 }
 
 func (h *handler) postOnboarding(w http.ResponseWriter, r *http.Request) {
@@ -174,6 +267,56 @@ func (h *handler) postOnboarding(w http.ResponseWriter, r *http.Request) {
 			c.Approval.Mode = mode
 			return nil
 		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if req.SandboxMode != nil {
+		parsed, err := config.ParseSandboxMode(strings.TrimSpace(*req.SandboxMode))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := h.mutateCfgErr(func(c *config.Config) error {
+			if h.configPath != "" {
+				if err := config.UpdateSectionField(h.configPath, []string{"sandbox"}, "mode", parsed); err != nil {
+					return err
+				}
+			}
+			c.Sandbox.Mode = parsed
+			return nil
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if req.AutonomyTempo != nil {
+		tempo := strings.ToLower(strings.TrimSpace(*req.AutonomyTempo))
+		switch config.Tempo(tempo) {
+		case config.TempoOff, config.TempoLight, config.TempoBalanced:
+		default:
+			writeErr(w, http.StatusBadRequest, errors.New("autonomy_tempo must be off, light, or balanced"))
+			return
+		}
+		h.autonomyMu.Lock()
+		err := h.mutateCfgErr(func(c *config.Config) error {
+			updated := c.Assistant.Autonomy
+			updated.Tempo = config.Tempo(tempo)
+			updated.LegacyEnabled = false
+			if len(c.Models) <= 1 && updated.Tempo == config.TempoBalanced {
+				updated.Tempo = config.TempoLight
+			}
+			updated.NormalizeForModels(c.Models)
+			if h.configPath != "" {
+				if err := config.UpdateAutonomySection(h.configPath, updated); err != nil {
+					return err
+				}
+			}
+			c.Assistant.Autonomy = updated
+			return nil
+		})
+		h.autonomyMu.Unlock()
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}

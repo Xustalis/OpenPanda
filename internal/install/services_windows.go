@@ -66,6 +66,7 @@ func StopServices() {
 }
 
 func (s windowsServiceControl) stopServices() {
+	_ = s.runCommand("schtasks.exe", "/End", "/TN", s.nodeTask)
 	_ = s.runCommand("schtasks.exe", "/Delete", "/TN", s.nodeTask, "/F")
 	// Inno Setup registers HKCU\...\Run\OpenPandaNode instead of a logon task;
 	// remove it only on permanent uninstall/stop, never during RestartDaemon.

@@ -496,13 +496,14 @@ func (s *LongTermStore) appendEventAt(ctx context.Context, eventID, kind, scope,
 		return MemoryEvent{}, err
 	}
 
+	evVec := s.precomputeEventVec(ctx, payloadJSON)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return MemoryEvent{}, err
 	}
 	defer tx.Rollback()
 
-	ev, err := s.insertEventTx(ctx, tx, secret, eventID, kind, scope, subject, provenanceTier, origin, session, payloadJSON, createdAt)
+	ev, err := s.insertEventTx(ctx, tx, secret, eventID, kind, scope, subject, provenanceTier, origin, session, payloadJSON, createdAt, evVec)
 	if err != nil {
 		return MemoryEvent{}, err
 	}
@@ -523,11 +524,58 @@ func (s *LongTermStore) AppendBundleRestoreTx(ctx context.Context, tx *sql.Tx, p
 	if err != nil {
 		return err
 	}
-	_, err = s.insertEventTx(ctx, tx, key, id, "bundle.restore", "personal", "", "user_confirmed", OriginAgent, SessionInteractive, payload, now)
+	// Caller holds an open write transaction: never run HTTP embedding here.
+	_, err = s.insertEventTx(ctx, tx, key, id, "bundle.restore", "personal", "", "user_confirmed", OriginAgent, SessionInteractive, payload, now, precomputedVec{})
 	return err
 }
 
-func (s *LongTermStore) insertEventTx(ctx context.Context, tx *sql.Tx, secret []byte, eventID, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string, createdAt int64) (MemoryEvent, error) {
+type precomputedVec struct {
+	tag string
+	vec []byte
+}
+
+func (s *LongTermStore) precomputeEmbed(ctx context.Context, text string) precomputedVec {
+	if s == nil || s.embedder == nil || strings.TrimSpace(text) == "" {
+		return precomputedVec{}
+	}
+	if vec, err := s.embedder.EmbedInt8(ctx, text); err == nil && len(vec) > 0 {
+		return precomputedVec{tag: s.embedder.ModelTag(), vec: vec}
+	}
+	return precomputedVec{}
+}
+
+func (s *LongTermStore) precomputeEventVec(ctx context.Context, payloadJSON string) precomputedVec {
+	if s == nil || s.embedder == nil || strings.TrimSpace(payloadJSON) == "" || hasPrivatePayloadMarker(payloadJSON) {
+		return precomputedVec{}
+	}
+	if security.ClassifySensitivity(payloadJSON) != security.SensitivityS2 {
+		return precomputedVec{}
+	}
+	return s.precomputeEmbed(ctx, truncateRunes(payloadJSON, 2000))
+}
+
+func (s *LongTermStore) precomputeFactVec(ctx context.Context, f LongTermFact) precomputedVec {
+	if s == nil || s.embedder == nil || NormalizeVisibility(f.Visibility) == VisibilityPrivate {
+		return precomputedVec{}
+	}
+	if security.ClassifySensitivity(f.Content) != security.SensitivityS2 ||
+		security.ClassifySensitivity(f.AttrKey) != security.SensitivityS2 {
+		return precomputedVec{}
+	}
+	return s.precomputeEmbed(ctx, f.AttrKey+" "+f.Content)
+}
+
+func (s *LongTermStore) precomputeEpisodeVec(ctx context.Context, ep Episode) precomputedVec {
+	if s == nil || s.embedder == nil || NormalizeVisibility(ep.Visibility) == VisibilityPrivate {
+		return precomputedVec{}
+	}
+	if security.ClassifySensitivity(ep.Summary) != security.SensitivityS2 {
+		return precomputedVec{}
+	}
+	return s.precomputeEmbed(ctx, ep.Summary)
+}
+
+func (s *LongTermStore) insertEventTx(ctx context.Context, tx *sql.Tx, secret []byte, eventID, kind, scope, subject, provenanceTier string, origin OriginClass, session SessionKind, payloadJSON string, createdAt int64, evVec precomputedVec) (MemoryEvent, error) {
 	var lastSeq int64
 	var prevHash string
 	err := tx.QueryRowContext(ctx, `SELECT seq, chain_hash FROM memory_events ORDER BY seq DESC LIMIT 1`).Scan(&lastSeq, &prevHash)
@@ -578,15 +626,13 @@ func (s *LongTermStore) insertEventTx(ctx context.Context, tx *sql.Tx, secret []
 	); err != nil {
 		return MemoryEvent{}, err
 	}
-	// privacy boundary: only S2 event payloads are vectorized.
-	if s.embedder != nil && security.ClassifySensitivity(payloadJSON) == security.SensitivityS2 {
-		if vec, verr := s.embedder.EmbedInt8(ctx, truncateRunes(payloadJSON, 2000)); verr == nil && len(vec) > 0 {
-			_, _ = tx.ExecContext(ctx,
-				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				ev.EventID, s.embedder.ModelTag(), len(vec), vec, now,
-			)
-		}
+	// privacy boundary: only S2 non-private event payloads are vectorized.
+	if len(evVec.vec) > 0 {
+		_, _ = tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			ev.EventID, evVec.tag, len(evVec.vec), evVec.vec, now,
+		)
 	}
 	return ev, nil
 }
@@ -911,19 +957,23 @@ func (s *LongTermStore) VerifyChain(ctx context.Context) (int, error) {
 // UpsertFact inserts a new time-aware fact and marks any previous active fact
 // with the same (scope, attr_key) as superseded rather than overwriting history.
 func (s *LongTermStore) UpsertFact(ctx context.Context, f LongTermFact) (LongTermFact, error) {
+	if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+		return LongTermFact{}, security.ErrS0Blocked
+	}
+	factVec := s.precomputeFactVec(ctx, f)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return LongTermFact{}, err
 	}
 	defer tx.Rollback()
-	f, err = s.upsertFactTx(ctx, tx, f)
+	f, err = s.upsertFactTx(ctx, tx, f, factVec)
 	if err != nil {
 		return LongTermFact{}, err
 	}
 	return f, tx.Commit()
 }
 
-func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTermFact) (LongTermFact, error) {
+func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTermFact, factVec precomputedVec) (LongTermFact, error) {
 	if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
 		return LongTermFact{}, security.ErrS0Blocked
 	}
@@ -1005,17 +1055,13 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 	}
 	// Privacy boundary: vectorization is enabled strictly for non-private S2 content;
 	// S1 PII (phones, emails) stays local in SQLite/FTS5 and NEVER enters memory_vectors.
-	if s.embedder != nil && f.Visibility != VisibilityPrivate &&
-		security.ClassifySensitivity(f.Content) == security.SensitivityS2 &&
-		security.ClassifySensitivity(f.AttrKey) == security.SensitivityS2 {
-		if vec, err := s.embedder.EmbedInt8(ctx, f.AttrKey+" "+f.Content); err == nil && len(vec) > 0 {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				f.FactID, s.embedder.ModelTag(), len(vec), vec, f.UpdatedAt,
-			); err != nil {
-				return LongTermFact{}, err
-			}
+	if len(factVec.vec) > 0 && f.Visibility != VisibilityPrivate {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			f.FactID, factVec.tag, len(factVec.vec), factVec.vec, f.UpdatedAt,
+		); err != nil {
+			return LongTermFact{}, err
 		}
 	}
 	return f, nil
@@ -1023,12 +1069,16 @@ func (s *LongTermStore) upsertFactTx(ctx context.Context, tx *sql.Tx, f LongTerm
 
 // RecordEpisode stores a fractal episode or instant capture and indexes it in FTS5.
 func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode, error) {
+	if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
+		return Episode{}, security.ErrS0Blocked
+	}
+	epVec := s.precomputeEpisodeVec(ctx, ep)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Episode{}, err
 	}
 	defer tx.Rollback()
-	ep, err = s.recordEpisodeTx(ctx, tx, ep)
+	ep, err = s.recordEpisodeTx(ctx, tx, ep, epVec)
 	if err != nil {
 		return Episode{}, err
 	}
@@ -1038,7 +1088,7 @@ func (s *LongTermStore) RecordEpisode(ctx context.Context, ep Episode) (Episode,
 	return ep, nil
 }
 
-func (s *LongTermStore) recordEpisodeTx(ctx context.Context, tx *sql.Tx, ep Episode) (Episode, error) {
+func (s *LongTermStore) recordEpisodeTx(ctx context.Context, tx *sql.Tx, ep Episode, epVec precomputedVec) (Episode, error) {
 	if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
 		return Episode{}, security.ErrS0Blocked
 	}
@@ -1078,15 +1128,13 @@ func (s *LongTermStore) recordEpisodeTx(ctx context.Context, tx *sql.Tx, ep Epis
 		return Episode{}, err
 	}
 	// Privacy boundary: private and S1 PII episodes NEVER enter memory_vectors.
-	if s.embedder != nil && ep.Visibility != VisibilityPrivate && security.ClassifySensitivity(ep.Summary) == security.SensitivityS2 {
-		if vec, err := s.embedder.EmbedInt8(ctx, ep.Summary); err == nil && len(vec) > 0 {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				ep.EpisodeID, s.embedder.ModelTag(), len(vec), vec, ep.CreatedAt,
-			); err != nil {
-				return Episode{}, err
-			}
+	if len(epVec.vec) > 0 && ep.Visibility != VisibilityPrivate {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			ep.EpisodeID, epVec.tag, len(epVec.vec), epVec.vec, ep.CreatedAt,
+		); err != nil {
+			return Episode{}, err
 		}
 	}
 	return ep, nil
@@ -1111,7 +1159,7 @@ func (s *LongTermStore) BackfillVectors(ctx context.Context) (int, error) {
 	indexed := 0
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT fact_id, attr_key, content FROM memory_facts
-		 WHERE valid_to = 0 AND fact_id NOT IN (SELECT doc_id FROM memory_vectors)`)
+		 WHERE valid_to = 0 AND visibility != 'private' AND fact_id NOT IN (SELECT doc_id FROM memory_vectors)`)
 	if err == nil {
 		type item struct{ id, text string }
 		var pending []item
@@ -1123,10 +1171,13 @@ func (s *LongTermStore) BackfillVectors(ctx context.Context) (int, error) {
 		}
 		_ = rows.Close()
 		for _, it := range pending {
+			if embedderDegraded(s.embedder) {
+				return indexed, nil
+			}
 			if security.ClassifySensitivity(it.text) != security.SensitivityS2 {
 				continue
 			}
-			if vec, err := s.embedder.EmbedInt8(ctx, it.text); err == nil && len(vec) > 0 {
+			if vec, err := s.embedder.EmbedInt8(ctx, it.text); err == nil && len(vec) > 0 && !embedderDegraded(s.embedder) {
 				if s.StoreVector(ctx, it.id, s.embedder.ModelTag(), vec) == nil {
 					indexed++
 				}
@@ -1135,7 +1186,7 @@ func (s *LongTermStore) BackfillVectors(ctx context.Context) (int, error) {
 	}
 	epRows, err := s.db.QueryContext(ctx,
 		`SELECT episode_id, summary FROM memory_episodes
-		 WHERE episode_id NOT IN (SELECT doc_id FROM memory_vectors)`)
+		 WHERE visibility != 'private' AND episode_id NOT IN (SELECT doc_id FROM memory_vectors)`)
 	if err == nil {
 		type item struct{ id, text string }
 		var pending []item
@@ -1147,10 +1198,13 @@ func (s *LongTermStore) BackfillVectors(ctx context.Context) (int, error) {
 		}
 		_ = epRows.Close()
 		for _, it := range pending {
+			if embedderDegraded(s.embedder) {
+				return indexed, nil
+			}
 			if security.ClassifySensitivity(it.text) != security.SensitivityS2 {
 				continue
 			}
-			if vec, err := s.embedder.EmbedInt8(ctx, it.text); err == nil && len(vec) > 0 {
+			if vec, err := s.embedder.EmbedInt8(ctx, it.text); err == nil && len(vec) > 0 && !embedderDegraded(s.embedder) {
 				if s.StoreVector(ctx, it.id, s.embedder.ModelTag(), vec) == nil {
 					indexed++
 				}
@@ -1268,12 +1322,7 @@ func (s *LongTermStore) UpdateFactContent(ctx context.Context, factID, content s
 		})
 	}
 	// Keyless fact: insert replacement and retire the old row in one transaction.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return LongTermFact{}, err
-	}
-	defer tx.Rollback()
-	next, err := s.upsertFactTx(ctx, tx, LongTermFact{
+	replacement := LongTermFact{
 		Scope:             existing.Scope,
 		AttrKey:           "",
 		Content:           content,
@@ -1281,7 +1330,14 @@ func (s *LongTermStore) UpdateFactContent(ctx context.Context, factID, content s
 		ProvenanceTier:    "user_direct",
 		ShareableToAgents: existing.ShareableToAgents,
 		Visibility:        existing.Visibility,
-	})
+	}
+	factVec := s.precomputeFactVec(ctx, replacement)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return LongTermFact{}, err
+	}
+	defer tx.Rollback()
+	next, err := s.upsertFactTx(ctx, tx, replacement, factVec)
 	if err != nil {
 		return LongTermFact{}, err
 	}
@@ -1890,11 +1946,12 @@ func (s *LongTermStore) ImportJSON(ctx context.Context, r io.Reader, vault *Vaul
 		if strings.TrimSpace(tier) == "" {
 			tier = "user_direct"
 		}
+		evVec := s.precomputeEventVec(ctx, ev.PayloadJSON)
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return rep, err
 		}
-		if _, err := s.insertEventTx(ctx, tx, secret, ev.EventID, ev.Kind, scope, ev.Subject, tier, origin, SessionImported, ev.PayloadJSON, ev.CreatedAt); err != nil {
+		if _, err := s.insertEventTx(ctx, tx, secret, ev.EventID, ev.Kind, scope, ev.Subject, tier, origin, SessionImported, ev.PayloadJSON, ev.CreatedAt, evVec); err != nil {
 			_ = tx.Rollback()
 			return rep, err
 		}

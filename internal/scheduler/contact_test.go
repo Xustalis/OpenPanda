@@ -123,3 +123,23 @@ func TestContactNextHopOfflineRelayNoPlan(t *testing.T) {
 		t.Fatalf("hop = %q, want none — b can receive but never forward", hop)
 	}
 }
+
+// Equal-arrival first hops must resolve deterministically to the lowest node
+// id, the same rule graphFirstHop / RouteToFirstHop / DTNNextHop apply. The
+// scanner re-runs this fresh on every outbox flush and DTN retry, so an
+// untied scan would hand the same bundle to a different relay each attempt —
+// custody that flaps between equal-cost relays.
+func TestContactNextHopEqualArrivalTakesLowestID(t *testing.T) {
+	// Both relays are live neighbors, and both offer a live edge to d that
+	// arrives at `now` — two equal-earliest paths, differing only in id.
+	self := ledger.Node{ID: "a", Status: "online", Neighbors: []string{"z", "b"}}
+	z := ledger.Node{ID: "z", Status: "online", Neighbors: []string{"a", "d"}}
+	b := ledger.Node{ID: "b", Status: "online", Neighbors: []string{"a", "d"}}
+	d := ledger.Node{ID: "d", Status: "offline", Neighbors: []string{"z", "b"}}
+	for i := 0; i < 200; i++ {
+		hop, eta := ContactNextHop(self, []ledger.Node{self, z, b, d}, "d", nil, 500, 0, 0)
+		if hop != "b" || eta != 500 {
+			t.Fatalf("attempt %d: hop,eta = (%q,%d), want (b,500) — the lowest equal-arrival id must win every time", i, hop, eta)
+		}
+	}
+}

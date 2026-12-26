@@ -41,9 +41,26 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 ## [Unreleased]
 
 ### 问题修复
+- **模型回答在流中途被截断时，不再被当成完整回复落库。** 四种方言现在都要求服务商给出完成标记（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini 的 `finishReason`）；缺少标记就按「截断」报错，而不是把写了一半的文本当作整条回答返回。已经在流式输出之后才断开的情况，会直接提示回答被截断，而不再当作服务商不可用——不再触发熔断冷却，也不再通过备用模型把第二份完整回答流进同一个气泡。
 - **日历：ICS 的 TZID/浮时/全天时间被当作 UTC 解析。** `parseICSTime` 把所有值交给 `time.Parse`（默认 UTC），且 `ParseICS` 丢弃 `TZID` 参数——`TZID=America/New_York` 的 09:00 事件变成 UTC 09:00；全天 `DTSTART;VALUE=DATE` 落在 UTC 零点，在负偏移主机上会把 `FindFreeSlots` 的忙碌块错放到前一天。现在 TZID、浮时与全天值都在日历所属时区解析（`ParseICSInLocation`，默认主机时区）；无法解析的 TZID 回退到该时区而不是丢弃事件；嵌入 `time/tzdata`（`-tags lite` 构建除外）使静态二进制也能解析时区；全天事件在 `FindFreeSlots` 中遮挡整天（RFC 5545 §3.6.1）而不只是第一个小时。
-
 - **日历：ICS 文本反转义损坏字面反斜杠。** `unescapeICSText` 先替换 `\n` 再折叠 `\\`，转义过的 Windows 路径 `C:\\new` 会变成 `C:<LF>ew`，且转义/反转义不再互逆。现在按 RFC 5545 §3.3.11 的单遍从左到右处理。
+
+## [0.2.1] - 2026-12-26 — "Cynosure"
+
+活体 Agent 协同初始化、任务与协作界面重构、自主工作与探索体验完善，以及调度器稳定性修复。
+
+### 新增
+- **活体 Agent 协同初始化工作台。** 首次启动新增节奏舒缓的开场动画与统一分步框架，随后进入双栏共创工作台（`GET /api/onboarding/context` 与 SSE `POST /api/onboarding/interview/stream`，基于 `StreamTurnsWithTools`）。Panda 会感知本机系统、架构、活跃模型与已安装的 Agent CLI，实时流式输出真实思考链与回复，通过工具调用动态构建右侧配置蓝图（区分「已确认」与带理由的「AI 推荐」），支持实时切换外观主题、当轮动态快捷回复、无暗提示输入，以及可取消的 5 秒自动进入倒计时卡片（对不支持工具调用的中转自动无感回退 JSON 模式）。
+- **初始化策略持久化。** `/api/onboarding` 新增 `sandbox_mode`（`off`/`standard`/`strict`）与 `autonomy_tempo`（`off`/`light`/`balanced`，单模型节点自动收敛为 `light`）的读取与持久化。
+
+### 变更
+- **任务与协作界面重设计。** 将原列表重构为可折叠的多列 Agent 就绪卡片网格（复用官方图标与底托、独立状态徽章与内联检测详情、语义化的「检测」按钮及底部可选安装栏）；顶部概览升级为等宽指标卡片；标签页与「新建任务」合并至统一控制栏并优化空态引导。
+- **自主工作。** 从侧边栏查看草稿、近期日程和到期承诺。聊天和网页都在文件保存到本机后才记录采纳，复制失败时仍可重试。
+- **自主探索。** 分开查看未核实摘录和推测，了解后台模型池每日用量。各主题独立更新，撤销共享后兴趣会从活动列表消失。数据库迁移 V106（`curiosity_topic_consent`）新增 `curiosity_threads.source_entry_id` 并归档来源未知的旧版活动主题。
+- **TSync 快照与目标接续。** 已完成或取消的任务不再触发截止提醒。只有日期的截止时间按本地当天结束计算。采纳草稿仅保存到本机；支持接管的执行助手可沿用原任务目标。
+
+### 修复
+- **Scheduler：DTN 保管权不再在等代价中继之间摆动。** `ContactNextHop` 的最早到达扫描没有并列裁决，而 `route.go` 里三个同类 Dijkstra 循环都刻意在等代价时取最小节点 id（map 遍历顺序随机，且 outbox/DTN 每次 flush 或重试都会重新计算）。拥有两条等最早到达路径的 bundle 会在多次尝试间来回换中继。联系扫描现在采用相同规则，并由 500 次运行的测试验证（修复前该测试以 b/z 分裂失败）。
 
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 

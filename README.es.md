@@ -8,6 +8,8 @@ Autoalojado · P2P directo · sin relé del proveedor · ~40 MB RSS · macOS / L
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
+[Sitio web](https://xustalis.github.io/OpenPanda/) · [Documentación](docs/README.md)
+
 [![Release](https://img.shields.io/github/v/release/Xustalis/OpenPanda?label=release&color=blue)](https://github.com/Xustalis/OpenPanda/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/Go-%E2%89%A51.26-00ADD8)
@@ -185,6 +187,7 @@ De la más reciente a la anterior. Las notas completas están en [CHANGELOG.es.m
 
 | Versión | Tema |
 |---|---|
+| **v0.2.1** — "Cynosure" | Configuración inicial con agente vivo (detección de entorno, razonamiento SSE, plano en vivo y tema instantáneo), rediseño de Tareas y colaboración, mejoras en exploración/borradores y arreglo DTN. |
 | **v0.2.0** — "Cynosure" | Niveles de memoria curada con compuerta de origen, agenda autónoma (`tempo: light` por defecto) y bandeja silenciosa, Living Partner, círculo y grupos entre nodos, consola renovada (esquema 105). |
 | **v0.1.7** — "Constellation" | Objetivos persistentes entre rondas, planes con confirmación previa, TaskSync con autorización de dispositivos y entregas firmadas (esquema 77). |
 | **v0.1.6** — "Constellation" | Integridad de finalización y recuperación, contratos de etapa, ruta crítica, descubrimiento de relés Claude Code, fijación estricta de nodos, consola unificada, Go 1.26.11. |

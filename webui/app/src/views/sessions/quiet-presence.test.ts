@@ -3,6 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  activeUnreadProactiveTurns,
   latestInitiativeKey,
   partnerSchedule,
   resolvePartnerViewportMode,
@@ -81,4 +82,19 @@ test('stale reminders, greetings and peer messages cannot mutate another schedul
   assert.equal(partnerSchedule([event], {...msg, idempotency_key: 'partner:icebreaker'}, 0), null)
   assert.equal(partnerSchedule([event], {...msg, ref:'today', idempotency_key:'proactive:cal:test:r2'}, 0), null)
   assert.equal(partnerSchedule([event], null, 0), event)
+})
+
+test('activeUnreadProactiveTurns returns newest-first unread non-snoozed proactive turns only', () => {
+  const turns: QuietPresenceTurn[] = [
+    { id: 'u1', role: 'user', text: 'hello' },
+    { id: 'p1', role: 'assistant', text: 'first', idempotency_key: 'proactive:briefing:1', category: 'briefing' },
+    { id: 'p2', role: 'assistant', text: 'snoozed', idempotency_key: 'proactive:card:2', snoozed_until: 2000 },
+    { id: 'a1', role: 'assistant', text: 'normal reply' },
+    { id: 'p3', role: 'assistant', text: 'urgent event', idempotency_key: 'proactive:cal:3', urgency: 'urgent' },
+  ]
+  const active = activeUnreadProactiveTurns(turns, 3, 1000)
+  assert.deepEqual(active.map(t => t.id), ['p3', 'p1'])
+  assert.deepEqual(activeUnreadProactiveTurns(turns, 0, 1000), [])
+  const afterWake = activeUnreadProactiveTurns(turns, 3, 2500)
+  assert.deepEqual(afterWake.map(t => t.id), ['p3', 'p2', 'p1'])
 })

@@ -28,18 +28,20 @@ const (
 // sensory source. External signals are ALWAYS marked Tainted=true so they enter
 // the Sensing domain strictly read-only.
 type SensorySignal struct {
-	ID         string    `json:"id"`
-	Source     string    `json:"source"`         // "calendar_ics" | "imap_readonly" | "workspace_watch" | "web_watch" | "github"
-	Kind       string    `json:"kind,omitempty"` // typed signal kind, e.g. task_due_soon / task_overdue
-	Title      string    `json:"title"`
-	Snippet    string    `json:"snippet"`
-	URL        string    `json:"url,omitempty"`
-	DueAt      int64     `json:"due_at,omitempty"`
-	Hash       string    `json:"hash"`
-	Confidence float64   `json:"confidence,omitempty"`
-	TTL        int64     `json:"ttl,omitempty"`
-	Tainted    bool      `json:"tainted"`
-	ObservedAt time.Time `json:"observed_at"`
+	// Contributors is local provenance for rechecking a merged signal.
+	Contributors []string  `json:"-"`
+	ID           string    `json:"id"`
+	Source       string    `json:"source"`         // "calendar_ics" | "imap_readonly" | "workspace_watch" | "web_watch" | "github"
+	Kind         string    `json:"kind,omitempty"` // typed signal kind, e.g. task_due_soon / task_overdue
+	Title        string    `json:"title"`
+	Snippet      string    `json:"snippet"`
+	URL          string    `json:"url,omitempty"`
+	DueAt        int64     `json:"due_at,omitempty"`
+	Hash         string    `json:"hash"`
+	Confidence   float64   `json:"confidence,omitempty"`
+	TTL          int64     `json:"ttl,omitempty"`
+	Tainted      bool      `json:"tainted"`
+	ObservedAt   time.Time `json:"observed_at"`
 }
 
 // NoiseFilter performs 0-token deterministic filtering (keyword/intent match

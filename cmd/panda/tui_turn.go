@@ -186,6 +186,11 @@ func (m tuiModel) onDone(msg doneMsg) (tea.Model, tea.Cmd) {
 	// A queued submission drains only when the foreground is truly free — an
 	// approval card still owns it, so the pending line waits for the answer
 	// and drains on the resumed commit instead.
+	if msg.err != nil {
+		done := m.turnEnded()
+		m.resetLive()
+		return m.withPending(done, m.printBlock(block{kind: blockError, body: msg.err.Error()}))
+	}
 	out := msg.out
 	if out != nil && out.NeedsApproval && out.Approval != nil {
 		// The watcher stays quiet while the card is up: the parked task's own
@@ -222,6 +227,11 @@ func (m tuiModel) onResumed(msg resumedMsg) (tea.Model, tea.Cmd) {
 	m.pending = nil
 	resumeWorkDir := m.pendingWorkDir
 	m.pendingWorkDir = ""
+	if msg.err != nil {
+		done := m.turnEnded()
+		m.resetLive()
+		return m.withPending(done, m.printBlock(block{kind: blockError, body: msg.err.Error()}))
+	}
 	out := msg.out
 	// A resumed plan stage can surface the NEXT parked stage — the follow
 	// chained inside startResume ends at the human gate again. The same card
@@ -270,6 +280,7 @@ func (m tuiModel) commit(out *askengine.Result) (tea.Model, tea.Cmd) {
 			}
 			m.pendingQuestion = &clarifyPrompt{
 				spec:    *out.QuestionSpec,
+				picked:  map[string]bool{},
 				taskID:  out.TaskID,
 				planID:  out.PlanID,
 				workDir: m.turnWorkDir,

@@ -19,6 +19,7 @@ import {
   type Task,
 } from '../api/client'
 import { Icon } from '../components/icons'
+import { loadPartnerSession } from '../utils/partner-session'
 import { Dock, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH, type DockEnv, type DockTab } from '../components/dock'
 import { PartnerDockContext } from '../components/partner-dock-context'
 import { DockBrowser, type BrowserArtifact, type BrowserPageRequest } from '../components/dock-browser'
@@ -50,6 +51,7 @@ import {
   filterAndSortAgents,
   formatAgentCompletionHint,
   mergeMentionsIntoTeam,
+  turnRoster,
   planTeamMentionEdits,
   shouldOfferAgentCompletion,
   syncInputWithTeamChange,
@@ -104,7 +106,7 @@ import { shortcutFor, useBindings } from '../shortcuts'
 import { projectForDir, waitDevReady } from './sessions/session-project'
 import { ChatEmpty, ChatSkeleton, ChatTurn, QuietPresenceView, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
 import { openNotifications } from '../components/notifications'
-import { isProactiveTurn, latestInitiativeKey } from './sessions/quiet-presence'
+import { activeUnreadProactiveTurns, latestInitiativeKey } from './sessions/quiet-presence'
 import { hydrateTurns, localMsgId, statusNote, type ChatMsg } from './sessions/transcript-state'
 
 export {
@@ -154,6 +156,7 @@ export function SessionsView({
   tourActive,
   project,
   ws,
+  needsModel,
   onOpenSession,
   onLogout,
 }: {
@@ -171,6 +174,9 @@ export function SessionsView({
    *  the reader keeps the whole history while the next thread already knows
    *  where it runs. */
   ws?: string | null
+  /** True while the node has no model configured; the empty chat names the
+   *  blocker instead of offering prompts that would fail. */
+  needsModel?: boolean
   onOpenSession(id: string): void
   /** Kept for the route's project deep-link: leaving a scope used to be a rail
       control, and the prop survives for callers that still pass it. */
@@ -647,8 +653,7 @@ export function SessionsView({
   // itself. Idempotent server-side: an existing thread is returned as is.
   useEffect(() => {
     let alive = true
-    api
-      .partnerSession()
+    loadPartnerSession()
       .then((partner) => {
         if (!alive || !partner?.id) return
         setSessions((ls) => (ls.some((x) => x.id === partner.id) ? ls : [partner, ...ls]))
@@ -662,15 +667,25 @@ export function SessionsView({
   // — is what marks Panda's proactive message read. Merely opening the console
   // must not: the arrival is a knock, and clearing it on display would make the
   // message vanish on the next load before the user had read it.
-  const markPartnerRead = useCallback((id: string) => {
-    const key = latestInitiativeKey(msgsRef.current)
+  const markPartnerRead = useCallback((id: string, targetKey?: string) => {
+    const key = targetKey || latestInitiativeKey(msgsRef.current)
     if (!key || sessionRef.current?.id !== id) return
     api.markSessionRead(id, key).then(() => {
-      const clear = (s: Session) => s.id === id && s.unread_count && latestInitiativeKey(s.turns) === key
-        ? { ...s, unread_count: 0, last_read_turn_id: key } : s
+      const clear = (s: Session) => s.id === id && s.unread_count
+        ? { ...s, unread_count: targetKey && latestInitiativeKey(s.turns) !== targetKey ? Math.max(0, s.unread_count - 1) : 0, last_read_turn_id: key } : s
       setSession(s => s && clear(s))
       setSessions(ls => ls.map(clear))
     }).catch(toastError)
+  }, [])
+  const snoozePartnerTurn = useCallback(async (id: string, turnKey: string, minutes: number) => {
+    try {
+      const res = await api.assistantSnoozePartnerTurn(id, turnKey, minutes)
+      setSession(s => s && s.id === id ? { ...s, turns: res.session.turns } : s)
+      setMsgs(cur => cur.map(m => m.idempotency_key === turnKey ? { ...m, snoozed_until: res.snoozed_until } : m))
+      toast(t('partner.snooze.done'), 'success')
+    } catch (err) {
+      toastError(err)
+    }
   }, [])
   // Poll the pending queue only while there is something to watch: a live turn
   // produces notes, and a waiting note disappears the moment a round folds it.
@@ -829,6 +844,10 @@ export function SessionsView({
     }
   }, [])
   const knownAgentNames = useMemo(() => rosterAgents.map((a) => a.name), [rosterAgents])
+  const [backupConsent, setBackupConsent] = useState('')
+  const draftRoster = turnRoster(team, input, knownAgentNames)
+  const consentKey = JSON.stringify([activeId, draftRoster.primary, draftRoster.backups])
+  useEffect(() => { setBackupConsent('') }, [consentKey])
   const installedAgentNames = useMemo(
     () => rosterAgents.filter((a) => a.installed).map((a) => a.name),
     [rosterAgents],
@@ -1898,6 +1917,12 @@ export function SessionsView({
     // A tray-only send is a real send: dropping a screenshot and hitting Enter
     // is the whole point, and the prompt then carries nothing but the file.
     if (!resumeQueued && !raw && tray.length === 0) return
+    // A worker may still be executing after the chat stream has closed.
+    if (fromComposer && !armed && liveIds.length && /^(?:\/switch(?: +@?[\w-]+)?|\/switch-device|switch device|continue on another device|让另一台电脑接手|换台电脑继续|换设备继续|別の端末で続行|auf einem anderen gerät fortsetzen|continuar en otro dispositivo|switch to +@?[\w-]+|(?:切换到|换成?|让)\s*@?[a-z][\w-]*\s*(?:继续工作|继续|来接手|接手)?|换一个|换个员工|换人|这个员工一直在绕圈，换一个)[。.!！]?$/i.test(raw)) {
+      if (liveIds.length !== 1) { toast(t('sessions.pickTaskForNote')); return }
+      await sendIntoRunningTurn(raw, tray, liveIds[0])
+      return
+    }
     // A slash line is a command, never a prompt — the REPL's rule. It is
     // checked before the busy guard because a command acts on the console, not
     // on the running turn: a job can hold this thread for minutes, and folding
@@ -2006,6 +2031,10 @@ export function SessionsView({
         installedAgentNames.length > 0
           ? mergeMentionsIntoTeam(team, raw, installedAgentNames)
           : team
+      const turn = turnRoster(effectiveTeam, raw, knownAgentNames)
+      const backups = fromComposer && backupConsent === JSON.stringify([activeId, turn.primary, turn.backups])
+        ? turn.backups : []
+      setBackupConsent('')
       if (
         effectiveTeam.length !== team.length ||
         effectiveTeam.some((n, i) => n !== team[i])
@@ -2287,7 +2316,7 @@ export function SessionsView({
         // The roster as the composer shows it, every turn: the pick can be
         // edited mid-thread, and the ask carries the answer rather than
         // trusting whatever the session stored before the edit landed.
-        resumeQueued ? undefined : effectiveTeam,
+        resumeQueued ? undefined : turn.primary,
         // The permission policy as the picker shows it. The session PATCH
         // keeps it across reloads; sending it here keeps this turn honest
         // even if the patch has not landed yet.
@@ -2299,6 +2328,7 @@ export function SessionsView({
         revision ? planVersion : undefined,
         providedText === undefined && planText === null && goalReply.current?.sid === sid &&
           goalReply.current.round === goalFor(sid)?.waitingRound ? goalReply.current.round : undefined,
+        backups.length && !resumeQueued ? backups : undefined,
       )
       flushStream()
       patch((m) => ({ ...m, streaming: false, status: undefined }))
@@ -2954,7 +2984,10 @@ export function SessionsView({
   // The task read that feeds this line (and the live employee rows, and the
   // composer's Stop button) is taken at the top of the pane, where `busy`
   // needs it; it is not gated on the rail being open.
-  const showRail = !newChatPage
+  const isQuietPartner = Boolean(
+    session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart === null,
+  )
+  const showRail = !newChatPage && !(isQuietPartner && !busy && (sessionTasks?.length ?? 0) === 0)
 
   // "Context used" is the last request's billed total: the prompt the thread
   // actually sent. The newest assistant turn carries it — live, while the
@@ -3216,27 +3249,37 @@ export function SessionsView({
           }}
         >
           {msgs.length === 0 && loading && <ChatSkeleton />}
-          {session && session.id !== activeId ? null : session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart === null ? (
+          {session && session.id !== activeId ? null : session && isQuietPartner ? (
             <QuietPresenceView
               partnerName={partnerName}
               partnerBio={partnerBio}
               hasHistory={msgs.length > 0}
-              proactiveMessage={
-                !loading && (session.unread_count ?? 0) > 0 && isProactiveTurn(msgs.at(-1))
-                  ? {
-                      id: msgs[msgs.length - 1]?.k ?? 'last',
-                      role: 'assistant',
-                      text: msgs[msgs.length - 1]?.text ?? '',
-                      idempotency_key: msgs.at(-1)?.idempotency_key,
-                      source_name: msgs[msgs.length - 1]?.source_name,
-                      ref: msgs[msgs.length - 1]?.ref,
-                    }
-                  : null
+              proactiveMessages={
+                !loading && (session.unread_count ?? 0) > 0
+                  ? activeUnreadProactiveTurns(
+                      msgs.map((m) => ({
+                        id: m.k,
+                        role: m.role,
+                        text: m.text ?? '',
+                        idempotency_key: m.idempotency_key,
+                        source_name: m.source_name,
+                        ref: m.ref,
+                        urgency: m.urgency,
+                        category: m.category,
+                        suggested_replies: m.suggested_replies,
+                        snoozed_until: m.snoozed_until,
+                        ts: m.ts,
+                      })),
+                      session.unread_count ?? 0,
+                    )
+                  : []
               }
               onRevealHistory={() => {
                 setPartnerHistoryRevealed(true)
                 markPartnerRead(session.id)
               }}
+              onMarkRead={(turnKey) => markPartnerRead(session.id, turnKey)}
+              onSnooze={(turnKey, minutes) => snoozePartnerTurn(session.id, turnKey, minutes)}
               onOpenBundles={() => openNotifications('reminder')}
               onQuickReply={(text) => {
                 useStarter(text)
@@ -3248,10 +3291,14 @@ export function SessionsView({
                 <ChatEmpty
                   onPick={useStarter}
                   hasDraft={input.trim() !== '' || pending.length > 0}
+                  needsModel={needsModel}
                 />
               )}
               {session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart !== null && partnerStart > 0 && (
-                <button type="button" class="qp-history-btn" onClick={() => setPartnerHistoryRevealed(true)}>{t('partner.revealHistory')}</button>
+                <button type="button" class="qp-history-btn" onClick={() => setPartnerHistoryRevealed(true)}>
+                  <Icon name="arrow-up" size={12} />
+                  <span>{t('partner.revealHistory')}</span>
+                </button>
               )}
               {msgs.map((m, i) => session?.kind === 'primary_partner' && !partnerHistoryRevealed && i < (partnerStart ?? msgs.length) ? null : (
                 <div class="session-chat-turn" key={m.k}>
@@ -3508,6 +3555,13 @@ export function SessionsView({
                   onOpen={openPlan}
                 />}
               </div>
+            )}
+            {draftRoster.backups.length > 0 && (
+              <label class="dim composer-backup-consent">
+                <input type="checkbox" checked={backupConsent === consentKey}
+                  onChange={event => setBackupConsent(event.currentTarget.checked ? consentKey : '')} />
+                {t('team.allowBackup', { names: draftRoster.backups.join(', ') })}
+              </label>
             )}
             {dropping && <div class="attach-drop-hint">{t('sessions.attachDrop')}</div>}
             <ComposerInput

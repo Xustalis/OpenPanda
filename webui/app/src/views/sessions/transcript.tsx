@@ -161,10 +161,25 @@ export { QuietPresenceView } from './quiet-presence-view'
 export function ChatEmpty({
   onPick,
   hasDraft,
+  needsModel = false,
 }: {
   onPick(text: string): void
   hasDraft: boolean
+  /** Chat cannot answer until a model is configured; a blank composer here
+   *  would let the first prompt fail instead of naming the blocker. */
+  needsModel?: boolean
 }) {
+  if (needsModel) {
+    return (
+      <div class="chat-empty">
+        <div class="chat-empty-cta">
+          <h1>{t('sessions.hello')}</h1>
+          <p class="chat-empty-hint">{t('sessions.noModelBody')}</p>
+          <a class="btn primary" href="#/settings/models">{t('sessions.noModelCta')}</a>
+        </div>
+      </div>
+    )
+  }
   return (
     <div class="chat-empty">
       <div class="chat-empty-cta">

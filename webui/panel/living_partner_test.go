@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/config"
@@ -447,5 +448,38 @@ func TestPeerGroupUsesEffectiveConfiguredMeshTrust(t *testing.T) {
 	}
 	if len(out.SentPeers) != 1 || out.SentPeers[0] != "peer-b" {
 		t.Fatalf("sent peers = %v", out.SentPeers)
+	}
+}
+
+func TestSessionSnoozePartnerTurn(t *testing.T) {
+	db := testdb.Open(t)
+	store := sessions.NewStore(t.TempDir())
+	s, err := store.EnsurePrimaryPartner("Panda")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendProactiveTurn(s.ID, sessions.Turn{
+		Role:           "assistant",
+		Text:           "提醒一下",
+		IdempotencyKey: "proactive:card:snooze-1",
+		Urgency:        "gentle",
+		Category:       "draft",
+		TS:             time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := &handler{db: db, sessions: store, cfg: config.Default()}
+	req := httptest.NewRequest(http.MethodPost, "/api/assistant/partner/snooze", strings.NewReader(`{"session_id":"`+s.ID+`","turn_key":"proactive:card:snooze-1","minutes":30}`))
+	rec := httptest.NewRecorder()
+	h.sessionSnoozePartner(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("snooze failed: %d %s", rec.Code, rec.Body.String())
+	}
+	got, err := store.Get(s.ID)
+	if err != nil || len(got.Turns) == 0 || got.Turns[0].SnoozedUntil <= time.Now().Unix() {
+		t.Fatalf("expected snoozed_until in future: %+v %v", got, err)
+	}
+	if got.UnreadCount != 1 {
+		t.Fatalf("snoozing must keep unread count intact, got %d", got.UnreadCount)
 	}
 }

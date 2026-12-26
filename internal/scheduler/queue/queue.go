@@ -548,8 +548,8 @@ func (s *Scheduler) tick(ctx context.Context) int {
 		s.logger.Info("queue: starting task", "task", t.ID, "resources", keys)
 		guard.Go(s.logger, "queue: runner "+t.ID, nil, func() {
 			defer s.wg.Done()
-			defer s.registry.Release(t.ID)
 			defer s.Wake()
+			defer s.registry.Release(t.ID)
 			s.runner.Run(ctx, t.ID)
 		})
 	}

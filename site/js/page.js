@@ -10,6 +10,39 @@ import { initLangToggle, ui } from './i18n.js'
 
 initLangToggle()
 
+/* ── mobile menu ───────────────────────────────────────────────────────── */
+
+const menuBtn = document.getElementById('menu-toggle')
+const menu = document.getElementById('mobile-menu')
+const menuInertHosts = [
+  document.querySelector('.skip-link'),
+  document.querySelector('main'),
+  document.querySelector('.site-footer'),
+  ...[...document.querySelectorAll('.site-nav a, .site-nav button')].filter((el) => el !== menuBtn),
+].filter(Boolean)
+
+function setMenu(open) {
+  if (!menu || !menuBtn) return
+  if ((!menu.hidden) === open) return
+  menu.hidden = !open
+  menuBtn.setAttribute('aria-expanded', String(open))
+  document.body.style.overflow = open ? 'hidden' : ''
+  document.body.classList.toggle('menu-open', open)
+  if (open) {
+    for (const host of menuInertHosts) host.setAttribute('inert', '')
+    menu.querySelector('a')?.focus({ preventScroll: true })
+  } else {
+    for (const host of menuInertHosts) host.removeAttribute('inert')
+    if (menu.contains(document.activeElement)) menuBtn.focus({ preventScroll: true })
+  }
+}
+
+menuBtn?.addEventListener('click', () => setMenu(menu.hidden))
+menu?.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setMenu(false)))
+document.querySelector('.site-nav .brand')?.addEventListener('click', () => setMenu(false))
+addEventListener('keydown', (e) => { if (e.key === 'Escape') setMenu(false) })
+matchMedia('(min-width: 901px)').addEventListener('change', (e) => { if (e.matches) setMenu(false) })
+
 /* ── copy buttons ───────────────────────────────────────────────────────── */
 
 let toast
