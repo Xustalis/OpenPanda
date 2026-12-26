@@ -12,12 +12,6 @@ import (
 	"strings"
 	"time"
 
-	// Embedded tz database: time.LoadLocation resolves through $GOROOT/lib/
-	// time or the system zoneinfo, and a static binary on a bare host has
-	// neither — TZID-qualified DTSTARTs would then always take the fallback
-	// zone. ~450KB once, per RFC 5545 calendar correctness on such hosts.
-	_ "time/tzdata"
-
 	"github.com/Xustalis/OpenPanda/internal/security"
 )
 
@@ -29,6 +23,12 @@ type CalendarEvent struct {
 	Location    string    `json:"location,omitempty"`
 	Start       time.Time `json:"start"`
 	End         time.Time `json:"end,omitempty"`
+
+	// AllDay records that DTSTART was DATE-valued (RFC 5545 §3.3.4), which
+	// only the parser can know. FindFreeSlots used to infer it from "starts at
+	// midnight and has no DTEND", which turned a timed 00:00 meeting — or a
+	// 16:00 UTC event read in Asia/Shanghai — into a 24-hour blocker.
+	AllDay bool `json:"all_day,omitempty"`
 }
 
 // TimeSlot represents one open, conflict-free calendar window on a given day.
@@ -49,6 +49,11 @@ func ParseICS(raw string) []CalendarEvent {
 // interpreted there instead of UTC (RFC 5545 §3.3.4/§3.3.5). Callers that know
 // the feed's zone pass it; the default is the host's local zone.
 func ParseICSInLocation(raw string, loc *time.Location) []CalendarEvent {
+	if loc == nil {
+		// time.ParseInLocation panics on a nil location; an exported entry
+		// point must not.
+		loc = time.Local
+	}
 	// Unfold RFC 5545 folded lines (CRLF/LF followed by space or tab).
 	raw = strings.ReplaceAll(raw, "\r\n ", "")
 	raw = strings.ReplaceAll(raw, "\r\n\t", "")
@@ -77,10 +82,15 @@ func ParseICSInLocation(raw string, loc *time.Location) []CalendarEvent {
 		if colon <= 0 {
 			continue
 		}
-		key := strings.ToUpper(line[:colon])
+		// Split the RAW key on the first ';' and uppercase only the property
+		// name: uppercasing the whole segment first and then slicing the
+		// original by that index assumes ToUpper preserves byte length, which
+		// it does not for every Unicode letter.
+		rawKey := line[:colon]
+		key := strings.ToUpper(rawKey)
 		val := strings.TrimSpace(line[colon+1:])
-		tzid := ""
-		if semi := strings.IndexByte(key, ';'); semi != -1 {
+		tzid, valueType := "", ""
+		if semi := strings.IndexByte(rawKey, ';'); semi != -1 {
 			// RFC 5545 params are semicolon-separated KEY=VALUE pairs; the TZID
 			// value may itself contain no colon unquoted, so the first-colon
 			// split above already kept this intact for the common
@@ -88,11 +98,19 @@ func ParseICSInLocation(raw string, loc *time.Location) []CalendarEvent {
 			// colon are an edge this parser still does not split correctly —
 			// the value before the colon then fails to parse and the property
 			// is skipped, which is the pre-existing behavior for such lines.
-			params := line[:colon][semi+1:]
-			key = key[:semi]
+			params := rawKey[semi+1:]
+			key = strings.ToUpper(rawKey[:semi])
 			for _, p := range strings.Split(params, ";") {
-				if kv := strings.SplitN(p, "=", 2); len(kv) == 2 && strings.EqualFold(strings.Trim(kv[0], `"`), "TZID") {
+				kv := strings.SplitN(p, "=", 2)
+				if len(kv) != 2 {
+					continue
+				}
+				name := strings.ToUpper(strings.Trim(kv[0], `"`))
+				switch name {
+				case "TZID":
 					tzid = strings.Trim(kv[1], `"`)
+				case "VALUE":
+					valueType = strings.ToUpper(strings.Trim(kv[1], `"`))
 				}
 			}
 		}
@@ -108,6 +126,7 @@ func ParseICSInLocation(raw string, loc *time.Location) []CalendarEvent {
 		case "DTSTART":
 			if ts, ok := parseICSTimeIn(val, tzid, loc); ok {
 				cur.Start = ts
+				cur.AllDay = isDateValue(val, valueType)
 			}
 		case "DTEND":
 			if ts, ok := parseICSTimeIn(val, tzid, loc); ok {
@@ -139,6 +158,25 @@ func CalendarEventsToSignals(events []CalendarEvent, now time.Time) []SensorySig
 		})
 	}
 	return out
+}
+
+// isDateValue reports whether a DTSTART carried an RFC 5545 §3.3.4 DATE
+// rather than an RFC 5545 §3.3.5 DATE-TIME: either the explicit VALUE=DATE
+// parameter, or a bare eight-digit value. Only the parser can tell — a
+// midnight DATE-TIME is a timed event that happens to start at 00:00.
+func isDateValue(v, valueType string) bool {
+	if valueType == "DATE" {
+		return true
+	}
+	if len(v) != 8 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // parseICSTimeIn parses one RFC 5545 §3.3.5 DATE-TIME (or §3.3.4 DATE) value.
@@ -186,13 +224,24 @@ func BuildICS(events []CalendarEvent) string {
 		}
 		end := ev.End
 		if end.IsZero() || !end.After(ev.Start) {
-			end = ev.Start.Add(time.Hour)
+			if ev.AllDay {
+				end = ev.Start.AddDate(0, 0, 1)
+			} else {
+				end = ev.Start.Add(time.Hour)
+			}
 		}
 		b.WriteString("BEGIN:VEVENT\r\n")
 		fmt.Fprintf(&b, "UID:%s\r\n", escapeICSText(uid))
 		fmt.Fprintf(&b, "DTSTAMP:%s\r\n", stamp)
-		fmt.Fprintf(&b, "DTSTART:%s\r\n", ev.Start.UTC().Format("20060102T150405Z"))
-		fmt.Fprintf(&b, "DTEND:%s\r\n", end.UTC().Format("20060102T150405Z"))
+		if ev.AllDay {
+			// A parsed all-day event must stay all-day through a round trip,
+			// or the flag the parser worked to preserve is lost on write.
+			fmt.Fprintf(&b, "DTSTART;VALUE=DATE:%s\r\n", ev.Start.Format("20060102"))
+			fmt.Fprintf(&b, "DTEND;VALUE=DATE:%s\r\n", end.Format("20060102"))
+		} else {
+			fmt.Fprintf(&b, "DTSTART:%s\r\n", ev.Start.UTC().Format("20060102T150405Z"))
+			fmt.Fprintf(&b, "DTEND:%s\r\n", end.UTC().Format("20060102T150405Z"))
+		}
 		fmt.Fprintf(&b, "SUMMARY:%s\r\n", escapeICSText(ev.Summary))
 		if strings.TrimSpace(ev.Location) != "" {
 			fmt.Fprintf(&b, "LOCATION:%s\r\n", escapeICSText(ev.Location))
@@ -257,10 +306,9 @@ func FindFreeSlots(day time.Time, events []CalendarEvent, startHour, endHour, mi
 		ee := ev.End.In(loc)
 		if ev.End.IsZero() || !ee.After(es) {
 			// RFC 5545 §3.6.1: a DATE-valued DTSTART (all-day) has no DTEND
-			// and occupies the whole day — midnight at the window's zone marks
-			// that. Everything else defaults to one hour of busy time.
-			allDay := es.Hour() == 0 && es.Minute() == 0 && ev.End.IsZero()
-			if allDay {
+			// and occupies the whole day. Everything else — including a timed
+			// event that starts at 00:00 — defaults to one hour of busy time.
+			if ev.AllDay {
 				ee = time.Date(es.Year(), es.Month(), es.Day(), 24, 0, 0, 0, loc)
 			} else {
 				ee = es.Add(time.Hour)

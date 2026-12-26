@@ -41,7 +41,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 ## [Unreleased]
 
 ### 修正
-- **カレンダー：ICS の TZID・フローティング・終日時刻が UTC として解釈されていました。** `parseICSTime` はすべての値を（デフォルトが UTC の）`time.Parse` に渡し、`ParseICS` は `TZID` パラメータを捨てていたため、`TZID=America/New_York` の 09:00 イベントが UTC 09:00 になり、終日の `DTSTART;VALUE=DATE` は UTC の真夜中に置かれました。負のオフセットのホストでは `FindFreeSlots` の予定ブロックが前日にずれていました。TZID・フローティング・終日の値はカレンダーのタイムゾーンで解釈します（`ParseICSInLocation`、デフォルトはホストのゾーン）。解決できない TZID はイベントを捨てずにそのゾーンへフォールバックし、`time/tzdata` を埋め込んで静的バイナリでもゾーンを解決できます。終日イベントは `FindFreeSlots` で最初の 1 時間ではなく 1 日全体をブロックします（RFC 5545 §3.6.1）。
+- **カレンダー：ICS の TZID・フローティング・終日時刻が UTC として解釈されていました。** `parseICSTime` はすべての値を（デフォルトが UTC の）`time.Parse` に渡し、`ParseICS` は `TZID` パラメータを捨てていたため、`TZID=America/New_York` の 09:00 イベントが UTC 09:00 になり、終日の `DTSTART;VALUE=DATE` は UTC の真夜中に置かれました。負のオフセットのホストでは `FindFreeSlots` の予定ブロックが前日にずれていました。TZID・フローティング・終日の値はカレンダーのタイムゾーンで解釈します（`ParseICSInLocation`、デフォルトはホストのゾーン）。解決できない TZID はイベントを捨てずにそのゾーンへフォールバックし、`time/tzdata` を埋め込み（`-tags lite` ビルドを除く）、静的バイナリでもゾーンを解決できます。終日イベントは `FindFreeSlots` で最初の 1 時間ではなく 1 日全体をブロックします（RFC 5545 §3.6.1）。
 
 - **カレンダー：ICS テキストのエスケープ解除がリテラルのバックスラッシュを壊していました。** `unescapeICSText` は `\\` を畳む前に `\n` を置換していたため、エスケープされた Windows パス `C:\\new` が `C:<LF>ew` になり、エスケープと解除が逆操作ではなくなっていました。現在は RFC 5545 §3.3.11 の左から右への単一パスで処理します。
 
