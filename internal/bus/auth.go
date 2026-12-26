@@ -174,6 +174,9 @@ func VerifyHelloP(secret, receiverID string, p HelloPayload, now time.Time) bool
 		if p.To != "" && p.EdSigB != "" && !VerifyHelloEdB(pub, p.NodeID, p.To, p.Ts, p.Nonce, p.EdSigB) {
 			return false
 		}
+		if p.EdSig != "" && !VerifyHelloEd(pub, p.NodeID, p.Ts, p.Nonce, p.EdSig) {
+			return false
+		}
 		return true
 	}
 	if p.To != "" {

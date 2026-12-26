@@ -483,25 +483,28 @@ func (s *ConversationService) run(g *conversation.Goal) {
 	if err := s.store.Renew(ctx, g, s.owner); err != nil {
 		return
 	}
-	leaseDone := make(chan struct{})
-	defer close(leaseDone)
+	leaseCtx, leaseCancel := context.WithCancel(ctx)
+	leaseExited := make(chan struct{})
 	go func() {
+		defer close(leaseExited)
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
 		for {
 			select {
-			case <-leaseDone:
-				return
-			case <-ctx.Done():
+			case <-leaseCtx.Done():
 				return
 			case <-tick.C:
-				if s.store.Renew(ctx, g, s.owner) != nil {
+				if s.store.Renew(leaseCtx, g, s.owner) != nil {
 					cancel()
 					return
 				}
-				_ = s.engine.TaskStore().TouchAskRound(ctx, g.RoundID)
+				_ = s.engine.TaskStore().TouchAskRound(leaseCtx, g.RoundID)
 			}
 		}
+	}()
+	defer func() {
+		leaseCancel()
+		<-leaseExited
 	}()
 	st := s.sessionStore()
 	sess, err := st.Get(g.SessionID)

@@ -7,7 +7,7 @@ import { ContextMenu, type ContextMenuItem } from '../components/context-menu'
 import { agentLogo } from '../format/agent-logo'
 import { agentInitial } from '../format/agent-role'
 import { t } from '../i18n'
-import { buildWorkspaceEdges, workspaceLinkLine, type PanelRect } from './workspace-links'
+import { buildDispatchFlows, buildWorkspaceEdges, workspaceLinkLine, type PanelRect } from './workspace-links'
 import { anchorScroll, nextZoom } from './workspace-zoom'
 
 /** 工作空间 — 设备面板视图.
@@ -66,6 +66,9 @@ export interface PanelAgent {
 export interface PanelTask {
   id: string
   state: string
+  origin_node?: string
+  origin_local?: boolean
+  owner?: string
   last_event?: { data?: unknown }
 }
 
@@ -459,6 +462,7 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
   }, [zoom])
 
   const edges = useMemo(() => buildWorkspaceEdges(devices), [devices])
+  const dispatchFlows = useMemo(() => buildDispatchFlows(devices), [devices])
   const visibleEdges = useMemo(
     () => (selected ? edges.filter((e) => e.a === selected || e.b === selected) : []),
     [edges, selected],
@@ -469,8 +473,12 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
       ids.add(e.a)
       ids.add(e.b)
     }
+    for (const f of dispatchFlows) {
+      ids.add(f.from)
+      ids.add(f.to)
+    }
     return ids
-  }, [visibleEdges])
+  }, [visibleEdges, dispatchFlows])
   const deviceOf = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices])
   /** Rect → device id, so an occluded edge can name the card it passes behind.
    *  Keyed on object identity: the layout hands out one rect object per card
@@ -531,7 +539,7 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
   })
 
   useEffect(() => {
-    if (visibleEdges.length === 0) return
+    if (visibleEdges.length === 0 && dispatchFlows.length === 0) return
     const grid = gridRef.current
     if (!grid) return
     const observer = new ResizeObserver(measureLinks)
@@ -548,7 +556,7 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
     // `zoom` is a dependency because measureLinks divides every box by it: a
     // re-subscribed observer that kept the old factor would draw the edges at
     // the previous scale until the next unrelated re-render.
-  }, [visibleEdges, linkedIds, zoom])
+  }, [visibleEdges, dispatchFlows, linkedIds, zoom])
 
   // The drag is owned by the window, not by the panel: the panel unmounts the
   // moment it becomes the floating copy, and a pointer captured on a detached
@@ -851,6 +859,32 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
           >
             {d.tasks}/{d.maxTasks}
           </span>
+          {d.online && d.maxTasks > 0 && (() => {
+            const ratio = Math.max(0, Math.min(1, d.tasks / d.maxTasks))
+            const circ = 2 * Math.PI * 8
+            return (
+              <span
+                class={`ws-panel-ring${ratio >= 0.8 ? ' is-high' : ''}`}
+                role="progressbar"
+                aria-valuenow={Math.round(ratio * 100)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={t('viz.workspace.loadAria', { cur: d.tasks, max: d.maxTasks })}
+              >
+                <svg viewBox="0 0 22 22" aria-hidden="true">
+                  <circle class="ws-panel-ring-track" cx={11} cy={11} r={8} />
+                  <circle
+                    class="ws-panel-ring-fill"
+                    cx={11}
+                    cy={11}
+                    r={8}
+                    stroke-dasharray={circ}
+                    stroke-dashoffset={circ * (1 - ratio)}
+                  />
+                </svg>
+              </span>
+            )
+          })()}
           <span
             class={`ws-panel-dot${d.online ? '' : ' off'}${d.busy ? ' busy' : ''}`}
             aria-hidden="true"
@@ -933,7 +967,11 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
                     )}
                     {on && <span class="ws-tile-ring" aria-hidden="true" />}
                   </span>
-                  {!on && <span class="ws-tile-dot" aria-hidden="true" />}
+                  {on ? (
+                    <span class="ws-tile-live-dot" aria-hidden="true" />
+                  ) : (
+                    <span class="ws-tile-dot" aria-hidden="true" />
+                  )}
                 </button>
               )
             })
@@ -1004,7 +1042,7 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
           ...(bottom > 0 ? { minHeight: `${bottom + 26}px` } : {}),
         }}
       >
-        {visibleEdges.length > 0 && linkLayout.width > 0 && linkLayout.height > 0 && (
+        {(visibleEdges.length > 0 || dispatchFlows.length > 0) && linkLayout.width > 0 && linkLayout.height > 0 && (
           <svg
             class="ws-panel-links"
             width={linkLayout.width}
@@ -1045,6 +1083,33 @@ export function WorkspacePanels(props: WorkspacePanelsProps) {
                   <line class="ws-panel-link-hit" {...geometry}>
                     <title>{title}</title>
                   </line>
+                </g>
+              )
+            })}
+            {dispatchFlows.map((f) => {
+              const a = linkLayout.rects.get(f.from)
+              const b = linkLayout.rects.get(f.to)
+              if (!a || !b) return null
+              const line = workspaceLinkLine(a, b, linkLayout.rects.values())
+              if (!line) return null
+              const d = `M ${line.x1} ${line.y1} L ${line.x2} ${line.y2}`
+              const mx = (line.x1 + line.x2) / 2
+              const my = (line.y1 + line.y2) / 2
+              const label = t('viz.workspace.dispatching', { n: f.count })
+              const pw = Math.max(66, label.length * 7 + 16)
+              return (
+                <g class="ws-panel-link-group dispatch" key={`dispatch-${f.from}-${f.to}`}>
+                  <line class="ws-panel-link-halo" x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />
+                  <path class="ws-panel-link dispatch" d={d} fill="none" />
+                  <circle class="ws-panel-link-dot" cx={line.x1} cy={line.y1} r={3.5} />
+                  <circle class="ws-panel-link-dot" cx={line.x2} cy={line.y2} r={3.5} />
+                  <circle class="ws-dispatch-packet" r={3.8}>
+                    <animateMotion dur="1.5s" repeatCount="indefinite" {...({ path: d } as Record<string, string>)} />
+                  </circle>
+                  <g class="ws-dispatch-pill" transform={`translate(${mx}, ${my})`}>
+                    <rect x={-pw / 2} y={-9} width={pw} height={18} rx={9} />
+                    <text text-anchor="middle" y={3.5}>{label}</text>
+                  </g>
                 </g>
               )
             })}

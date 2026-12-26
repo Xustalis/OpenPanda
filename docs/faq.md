@@ -16,7 +16,7 @@ panda repl      # 交互式命令行（裸 `panda` 也可以）
 panda web       # 或者打开 Web 控制台（自动登录）
 ```
 
-`panda doctor` 可以随时自检：二进制、PATH、配置、数据库、API key、适配器、agent CLI 是否就绪。
+`panda doctor` 可以随时自检：二进制、PATH、配置、数据库、API key、适配器、agent CLI 是否就绪。首次打开 `panda web` 会启动对话式初始化工作室，自动感知本机系统、模型与已安装 Agent CLI，并在聊天中实时配置偏好、审批、沙箱、自主节奏与外观主题。
 
 **`panda` 和 `panda daemon` 什么关系？**
 

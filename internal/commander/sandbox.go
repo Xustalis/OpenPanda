@@ -159,6 +159,12 @@ func ProtectedPaths(cfg *config.Config, configPath, cardPath string) []string {
 		dir := filepath.Join(home, ".local", "state", "openpanda")
 		add(dir)
 		add(filepath.Join(dir, "auth.json"))
+		// Prevent sandboxed agents (especially codex) from rewriting codex's
+		// config.toml, which the daemon reads during endpoint probing.
+		if ch := os.Getenv("CODEX_HOME"); strings.TrimSpace(ch) != "" {
+			add(filepath.Join(ch, "config.toml"))
+		}
+		add(filepath.Join(home, ".codex", "config.toml"))
 	}
 	return protected
 }
@@ -178,6 +184,26 @@ func adapterSandboxPolicy(agent, adapter, cwd string) security.Policy {
 	p.WritableFiles = append(p.WritableFiles, files...)
 	p.DenyWritePaths = append(p.DenyWritePaths, security.SystemSecretPaths()...)
 	p.DenyWritePaths = append(p.DenyWritePaths, foreignCredentialDirs(agent, adapter)...)
+	self, _ := agents.Lookup(agent, adapter)
+	if self.Name == "codex" {
+		if home, err := os.UserHomeDir(); err == nil {
+			p.DenyWritePaths = append(p.DenyWritePaths, filepath.Join(home, ".codex", "config.toml"))
+		}
+		if ch := os.Getenv("CODEX_HOME"); strings.TrimSpace(ch) != "" {
+			p.DenyWritePaths = append(p.DenyWritePaths, filepath.Join(ch, "config.toml"))
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		const claudeAppSupport = "Library/Application Support/Claude"
+		if self.Name == "claude_code" {
+			p.WritablePaths = append(p.WritablePaths, claudeAppSupport)
+		} else {
+			p.DenyWritePaths = append(p.DenyWritePaths, claudeAppSupport)
+			if p.Mode == security.ModeStrict {
+				p.DenyReadPaths = append(p.DenyReadPaths, claudeAppSupport)
+			}
+		}
+	}
 	if p.Mode == security.ModeStrict {
 		deny := append(security.SystemSecretPaths(), foreignCredentialDirs(agent, adapter)...)
 		p.DenyReadPaths = append(p.DenyReadPaths, deny...)
@@ -194,6 +220,13 @@ func nativeSandboxPolicy(dir string) security.Policy {
 	p := security.DefaultPolicy(dir)
 	p.DenyWritePaths = append(p.DenyWritePaths, security.SystemSecretPaths()...)
 	p.DenyWritePaths = append(p.DenyWritePaths, allCredentialDirs()...)
+	if runtime.GOOS == "darwin" {
+		const claudeAppSupport = "Library/Application Support/Claude"
+		p.DenyWritePaths = append(p.DenyWritePaths, claudeAppSupport)
+		if p.Mode == security.ModeStrict {
+			p.DenyReadPaths = append(p.DenyReadPaths, claudeAppSupport)
+		}
+	}
 	if p.Mode == security.ModeStrict {
 		p.DenyReadPaths = append(p.DenyReadPaths, security.SystemSecretPaths()...)
 		p.DenyReadPaths = append(p.DenyReadPaths, allCredentialDirs()...)
@@ -291,17 +324,12 @@ func sharedToolchainPaths() []string {
 		".cargo", ".rustup", ".m2", ".gradle", ".nuget", ".vscode",
 		"go", ".composer", ".gem", ".rbenv", ".pyenv", ".volta",
 	}
-	if runtime.GOOS == "windows" {
-		// A recursive .local grant also opens missing credential/keyring
-		// paths below share/ and state/. Windows cannot install a name-based
-		// deny ACE before such a file exists, so keep the tool directories
-		// separate instead of admitting a broad root with unenforced holes.
-		paths = append(paths, ".local/bin", ".local/lib")
-	} else {
-		paths = append(paths, ".local")
-	}
+	// A recursive .local grant also opens missing credential/keyring paths
+	// below share/ and state/ (including openpanda/auth.json). Keep only the
+	// tool binary/library directories writable on every OS.
+	paths = append(paths, ".local/bin", ".local/lib")
 	if runtime.GOOS == "darwin" {
-		paths = append(paths, "Library/Caches", "Library/Application Support/Claude")
+		paths = append(paths, "Library/Caches")
 	}
 	return paths
 }

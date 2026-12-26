@@ -2,7 +2,7 @@
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createInboxActions, groupCards, inboxSilenceReasons, parseWhy, type InboxApi, type InboxCard } from './proactive-inbox.ts'
+import { explorationSummary, createInboxActions, groupCards, inboxSilenceReasons, parseWhy, type InboxApi, type InboxCard } from './proactive-inbox.ts'
 
 function card(patch: Partial<InboxCard> = {}): InboxCard {
   return { card_id: 'card-1', kind: 'speculative_draft', title: '草稿', summary: '', status: 'pending', ...patch }
@@ -120,5 +120,19 @@ describe('proactive inbox', () => {
     ])
     assert.deepEqual(parseWhy('not json'), [])
     assert.deepEqual(parseWhy(undefined), [])
+  })
+})
+
+describe('exploration view', () => {
+  it('never implies verification from an empty or hypothesized topic', () => {
+    const topics = [
+      { topic: 'one', interest: false, hypothesis: 'possibly true' },
+      { topic: 'two', interest: true, observation: 'Evidence (unverified snippet): source quote' },
+    ]
+    const data = { topics, allowed: true, source_paused: false }
+    assert.deepEqual(explorationSummary(data), { observed: 1, status: 'scheduled' })
+    assert.equal(explorationSummary(data, false).status, 'offline')
+    assert.equal(explorationSummary({ ...data, allowed: false }).status, 'off')
+    assert.equal(explorationSummary({ ...data, source_paused: true }).status, 'sourcePaused')
   })
 })

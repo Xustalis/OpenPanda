@@ -35,8 +35,10 @@
 # PANDA_MCU_PORT_ANY=1, set on the card's own environment.
 
 import argparse
+import codecs
 import os
 import re
+import select
 import sys
 import time
 
@@ -148,42 +150,56 @@ def main() -> None:
                         fail(1, "timed out writing payload to serial port")
                     time.sleep(0.01)
 
-        deadline = time.monotonic() + (a.listen if a.listen > 0 else a.read_seconds)
-        buf = bytearray()
-        echoed = 0  # bytes of buf already emitted in --listen mode
+        window = a.listen if a.listen > 0 else a.read_seconds
+        expect_re = None
+        if a.expect_regex:
+            try:
+                expect_re = re.compile(a.expect_regex)
+            except re.error as e:
+                fail(2, f"invalid --expect-regex: {e}")
+
+        deadline = time.monotonic() + window
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = ""
         while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                readable, _, _ = select.select([fd], [], [], min(0.05, remaining))
+            except OSError:
+                break
+            if not readable:
+                continue
             try:
                 chunk = os.read(fd, 4096)
             except BlockingIOError:
-                chunk = b""
-            if not chunk:
-                time.sleep(0.02)
                 continue
-            buf.extend(chunk)
-            if a.listen > 0 and len(buf) > echoed:
-                # Echo per raw bytes — slicing the decoded text by byte
-                # count double-prints whenever a multi-byte char lands.
-                sys.stdout.write(bytes(buf[echoed:]).decode("utf-8", "replace"))
+            if not chunk:
+                break
+            piece = decoder.decode(chunk, final=False)
+            if not piece:
+                continue
+            if a.listen > 0:
+                sys.stdout.write(piece)
                 sys.stdout.flush()
-                echoed = len(buf)
-            text = buf.decode("utf-8", "replace")
+            text += piece
             if a.expect and a.expect in text:
                 break
-            if a.expect_regex and re.search(a.expect_regex, text):
+            if expect_re and expect_re.search(text):
                 break
-            # A long listen cannot accumulate forever: keep the tail so
-            # MAX_READ_SECONDS at line speed cannot exhaust RAM. echoed
-            # tracks buf positions, so it shifts with the trim.
-            if len(buf) > 1 << 20:
-                drop = len(buf) - (1 << 20)
-                del buf[:drop]
-                echoed = max(0, echoed - drop)
-        text = buf.decode("utf-8", "replace")
+            # Bound retained tail memory while preserving valid UTF-8 chars.
+            if len(text) > 1 << 20:
+                text = text[-(1 << 20):]
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            if a.listen > 0:
+                sys.stdout.write(tail)
+                sys.stdout.flush()
+            text += tail
         if a.listen <= 0 and text:
             print(text, end="" if text.endswith("\n") else "\n")
         if a.expect and a.expect not in text:
-            fail(4, f"--expect {a.expect!r} not seen in reply within {a.read_seconds:g}s")
-        if a.expect_regex and not re.search(a.expect_regex, text):
+            fail(4, f"--expect {a.expect!r} not seen in reply within {window:g}s")
+        if expect_re and not expect_re.search(text):
             fail(4, f"--expect-regex {a.expect_regex!r} did not match reply")
     except OSError as e:
         fail(1, f"{a.port}: {e}")

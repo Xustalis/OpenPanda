@@ -102,6 +102,11 @@ def main():
                 return
             state["seen"] = True
             kind = event.get("type")
+            # dsh 0.3 emits status frames and an empty final even when
+            # provider selection fails before the first model turn.
+            if kind not in ("session", "error", "status") and not (
+                    kind == "final" and event.get("text") == ""):
+                state["active"] = True
             if kind == "session":
                 state["session_id"] = str(event.get("sessionId") or "")
                 if state["session_id"]:
@@ -126,7 +131,12 @@ def main():
                     args = {"input": args} if args is not None else {}
                 harness.emit_event("tool_use", id=call_id, name=name, input=args)
             elif kind == "tool_result":
-                content = event.get("result") or event.get("error") or ""
+                if event.get("result") is not None:
+                    content = event.get("result")
+                elif event.get("error") is not None:
+                    content = event.get("error")
+                else:
+                    content = ""
                 harness.emit_event("tool_result", tool_use_id=str(event.get("callId") or ""),
                                    is_error=event.get("status") == "error", content=str(content))
             elif kind == "error":
@@ -136,11 +146,18 @@ def main():
             code, stderr, timed_out = harness.run_stream(
                 argv + harness.prompt_argv(prompt), cwd=cwd, timeout=timeout,
                 on_line=on_line)
-        except (FileNotFoundError, PermissionError, OSError, ValueError) as ex:
-            harness.emit(False, "dsh spawn failed: %s" % ex, 1)
+        except harness.UnsafeShimCommand as ex:
+            harness.emit(False, str(ex), 126)
+            return
+        except FileNotFoundError:
+            harness.emit(False, "dsh binary not found", 127)
+            return
+        except (PermissionError, ValueError, OSError) as ex:
+            diag, code = harness.spawn_error(ex, "dsh", argv)
+            harness.emit(False, diag, code)
             return
         if timed_out:
-            result, code = state["text"] or "dsh timed out", 124
+            result, code = state["final"] or state["text"] or "dsh timed out", 124
         elif code and not state["seen"] and re.search(
                 r"(?im)^.*(?:unknown|unrecognized|unexpected) (?:option|argument|flag)[: ]+\W*--json(?:\W|$)", stderr):
             legacy = argv.copy()
@@ -155,7 +172,10 @@ def main():
             result, code = "dsh returned no final text", 1
         else:
             result = state["final"].strip()
-        harness.emit(code == 0, result, code, session_id=state["session_id"] or None)
+        refused = (code == 1 and not req.resume and not state.get("active")
+                   and re.search(r"(?m)^dsh: NO_ADAPTER: no adapter registered for provider ", result))
+        harness.emit(code == 0, result, code, session_id=state["session_id"] or None,
+                     extra={"provider_startup_failure": True} if refused else None)
     finally:
         if patch:
             try:

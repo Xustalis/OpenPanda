@@ -1037,6 +1037,14 @@ func TestProbeEnvKeyDeniesOpenPandaAndScopesOpencodeAuth(t *testing.T) {
 			t.Fatalf("probeEnvKeyAllowed rejected legitimate provider key %q", allowed)
 		}
 	}
+	if !probeEnvKeyAllowedFor("codex.py", "OPENAI_API_KEY") {
+		t.Fatal("probeEnvKeyAllowedFor(codex.py) rejected OPENAI_API_KEY")
+	}
+	for _, foreign := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DEEPSEEK_API_KEY", "MINIMAX_CN_API_KEY"} {
+		if probeEnvKeyAllowedFor("codex.py", foreign) {
+			t.Fatalf("probeEnvKeyAllowedFor(codex.py) accepted foreign provider key %q", foreign)
+		}
+	}
 	home := t.TempDir()
 	mustWrite(t, filepath.Join(home, ".config", "opencode", "opencode.json"),
 		`{"model":"a/m","provider":{"a":{"options":{"baseURL":"https://a.example/v1"}}}}`)

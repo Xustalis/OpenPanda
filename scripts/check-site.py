@@ -224,6 +224,9 @@ base_boot = boots['index.html'].group(0) if boots['index.html'] else ''
 check(f'all {len(PAGES)} pages share one language bootstrap, byte for byte',
       bool(base_boot) and all(m and m.group(0) == base_boot for m in boots.values()),
       'a page bootstrap differs from index.html')
+check(f'all {len(PAGES)} pages ship mobile navigation chrome',
+      all('id="menu-toggle"' in t and 'id="mobile-menu"' in t for t in pages.values()),
+      'missing: ' + ', '.join(n for n, t in pages.items() if 'id="menu-toggle"' not in t or 'id="mobile-menu"' not in t))
 check('landing page loads main.js; content pages load page.js',
       'src="js/main.js"' in index
       and all('src="js/page.js"' in pages[n] and 'src="js/main.js"' not in pages[n]

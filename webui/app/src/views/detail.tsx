@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, isTaskStalled, type ApprovalScope, type Task } from '../api/client'
 import { useAsync, useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
+import { prettyAgent } from '../components/chat-speaker'
+import { taskHandoffs } from '../components/task-handoffs'
 import { mergeEvents, newestCursor } from '../components/event-merge'
 import { t } from '../i18n'
 import { formatDuration } from '../format/time'
@@ -260,6 +262,20 @@ export function DetailView({
           )}
           {task.state === 'review' && !rejecting && (
             <>
+              {retry && task.install_agent && task.attempt_id && (
+                <button class="btn primary" disabled={busy} onClick={() => act(async () => {
+                  const name = task.install_agent!
+                  if (!await confirmDialog({ title: t('team.installTitle', { name }), message: t('team.installResumeConfirm', { name }), confirmLabel: t('team.installResume', { name }), danger: false })) return
+                  const status = await api.installAgent(name)
+                  if (!status.installed) throw new Error(status.error || t('team.installFailed'))
+                  if (!status.ready) {
+                    toast(t('team.needsAuth', { name, detail: status.readiness || status.error || t('team.installed') }), 'info')
+                    return
+                  }
+                  await api.retryTask(task.id, { attempt_id: task.attempt_id, installed_agent: name })
+                  toast(t('detail.retryStartedToast'), 'success')
+                })}>{t('team.installResume', { name: task.install_agent })}</button>
+              )}
               {needsFollowup && (
                 <button
                   class="btn"
@@ -361,6 +377,7 @@ export function DetailView({
       {/* What happened, first. Everything below this block is the evidence
           for its one sentence. */}
       <VerdictBlock verdict={verdict} />
+      <TransferHistory task={task} />
 
       {cancellable && (
         // Send into the task while it runs: queue leaves the round alone
@@ -655,4 +672,37 @@ function elapsedLabel(created: string, updated: string, open: boolean): string {
   const ms = new Date(updated).getTime() - new Date(created).getTime()
   if (!Number.isFinite(ms) || ms <= 0) return ''
   return formatDuration(ms)
+}
+
+
+function TransferHistory({ task }: { task: Task }) {
+  const transfers = taskHandoffs(task.events)
+  if (!transfers.length) return null
+  return <details class="dt-transfers" key={task.id}>
+    <summary>{t('detail.transfer.history', { n: transfers.length })}</summary>
+    <small>{t('detail.transfer.hint')}</small>
+    {transfers.map((row, index) => {
+      const date = new Date(row.ts * 1000)
+      return <div class="dt-transfer" key={index}>
+        <div>
+          {Number.isFinite(date.getTime()) && <time>{fmtShort(date.toISOString())}</time>}
+          {row.reason === 'device'
+            ? <strong>{t('detail.transfer.device', { device: row.to })}</strong>
+            : <>
+              <strong>{prettyAgent(row.from)} → {prettyAgent(row.to)}</strong>
+              <span>{t('detail.transfer.' + row.reason)}</span>
+            </>}
+        </div>
+        {row.files.map(file => <div key={file}>
+          <code>{file}</code>
+          {row.missing.includes(file) && <span class="is-error">{t('detail.transfer.missing')}</span>}
+        </div>)}
+        {row.partial && <small>{t('detail.transfer.partial')}</small>}
+        {row.checks.map((check, i) => <div key={i}>
+          <code>{check.command}</code>
+          <span class={check.failed ? 'is-error' : ''}>{t(check.failed ? 'detail.transfer.fail' : 'detail.transfer.pass')}</span>
+        </div>)}
+      </div>
+    })}
+  </details>
 }

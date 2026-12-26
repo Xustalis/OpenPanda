@@ -313,6 +313,7 @@ func runWeb(args []string) {
 	// engine's scheduler core — a callback on any other handle never fires.
 	// It only announces the approval; the decision stays with the user.
 	var notifyChannelReview atomic.Pointer[func(core.Task)]
+	var notifyChannelProactive atomic.Pointer[func(context.Context, *sessions.Session, sessions.Turn, bool) int]
 	engines.SetOnReview(func(t core.Task) {
 		logger.Info("task waiting for user approval", "task", t.TaskID, "title", t.Title)
 		if fn := notifyChannelReview.Load(); fn != nil && *fn != nil {
@@ -447,6 +448,9 @@ func runWeb(args []string) {
 			ConfigPath: resolvedConfigPath(*configPath),
 			OnChannelReviewReady: func(fn func(core.Task)) {
 				notifyChannelReview.Store(&fn)
+			},
+			OnChannelProactiveReady: func(fn func(context.Context, *sessions.Session, sessions.Turn, bool) int) {
+				notifyChannelProactive.Store(&fn)
 			},
 			OnMeshSync: func(sctx context.Context) int {
 				if eng := engines.Engine(); eng != nil {
@@ -650,9 +654,12 @@ func runWeb(args []string) {
 		ResolveAutonomy:  currentAutonomy,
 		Locale:           cfg.UI.Locale, Push: partnerPush,
 		ResolveRouter: resolveWebRouter,
-		OnProactiveTurn: func(_ context.Context, sess *sessions.Session, turn sessions.Turn) {
-			logger.Info("web: proactive partner message sent", "key", turn.IdempotencyKey, "source", turn.SourceName)
+		OnProactiveTurn: func(pctx context.Context, sess *sessions.Session, turn sessions.Turn) {
+			logger.Info("web: proactive partner message sent", "key", turn.IdempotencyKey, "source", turn.SourceName, "urgency", turn.Urgency)
 			notifyProactiveTurn(sess, turn)
+			if fn := notifyChannelProactive.Load(); fn != nil && *fn != nil {
+				_ = (*fn)(pctx, sess, turn, false)
+			}
 		},
 	}).WithTempoGate(webGate)
 	guard.Go(logger, "web: inner mind proactive runner", nil, func() {
@@ -723,16 +730,7 @@ func runWeb(args []string) {
 				webCollider.SetMinConfidence(thr)
 			}
 			frags := memory.RecentEventFragments(db, time.Now(), 3, 24)
-			if cNotes, cerr := proactive.NewCuriosityStore(db).ListActive(ctx); cerr == nil {
-				if len(cNotes) > 6 {
-					cNotes = cNotes[:6]
-				}
-				for _, cn := range cNotes {
-					if strings.TrimSpace(cn.Notes) != "" {
-						frags = append(frags, fmt.Sprintf("[curiosity:%s] %s", cn.Topic, cn.Notes))
-					}
-				}
-			}
+			frags = append(frags, proactive.NewCuriosityStore(db).ObservationFragments(ctx)...)
 			if len(frags) == 0 {
 				return
 			}

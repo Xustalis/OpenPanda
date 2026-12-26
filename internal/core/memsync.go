@@ -285,7 +285,7 @@ func (c *Core) maybeMemorySyncPull(ctx context.Context, peerID string, p bus.Hea
 	if !c.memSyncPullAllowed(peerID, false) {
 		return
 	}
-	_ = c.sendMemorySyncPull(ctx, peerID, "", "", "", false)
+	_ = c.sendMemorySyncPull(ctx, peerID, memSyncContinuation{}, false)
 }
 
 // SyncMemoryFromMeshPeer triggers an immediate pull request to a specific mesh peer.
@@ -296,7 +296,7 @@ func (c *Core) SyncMemoryFromMeshPeer(ctx context.Context, peerID string) error 
 	if !c.memorySyncPeerAllowed(ctx, peerID) {
 		return fmt.Errorf("core/memsync: peer %s is not in trusted mesh tier", peerID)
 	}
-	return c.sendMemorySyncPull(ctx, peerID, "", "", "", false)
+	return c.sendMemorySyncPull(ctx, peerID, memSyncContinuation{}, false)
 }
 
 // SyncMemoryFromAllMeshPeers kicks an immediate pull to every currently connected
@@ -311,20 +311,34 @@ func (c *Core) SyncMemoryFromAllMeshPeers(ctx context.Context) int {
 	return sent
 }
 
-func (c *Core) sendMemorySyncPull(ctx context.Context, peerID, vaultCursor, afterFactID, afterEpisodeID string, continuation bool) error {
+type memSyncContinuation struct {
+	vaultCursor        string
+	afterFactID        string
+	afterEpisodeID     string
+	afterDeletionID    string
+	afterTombstoneKind string
+	afterTombstoneID   string
+	stateCursors       *memory.SyncStateCursors
+}
+
+func (c *Core) sendMemorySyncPull(ctx context.Context, peerID string, cont memSyncContinuation, continuation bool) error {
 	mgr := NewBrainLeaseManager(c.db)
 	localLease, ok, _ := mgr.Status(ctx)
 	if !ok {
 		localLease.OwnerNode = c.nodeID
 	}
 	rep := c.replicator()
-	req, err := rep.BuildPullRequest(ctx, "mesh:"+peerID, leaseToSyncInfo(localLease), vaultCursor)
+	req, err := rep.BuildPullRequest(ctx, "mesh:"+peerID, leaseToSyncInfo(localLease), cont.vaultCursor)
 	if err != nil {
 		return err
 	}
 	req.RequesterNode = c.nodeID
-	req.AfterFactID = afterFactID
-	req.AfterEpisodeID = afterEpisodeID
+	req.AfterFactID = cont.afterFactID
+	req.AfterEpisodeID = cont.afterEpisodeID
+	req.AfterDeletionID = cont.afterDeletionID
+	req.AfterTombstoneKind = cont.afterTombstoneKind
+	req.AfterTombstoneID = cont.afterTombstoneID
+	req.StateCursors = cont.stateCursors
 
 	raw, err := json.Marshal(req)
 	if err != nil {
@@ -437,7 +451,15 @@ func (c *Core) handleMemorySyncPush(ctx context.Context, env bus.Envelope) {
 	c.memSync.mu.Unlock()
 
 	if res.HasMore && c.memSyncPullAllowed(env.From, true) {
-		_ = c.sendMemorySyncPull(ctx, env.From, res.NextVaultCursor, res.NextFactID, res.NextEpisodeID, true)
+		_ = c.sendMemorySyncPull(ctx, env.From, memSyncContinuation{
+			vaultCursor:        res.NextVaultCursor,
+			afterFactID:        res.NextFactID,
+			afterEpisodeID:     res.NextEpisodeID,
+			afterDeletionID:    res.NextDeletionID,
+			afterTombstoneKind: res.NextTombstoneKind,
+			afterTombstoneID:   res.NextTombstoneID,
+			stateCursors:       res.NextStateCursors,
+		}, true)
 	}
 }
 

@@ -265,6 +265,100 @@ func TestAgentSessionAdapterAffinity(t *testing.T) {
 // primary attempt first (observed live: a timeout retry relaunched claude_code
 // against an opencode session it could not consume — 13 minutes re-exploring
 // what the live session already held).
+func TestSwitchEmployeePreservesGoalWithoutNativeSession(t *testing.T) {
+	ctx := context.Background()
+	card := ledger.Card{Device: "handoff", ResourceClass: "Standard", Agents: map[string]ledger.Agent{
+		"opencode": {Adapter: "opencode.py", Capabilities: []string{"coding"}, CostTier: "low", Tier: 1},
+		"codex":    {Adapter: "codex.py", Capabilities: []string{"coding"}, CostTier: "medium", Tier: 1},
+	}, Capacity: ledger.Capacity{CPUCores: 8, RAMGB: 16, MaxConcurrent: 3}}
+	c := NewCore(openTestDB(t), "handoff", card, 5, testLogger(), config.ModelConfig{})
+	c.SetWorkDir(t.TempDir())
+	c.router.SetAgentProber(func(string, ledger.Agent) bool { return true })
+	c.SetSharedSecret(testSharedSecret)
+	c.SetSupervisor(newFakeSupervisor(t, func(int) string { return `{"status":"done","reason":"verified"}` }))
+	tk := createTask(t, c.store, "", "handoff", c.nodeID)
+	if err := c.store.Queue(ctx, tk.TaskID, c.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.store.Dispatch(ctx, tk.TaskID, c.nodeID, c.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.store.SetTokenBudget(ctx, tk.TaskID, 1000); err != nil {
+		t.Fatal(err)
+	}
+	var ran []string
+	c.router.SetAdapterRunner(func(rctx context.Context, adapter, prompt, cwd string) commander.AgentResult {
+		ran = append(ran, adapter)
+		if len(ran) == 1 {
+			for _, path := range []string{"scene.html", ".env.local"} {
+				if err := os.WriteFile(filepath.Join(cwd, path), []byte("partial scene"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if events := commander.AgentEvents(rctx); events != nil {
+				events(commander.AgentEvent{Ev: "tool_use", Name: "bash", ID: "cmd", Input: []byte(`{"command":"go test ./private-project"}`)})
+				events(commander.AgentEvent{Ev: "tool_result", ToolUseID: "cmd", IsError: true})
+			}
+			for _, message := range []string{"keep the background white", "换一个", "换 Codex 继续", "deliver only one animation"} {
+				if _, err := c.InjectUserMessage(ctx, tk.TaskID, message); err != nil {
+					t.Error(err)
+				}
+			}
+			return commander.AgentResult{ExitCode: 1, Result: "untrusted partial output", SessionID: "stale", Tokens: 70}
+		}
+		if !strings.Contains(prompt, "keep the background white") || !strings.Contains(prompt, "deliver only one animation") || strings.Contains(prompt, "换 Codex 继续") {
+			t.Error("handoff dropped a correction or forwarded a routing command")
+		}
+		if commander.ResumeID(rctx) != "" || !strings.Contains(prompt, "original goal") || strings.Contains(prompt, "untrusted partial output") ||
+			!strings.Contains(prompt, "scene.html") || strings.Contains(prompt, ".env.local") ||
+			!strings.Contains(prompt, "sha256") || !strings.Contains(prompt, "go test") ||
+			strings.Contains(prompt, "private-project") {
+			t.Error("invalid handoff context")
+		}
+		commander.PromptDelivered(rctx)
+		return commander.AgentResult{OK: true, Result: "done"}
+	})
+	if _, err := c.run(ctx, tk.TaskID, "original goal", []string{"coding"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ran, []string{"opencode.py", "codex.py"}) {
+		t.Fatalf("ran %v", ran)
+	}
+	current, err := c.store.Get(ctx, tk.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.TokenBudget > 930 {
+		t.Errorf("interrupted work was free: %d", current.TokenBudget)
+	}
+	if notes, err := c.store.UserNotes(ctx, tk.TaskID); err != nil || len(notes) != 0 {
+		t.Fatalf("handoff left pending notes: %v %v", notes, err)
+	}
+	checkpoint, err := c.store.LatestHandoff(ctx, tk.TaskID, current.AttemptID, c.nodeID)
+	if err != nil || checkpoint == nil || checkpoint.To != "codex" {
+		t.Fatalf("missing transfer: %+v %v", checkpoint, err)
+	}
+	events, err := c.store.Events(ctx, tk.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, ev := range events {
+		if ev.Type == EvAgentFallback && strings.Contains(ev.DataJSON, "user_handoff") {
+			count++
+			if !strings.Contains(ev.DataJSON, "codex") || strings.Contains(ev.DataJSON, "untrusted partial output") {
+				t.Fatalf("bad checkpoint %s", ev.DataJSON)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("recorded %d handoffs", count)
+	}
+	if err := c.store.recordLocalHandoff(ctx, tk.TaskID, c.nodeID, "stale", LocalHandoff{From: "codex", To: "opencode", Reason: "stagnation"}); err != ErrConflict {
+		t.Fatalf("stale transfer: %v", err)
+	}
+}
+
 func TestAgentSessionResumesOnFallback(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)

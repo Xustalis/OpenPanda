@@ -5,8 +5,13 @@ package core
 import (
 	"context"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/Xustalis/OpenPanda/internal/bus"
 	"github.com/Xustalis/OpenPanda/internal/ledger"
@@ -171,4 +176,65 @@ func TestBoundOnlyHelloRecordsPubKey(t *testing.T) {
 	if !gotOK || hex.EncodeToString(gotPub) != p.PubKey {
 		t.Fatalf("peerPubKey = (%x, %v), want %s", gotPub, gotOK, p.PubKey)
 	}
+}
+
+func TestRejectOutboundV2HelloDowngrade(t *testing.T) {
+	ctx := context.Background()
+	worker := newCoreWithNative(t, "worker-v2-out", ledger.NativeAbility{ID: "sys:info", Command: "uname"})
+	peer := newCore(t, "peer-v2-out")
+	pub, priv, ok := peer.nodeKeyPair()
+	if !ok {
+		t.Fatal("missing peer keypair")
+	}
+	_, xpub, ok := peer.nodeXKey()
+	if !ok {
+		t.Fatal("missing peer x25519 key")
+	}
+	if err := recordHelloV2(worker.db, peer.nodeID); err != nil {
+		t.Fatalf("recordHelloV2: %v", err)
+	}
+	// Simulate an outbound connection receiving a stripped legacy hello reply
+	// (EdSigV2 removed, attacker x_pub substituted) from a peer known to send v2.
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		time.Sleep(2 * time.Second)
+	}))
+	defer srv.Close()
+	addr := "ws://" + strings.TrimPrefix(srv.URL, "http://")
+	cl := bus.NewClient(addr, nil)
+	conn, err := cl.Dial(ctx)
+	if err != nil {
+		t.Fatalf("dial fake server: %v", err)
+	}
+	defer conn.Close()
+	ts := time.Now().Unix()
+	nonce := "n-out-strip"
+	fakeX := hex.EncodeToString(make([]byte, 32))
+	p := bus.HelloPayload{
+		NodeID: peer.nodeID,
+		To:     worker.nodeID,
+		Ts:     ts,
+		Nonce:  nonce,
+		SigB:   bus.HelloSigB(testSharedSecret, peer.nodeID, worker.nodeID, ts, nonce),
+		PubKey: hex.EncodeToString(pub),
+		XPub:   fakeX,
+		EdSigB: bus.SignHelloEdB(priv, peer.nodeID, worker.nodeID, ts, nonce),
+	}
+	if !bus.VerifyHelloP(testSharedSecret, worker.nodeID, p, time.Now()) {
+		t.Fatal("expected legacy bound hello to pass wire verification")
+	}
+	env, err := bus.NewEnvelope(bus.MsgHello, peer.nodeID, "h-out-strip", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.handleHello(ctx, conn, env)
+	if conn.PeerID() != "" {
+		t.Fatalf("downgraded outbound hello was accepted for %q", conn.PeerID())
+	}
+	_ = xpub
 }

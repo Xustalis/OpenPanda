@@ -131,6 +131,21 @@ func TestSeatbeltStrictProfileKeepsDenyWriteReadable(t *testing.T) {
 	if !strings.Contains(profile, `(deny file-read* file-write* (literal "`+canonDenyRead+`")`) {
 		t.Fatalf("expected DenyReadPaths read+write-denied in strict profile:\n%s", profile)
 	}
+	if strings.LastIndex(profile, "(allow file-write*") >= strings.Index(profile, `(deny file-write* (literal "`+canonDenyWrite+`")`) {
+		t.Fatalf("SBPL is last-match-wins: allow file-write* must appear before deny:\n%s", profile)
+	}
+	if strings.Index(profile, "(allow file-read*") >= strings.Index(profile, `(deny file-read* file-write* (literal "`+canonDenyRead+`")`) {
+		t.Fatalf("SBPL is last-match-wins: allow file-read* must appear before deny:\n%s", profile)
+	}
+	stdProfile := seatbeltProfile(Policy{
+		Mode:           ModeStandard,
+		WorkDir:        workDir,
+		DenyWritePaths: []string{denyWrite},
+		DenyReadPaths:  []string{denyRead},
+	})
+	if !strings.Contains(stdProfile, `(deny file-write* (literal "`+canonDenyRead+`")`) {
+		t.Fatalf("expected DenyReadPaths write-denied in standard profile:\n%s", stdProfile)
+	}
 }
 
 func TestSeatbeltDenyWrite(t *testing.T) {

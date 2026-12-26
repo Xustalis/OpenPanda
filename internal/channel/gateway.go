@@ -545,3 +545,82 @@ func (g *Gateway) BroadcastCard(ctx context.Context, card OutboundCard) error {
 	}
 	return firstErr
 }
+
+// ProactiveNotice describes one Panda-initiated message mirrored to paired
+// external IM bindings when outreach IM delivery is enabled.
+type ProactiveNotice struct {
+	Key         string
+	Title       string
+	Body        string
+	Category    string
+	Urgency     string // "quiet" | "gentle" | "urgent"
+	PartnerName string
+}
+
+// BroadcastProactive delivers notice to paired active bindings matching
+// platforms (all paired bindings when empty), deduplicated per platform via
+// ClaimDelivery and redacted before leaving the machine. Returns successful sends.
+func (g *Gateway) BroadcastProactive(ctx context.Context, notice ProactiveNotice, platforms []string) int {
+	if g == nil || g.store == nil || strings.TrimSpace(notice.Body) == "" {
+		return 0
+	}
+	bindings, err := g.store.ListBindings(ctx)
+	if err != nil || len(bindings) == 0 {
+		return 0
+	}
+	allow := map[string]bool{}
+	for _, p := range platforms {
+		if k := strings.ToLower(strings.TrimSpace(p)); k != "" {
+			allow[k] = true
+		}
+	}
+	redactor := security.NewRedactionSession()
+	cleanBody := redactor.SanitizeOutbound(strings.TrimSpace(notice.Body))
+	title := strings.TrimSpace(notice.Title)
+	if title == "" {
+		name := strings.TrimSpace(notice.PartnerName)
+		if name == "" {
+			name = "Panda"
+		}
+		title = "OpenPanda · " + name
+	}
+	title = redactor.SanitizeOutbound(title)
+	severity := SeverityInfo
+	if notice.Urgency == "urgent" {
+		severity = SeverityApproval
+	}
+	card := OutboundCard{
+		Title:    title,
+		BodyMD:   cleanBody,
+		Severity: severity,
+	}
+	sent := 0
+	for _, b := range bindings {
+		if b.ExternalChatID == "" {
+			continue
+		}
+		plat := strings.ToLower(strings.TrimSpace(b.Platform))
+		if len(allow) > 0 && !allow[plat] {
+			continue
+		}
+		drv := g.driver(b.Platform)
+		if drv == nil {
+			continue
+		}
+		if notice.Key != "" {
+			dedupKey := "proactive:" + notice.Key
+			first, derr := g.store.ClaimDelivery(ctx, b.Platform, dedupKey)
+			if derr != nil || !first {
+				continue
+			}
+		}
+		if _, err := drv.SendCard(ctx, b.ExternalChatID, card); err != nil {
+			if _, terr := drv.SendText(ctx, b.ExternalChatID, title+"\n"+cleanBody); terr != nil {
+				g.logger.Warn("channel proactive delivery failed", "platform", b.Platform, "err", terr)
+				continue
+			}
+		}
+		sent++
+	}
+	return sent
+}

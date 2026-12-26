@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
@@ -105,9 +106,9 @@ func (h *handler) getStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fallbackModel := ""
-	if h.cfg != nil {
-		fallbackModel = h.cfg.Model.Model
-	}
+	h.readCfg(func(c *config.Config) {
+		fallbackModel = c.Model.Model
+	})
 	out := aggregateUsage(list, tasks, metrics, fallbackModel)
 	if h.store != nil {
 		out.SkippedRows = h.store.SkippedRows()

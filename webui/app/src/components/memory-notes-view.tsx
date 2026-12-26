@@ -69,7 +69,7 @@ export function TurnMemoryNotes({ activities }: { activities?: OperationActivity
               : t('memory.inlineRemoved')
         return (
           <span key={c.id} class={`turn-memory-pill${isUndone ? ' is-undone' : ''}`}>
-            <Icon name="lightbulb" size={12} />
+            <Icon name="lightbulb" size={12} class={!isUndone && c.verb === 'add' ? 'memory-bulb' : undefined} />
             <span class="turn-memory-label">{label}</span>
             <span class="turn-memory-text" title={c.text}>{c.text}</span>
             {c.undo && !isUndone && (

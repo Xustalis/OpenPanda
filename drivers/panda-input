@@ -54,44 +54,69 @@ os=$(uname -s 2>/dev/null || echo unknown)
 
 # --- arg parsing -----------------------------------------------------------
 
+is_int() {
+    case $1 in
+        ''|-|*[!0-9-]*) return 1 ;;
+        -*) case ${1#-} in ''|*[!0-9]*) return 1 ;; esac ;;
+        *) case $1 in *[!0-9]*) return 1 ;; esac ;;
+    esac
+    return 0
+}
+
 xy() { # "x,y" -> "x y"; integer coords only
     case $1 in
         *,*) ;;
         *) echo "panda-input: want x,y got '$1'" >&2; exit 2 ;;
     esac
-    x=${1%%,*}; y=${1##*,}
-    case $x$y in *[!0-9-]*|"") echo "panda-input: bad coords '$1'" >&2; exit 2 ;; esac
+    x=${1%%,*}; rest=${1#*,}
+    case $rest in *,*) echo "panda-input: bad coords '$1'" >&2; exit 2 ;; esac
+    y=$rest
+    if ! is_int "$x" || ! is_int "$y"; then
+        echo "panda-input: bad coords '$1'" >&2; exit 2
+    fi
     printf '%s %s' "$x" "$y"
 }
 
 click_parts() { # "x,y[,button[,times]]" -> x y button times
+    case $1 in
+        *,*) ;;
+        *) echo "panda-input: bad coords '$1'" >&2; exit 2 ;;
+    esac
     a1=${1%%,*}; rest=${1#*,}
-    a2=${rest%%,*}; rest=${rest#*,}
+    has_btn=0
+    case $rest in
+        *,*) a2=${rest%%,*}; rest=${rest#*,}; has_btn=1 ;;
+        *)   a2=$rest; rest="" ;;
+    esac
     # Coordinates reach a PowerShell -Command string on Windows, where the
     # surrounding quotes do not stop `);&(...)` from ending the expression.
-    # Validate them here, like xy() does for move, instead of trusting that
-    # the caller passed digits.
-    case $a1$a2 in ''|*[!0-9-]*) echo "panda-input: bad coords '$1'" >&2; exit 2 ;; esac
+    if ! is_int "$a1" || ! is_int "$a2"; then
+        echo "panda-input: bad coords '$1'" >&2; exit 2
+    fi
     btn=left; times=1
-    if [ "$rest" != "$a2" ]; then
+    if [ "$has_btn" -eq 1 ]; then
         case $rest in
-            *,*) btn=${rest%%,*}; times=${rest##*,} ;;
+            *,*,*) echo "panda-input: bad click spec '$1'" >&2; exit 2 ;;
+            *,*) btn=${rest%%,*}; times=${rest#*,} ;;
             *)   btn=$rest ;;
         esac
     fi
     case $btn in left|middle|right) ;; *) echo "panda-input: bad button '$btn'" >&2; exit 2 ;; esac
-    case $times in ''|*[!0-9]*) echo "panda-input: bad times '$times'" >&2; exit 2 ;; esac
+    case $times in ''|*[!0-9]*|0) echo "panda-input: bad times '$times'" >&2; exit 2 ;; esac
     printf '%s %s %s %s' "$a1" "$a2" "$btn" "$times"
 }
 
 # normalize_key_spec <spec> -> "mods keyname" on stdout, e.g. "ctrl alt c".
 # Mod names normalized to: ctrl alt shift cmd.
 normalize_key_spec() {
-    if [ "$1" = " " ]; then
-        spec=" "
-    else
-        spec=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' ')
-    fi
+    case $1 in
+        " "|*+" ")
+            prefix=${1% }
+            spec="$(printf '%s' "$prefix" | tr 'A-Z' 'a-z' | tr -d ' ') "
+            if [ "$1" = " " ]; then spec=" "; fi ;;
+        *)
+            spec=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' ') ;;
+    esac
     mods=""
     while :; do
         case $spec in
@@ -234,10 +259,11 @@ win_escape_sendkeys() { # escape SendKeys metachars in literal text
 case $verb in
 move)
     [ $# -eq 1 ] || { usage; exit 2; }
-    set -- $(xy "$1")
+    parts=$(xy "$1")
+    set -- $parts
     case $BACKEND in
         mac)     need mouse; cliclick "m:$1,$2" ;;
-        xdotool) xdotool mousemove "$1" "$2" ;;
+        xdotool) xdotool mousemove -- "$1" "$2" ;;
         ydotool) ydotool mousemove --absolute --xpos "$1" --ypos "$2" 2>/dev/null \
                  || ydotool mousemove -a -x "$1" -y "$2" ;;
         win)     "$PS" -NoProfile -NonInteractive -Command \
@@ -246,7 +272,8 @@ move)
 
 click|dblclick)
     [ $# -eq 1 ] || { usage; exit 2; }
-    set -- $(click_parts "$1")
+    parts=$(click_parts "$1")
+    set -- $parts
     [ "$verb" = dblclick ] && set -- "$1" "$2" "$3" 2
     case $BACKEND in
         mac)
@@ -267,9 +294,9 @@ click|dblclick)
             fi ;;
         xdotool)
             case $3 in left) b=1 ;; middle) b=2 ;; right) b=3 ;; esac
-            xdotool mousemove "$1" "$2" click --repeat "$4" "$b" ;;
+            xdotool mousemove -- "$1" "$2" click --repeat "$4" "$b" ;;
         ydotool)
-            case $3 in left) b=0x110 ;; middle) b=0x112 ;; right) b=0x111 ;; esac
+            case $3 in left) b=0xC0 ;; middle) b=0xC2 ;; right) b=0xC1 ;; esac
             ydotool mousemove --absolute --xpos "$1" --ypos "$2" 2>/dev/null \
                 || ydotool mousemove -a -x "$1" -y "$2" 2>/dev/null || true
             n=0; while [ $n -lt "$4" ]; do ydotool click "$b"; n=$((n+1)); done ;;

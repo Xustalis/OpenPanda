@@ -104,10 +104,7 @@ func clipTraceData(v any) any {
 		}
 		return out
 	case string:
-		if len(x) > traceDataClip {
-			return x[:traceDataClip] + "…"
-		}
-		return x
+		return truncateRunes(x, traceDataClip)
 	default:
 		return v
 	}

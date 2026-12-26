@@ -522,6 +522,71 @@ func (m *Manager) ApplyLocked(ctx context.Context, id string) error {
 	return nil
 }
 
+// WorktreeTouchedPaths reports the paths actually modified, added, deleted,
+// or renamed in the merge worktree relative to HEAD, and whether any entry
+// is a symlink (mode 120000). Used after ApplyLocked to verify the applied
+// tree against the critical-path gate without trusting patch header parsing.
+func (m *Manager) WorktreeTouchedPaths(ctx context.Context) (paths []string, hasSymlink bool, err error) {
+	wt := m.WorktreePath()
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	statusOut, err := gitOut(ctx, wt, "status", "--porcelain=v1", "-z", "-uall")
+	if err != nil {
+		return nil, false, fmt.Errorf("git status worktree: %s", statusOut)
+	}
+	parts := strings.Split(statusOut, "\x00")
+	for i := 0; i < len(parts); i++ {
+		rec := parts[i]
+		if len(rec) < 4 {
+			continue
+		}
+		xy := rec[:2]
+		p := rec[3:]
+		add(p)
+		if strings.ContainsAny(xy, "RC") && i+1 < len(parts) {
+			i++
+			add(parts[i])
+		}
+	}
+	rawOut, err := gitOut(ctx, wt, "diff", "--raw", "-z", "HEAD")
+	if err != nil {
+		return nil, false, fmt.Errorf("git diff --raw worktree: %s", rawOut)
+	}
+	toks := strings.Split(rawOut, "\x00")
+	for i := 0; i < len(toks); i++ {
+		meta := toks[i]
+		if !strings.HasPrefix(meta, ":") {
+			continue
+		}
+		fields := strings.Fields(meta[1:])
+		if len(fields) >= 2 && (fields[0] == "120000" || fields[1] == "120000") {
+			hasSymlink = true
+		}
+		if i+1 < len(toks) {
+			i++
+			add(toks[i])
+		}
+		if len(fields) >= 5 && (strings.HasPrefix(fields[4], "R") || strings.HasPrefix(fields[4], "C")) && i+1 < len(toks) {
+			i++
+			add(toks[i])
+		}
+	}
+	// Also inspect untracked entries on disk for symlinks.
+	for _, p := range paths {
+		if fi, lerr := os.Lstat(filepath.Join(wt, filepath.FromSlash(p))); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hasSymlink = true
+		}
+	}
+	return paths, hasSymlink, nil
+}
+
 // RebaseOnto rewrites a queued set onto a new base (docs/design/self-evolution.md): apply onto
 // the new base, regenerate the diff, re-mint the manifest with the SAME id
 // and producer signature preserved is impossible — the local node re-signs

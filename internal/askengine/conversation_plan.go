@@ -419,25 +419,28 @@ func (s *ConversationService) runPlan(sid, round, proposal string, version int64
 	if !s.planEligible(ctx, sid, round, version) {
 		return
 	}
-	done := make(chan struct{})
-	defer close(done)
+	leaseCtx, leaseCancel := context.WithCancel(ctx)
+	leaseExited := make(chan struct{})
 	go func() {
+		defer close(leaseExited)
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
 		for {
 			select {
-			case <-done:
-				return
-			case <-ctx.Done():
+			case <-leaseCtx.Done():
 				return
 			case <-tick.C:
-				if !s.planEligible(ctx, sid, round, version) {
+				if !s.planEligible(leaseCtx, sid, round, version) {
 					cancel()
 					return
 				}
-				_ = s.engine.TaskStore().TouchAskRound(ctx, round)
+				_ = s.engine.TaskStore().TouchAskRound(leaseCtx, round)
 			}
 		}
+	}()
+	defer func() {
+		leaseCancel()
+		<-leaseExited
 	}()
 	st := s.sessionStore()
 	sess, err := st.Get(sid)
@@ -481,8 +484,9 @@ func (s *ConversationService) runPlan(sid, round, proposal string, version int64
 	progress := &planPhaseWriter{st: st, sid: sid, op: op, minGap: planPhaseInterval}
 	progress.report("dispatch", "")
 	phaseDone := make(chan struct{})
-	defer close(phaseDone)
+	phaseExited := make(chan struct{})
 	go func() {
+		defer close(phaseExited)
 		tick := time.NewTicker(planPhaseInterval)
 		defer tick.Stop()
 		for {
@@ -495,6 +499,10 @@ func (s *ConversationService) runPlan(sid, round, proposal string, version int64
 				progress.flushPending()
 			}
 		}
+	}()
+	defer func() {
+		close(phaseDone)
+		<-phaseExited
 	}()
 	out, err := s.engine.AskTurnsScoped(ctx, history, prompt, scope, false, StreamCallbacks{
 		// Only the display half of the callback set is filled, and OnDelta is

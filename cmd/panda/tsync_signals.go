@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/intake"
+	"github.com/Xustalis/OpenPanda/internal/proactive"
 	"github.com/Xustalis/OpenPanda/internal/taskhub"
 )
 
@@ -22,6 +24,7 @@ type tsyncSignalState struct {
 	Status   string `json:"status"`
 	Priority int    `json:"priority"`
 	DueAt    int64  `json:"due_at"`
+	Revision string `json:"revision,omitempty"`
 }
 
 const tsyncSignalKeyPrefix = "tsync:signal:"
@@ -40,8 +43,9 @@ func classifyTsyncTask(t taskhub.Task, now time.Time) (string, time.Time) {
 	if s.DueAt != nil && strings.TrimSpace(s.DueAt.Value) != "" {
 		if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(s.DueAt.Value)); err == nil {
 			due = parsed
-		} else if parsed, err := time.Parse("2006-01-02", strings.TrimSpace(s.DueAt.Value)); err == nil {
-			due = parsed
+		} else if parsed, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(s.DueAt.Value), now.Location()); err == nil {
+			// Date-only deadlines include the entire local calendar day.
+			due = parsed.AddDate(0, 0, 1).Add(-time.Nanosecond)
 		}
 	}
 	assigned := false
@@ -53,6 +57,8 @@ func classifyTsyncTask(t taskhub.Task, now time.Time) (string, time.Time) {
 	}
 	status := strings.ToLower(strings.TrimSpace(s.Status))
 	switch {
+	case status == "done" || status == "cancelled":
+		return "", time.Time{}
 	case status == "blocked" || strings.Contains(status, "block"):
 		return "task_blocked", due
 	case status == "needs_decision" || strings.Contains(status, "decision") || strings.Contains(status, "review"):
@@ -75,24 +81,33 @@ func tsyncStateKey(connectionID, taskKey string) string {
 
 // tsyncSignalsSince converts visible remote TaskSync snapshots into signals
 // only for tasks whose current classification changed since the last sweep.
-// Reopened/renamed transitions fall out naturally: the stored kind differs.
+// Closing clears the marker so a later reopen can emit the same kind again.
 func tsyncSignalsSince(ctx context.Context, db *sql.DB, tasks []taskhub.Task, now time.Time) []intake.SensorySignal {
 	out := make([]intake.SensorySignal, 0, len(tasks))
 	for _, t := range tasks {
 		kind, due := classifyTsyncTask(t, now)
+		key := tsyncStateKey(t.ConnectionID, t.Snapshot.Key.String())
 		if kind == "" {
+			if t.ConnectionID != "" && t.ConnectionID != "local" {
+				_, _ = db.ExecContext(ctx, "DELETE FROM partner_jobs WHERE job_key=?", key)
+			}
 			continue
 		}
-		key := tsyncStateKey(t.ConnectionID, t.Snapshot.Key.String())
+		s := t.Snapshot
+		// Keep task content out of the sweep marker.
+		content, _ := json.Marshal([]string{s.Title, s.SpaceName, s.ProjectName})
+		state := tsyncSignalState{Kind: kind, Status: s.Status, Priority: s.Priority, Revision: fmt.Sprintf("%x", sha256.Sum256(content))}
+		if !due.IsZero() {
+			state.DueAt = due.Unix()
+		}
 		var prev tsyncSignalState
 		var raw string
 		_ = db.QueryRowContext(ctx, `SELECT holder FROM partner_jobs WHERE job_key = ?`, key).Scan(&raw)
 		if raw != "" {
-			if err := json.Unmarshal([]byte(raw), &prev); err == nil && prev.Kind == kind {
+			if err := json.Unmarshal([]byte(raw), &prev); err == nil && prev == state {
 				continue
 			}
 		}
-		s := t.Snapshot
 		parts := []string{}
 		if s.Status != "" {
 			parts = append(parts, "status="+s.Status)
@@ -124,7 +139,6 @@ func tsyncSignalsSince(ctx context.Context, db *sql.DB, tasks []taskhub.Task, no
 			sig.DueAt = due.Unix()
 		}
 		out = append(out, sig)
-		state := tsyncSignalState{Kind: kind, Status: s.Status, Priority: s.Priority, DueAt: sig.DueAt}
 		b, _ := json.Marshal(state)
 		_, _ = db.ExecContext(ctx,
 			`INSERT INTO partner_jobs(job_key, holder, expires_at) VALUES(?, ?, ?) ON CONFLICT(job_key) DO UPDATE SET holder=excluded.holder, expires_at=excluded.expires_at`,
@@ -139,6 +153,9 @@ func tsyncSignalSource(db *sql.DB) func(context.Context, time.Time) []intake.Sen
 		return nil
 	}
 	return func(ctx context.Context, now time.Time) []intake.SensorySignal {
+		if !proactive.NewLoopStore(db).SourceAllowed(ctx, "tsync") {
+			return nil
+		}
 		tasks, err := taskhub.New(db).List(ctx, "")
 		if err != nil {
 			return nil

@@ -441,7 +441,7 @@ func (c *Core) handleDelegate(ctx context.Context, env bus.Envelope) {
 		// hold what this delegate carries is not a candidate — the task
 		// routes around it instead of arriving stripped of a need.
 		decision = scheduler.RouteP(c.nodeID, chain,
-			c.eligibleForSend(ctx, trust.NeedsOf(p), c.onlineEmployees(ctx)),
+			c.eligibleExecutors(ctx, trust.NeedsOf(p), p.SpecJSON),
 			c.localMatch(p.SpecJSON), required, resourceRequirement(p.ResourceJSON),
 			p.PreferredNode, p.Project)
 	}

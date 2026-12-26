@@ -38,6 +38,22 @@ func newTwoAgentRouter() *Router {
 // about that agent. Staffing the fallback chain with every other coding agent
 // turned a failed claude_code run into a green deepseek_harness pass — the
 // reported agent never started, and the substitution read as success.
+func TestDSHNoAdapterFallsThroughOnlyBeforeWork(t *testing.T) {
+	ar := AgentResult{ExitCode: 1, Result: "dsh: all_proxy names a SOCKS proxy, which is not supported\ndsh: NO_ADAPTER: no adapter registered for provider \"minimax-cn\""}
+	if !agentFallbackEligible(ar) {
+		t.Fatal("startup refusal did not allow another employee")
+	}
+	ar.WorkObserved = true
+	if agentFallbackEligible(ar) {
+		t.Fatal("replayed after work")
+	}
+	ar.WorkObserved = false
+	ar.outcomeUnconfirmed = true
+	if agentFallbackEligible(ar) {
+		t.Fatal("replayed unknown outcome")
+	}
+}
+
 func TestPinnedAgentGetsNoAlternates(t *testing.T) {
 	r := newTwoAgentRouter()
 	plan, err := r.Route([]string{"agent:alpha"})

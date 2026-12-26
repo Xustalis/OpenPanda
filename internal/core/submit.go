@@ -206,14 +206,13 @@ func (c *Core) Submit(ctx context.Context, in TaskInput) (Task, bus.TaskResultPa
 	}
 
 	chain := []string{c.nodeID}
-	employees := c.onlineEmployees(ctx)
 	// Trust zones (experimental): a peer whose send ceiling cannot hold this
 	// task's needs — an open node entirely, a guarded node for a task whose
 	// pack/inputs the ceiling strips — is not a route candidate. The filter
 	// is upstream of scoring so orbit traces see only eligible candidates;
 	// for the all-mesh fleet every policy's ExecutorOK is true and the slice
 	// passes through unchanged.
-	employees = c.eligibleForSend(ctx, needsForInput(in), employees)
+	employees := c.eligibleExecutors(ctx, needsForInput(in), in.SpecJSON)
 	localMatch := c.localMatch(in.SpecJSON)
 	var decision scheduler.Decision
 	pinned := strings.TrimSpace(in.TargetNode) != ""
@@ -426,6 +425,9 @@ func (c *Core) Submit(ctx context.Context, in TaskInput) (Task, bus.TaskResultPa
 			c.failLocal(ctx, t.TaskID, fmt.Errorf("%s", decision.Reason), t.AttemptID)
 			return t, bus.TaskResultPayload{}, errors.New(decision.Reason)
 		}
+		if c.canOfferInstall(ctx, t) {
+			return c.runLocal(ctx, t, in)
+		}
 		// No route found: settle the row instead of leaving it in submitted.
 		// The caller already sees the failure, so an abandoned row would be
 		// re-queued by RequeueStaleSubmitted later and executed behind the
@@ -598,6 +600,7 @@ func (c *Core) createTask(ctx context.Context, in TaskInput) (Task, string, stri
 	d.ContextHash = hash
 	t.UserLocale = string(in.UserLocale)
 	t.SpecJSON = d.SpecJSON
+	t.Requires = d.Requires
 	if err := c.store.SetDetail(ctx, t.TaskID, d); err != nil {
 		return fail(fmt.Errorf("set detail: %w", err))
 	}

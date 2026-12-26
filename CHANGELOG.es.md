@@ -40,6 +40,20 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26 — "Cynosure"
+
+Configuración inicial conversacional, interfaz de colaboración rediseñada, visibilidad del trabajo autónomo y estabilidad del planificador.
+
+### Añadido
+- **Estudio interactivo de configuración inicial.** Añade una animación de apertura y pasos unificados que dan paso a un panel doble en tiempo real (`GET /api/onboarding/context` y SSE `POST /api/onboarding/interview/stream` sobre `StreamTurnsWithTools`). Panda detecta SO, arquitectura, modelo activo y CLI de agentes instalados, transmite razonamiento y respuestas en vivo, actualiza el plano derecho mediante herramientas (`confirmed` frente a `inferred` con motivo), cambia el tema visual al instante, sugiere respuestas rápidas contextuales, evita placeholders en el compositor e incluye cierre automático cancelable de 5 s (con respaldo JSON si el proveedor no soporta herramientas).
+- **Persistencia de políticas en onboarding.** `/api/onboarding` ahora lee y guarda `sandbox_mode` (`off`/`standard`/`strict`) y `autonomy_tempo` (`off`/`light`/`balanced`, ajustado a `light` con un solo modelo).
+
+### Mejorado
+- **Rediseño de Tareas y colaboración.** Sustituye la lista plana por una cuadrícula plegable de tarjetas de agentes con iconos oficiales, indicadores de estado y diagnóstico en línea, botones «Comprobar» y barra inferior de instalaciones opcionales; tarjetas métricas de resumen, pestañas y botón «Nueva tarea» unificados y estado vacío mejorado.
+- **Trabajo autónomo.** Consulta borradores, próximos eventos y compromisos desde la barra lateral. El chat y la bandeja registran la aceptación tras guardar los archivos localmente. Si falla la copia, puedes reintentarla.
+- **Exploración.** Revisa por separado extractos sin verificar e hipótesis y consulta el consumo diario de los modelos de fondo. Cada tema se actualiza por separado y los intereses retirados salen de la lista activa. El esquema V106 (`curiosity_topic_consent`) añade `curiosity_threads.source_entry_id` y archiva los temas activos heredados de origen desconocido.
+- **Instantáneas de TSync y traspasos.** Las tareas terminadas o canceladas dejan de generar avisos de vencimiento. Los plazos sin hora incluyen todo el día local. Los borradores aceptados se guardan localmente y los traspasos compatibles conservan el objetivo de la tarea.
+
 ### Corregido
 - **Scheduler: la custodia DTN ya no oscila entre relés de igual coste.** El barrido de llegada más temprana de `ContactNextHop` no tenía desempate, mientras que los tres bucles Dijkstra hermanos de `route.go` toman deliberadamente el id de nodo más bajo en caso de empate (el orden de iteración del map es aleatorio, y outbox/DTN recalculan la elección en cada flush o reintento). Un bundle con dos relés de llegada igual de temprana alternaba la custodia entre ellos entre intentos. El barrido de contactos aplica ahora la misma regla, verificado con una prueba de 500 ejecuciones que fallaba con reparto b/z antes del arreglo.
 

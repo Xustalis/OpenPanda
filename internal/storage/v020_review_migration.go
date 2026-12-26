@@ -22,7 +22,11 @@ func migrateV90(tx MigrationExec) error {
 		{"budget_buckets", "last_probe_at", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range colAdds {
-		if exists, err := tableExistsTx(tx, c[0]); err == nil && exists {
+		exists, err := tableExistsTx(tx, c[0])
+		if err != nil {
+			return err
+		}
+		if exists {
 			if err := addColumnIfMissingTx(tx, c[0], c[1], c[2]); err != nil {
 				return err
 			}

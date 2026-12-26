@@ -75,7 +75,7 @@ cleanup() {
     if [[ -n "${WEBUI_PID:-}" ]] && kill -0 "$WEBUI_PID" 2>/dev/null; then
         kill -TERM "$WEBUI_PID" 2>/dev/null || true
     fi
-    # 等待子进程退出，最多 2 秒
+    # 等待子进程退出，最多 2 秒，超时强制 SIGKILL
     for _ in {1..4}; do
         if { [[ -z "${DAEMON_PID:-}" ]] || ! kill -0 "$DAEMON_PID" 2>/dev/null; } && \
            { [[ -z "${WEBUI_PID:-}" ]] || ! kill -0 "$WEBUI_PID" 2>/dev/null; }; then
@@ -83,18 +83,30 @@ cleanup() {
         fi
         sleep 0.5
     done
+    if [[ -n "${DAEMON_PID:-}" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+        kill -KILL "$DAEMON_PID" 2>/dev/null || true
+    fi
+    if [[ -n "${WEBUI_PID:-}" ]] && kill -0 "$WEBUI_PID" 2>/dev/null; then
+        kill -KILL "$WEBUI_PID" 2>/dev/null || true
+    fi
     echo "[run-local] 已停止"
 }
 trap cleanup INT TERM EXIT
 
+LOG_DIR="$ROOT_DIR/run"
+mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+CORE_LOG="$LOG_DIR/panda-core.log"
+WEBUI_LOG="$LOG_DIR/panda-webui.log"
+
 # 启动守护进程
 echo "[run-local] 启动核心守护进程 (config: $CONFIG) ..."
-./bin/panda daemon --config "$CONFIG" --card config/capabilities.example-desktop.yaml > /tmp/panda-core.log 2>&1 &
+./bin/panda daemon --config "$CONFIG" --card config/capabilities.example-desktop.yaml > "$CORE_LOG" 2>&1 &
 DAEMON_PID=$!
 
 # 等待守护进程就绪（最多 5 秒）
 for i in {1..10}; do
-    if kill -0 "$DAEMON_PID" 2>/dev/null && grep -q "panda core started" /tmp/panda-core.log 2>/dev/null; then
+    if kill -0 "$DAEMON_PID" 2>/dev/null && grep -q "panda core started" "$CORE_LOG" 2>/dev/null; then
         break
     fi
     sleep 0.5
@@ -102,13 +114,13 @@ done
 
 if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
     echo "[run-local] 核心守护进程启动失败，日志：" >&2
-    tail -30 /tmp/panda-core.log >&2
+    tail -30 "$CORE_LOG" >&2
     exit 1
 fi
 
 # 启动 webui 侧车
 echo "[run-local] 启动 webui 侧车 ..."
-./bin/panda-webui --config "$CONFIG" > /tmp/panda-webui.log 2>&1 &
+./bin/panda-webui --config "$CONFIG" > "$WEBUI_LOG" 2>&1 &
 WEBUI_PID=$!
 
 # 等待 webui 就绪（最多 5 秒）
@@ -121,7 +133,7 @@ done
 
 if ! kill -0 "$WEBUI_PID" 2>/dev/null; then
     echo "[run-local] webui 侧车启动失败，日志：" >&2
-    tail -30 /tmp/panda-webui.log >&2
+    tail -30 "$WEBUI_LOG" >&2
     exit 1
 fi
 
@@ -131,8 +143,8 @@ echo "PANDA 本地服务已启动"
 echo "==============================================="
 echo "Web 面板:   http://127.0.0.1:7840"
 echo "API 令牌:   $OPENPANDA_PANEL_TOKEN"
-echo "核心日志:   /tmp/panda-core.log"
-echo "WebUI 日志: /tmp/panda-webui.log"
+echo "核心日志:   $CORE_LOG"
+echo "WebUI 日志: $WEBUI_LOG"
 echo "配置文件:   $ROOT_DIR/$CONFIG"
 echo ""
 echo "按 Ctrl+C 停止"

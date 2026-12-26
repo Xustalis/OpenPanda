@@ -296,6 +296,27 @@ func (c *Core) resumeSelfMerge(ctx context.Context, cur Task) (Task, bus.TaskRes
 		_ = c.selfMgr.MarkConflicted(spec.PatchSet)
 		return fail(fmt.Errorf("apply patches: %w", err))
 	}
+	// Ground-truth check on what git apply actually touched in the worktree
+	// so custom diff prefixes, casing, or symlink hunks cannot evade the
+	// critical-path review flag.
+	if touched, hasSym, terr := c.selfMgr.WorktreeTouchedPaths(ctx); terr != nil {
+		_ = c.selfMgr.MarkConflicted(spec.PatchSet)
+		return fail(fmt.Errorf("verify applied worktree: %w", terr))
+	} else if !spec.Critical {
+		var critHits []string
+		if hasSym {
+			critHits = append(critHits, "(symlink)")
+		}
+		for _, p := range touched {
+			if self.IsCriticalPath(p) {
+				critHits = append(critHits, p)
+			}
+		}
+		if len(critHits) > 0 {
+			_ = c.selfMgr.MarkConflicted(spec.PatchSet)
+			return fail(fmt.Errorf("applied patch set touches critical paths (%s) — re-mint and re-review it", strings.Join(critHits, ", ")))
+		}
+	}
 	wt := c.selfMgr.WorktreePath()
 	gate := selfRunGate(ctx, wt)
 	if !gate.OK {

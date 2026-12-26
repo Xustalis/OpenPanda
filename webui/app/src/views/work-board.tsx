@@ -78,10 +78,10 @@ function sortTasksByUrgency(list: WorkTask[]): WorkTask[] {
   })
 }
 
-export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter = '', onClearBucket, onPrepare, preparingKey = '' }: {
+export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter = '', onClearBucket, onPrepare, preparingKey = '', onCreate }: {
   tasks: WorkTask[]; directory?: Directory | null; open(task: WorkTask): void; ready: boolean
   signals?: Record<string, WorkTaskSignal>; bucketFilter?: string; onClearBucket?(): void
-  onPrepare?(task: WorkTask): void; preparingKey?: string
+  onPrepare?(task: WorkTask): void; preparingKey?: string; onCreate?(): void
 }) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
@@ -140,9 +140,12 @@ export function TaskBoard({ tasks, directory, open, ready, signals, bucketFilter
       {hasFilters && <button type="button" class="btn small" onClick={() => { setQuery(''); setStatus(''); setOwner(''); onClearBucket?.() }}>{t('queue.resetFilters')}</button>}
     </div>}
     {!ready && !tasks.length && <p role="status" class="hint">{t('common.loading')}</p>}
-    {ready && !visible.length && <div class="board-empty"><Icon name={tasks.length ? 'search' : 'list-checks'} size={24} />
+    {ready && !visible.length && <div class="board-empty">
+      <div class="board-empty-icon" aria-hidden="true"><Icon name={tasks.length ? 'search' : 'list-checks'} size={24} /></div>
       <strong>{t(tasks.length ? 'work.noMatches' : 'work.emptyList')}</strong>
+      {!tasks.length && <p class="board-empty-desc">{t('team.emptyDesc')}</p>}
       {hasFilters && <button type="button" class="btn small" onClick={() => { setQuery(''); setStatus(''); setOwner(''); onClearBucket?.() }}>{t('queue.resetFilters')}</button>}
+      {!tasks.length && onCreate && <button type="button" class="btn primary" onClick={onCreate}><Icon name="plus" size={15} />{t('work.add')}</button>}
     </div>}
     {ready && visible.length > 0 && activeCount === 0 && !status && !bucketFilter && <div class="board-empty work-all-done"><Icon name="list-checks" size={24} /><strong>{t('work.allCaughtUp')}</strong></div>}
     {(['attention', 'in_progress', 'todo'] as const).map(bucket => {

@@ -90,7 +90,13 @@ func TestModelRouterGateCheckAndNoPrimaryDoubleRetry(t *testing.T) {
 		t.Fatal("For() must obey live TempoGate=off")
 	}
 	r2 := NewModelRouter(db, cfg, nil, func() memory.PromptCompleter { return prim }, time.Now)
-	if _, _, err := r2.Complete(ctx, "research", "sys", "user"); !errors.Is(err, wantErr) {
+	if _, _, err := r2.Complete(ctx, "research", "sys", "user"); !errors.Is(err, ErrSlotUnavailable) || prim.calls != 0 {
+		t.Fatalf("primary leaked into research: calls=%d err=%v", prim.calls, err)
+	}
+	cfg.ModelPools["fast"] = config.ModelPool{Members: []config.PoolMember{{Model: "primary"}}}
+	cfg.Slots = []config.AutonomySlot{{Purpose: "sense_summarize", Bucket: BucketOrganize, Model: "primary"}}
+	r3 := NewModelRouter(db, cfg, nil, func() memory.PromptCompleter { return prim }, time.Now)
+	if _, _, err := r3.Complete(ctx, "sense_summarize", "sys", "user"); !errors.Is(err, wantErr) {
 		t.Fatalf("expected error %v from failing primary, got %v", wantErr, err)
 	}
 	if prim.calls != 1 {

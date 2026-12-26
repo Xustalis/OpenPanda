@@ -215,6 +215,51 @@ func (h *handler) sessionPartner(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, sess)
 }
 
+// sessionSnoozePartner serves POST /api/assistant/partner/snooze — postpones
+// a single unread proactive turn without dropping it or resetting unread count.
+func (h *handler) sessionSnoozePartner(w http.ResponseWriter, r *http.Request) {
+	if h.sessions == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("sessions store not configured"))
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+		TurnKey   string `json:"turn_key"`
+		Minutes   int    `json:"minutes"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return
+	}
+	sid := strings.TrimSpace(req.SessionID)
+	key := strings.TrimSpace(req.TurnKey)
+	if sid == "" || key == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("session_id and turn_key are required"))
+		return
+	}
+	minutes := req.Minutes
+	if minutes == 0 {
+		minutes = 30
+	}
+	if minutes < 0 {
+		minutes = 0
+	} else if minutes < 5 {
+		minutes = 5
+	} else if minutes > 10080 {
+		minutes = 10080
+	}
+	var until int64
+	if minutes > 0 {
+		until = time.Now().Add(time.Duration(minutes) * time.Minute).Unix()
+	}
+	updated, err := h.sessions.SnoozeProactiveTurn(sid, key, until)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "snoozed_until": until, "session": updated})
+}
+
 func (h *handler) partnerModelConfigured() bool {
 	configured := false
 	h.readCfg(func(c *config.Config) {
@@ -1425,6 +1470,9 @@ func (v panelVisionRecognizer) RecognizeSchedule(ctx context.Context, img []byte
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
+	if err := checkCustomBaseURL(endpoint); err != nil {
+		return "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return "", err
@@ -1433,7 +1481,7 @@ func (v panelVisionRecognizer) RecognizeSchedule(ctx context.Context, img []byte
 	if key := strings.TrimSpace(v.cfg.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	cl := &http.Client{Timeout: 25 * time.Second}
+	cl := newGuardedHTTPClient(25 * time.Second)
 	resp, err := cl.Do(req)
 	if err != nil {
 		return "", err

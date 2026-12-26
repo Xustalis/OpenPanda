@@ -40,6 +40,20 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26 — "Cynosure"
+
+Interaktives Onboarding, überarbeitete Zusammenarbeitsansicht, bessere Sichtbarkeit autonomer Arbeit und stabileres Scheduling.
+
+### Hinzugefügt
+- **Live-Ko-Kreations-Onboarding.** Ein ruhiger Start-Splash und ein gestuftes Layout führen in ein zweispaltiges Studio (`GET /api/onboarding/context` und SSE `POST /api/onboarding/interview/stream` über `StreamTurnsWithTools`). Panda erkennt Betriebssystem, Architektur, aktives Modell und installierte Agent-CLIs, streamt Denkprozess und Antworten live, aktualisiert das rechte Konzept per Tool-Aufrufen (`confirmed` vs. `inferred` mit Begründung), schaltet das Farbschema live um, bietet kontextbezogene Schnellantworten, verzichtet im Eingabefeld auf Platzhalter und schließt mit einem abbrechbaren 5-Sekunden-Countdown ab (inklusive JSON-Fallback ohne Tool-Support).
+- **Richtlinien-Persistenz im Onboarding.** `/api/onboarding` liest und speichert jetzt `sandbox_mode` (`off`/`standard`/`strict`) sowie `autonomy_tempo` (`off`/`light`/`balanced`, bei einem Einzelmodell auf `light` begrenzt).
+
+### Verbessert
+- **Aufgaben & Zusammenarbeit neu gestaltet.** Einklappbares mehrspaltiges Kartenraster für Agent-Bereitschaft (offizielle Logos, Status-Pills, Inline-Diagnose, „Prüfen“-Aktionen und Leiste für optionale Installationen), Kennzahlen-Karten im Überblick, kombinierte Tab-/Aktionsleiste und klarerer Leerzustand.
+- **Autonome Arbeit.** Die Seitenleiste führt zu Entwürfen, anstehenden Terminen und fälligen Zusagen. Chat und Posteingang bestätigen die Annahme erst nach dem lokalen Speichern. Bei Fehlern bleibt der Entwurf offen.
+- **Erkundung.** Ungeprüfte Auszüge und Vermutungen werden getrennt angezeigt. Der tägliche Verbrauch der Hintergrundmodelle ist sichtbar. Themen werden einzeln aktualisiert und zurückgezogene Interessen aus der aktiven Liste entfernt. Schema V106 (`curiosity_topic_consent`) ergänzt `curiosity_threads.source_entry_id` und archiviert alte aktive Themen unbekannter Herkunft.
+- **TSync-Schnappschüsse & Übergaben.** Erledigte und stornierte Aufgaben lösen keine Fristerinnerungen mehr aus. Fristen ohne Uhrzeit gelten bis zum lokalen Tagesende. Angenommene Entwürfe werden lokal gespeichert und unterstützte Wechsel erhalten das Aufgabenziel.
+
 ### Behoben
 - **Scheduler: DTN-Verwahrung schwankt nicht mehr zwischen gleichwertigen Relays.** Der früheste-Ankunft-Scan von `ContactNextHop` hatte kein Tie-Break, während die drei Dijkstra-Schleifen in `route.go` bei Gleichstand bewusst die kleinste Knoten-ID nehmen (die Map-Iterationsreihenfolge ist zufällig, und outbox/DTN bewerten die Wahl bei jedem Flush oder Retry neu). Ein Bundle mit zwei gleich frühen Relays hat die Verwahrung zwischen Versuchen hin und her gereicht. Der Kontakt-Scan wendet jetzt dieselbe Regel an, verifiziert durch einen Test mit 500 Läufen, der vor der Korrektur mit b/z-Split scheiterte.
 

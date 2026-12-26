@@ -25,6 +25,7 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/agents"
 	"github.com/Xustalis/OpenPanda/internal/carddetect"
+	"github.com/Xustalis/OpenPanda/internal/ccswitch"
 	"github.com/Xustalis/OpenPanda/internal/commander"
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
@@ -165,9 +166,16 @@ func Run(configPath string) []Check {
 		}
 		p, ok := providers.Lookup(cfg.Model.Provider)
 		noAuth := cfg.Model.NoAuth || (ok && p.NoAuth)
-		hasKey := cfg.Model.APIKey != "" ||
-			strings.TrimSpace(cfg.Model.KeyEnv) != "" ||
-			strings.TrimSpace(cfg.Model.KeyRef) != "" ||
+		resolvedKey := strings.TrimSpace(cfg.Model.APIKey)
+		if resolvedKey == "" && strings.TrimSpace(cfg.Model.KeyEnv) != "" {
+			resolvedKey = strings.TrimSpace(os.Getenv(strings.TrimSpace(cfg.Model.KeyEnv)))
+		}
+		if resolvedKey == "" && strings.TrimSpace(cfg.Model.KeyRef) != "" {
+			if home, herr := os.UserHomeDir(); herr == nil {
+				resolvedKey = strings.TrimSpace(ccswitch.ResolveKey(cfg.Model.KeyRef, home))
+			}
+		}
+		hasKey := resolvedKey != "" ||
 			strings.TrimSpace(cfg.Model.Auth) != "" ||
 			hasAuthHeader(cfg.Model.Headers)
 		if hasKey || noAuth {
@@ -184,9 +192,9 @@ func Run(configPath string) []Check {
 			v, _ := commander.ProbeModel(commander.ProbeSpec{
 				Endpoint:      ep,
 				APIType:       cfg.Model.NormalizedAPIType(),
-				APIKey:        cfg.Model.APIKey,
+				APIKey:        resolvedKey,
 				Model:         cfg.Model.Model,
-				KeyDefinitive: cfg.Model.APIKey != "",
+				KeyDefinitive: resolvedKey != "",
 			})
 			// Three verdicts, not two: "unreachable" and "reachable" do not
 			// cover "reachable but the endpoint rejected our credential"
@@ -195,7 +203,7 @@ func Run(configPath string) []Check {
 			switch {
 			case v.Rejected:
 				add(fail("doctor.modelendpoint.rejected", "url", ep, "detail", v.Detail))
-			case v.OK && endpointProbeKeyless(v.Detail, cfg.Model.APIKey):
+			case v.OK && endpointProbeKeyless(v.Detail, resolvedKey):
 				add(pass("doctor.modelendpoint.keyless", "url", ep, "ms", fmt.Sprintf("%d", time.Since(start).Milliseconds()), "detail", v.Detail))
 			case v.OK && probeRefusedRequest(v.Status):
 				// The endpoint answered, but it refused the probe's own request

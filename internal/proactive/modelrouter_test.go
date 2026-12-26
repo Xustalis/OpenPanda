@@ -55,13 +55,42 @@ func TestModelRouterUsesSlotModel(t *testing.T) {
 	if got == memory.PromptCompleter(primary) {
 		t.Fatal("a slot naming light ran on the primary model")
 	}
-	// A slot without a model runs on the primary model.
+	// A foreground-class slot without a model may use primary.
 	r, _, primary, _ = routerFixture(t, config.AutonomySlot{
-		Purpose: "research", Level: "draft", Bucket: BucketWork, DailyLimitTokens: 100000,
+		Purpose: "code_fix", Level: "draft", Bucket: BucketWork, DailyLimitTokens: 100000,
 	}, now)
-	got, _, ok = r.For("research")
+	got, _, ok = r.For("code_fix")
 	if !ok || got != memory.PromptCompleter(primary) {
-		t.Fatalf("For(research) = %v, %v; want the primary completer", got, ok)
+		t.Fatalf("For(code_fix) = %v, %v; want the primary completer", got, ok)
+	}
+}
+
+func TestModelRouterBackgroundNeverFallsBackToPrimary(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	for _, model := range []string{"", "primary", "unregistered"} {
+		r, _, primary, _ := routerFixture(t, config.AutonomySlot{
+			Purpose: "research", Model: model, Level: "draft", Bucket: BucketOrganize,
+		}, now)
+		got, _, ok := r.For("research")
+		if ok || got != nil {
+			t.Fatalf("background research model %q resolved to %v (available %v), want unavailable", model, got, ok)
+		}
+		if primary.calls != 0 {
+			t.Fatalf("primary model ran %d times for background research", primary.calls)
+		}
+	}
+}
+
+func TestModelRouterBackgroundHasHardDailyBudget(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	r, _, _, _ := routerFixture(t, config.AutonomySlot{
+		Purpose: "research", Model: "light", Level: "draft", Bucket: BucketOrganize,
+	}, now)
+	err := r.canSpend(context.Background(), "background", config.AutonomySlot{
+		Purpose: "research", Model: "light", Bucket: BucketOrganize,
+	}, nil, MaxBackgroundDailyTokens+1)
+	if !errors.Is(err, ErrPoolBudgetExhausted) {
+		t.Fatalf("background spend above hard cap error = %v, want ErrPoolBudgetExhausted", err)
 	}
 }
 
@@ -233,5 +262,22 @@ func TestModelRouterDerivesSharedBucketLimitsFromSlotCeilings(t *testing.T) {
 	// The legacy default of 50k must not throttle a schedule that allocates 200k.
 	if err := r.budgets.Consume(ctx, BucketOrganize, 60_000); err != nil {
 		t.Fatalf("consume 60k of derived 200k organize budget: %v", err)
+	}
+}
+
+func TestBackgroundFractionCannotRoundUpToUnlimited(t *testing.T) {
+	for _, n := range []int64{2, 5, 50, 100000} {
+		cfg := config.AutonomyConfig{Tempo: config.TempoAbundant, Slots: []config.AutonomySlot{
+			{Purpose: "research", Model: "light", Bucket: BucketOrganize, DailyLimitTokens: n},
+			{Purpose: "code_fix", Model: "light", Bucket: BucketWork, DailyLimitTokens: n},
+		}}
+		r := NewModelRouter(testdb.Open(t), cfg, nil, nil, nil)
+		want := min(n*2/5, MaxBackgroundDailyTokens)
+		if got := r.slotBudgets.limits[poolBucket("background")]; got != want {
+			t.Errorf("budget %d: got %d want %d", n, got, want)
+		}
+		if err := r.canSpend(context.Background(), "background", cfg.Slots[0], nil, want+1); !errors.Is(err, ErrPoolBudgetExhausted) {
+			t.Errorf("budget %d: %v", n, err)
+		}
 	}
 }

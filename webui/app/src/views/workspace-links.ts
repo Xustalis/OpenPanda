@@ -9,6 +9,65 @@ export interface LinkDevice {
   transport: string
 }
 
+/** A live cross-device task dispatch inferred from active rows whose
+ *  originator differs from their executor. Rendered even when no panel is
+ *  selected so multi-machine collaboration reads as alive on first paint. */
+export interface DispatchFlow {
+  from: string
+  to: string
+  count: number
+}
+
+export interface DispatchFlowDevice {
+  id: string
+  name?: string
+  local: boolean
+  work: Array<{
+    state: string
+    origin_node?: string
+    origin_local?: boolean
+    owner?: string
+  }>
+}
+
+const DISPATCH_LIVE = new Set(['dispatched', 'waiting_context', 'running', 'review'])
+
+function flowKey(id: string): string {
+  if (!id) return ''
+  let s = id.trim().toLowerCase()
+  const at = s.lastIndexOf('@')
+  if (at > 0) s = s.slice(0, at)
+  if (/-[0-9a-f]{8}$/.test(s)) s = s.slice(0, -9)
+  return s
+}
+
+export function buildDispatchFlows(devices: DispatchFlowDevice[]): DispatchFlow[] {
+  const byKey = new Map<string, string>()
+  let localId = ''
+  for (const d of devices) {
+    if (d.local && !localId) localId = d.id
+    for (const raw of [d.id, d.name ?? '']) {
+      const k = flowKey(raw)
+      if (k && !byKey.has(k)) byKey.set(k, d.id)
+    }
+  }
+  const counts = new Map<string, DispatchFlow>()
+  for (const d of devices) {
+    for (const t of d.work) {
+      if (!DISPATCH_LIVE.has(t.state)) continue
+      const fromId = t.origin_local && localId
+        ? localId
+        : byKey.get(flowKey(t.origin_node ?? '')) ?? ''
+      if (!fromId || fromId === d.id) continue
+      const key = `${fromId}\u0000${d.id}`
+      const prev = counts.get(key)
+      if (prev) prev.count++
+      else counts.set(key, { from: fromId, to: d.id, count: 1 })
+    }
+  }
+  return [...counts.values()]
+}
+
 /** One connection on the canvas. `mesh` means at least one endpoint advertises
  *  the other in its routing adjacency; `measured` is the local console's live
  *  RTT sample toward a peer that has not advertised that route back. */

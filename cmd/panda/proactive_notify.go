@@ -14,6 +14,9 @@ import (
 // The sweep lease already guarantees a single process delivers, so daemon and
 // standalone `panda web` never double-notify.
 func notifyProactiveTurn(sess *sessions.Session, turn sessions.Turn) {
+	if turn.Urgency == "quiet" {
+		return
+	}
 	body := strings.TrimSpace(turn.Text)
 	if body == "" {
 		return

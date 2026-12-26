@@ -228,6 +228,8 @@ type TaskSpecDetail struct {
 	// executor, so the restriction survives a hop to another node instead of
 	// being a submitter-side suggestion. Empty means no restriction.
 	AllowAgents []string `json:"allow_agents,omitempty"`
+	// FallbackAgents only orders a subset of AllowAgents. It never grants permission.
+	FallbackAgents []string `json:"fallback_agents,omitempty"`
 	// PermissionMode is the conversation's permission policy that created
 	// this task (defense.ModeManual, ModePlan, …). Empty means auto: the
 	// thread never picked one, and the executor's ordinary tier gate applies.
