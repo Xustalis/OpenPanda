@@ -42,6 +42,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ### 问题修复
 - **模型回答在流中途被截断时，不再被当成完整回复落库。** 四种方言现在都要求服务商给出完成标记（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini 的 `finishReason`）；缺少标记就按「截断」报错，而不是把写了一半的文本当作整条回答返回。已经在流式输出之后才断开的情况，会直接提示回答被截断，而不再当作服务商不可用——不再触发熔断冷却，也不再通过备用模型把第二份完整回答流进同一个气泡。
+- **Web：Agent 设置页的版本探针不再杀掉启动慢的 `--version` CLI。** 冷启动慢（如 Hermes 的更新检查，报告者主机上约 15 秒）的正常 Agent 原先在 5 秒时被 SIGKILL，报 `signal: killed`，且该结论被缓存 5 分钟。现在探针预算为 20 秒；超时报 `version check timed out` 且只短暂记住 30 秒（四个视图反复拉取名册时不会为一个卡死的 CLI 反复花掉整个预算，而显式「测试」仍会重新询问）；截止前写到 stderr 的横幅同样算作已回答；名册探测累计耗时超过 30 秒后，其余条目只报安装状态、版本留空，而不会把控制台 60 秒的请求超时撑爆；并加 `WaitDelay` 限制管道排空等待，使探针遗留的孤儿子进程无法把调用方拖过预算。（Issue #213）
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 

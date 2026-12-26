@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -128,6 +129,38 @@ func (c *agentListCache) get(force bool, probe func() []agentJSON) []agentJSON {
 // shows up without a restart — and the explicit test button always bypasses it.
 const versionTTL = 5 * time.Minute
 
+// versionProbeTimeout bounds one `<cli> --version` run. 20s because the point
+// of the probe is to learn an agent's version, not to police its startup: a
+// Python-venv CLI doing an update check legitimately spends well over the old
+// 5s budget answering (issue #213 measured ~15s for a working hermes). Slow
+// answers now succeed instead of being reported — and cached — as
+// "signal: killed"; genuinely wedged CLIs still hit the ceiling and get a
+// timeout verdict instead of a kill signal (see probeVersion). Tests shorten
+// the ceiling through probeVersionWithTimeout rather than mutating this.
+const versionProbeTimeout = 20 * time.Second
+
+// versionProbeWaitDelay bounds the pipe-drain wait after the probe process is
+// already gone. Some CLIs fork a child (an update checker, a daemon hand-off)
+// that inherits stdout/stderr; without the bound, Output blocks until that
+// grandchild exits — a probe killed at the deadline once held its caller for
+// the full lifetime of an orphaned `sleep`, long past the budget itself.
+const versionProbeWaitDelay = 2 * time.Second
+
+// versionTimeoutTTL bounds how long a timeout verdict is remembered. A timeout
+// is a verdict about OUR budget, not about the agent, so it must not live as
+// long as a real answer (versionTTL) — but a wedged CLI is the most expensive
+// one to ask twice, and four views fetch the roster, so a short negative TTL
+// keeps one hung CLI from re-spending its whole budget on every refresh. The
+// explicit Test button (force) always re-asks.
+const versionTimeoutTTL = 30 * time.Second
+
+// agentListProbeBudget bounds the version probing of one roster pass. The
+// probes are serial, the console's request timeout is 60s, and three wedged
+// CLIs at 20s each would blow straight through it; once the pass has spent
+// this much, the remaining entries are reported with their install state and
+// an unknown version instead.
+const agentListProbeBudget = 30 * time.Second
+
 // versionCache is keyed by resolved executable path, not by agent name: an
 // agent that was missing from PATH and has since been installed resolves to a
 // path it did not have before, which is a miss by construction. Failures are
@@ -142,6 +175,10 @@ type versionProbe struct {
 	version string
 	err     error
 	at      time.Time
+	// timeout marks a verdict that came from our own budget rather than from
+	// the CLI, so the read path expires it on versionTimeoutTTL instead of
+	// versionTTL.
+	timeout bool
 }
 
 // probeVersion returns the CLI's --version first line, from cache when fresh.
@@ -152,25 +189,63 @@ type versionProbe struct {
 // cost the caller five seconds to learn "this CLI does not answer", and the
 // roster is fetched by four views.
 func probeVersion(path string, force bool) (string, error) {
+	return probeVersionWithTimeout(path, force, versionProbeTimeout)
+}
+
+// probeVersionWithTimeout is probeVersion with an explicit budget, so tests
+// can shorten the ceiling without mutating a package-level var (which races
+// with any parallel test that hits /api/agents under -race).
+func probeVersionWithTimeout(path string, force bool, budget time.Duration) (string, error) {
 	if !force {
 		versionCacheMu.Lock()
 		cached, ok := versionCache[path]
 		versionCacheMu.Unlock()
-		if ok && time.Since(cached.at) < versionTTL {
-			return cached.version, cached.err
+		if ok {
+			ttl := versionTTL
+			if cached.timeout {
+				ttl = versionTimeoutTTL
+			}
+			if time.Since(cached.at) < ttl {
+				return cached.version, cached.err
+			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	// A --version banner goes to stderr for some CLIs, so both streams count as
-	// output; the error still decides whether the probe is reported as failed.
-	out, err := exec.CommandContext(ctx, path, "--version").Output()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	// A killed probe's orphaned children can hold the output pipes open; the
+	// WaitDelay caps that drain wait so the budget above is the real ceiling.
+	cmd.WaitDelay = versionProbeWaitDelay
+	out, err := cmd.Output()
 	line := firstLine(string(out))
 	var exit *exec.ExitError
 	if line == "" && errors.As(err, &exit) {
-		// Some CLIs print the banner on stderr and exit non-zero; the roster
-		// still wants the line, and the error is kept for the test endpoint.
+		// A --version banner goes to stderr for some CLIs. Read it BEFORE
+		// classifying the deadline: a CLI that answered on stderr and then
+		// lingered past the budget was killed after answering, and reporting
+		// a timeout there would repeat #213 for every stderr CLI.
 		line = firstLine(string(exit.Stderr))
+	}
+	if err != nil && ctx.Err() == context.DeadlineExceeded && line != "" {
+		// Our budget SIGKILLed the CLI after it answered — not an agent
+		// failure (issue #213). Output() returns the bytes the killed process
+		// had already written, so the probe's actual question was answered:
+		// cache the banner as a success.
+		versionCacheMu.Lock()
+		versionCache[path] = versionProbe{version: line, at: time.Now()}
+		versionCacheMu.Unlock()
+		return line, nil
+	}
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		// Killed before any answer: the verdict is genuinely "unknown", and it
+		// is a verdict about our budget rather than about the agent — so it is
+		// remembered only briefly (versionTimeoutTTL) instead of for the full
+		// versionTTL, and never as a kill signal.
+		timeoutErr := fmt.Errorf("version check timed out after %s", budget)
+		versionCacheMu.Lock()
+		versionCache[path] = versionProbe{err: timeoutErr, at: time.Now(), timeout: true}
+		versionCacheMu.Unlock()
+		return "", timeoutErr
 	}
 
 	versionCacheMu.Lock()
@@ -193,7 +268,15 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	out := h.agentList.get(force, func() []agentJSON {
 		known := agents.Registry()
 		entries := make([]agentJSON, 0, len(known))
+		deadline := time.Now().Add(agentListProbeBudget)
 		for _, k := range known {
+			if time.Now().After(deadline) {
+				// The pass has spent its budget: report install state and
+				// leave the version unknown rather than pushing the response
+				// past the console's 60s request timeout.
+				entries = append(entries, locateAgent(k))
+				continue
+			}
 			entries = append(entries, probeAgent(k))
 		}
 		return entries

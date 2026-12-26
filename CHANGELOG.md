@@ -48,6 +48,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Fixed
 - **A model answer cut off mid-stream is no longer filed as a complete reply.** Every dialect now requires the provider's completion marker (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, a Gemini `finishReason`); a body that ends without one is reported as truncated instead of returning the half-written text as the assistant's whole answer. A drop that arrives after text was already streamed surfaces as a cut-off turn instead of being treated as a dead provider — no circuit-breaker cooldown, and no second full answer streamed into the same bubble through a fallback.
+- **web: the agents settings probe no longer kills slow `--version` CLIs.** A working agent whose `--version` cold-starts slowly (e.g. Hermes' update check, ~15s on the reporter's host) was SIGKILLed at 5s, reported as `signal: killed`, and had that verdict cached for 5 minutes. The probe budget is now 20s, a timeout is reported as `version check timed out` and remembered only briefly (30s, so four views fetching the roster do not re-spend a wedged CLI's whole budget while an explicit Test still re-asks), a stderr banner delivered before the deadline counts as the answer, a roster pass that has spent 30s reports install state with an unknown version instead of blowing the console's 60s request timeout, and a `WaitDelay` bounds the pipe-drain wait so an orphaned probe child cannot hold the caller past the budget. (Issue #213)
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
