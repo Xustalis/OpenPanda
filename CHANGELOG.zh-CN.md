@@ -42,6 +42,8 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ### 问题修复
 - **模型回答在流中途被截断时，不再被当成完整回复落库。** 四种方言现在都要求服务商给出完成标记（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini 的 `finishReason`）；缺少标记就按「截断」报错，而不是把写了一半的文本当作整条回答返回。已经在流式输出之后才断开的情况，会直接提示回答被截断，而不再当作服务商不可用——不再触发熔断冷却，也不再通过备用模型把第二份完整回答流进同一个气泡。
+- **日历：ICS 的 TZID/浮时/全天时间被当作 UTC 解析。** `parseICSTime` 把所有值交给 `time.Parse`（默认 UTC），且 `ParseICS` 丢弃 `TZID` 参数——`TZID=America/New_York` 的 09:00 事件变成 UTC 09:00；全天 `DTSTART;VALUE=DATE` 落在 UTC 零点，在负偏移主机上会把 `FindFreeSlots` 的忙碌块错放到前一天。现在 TZID、浮时与全天值都在日历所属时区解析（`ParseICSInLocation`，默认主机时区）；无法解析的 TZID 回退到该时区而不是丢弃事件；嵌入 `time/tzdata`（`-tags lite` 构建除外）使静态二进制也能解析时区；全天事件在 `FindFreeSlots` 中遮挡整天（RFC 5545 §3.6.1）而不只是第一个小时。
+- **日历：ICS 文本反转义损坏字面反斜杠。** `unescapeICSText` 先替换 `\n` 再折叠 `\\`，转义过的 Windows 路径 `C:\\new` 会变成 `C:<LF>ew`，且转义/反转义不再互逆。现在按 RFC 5545 §3.3.11 的单遍从左到右处理。
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 

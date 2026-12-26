@@ -152,6 +152,7 @@
         <h2 data-i18n="cl.unreleased.t">开发中（尚未发版）</h2>
         <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.1 之后的改动记录在仓库 CHANGELOG.md 的 [Unreleased] 段。</p>
         <ul>
+          <li data-i18n="cl.unreleased.ics">日历：ICS 的 TZID／浮时／全天时间不再被当作 UTC 解析，文本反转义按 RFC 5545 的单遍从左到右处理；全天事件由解析器显式标记（不再用「午夜且无 DTEND」猜测），参数切分改在原始键上进行，`time/tzdata` 仅在非 lite 构建内嵌。</li>
           <li data-i18n="cl.unreleased.stream">模型回答在流中途被截断时不再被当作完整回复落库：四种方言都要求服务商给出完成标记（[DONE]/finish_reason、message_stop/stop_reason、response.completed、Gemini finishReason），缺少标记即按「截断」报错；已经在流式输出之后才断开的失败不再触发熔断冷却，也不会用备用模型把第二份完整回答流进同一个气泡。</li>
         </ul>
       </section>
