@@ -42,6 +42,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ### 修正
 - **途中で途切れたモデルの回答が、完全な返信として保存されなくなりました。** 各方言でプロバイダの完了マーカー（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini の `finishReason`）を必須にし、無い場合は途中終了としてエラーにします。既にテキストをストリーミングした後に切断された場合は、プロバイダ障害として扱わず「回答が途切れた」ことを通知します——サーキットブレーカーの冷却も、フォールバックで同じ吹き出しに 2 回目の回答を流すこともしません。
+- **ブラウザホストの終了が約10回に1回、5秒間停止していました。** `ServeHost` は `srv.Shutdown` に5秒の context を与えていましたが、ダイヤルしたもののまだリクエストを送っていない keep-alive クライアントは接続を `StateNew` のままにし、net/http の静穏ポーリングは新しい `StateNew` 接続を意図的に5秒間見逃します（Go issue 22682 のスロークライアント猶予）。そのため Shutdown は常に全ウィンドウを使い切っていました。 graceful な部分は2秒で打ち切り、残った接続は `srv.Close` が回収するため、ホストの終了に5秒の尾は付かなくなりました。
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 

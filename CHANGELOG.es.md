@@ -42,6 +42,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Corregido
 - **Una respuesta del modelo cortada a mitad de flujo ya no se guarda como respuesta completa.** Cada dialecto exige ahora el marcador de finalización del proveedor (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, `finishReason` de Gemini); un cuerpo que termina sin él se informa como truncado en lugar de devolver el texto a medias como la respuesta entera. Una caída que llega después de haber transmitido texto se muestra como respuesta cortada en vez de tratarse como un proveedor caído — sin enfriamiento del cortacircuitos ni una segunda respuesta completa transmitida en la misma burbuja mediante un fallback.
+- **La salida del host del navegador se atascaba cinco segundos en una de cada diez detenciones.** `ServeHost` daba a `srv.Shutdown` un contexto de cinco segundos, pero un cliente keep-alive que marcaba sin haber enviado aún una petición dejaba su conexión en `StateNew`, y el sondeo de quietud de net/http deja pasar deliberadamente cinco segundos sin tocar conexiones `StateNew` recientes (gracia para clientes lentos del problema 22682 de Go). Así Shutdown agotaba siempre su ventana completa. Ahora la parte graceful se limita a dos segundos y `srv.Close` recoge lo que siga aparcado: la salida del host no arrastra una cola de cinco segundos.
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 

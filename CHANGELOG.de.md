@@ -42,6 +42,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Behoben
 - **Eine mitten im Stream abgeschnittene Modellantwort wird nicht mehr als vollständige Antwort gespeichert.** Jeder Dialekt verlangt nun den Abschlussmarker des Providers (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, Gemini-`finishReason`); ein Body, der ohne ihn endet, wird als abgeschnitten gemeldet, statt den halben Text als ganze Antwort zurückzugeben. Ein Abbruch nach bereits gestreamtem Text wird als abgeschnittene Antwort angezeigt statt als ausgefallener Provider behandelt — kein Circuit-Breaker-Cooldown und keine zweite vollständige Antwort im selben Bubble über ein Fallback.
+- **Das Beenden des Browser-Hosts blieb bei etwa jedem zehnten Herunterfahren fünf Sekunden hängen.** `ServeHost` gab `srv.Shutdown` einen Fünf-Sekunden-Kontext, aber ein Keep-alive-Client, der gewählt hatte, ohne bereits eine Anfrage zu senden, ließ seine Verbindung in `StateNew` stehen, und net/http ruft frische `StateNew`-Verbindungen bewusst fünf Sekunden nicht ab (Gnadenfrist für langsame Clients aus Go-Issue 22682). Shutdown lief dadurch immer über das volle Fenster. Die elegante Hälfte ist jetzt auf zwei Sekunden begrenzt, `srv.Close` räumt den Rest ab — das Beenden des Hosts hat keinen Fünf-Sekunden-Schwanz mehr.
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 

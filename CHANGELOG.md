@@ -48,6 +48,7 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ### Fixed
 - **A model answer cut off mid-stream is no longer filed as a complete reply.** Every dialect now requires the provider's completion marker (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, a Gemini `finishReason`); a body that ends without one is reported as truncated instead of returning the half-written text as the assistant's whole answer. A drop that arrives after text was already streamed surfaces as a cut-off turn instead of being treated as a dead provider — no circuit-breaker cooldown, and no second full answer streamed into the same bubble through a fallback.
+- **Browser host exit stalled for five seconds on roughly every tenth shutdown.** `ServeHost` gave `srv.Shutdown` a five-second context, but a keep-alive client that dialed without yet sending a request parks its connection in `StateNew`, and net/http's quiescence poll deliberately leaves fresh `StateNew` connections alone for five seconds (Go issue 22682 slow-client grace). Shutdown therefore always ran its full window when that happened. The graceful half is now bounded at two seconds and `srv.Close` reaps whatever is still parked, so host exit has no five-second tail.
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 

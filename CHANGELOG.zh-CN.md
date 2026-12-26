@@ -42,6 +42,7 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ### 问题修复
 - **模型回答在流中途被截断时，不再被当成完整回复落库。** 四种方言现在都要求服务商给出完成标记（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini 的 `finishReason`）；缺少标记就按「截断」报错，而不是把写了一半的文本当作整条回答返回。已经在流式输出之后才断开的情况，会直接提示回答被截断，而不再当作服务商不可用——不再触发熔断冷却，也不再通过备用模型把第二份完整回答流进同一个气泡。
+- **浏览器主机退出在约十分之一的关闭中卡满五秒。** `ServeHost` 给 `srv.Shutdown` 五秒的 context，但一个已拨号却还没发请求的 keep-alive 客户端会把连接停在 `StateNew`，而 net/http 的静默轮询刻意放过新鲜的 `StateNew` 连接五秒（Go issue 22682 的慢客户端宽限）。于是 Shutdown 在这种情况下总是跑满整个窗口。现在优雅关闭部分以两秒为限，仍停着的连接由 `srv.Close` 收割，主机退出不再拖五秒尾巴。
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
