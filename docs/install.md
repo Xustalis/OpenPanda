@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/ins
 等效的显式写法：
 
 ```bash
-sh scripts/install.sh --version 0.2.0           # 安装指定版本（默认 latest，即最新稳定版；预发布版必须显式指定）
+sh scripts/install.sh --version 0.2.1           # 安装指定版本（默认 latest，即最新稳定版；预发布版必须显式指定）
 sh scripts/install.sh --prefix /opt/openpanda  # 自定义安装目录
 sh scripts/install.sh --lite                   # lite 构建：无内嵌 Web 控制台/TUI（仅 Linux）
 sh scripts/install.sh --yes                    # 额外注册开机自启（不询问）
@@ -27,7 +27,7 @@ sh scripts/install.sh --no-service             # 不碰开机自启
 sh scripts/install.sh --force                  # 强制安装：跳过“版本低于数据目录 schema”的拒绝
 ```
 
-目标版本是 `0.2.0`（Cynosure）；上一支稳定版 `0.1.7` 仍可按版本号显式安装（`--version 0.1.7`），预发布版同理，`latest` 永远只指最新稳定版。
+目标版本是 `0.2.1`（Cynosure）；上一支稳定版 `0.2.0` 仍可按版本号显式安装（`--version 0.2.0`），预发布版同理，`latest` 永远只指最新稳定版。
 
 默认前缀（与 Go 的 XDG/用户目录约定对齐）：
 
@@ -56,7 +56,7 @@ ${XDG_DATA_HOME:-~/.local/share}/openpanda/
 - **自更新器**：报 `fetch checksums: … net/http: TLS handshake timeout`。用 `OPENPANDA_UPDATE_BASE` 把下载指向镜像，值就是"到版本目录为止"的完整 URL：
 
   ```powershell
-  $env:OPENPANDA_UPDATE_BASE = "https://<镜像>/Xustalis/OpenPanda/releases/download/v0.2.0"
+  $env:OPENPANDA_UPDATE_BASE = "https://<镜像>/Xustalis/OpenPanda/releases/download/v0.2.1"
   panda upgrade
   ```
 
@@ -102,7 +102,7 @@ irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps
 或下载后运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -Yes
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.1 -Yes
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # 强制降级（跳过 schema 守卫）
 ```
 
@@ -121,7 +121,7 @@ make build            # → bin/panda，嵌入刚生成的控制台
 make install-local    # ~/.local/bin/panda + 适配器、语音脚本和驱动
 ```
 
-安装使用原子重命名，保留个人配置和数据；已有发行目录会继续使用 PATH 软链。此命令不修改 shell 配置，也不重启现有进程。若命令找不到，先执行 `export PATH="$HOME/.local/bin:$PATH"`。同一个版本号可能对应不同源码，测试前应确认安装文件，运行中的 daemon 需要空闲后另行重启。详见 [v0.2.0 测试与发布清单](release-v0.2.0.md)。
+安装使用原子重命名，保留个人配置和数据；已有发行目录会继续使用 PATH 软链。此命令不修改 shell 配置，也不重启现有进程。若命令找不到，先执行 `export PATH="$HOME/.local/bin:$PATH"`。同一个版本号可能对应不同源码，测试前应确认安装文件，运行中的 daemon 需要空闲后另行重启。详见 [v0.2.1 测试与发布清单](release-v0.2.1.md)。
 
 ## 安装后
 
@@ -133,6 +133,8 @@ panda service install   # 把 Web 控制台注册为用户级常驻服务（退�
 panda doctor    # 自检：二进制 / PATH / 配置 / 适配器 / agent 是否就绪
 panda doctor --fix   # 顺手修掉能自动修的项（PATH 持久化、shared_secret、旧版暴露、任务保留期、适配器）
 ```
+
+> 首次打开 `panda web` 会进入交互式活人感初始化工作室：自动感知本机 OS、架构、当前模型与已安装 Agent CLI，并通过流式对话实时更新右侧配置蓝图（审批策略、沙箱模式、自主节奏与外观主题），确认后直接进入控制台。
 
 > `panda service` 管理的是**控制台**服务（macOS `com.openpanda.web`、Linux `openpanda-web.service`、Windows `OpenPandaWeb`）；daemon 的自启单元仍由安装器注册，两者可以同时存在——daemon 持锁时控制台自动降级为借用引擎，不抢节点。
 
@@ -246,7 +248,7 @@ daemon 启动会自动生成并写回 `shared_secret`，然后在配置指定的
 
 ## 发布一个新版本
 
-1. 变更合入 `main`，确认该 commit 的 **Gate 已经跑绿**，再打标签：`git tag v0.2.0 && git push origin v0.2.0`（注意两点：CHANGELOG 必须先有该版本章节，否则 release 流水线会拒绝发布；release 流水线会向 Gate 查验**同一个 commit** 的结论，没有 push 触发的 Gate 运行记录、或结论不是 success，都会直接拒绝发布并报错）。
+1. 变更合入 `main`，确认该 commit 的 **Gate 已经跑绿**，再打标签：`git tag v0.2.1 && git push origin v0.2.1`（注意两点：CHANGELOG 必须先有该版本章节，否则 release 流水线会拒绝发布；release 流水线会向 Gate 查验**同一个 commit** 的结论，没有 push 触发的 Gate 运行记录、或结论不是 success，都会直接拒绝发布并报错）。
 2. `.github/workflows/release.yml` 自动跨平台构建 → 打包 `.tar.gz`/`.zip` → 生成 `checksums.txt` → 发布 GitHub Release。
 3. 预发布（带连字符的标签，如 `v0.0.9-beta`、`v0.0.8-alpha`、`v1.0.0-rc1`）会自动标记为 **pre-release**：它不会成为仓库的 Latest，`releases/latest` 仍指向最后一个稳定版，一键安装脚本也只装稳定版；同时**不会**同步 Homebrew tap。
 4. 落地后可用：

@@ -46,6 +46,20 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26 — "Cynosure"
+
+Conversational onboarding, redesigned collaboration workflows, autonomous work visibility, and scheduler stability.
+
+### Added
+- **Living-agent onboarding studio.** First-run setup opens with a paced splash animation and cohesive stepped shell, then transitions into a split-canvas co-creation studio powered by `GET /api/onboarding/context` and SSE `POST /api/onboarding/interview/stream` (`StreamTurnsWithTools`). Panda perceives your local OS, architecture, active model and installed Agent CLIs, streams live reasoning and replies, updates a live configuration blueprint via tool calls (`confirmed` vs. `inferred` with rationale), switches appearance themes live, offers dynamic quick replies, and wraps up with a cancellable 5-second auto-enter card (with automatic JSON fallback for relays without tool calling and zero-placeholder input).
+- **Onboarding policy persistence.** `/api/onboarding` now reads and writes `sandbox_mode` (`off`/`standard`/`strict`) and `autonomy_tempo` (`off`/`light`/`balanced`, clamped cleanly to `light` on single-model nodes).
+
+### Changed
+- **Tasks & collaboration UI.** Replaces the flat readiness list with a collapsible multi-column Agent Readiness card grid reusing official vendor marks, per-agent status pills and inline check results, semantic "Check" actions, and a footer bar for optional installs. Upgrades overview chips to metric cards, merges tabs and "New Task" into one control row, and enhances the empty board state.
+- **Autonomous work.** The sidebar opens prepared drafts, upcoming events and commitments. Chat and the inbox publish local files before recording acceptance. Failed copies remain pending.
+- **Exploration.** Review unverified excerpts separately from hypotheses and see the daily background pool usage. Topics refresh independently and withdrawn interests disappear from the active list. Schema V106 (`curiosity_topic_consent`) adds `curiosity_threads.source_entry_id` and archives legacy active rows with unknown provenance.
+- **TSync snapshots & handoffs.** Completed and cancelled tasks stop generating deadline signals. A date without a time includes the entire local day. Accepting a draft saves files locally, and tasks keep their goals across supported harness handoffs.
+
 ### Fixed
 - **Scheduler: DTN custody no longer flaps between equal-cost relays.** `ContactNextHop`'s earliest-arrival scan had no tie-break, while the three sibling Dijkstra loops in `route.go` deliberately take the lowest node id on equal cost (map iteration order is random, and outbox/DTN re-evaluate the choice fresh on every flush or retry). A bundle with two equal-earliest relays alternated custody between them across attempts. The contact scan now applies the same rule, verified by a 500-run test that failed with a b/z split before the fix.
 

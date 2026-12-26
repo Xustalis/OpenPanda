@@ -187,6 +187,7 @@ De la más reciente a la anterior. Las notas completas están en [CHANGELOG.es.m
 
 | Versión | Tema |
 |---|---|
+| **v0.2.1** — "Cynosure" | Configuración inicial con agente vivo (detección de entorno, razonamiento SSE, plano en vivo y tema instantáneo), rediseño de Tareas y colaboración, mejoras en exploración/borradores y arreglo DTN. |
 | **v0.2.0** — "Cynosure" | Niveles de memoria curada con compuerta de origen, agenda autónoma (`tempo: light` por defecto) y bandeja silenciosa, Living Partner, círculo y grupos entre nodos, consola renovada (esquema 105). |
 | **v0.1.7** — "Constellation" | Objetivos persistentes entre rondas, planes con confirmación previa, TaskSync con autorización de dispositivos y entregas firmadas (esquema 77). |
 | **v0.1.6** — "Constellation" | Integridad de finalización y recuperación, contratos de etapa, ruta crítica, descubrimiento de relés Claude Code, fijación estricta de nodos, consola unificada, Go 1.26.11. |

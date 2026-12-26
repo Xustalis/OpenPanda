@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/ins
 Equivalent explicit invocations:
 
 ```bash
-sh scripts/install.sh --version 0.2.0           # install a specific version (default `latest` = newest stable; pre-releases must be pinned)
+sh scripts/install.sh --version 0.2.1           # install a specific version (default `latest` = newest stable; pre-releases must be pinned)
 sh scripts/install.sh --prefix /opt/openpanda  # custom install directory
 sh scripts/install.sh --lite                   # lite build: no embedded Web console/TUI (Linux only)
 sh scripts/install.sh --yes                    # also register auto-start (no prompt)
@@ -37,7 +37,7 @@ sh scripts/install.sh --no-service             # do not touch auto-start
 sh scripts/install.sh --force                  # force a version older than the data directory's schema
 ```
 
-The target release is `0.2.0` (Cynosure); the previous stable, `0.1.7`, is still installable by naming it (`--version 0.1.7`), as is any pre-release — `latest` only ever resolves the newest stable.
+The target release is `0.2.1` (Cynosure); the previous stable, `0.2.0`, is still installable by naming it (`--version 0.2.0`), as is any pre-release — `latest` only ever resolves the newest stable.
 
 Default prefix (aligned with Go's XDG/user-directory convention):
 
@@ -96,7 +96,7 @@ differently, and are unblocked differently.
   value is the full URL up to and including the version directory:
 
   ```powershell
-  $env:OPENPANDA_UPDATE_BASE = "https://<mirror>/Xustalis/OpenPanda/releases/download/v0.2.0"
+  $env:OPENPANDA_UPDATE_BASE = "https://<mirror>/Xustalis/OpenPanda/releases/download/v0.2.1"
   panda upgrade
   ```
 
@@ -181,7 +181,7 @@ irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps
 Or download first and run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -Yes
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.1 -Yes
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force    # deliberate downgrade (skips the schema guard)
 ```
 
@@ -208,7 +208,7 @@ make build            # → bin/panda, embedding that console
 make install-local    # ~/.local/bin/panda + adapters, voice helpers and drivers
 ```
 
-Installation uses atomic renames and preserves personal config/data; an existing release prefix keeps its PATH symlink. It does not edit shell startup files or restart processes. If needed, run `export PATH="$HOME/.local/bin:$PATH"`. The version number alone cannot distinguish two source builds; verify the installed bytes and restart an existing daemon when idle. See the [v0.2.0 test and release checklist](release-v0.2.0.en.md).
+Installation uses atomic renames and preserves personal config/data; an existing release prefix keeps its PATH symlink. It does not edit shell startup files or restart processes. If needed, run `export PATH="$HOME/.local/bin:$PATH"`. The version number alone cannot distinguish two source builds; verify the installed bytes and restart an existing daemon when idle. See the [v0.2.1 test and release checklist](release-v0.2.1.en.md).
 
 ## After install
 
@@ -220,6 +220,8 @@ panda service install   # register the console as a user service (survives logou
 panda doctor    # self-check: binary / PATH / config / adapters / agents ready
 panda doctor --fix   # also repair what can be repaired: PATH persistence, shared_secret, legacy exposure, task retention, adapters
 ```
+
+> Opening `panda web` for the first time launches the interactive living-agent onboarding studio: it perceives your local OS, architecture, active model and installed Agent CLIs, and updates a live configuration blueprint (approval, sandbox, autonomy tempo and theme) through streaming dialogue before entering the console.
 
 > `panda service` manages the **console** service (`com.openpanda.web` on
 > macOS, `openpanda-web.service` on Linux, `OpenPandaWeb` on Windows). The
@@ -396,7 +398,7 @@ existing node; per-node authorization and verifiable admission are outside
 ## Publishing a new release
 
 1. Merge the change into `main`, confirm that commit's **Gate is green**,
-   then tag: `git tag v0.2.0 && git push origin v0.2.0` (two caveats:
+   then tag: `git tag v0.2.1 && git push origin v0.2.1` (two caveats:
    the CHANGELOG must already contain a section for that version or the
    release pipeline refuses to publish; the release pipeline checks the
    Gate conclusion for **the same commit** — if there is no push-triggered

@@ -21,7 +21,10 @@ panda web       # or open the Web console (auto login)
 ```
 
 `panda doctor` self-checks anytime: binary, PATH, config, database, API
-key, adapters, agent CLIs.
+key, adapters, agent CLIs. Opening `panda web` for the first time launches
+the conversational onboarding studio, perceiving your local OS, model and
+installed Agent CLIs and configuring preferences, approval, sandbox,
+autonomy tempo and theme live.
 
 **How do `panda` and `panda daemon` relate?**
 

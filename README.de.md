@@ -187,6 +187,7 @@ Neueste zuerst. Vollständige Hinweise stehen in [CHANGELOG.de.md](CHANGELOG.de.
 
 | Version | Thema |
 |---|---|
+| **v0.2.1** — "Cynosure" | Live-Ko-Kreations-Onboarding (Umgebungserkennung, SSE-Reasoning, Tool-Konzept, Live-Theme), neue Aufgaben-&-Zusammenarbeit-UI, Verbesserungen bei Erkundung/Entwürfen und DTN-Tie-Break-Fix. |
 | **v0.2.0** — "Cynosure" | Kuratierte Speicherebenen mit Herkunfts-Gate, autonomer Zeitplan (Standard `tempo: light`) & stiller Posteingang, Living Partner, Peer-Kreis & Gruppen, überarbeitete Konsole (Schema 105). |
 | **v0.1.7** — "Constellation" | Ziele lassen sich über Runden fortsetzen; Pläne erfordern Bestätigung; TaskSync ergänzt Geräteautorisierung und signierte Übergaben (Schema 77). |
 | **v0.1.6** — "Constellation" | Ehrliche Abschluss- und Wiederherstellungs-Integrität, Stufenverträge, kritischer Pfad, Claude-Code-Relay-Erkennung, harte Gerätebindung, vereinte Konsole, Go 1.26.11. |
