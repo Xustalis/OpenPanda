@@ -3,6 +3,9 @@
 package panel
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/agents"
 )
 
 // slowCLI writes a shell script that appends to the counter, sleeps, then
@@ -171,28 +176,27 @@ func TestProbeVersionSlowCLISucceeds(t *testing.T) {
 	}
 }
 
-// TestProbeVersionTimeoutNotCached pins the second half of #213: when the
-// probe budget expires the verdict is "timeout", not "signal: killed", and it
-// must not be cached — the next probe re-runs the CLI so a fresh answer (or a
-// different verdict) can replace it.
+// TestProbeVersionTimeoutVerdict pins the second half of #213: when the probe
+// budget expires the verdict is "timeout", not "signal: killed". The verdict
+// is remembered only briefly (versionTimeoutTTL) — long enough that four views
+// fetching the roster do not re-spend a wedged CLI's whole budget, short
+// enough that it is never mistaken for a real answer about the agent.
 //
 // The cache map itself is the authority here, not the fixture's counter: a
 // shell script killed mid-run by SIGKILL can leave no counter line behind
 // (verified on darwin), so spawn counts are not observable for the killed
 // run — which is exactly the run whose caching this test pins.
-func TestProbeVersionTimeoutNotCached(t *testing.T) {
+func TestProbeVersionTimeoutVerdict(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture")
 	}
 	// A budget short enough to keep the test fast against a fixture that
 	// would answer only after 30s.
-	old := versionProbeTimeout
-	versionProbeTimeout = 300 * time.Millisecond
-	defer func() { versionProbeTimeout = old }()
+	const budget = 300 * time.Millisecond
 
 	script, _ := slowCLI(t, "late banner", 30)
 
-	_, err := probeVersion(script, false)
+	_, err := probeVersionWithTimeout(script, false, budget)
 	if err == nil {
 		t.Fatal("expected the probe budget to surface as an error")
 	}
@@ -200,22 +204,26 @@ func TestProbeVersionTimeoutNotCached(t *testing.T) {
 		t.Fatalf("err = %v, want a timeout verdict, not a kill signal", err)
 	}
 	versionCacheMu.Lock()
-	_, cached := versionCache[script]
+	cached, ok := versionCache[script]
 	versionCacheMu.Unlock()
-	if cached {
-		t.Fatal("a timed-out probe left a cache entry — it must be re-probed")
+	if !ok || !cached.timeout {
+		t.Fatalf("cache = %+v ok=%v, want a timeout-marked entry", cached, ok)
 	}
-	// Serving the next call from a cache entry would also break the roster's
-	// TTL semantics, so re-probe and confirm the fresh run times out the same
-	// way rather than returning a remembered verdict.
-	if _, err := probeVersion(script, false); err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("second probe err = %v, want a fresh timeout verdict (not a cached one)", err)
+
+	// Inside the short TTL the verdict is served without re-running the CLI.
+	if _, err := probeVersionWithTimeout(script, false, budget); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("cached probe err = %v, want the remembered timeout verdict", err)
 	}
+
+	// Past it, the next probe asks the CLI again — the verdict was about our
+	// budget, so it must never outlive versionTimeoutTTL.
 	versionCacheMu.Lock()
-	_, cached = versionCache[script]
+	entry := versionCache[script]
+	entry.at = time.Now().Add(-2 * versionTimeoutTTL)
+	versionCache[script] = entry
 	versionCacheMu.Unlock()
-	if cached {
-		t.Fatal("the second timed-out probe also must not be cached")
+	if _, err := probeVersionWithTimeout(script, false, budget); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("re-probe err = %v, want a fresh timeout verdict", err)
 	}
 }
 
@@ -233,10 +241,6 @@ func TestProbeVersionBannerBeforeDeadlineWins(t *testing.T) {
 	// run needs, and the banner must be on the wire before the deadline for
 	// this test to exercise its contract at all. 2s is still far under the
 	// 20s production ceiling.
-	old := versionProbeTimeout
-	versionProbeTimeout = 2 * time.Second
-	defer func() { versionProbeTimeout = old }()
-
 	// Prints the banner immediately, then lingers: killed at the deadline with
 	// the answer already delivered.
 	dir := t.TempDir()
@@ -248,7 +252,7 @@ func TestProbeVersionBannerBeforeDeadlineWins(t *testing.T) {
 		t.Fatalf("write fixture: %v", err)
 	}
 
-	version, err := probeVersion(script, false)
+	version, err := probeVersionWithTimeout(script, false, 2*time.Second)
 	if err != nil {
 		t.Fatalf("a banner delivered before the deadline must win: %v", err)
 	}
@@ -260,5 +264,107 @@ func TestProbeVersionBannerBeforeDeadlineWins(t *testing.T) {
 	versionCacheMu.Unlock()
 	if !ok || cached.version != "banner first" || cached.err != nil {
 		t.Fatalf("cache = %+v ok=%v, want the banner cached as a success", cached, ok)
+	}
+}
+
+// A CLI that prints its banner on stderr and then lingers past the budget
+// answered before it was killed. Reading stderr only after the deadline
+// classification lost that answer and reported a timeout for a working agent —
+// the same bug #213 reported, one stream over.
+func TestProbeVersionStderrBannerBeforeDeadlineWins(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "stderrcli")
+	body := "#!/bin/sh\n" +
+		"echo 'stderr banner' >&2\n" +
+		"sleep 30\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	version, err := probeVersionWithTimeout(script, false, 2*time.Second)
+	if err != nil {
+		t.Fatalf("a stderr banner delivered before the deadline must win: %v", err)
+	}
+	if version != "stderr banner" {
+		t.Fatalf("version = %q, want the stderr banner", version)
+	}
+}
+
+// One click on Test must cost one probe. testAgent used to resolve the agent
+// through probeAgent — which runs its own version probe — and then force a
+// second one, so a CLI that times out made a single click wait twice the
+// budget.
+func TestTestAgentProbesOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "codex")
+	counter := filepath.Join(dir, "spawns")
+	body := "#!/bin/sh\n" +
+		"echo run >> '" + counter + "'\n" +
+		"echo 'codex 1.2.3'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	// PATH names only the fixture directory, so the registry's "codex"
+	// resolves to it and nothing else can answer.
+	t.Setenv("PATH", dir)
+
+	h := &handler{}
+	req := httptest.NewRequest(http.MethodPost, "/api/agents/codex/test", nil)
+	req.SetPathValue("name", "codex")
+	rec := httptest.NewRecorder()
+	h.testAgent(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK      bool   `json:"ok"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v (%s)", err, rec.Body.String())
+	}
+	if !out.OK || out.Version != "codex 1.2.3" {
+		t.Fatalf("response = %+v, want ok with the banner", out)
+	}
+	if got := spawnCount(t, counter); got != 1 {
+		t.Fatalf("spawns = %d, want 1 — one click must cost one probe", got)
+	}
+}
+
+// agentBase is the roster's budget-exhausted path: install state without
+// spawning the CLI.
+func TestAgentBaseDoesNotProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "codex")
+	counter := filepath.Join(dir, "spawns")
+	body := "#!/bin/sh\necho run >> '" + counter + "'\necho 'codex 1.2.3'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	t.Setenv("PATH", dir)
+
+	k, ok := agents.ByName("codex")
+	if !ok {
+		t.Fatal("codex missing from the registry")
+	}
+	base := agentBase(k)
+	if !base.Installed || base.Path != script {
+		t.Fatalf("agentBase = %+v, want the resolved fixture path", base)
+	}
+	if base.Version != "" {
+		t.Fatalf("agentBase version = %q, want empty", base.Version)
+	}
+	if got := spawnCount(t, counter); got != 0 {
+		t.Fatalf("spawns = %d, want 0 — install state must not run the CLI", got)
 	}
 }

@@ -46,6 +46,29 @@ type agentJSON struct {
 // team picker, so without a cache one open of the console re-spawns every
 // installed agent several times over.
 func probeAgent(k agents.Known) agentJSON {
+	out := agentBase(k)
+	if !out.Installed {
+		return out
+	}
+	out.Version, _ = probeVersion(out.Path, false)
+	return out
+}
+
+// resolveAgentBinary returns the first registry binary that resolves on PATH,
+// or the registry's primary name when none does.
+func resolveAgentBinary(k agents.Known) (path, bin string, ok bool) {
+	for _, b := range k.Binaries {
+		if p, err := exec.LookPath(b); err == nil {
+			return p, b, true
+		}
+	}
+	return "", k.PrimaryBinary(), false
+}
+
+// agentBase is probeAgent without the version half: install state and path
+// only. The roster pass uses it once its budget is spent, and testAgent uses
+// it so one click on Test costs one probe instead of two.
+func agentBase(k agents.Known) agentJSON {
 	out := agentJSON{
 		Name:        k.Name,
 		DisplayName: k.DisplayName,
@@ -54,19 +77,12 @@ func probeAgent(k agents.Known) agentJSON {
 		BestAt:      k.DefaultBestAt,
 		CostTier:    k.DefaultCostTier,
 	}
-	for _, bin := range k.Binaries {
-		if path, err := exec.LookPath(bin); err == nil {
-			out.Installed = true
-			out.Binary = bin
-			out.Path = path
-			break
-		}
+	path, bin, ok := resolveAgentBinary(k)
+	out.Binary = bin
+	if ok {
+		out.Installed = true
+		out.Path = path
 	}
-	if !out.Installed {
-		out.Binary = k.PrimaryBinary()
-		return out
-	}
-	out.Version, _ = probeVersion(out.Path, false)
 	return out
 }
 
@@ -124,9 +140,24 @@ const versionTTL = 5 * time.Minute
 // 5s budget answering (issue #213 measured ~15s for a working hermes). Slow
 // answers now succeed instead of being reported — and cached — as
 // "signal: killed"; genuinely wedged CLIs still hit the ceiling and get a
-// timeout verdict instead of a kill signal (see probeVersion). A var, not a
-// const, so tests can shorten the ceiling instead of sleeping 20s.
-var versionProbeTimeout = 20 * time.Second
+// timeout verdict instead of a kill signal (see probeVersion). Tests shorten
+// the ceiling through probeVersionWithTimeout rather than mutating this.
+const versionProbeTimeout = 20 * time.Second
+
+// versionTimeoutTTL bounds how long a timeout verdict is remembered. A timeout
+// is a verdict about OUR budget, not about the agent, so it must not live as
+// long as a real answer (versionTTL) — but a wedged CLI is the most expensive
+// one to ask twice, and four views fetch the roster, so a short negative TTL
+// keeps one hung CLI from re-spending its whole budget on every refresh. The
+// explicit Test button (force) always re-asks.
+const versionTimeoutTTL = 30 * time.Second
+
+// agentListProbeBudget bounds the version probing of one roster pass. The
+// probes are serial, the console's request timeout is 60s, and three wedged
+// CLIs at 20s each would blow straight through it; once the pass has spent
+// this much, the remaining entries are reported with their install state and
+// an unknown version instead.
+const agentListProbeBudget = 30 * time.Second
 
 // versionProbeWaitDelay bounds the pipe-drain wait after the probe process is
 // already gone. Some CLIs fork a child (an update checker, a daemon hand-off)
@@ -151,6 +182,10 @@ type versionProbe struct {
 	version string
 	err     error
 	at      time.Time
+	// timeout marks a verdict that came from our own budget rather than from
+	// the CLI, so the read path expires it on versionTimeoutTTL instead of
+	// versionTTL.
+	timeout bool
 }
 
 // probeVersion returns the CLI's --version first line, from cache when fresh.
@@ -165,15 +200,28 @@ type versionProbe struct {
 // timeout. The roster is fetched by four views, which is the reason for
 // caching at all.
 func probeVersion(path string, force bool) (string, error) {
+	return probeVersionWithTimeout(path, force, versionProbeTimeout)
+}
+
+// probeVersionWithTimeout is probeVersion with an explicit budget, so tests
+// can shorten the ceiling without mutating a package-level var (which races
+// with any parallel test that hits /api/agents under -race).
+func probeVersionWithTimeout(path string, force bool, budget time.Duration) (string, error) {
 	if !force {
 		versionCacheMu.Lock()
 		cached, ok := versionCache[path]
 		versionCacheMu.Unlock()
-		if ok && time.Since(cached.at) < versionTTL {
-			return cached.version, cached.err
+		if ok {
+			ttl := versionTTL
+			if cached.timeout {
+				ttl = versionTimeoutTTL
+			}
+			if time.Since(cached.at) < ttl {
+				return cached.version, cached.err
+			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--version")
 	// A killed probe's orphaned children can hold the output pipes open; the
@@ -184,6 +232,14 @@ func probeVersion(path string, force bool) (string, error) {
 	// output; the error still decides whether the probe is reported as failed.
 	out, err := cmd.Output()
 	line := firstLine(string(out))
+	var exit *exec.ExitError
+	if line == "" && errors.As(err, &exit) {
+		// A --version banner goes to stderr for some CLIs. Read it BEFORE
+		// classifying the deadline: a CLI that answered on stderr and then
+		// lingered past the budget was killed after answering, and reporting
+		// a timeout there would repeat #213 for every stderr CLI.
+		line = firstLine(string(exit.Stderr))
+	}
 	if err != nil && ctx.Err() == context.DeadlineExceeded && line != "" {
 		// Our budget SIGKILLed the CLI after it answered — not an agent
 		// failure (issue #213). Output() returns the bytes the killed process
@@ -196,17 +252,15 @@ func probeVersion(path string, force bool) (string, error) {
 		return line, nil
 	}
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
-		// Killed before any answer: the verdict is genuinely "unknown".
-		// Reported as a timeout and deliberately not cached, so the next
-		// probe re-asks the CLI instead of repeating a verdict the probe
-		// never reached.
-		return "", fmt.Errorf("version check timed out after %s", versionProbeTimeout)
-	}
-	var exit *exec.ExitError
-	if line == "" && errors.As(err, &exit) {
-		// Some CLIs print the banner on stderr and exit non-zero; the roster
-		// still wants the line, and the error is kept for the test endpoint.
-		line = firstLine(string(exit.Stderr))
+		// Killed before any answer: the verdict is genuinely "unknown", and
+		// it is a verdict about our budget rather than about the agent — so it
+		// is remembered only briefly (versionTimeoutTTL) instead of for the
+		// full versionTTL, and never as a kill signal.
+		timeoutErr := fmt.Errorf("version check timed out after %s", budget)
+		versionCacheMu.Lock()
+		versionCache[path] = versionProbe{err: timeoutErr, at: time.Now(), timeout: true}
+		versionCacheMu.Unlock()
+		return "", timeoutErr
 	}
 
 	versionCacheMu.Lock()
@@ -229,7 +283,15 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	out := h.agentList.get(force, func() []agentJSON {
 		known := agents.Registry()
 		entries := make([]agentJSON, 0, len(known))
+		deadline := time.Now().Add(agentListProbeBudget)
 		for _, k := range known {
+			if time.Now().After(deadline) {
+				// The pass has spent its budget: report install state and
+				// leave the version unknown rather than pushing the response
+				// past the console's 60s request timeout.
+				entries = append(entries, agentBase(k))
+				continue
+			}
 			entries = append(entries, probeAgent(k))
 		}
 		return entries
@@ -251,15 +313,18 @@ func (h *handler) testAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("unknown agent"))
 		return
 	}
-	agent := probeAgent(k)
-	if !agent.Installed {
-		writeJSON(w, map[string]any{"name": name, "ok": false, "error": agent.Binary + " not found on PATH"})
+	// Resolve the binary directly: probeAgent would run its own version probe
+	// first, so one click on Test could spend two probes back to back — up to
+	// ~40s against a CLI that times out.
+	path, bin, installed := resolveAgentBinary(k)
+	if !installed {
+		writeJSON(w, map[string]any{"name": name, "ok": false, "error": bin + " not found on PATH"})
 		return
 	}
-	version, err := probeVersion(agent.Path, true)
+	version, err := probeVersion(path, true)
 	if err != nil {
-		writeJSON(w, map[string]any{"name": name, "ok": false, "path": agent.Path, "error": err.Error()})
+		writeJSON(w, map[string]any{"name": name, "ok": false, "path": path, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"name": name, "ok": true, "path": agent.Path, "version": version})
+	writeJSON(w, map[string]any{"name": name, "ok": true, "path": path, "version": version})
 }

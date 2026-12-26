@@ -40,8 +40,8 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
-### Fixed
-- **Web：Agent 设置页的版本探针不再杀掉启动慢的 `--version` CLI。** 冷启动慢（如 Hermes 的更新检查，报告者主机上约 15 秒）的正常 Agent 原先在 5 秒时被 SIGKILL，报 `signal: killed`，且该结论被缓存 5 分钟。现在探针预算为 20 秒；超时报 `version check timed out` 且不写入缓存（下次检查会重新询问 CLI）；并加 `WaitDelay` 限制管道排空等待，使探针遗留的孤儿子进程无法把调用方拖过预算。（Issue #213）
+### 问题修复
+- **Web：Agent 设置页的版本探针不再杀掉启动慢的 `--version` CLI。** 冷启动慢（如 Hermes 的更新检查，报告者主机上约 15 秒）的正常 Agent 原先在 5 秒时被 SIGKILL，报 `signal: killed`，且该结论被缓存 5 分钟。现在探针预算为 20 秒；超时报 `version check timed out` 且只短暂记住 30 秒（四个视图反复拉取名册时不会为一个卡死的 CLI 反复花掉整个预算，而显式「测试」仍会重新询问）；截止前写到 stderr 的横幅同样算作已回答；名册探测累计耗时超过 30 秒后，其余条目只报安装状态、版本留空，而不会把控制台 60 秒的请求超时撑爆；点一次「测试」只跑一次探针；并加 `WaitDelay` 限制管道排空等待，使探针遗留的孤儿子进程无法把调用方拖过预算。（Issue #213）
 
 ## [0.2.0] - 2026-12-25 — "Cynosure"
 
