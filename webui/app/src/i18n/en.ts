@@ -879,6 +879,7 @@ const en: Messages = {
   'err.hints.rate_limited': '- Wait a moment and retry — the call already retried with backoff\n- Check the account\'s rate tier and remaining quota on the provider dashboard\n- Switch to a less-loaded model meanwhile (Settings → Models)\n- Raise model.max_retries if the provider limits in bursts',
   'err.hints.unavailable': '- The provider is having an outage — check its status page and retry later\n- Switch to a fallback model meanwhile (Settings → Models)\n- For a self-hosted relay, check that service\'s own logs',
   'err.hints.unreachable': '- Check the network connection, VPN and proxy settings\n- Confirm model.base_url is reachable from this machine\n- Behind a corporate proxy, export HTTPS_PROXY before starting panda',
+  'err.hints.truncated': '- the stream ended before the provider signalled completion — a relay or proxy may have closed it\n- send the same prompt again; panda never replays a turn whose text you already saw\n- if it keeps happening, check any proxy or relay between panda and the provider',
   'err.hints.timeout': '- Check the network path to the provider (latency, packet loss)\n- Retry once — a momentary provider stall may already be over\n- If timeouts persist, switch model or raise the call timeout in config',
   'err.hints.generic': '- Retry the same prompt once — a transient blip may already be gone\n- `panda logs` shows the daemon\'s record of the failure\n- `panda doctor` runs the self-checks (config, connectivity, storage)',
 

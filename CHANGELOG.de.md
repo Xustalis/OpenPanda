@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Behoben
+- **Eine mitten im Stream abgeschnittene Modellantwort wird nicht mehr als vollständige Antwort gespeichert.** Jeder Dialekt verlangt nun den Abschlussmarker des Providers (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, Gemini-`finishReason`); ein Body, der ohne ihn endet, wird als abgeschnitten gemeldet, statt den halben Text als ganze Antwort zurückzugeben. Ein Abbruch nach bereits gestreamtem Text wird als abgeschnittene Antwort angezeigt statt als ausgefallener Provider behandelt — kein Circuit-Breaker-Cooldown und keine zweite vollständige Antwort im selben Bubble über ein Fallback.
+
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
 Interaktives Onboarding, überarbeitete Zusammenarbeitsansicht, bessere Sichtbarkeit autonomer Arbeit und stabileres Scheduling.
