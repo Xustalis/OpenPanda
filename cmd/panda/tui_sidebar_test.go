@@ -76,6 +76,9 @@ func TestSidebarLinesRender(t *testing.T) {
 			t.Errorf("rail is missing %q:\n%s", want, body)
 		}
 	}
+	if !strings.Contains(body, "1 live") || !strings.Contains(body, "1 ok?") {
+		t.Errorf("rail is missing visual summary line:\n%s", body)
+	}
 }
 
 // TestSidebarLinesMarkTheSelection: the cursor has to be visible on a column

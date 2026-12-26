@@ -8,6 +8,7 @@ package main
 // commander's availability probe, so adding an agent is a single-entry change.
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -101,7 +102,7 @@ func runAgents(args []string) {
 		if name == "" {
 			fail(2, "usage: panda agents install <name>")
 		}
-		runAgentInstall(loc, name)
+		runAgentInstall(loc, name, *configPath)
 		return
 	}
 
@@ -207,10 +208,9 @@ func runAgentTest(loc i18n.Locale, name, configPath string) {
 	reportAgentTestDetail(loc, agent, chk, detail, latency)
 }
 
-// runAgentInstall implements `panda agents install <name>`: it prints the
-// install/update command and documentation link for one registry entry. It
-// never executes the installer itself — copy the printed command.
-func runAgentInstall(loc i18n.Locale, name string) {
+// runAgentInstall supports explicitly confirmed npm package installs. Other
+// registry hints are displayed as documentation because they invoke scripts.
+func runAgentInstall(loc i18n.Locale, name, configPath string) {
 	k, ok := agents.ByName(name)
 	if !ok {
 		failf(2, "panda: %s\n", i18n.Tf(loc, "cli.agents.unknown", "name", name))
@@ -222,6 +222,7 @@ func runAgentInstall(loc i18n.Locale, name string) {
 			"install_hint": k.InstallHint,
 			"install_url":  k.InstallURL,
 			"init_hint":    k.InitHint,
+			"supported":    strings.HasPrefix(k.InstallHint, "npm install -g "),
 		})
 		return
 	}
@@ -238,6 +239,23 @@ func runAgentInstall(loc i18n.Locale, name string) {
 	if k.InitHint != "" {
 		fmt.Printf("  After install, initialize: %s\n", k.InitHint)
 	}
+	if !strings.HasPrefix(k.InstallHint, "npm install -g ") {
+		fmt.Println("This installer requires the documented manual setup.")
+		return
+	}
+	fmt.Print(i18n.Tf(loc, "cli.agents.install.confirm", "name", k.DisplayName))
+	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	if !strings.EqualFold(strings.TrimSpace(answer), "y") && !strings.EqualFold(strings.TrimSpace(answer), "yes") {
+		fmt.Println(i18n.T(loc, "cli.agents.install.cancelled"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if err := agents.Install(ctx, k); err != nil {
+		failf(1, "panda: install failed: %v\n", err)
+	}
+	fmt.Println(i18n.Tf(loc, "cli.agents.install.done", "name", k.Name))
+	runAgentTest(loc, k.Name, configPath)
 }
 
 // printAgentInstallHelp prints one install-hint + docs line per missing agent

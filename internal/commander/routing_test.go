@@ -661,6 +661,25 @@ func TestTaskRankingHonoursPreferredHarnessAndRoster(t *testing.T) {
 	if err != nil || p.Agent != "opencode" || len(p.Alternates) != 1 || p.Alternates[0] != "codex" {
 		t.Fatalf("preference: %+v %v", p, err)
 	}
+	task.FallbackAgents = []string{"opencode"}
+	p, err = r.DispatchTaskRoute([]string{"coding"}, task)
+	if err != nil || p.Agent != "codex" || p.FallbackFrom != "" || len(p.Alternates) != 1 || p.Alternates[0] != "opencode" {
+		t.Fatalf("backup took priority: %+v %v", p, err)
+	}
+	r.SetAgentProber(func(name string, _ ledger.Agent) bool { return name != "codex" })
+	p, err = r.DispatchTaskRoute([]string{"coding"}, task)
+	if err != nil || p.Agent != "opencode" || p.FallbackFrom != "codex" {
+		t.Fatalf("approved backup did not take over: %+v %v", p, err)
+	}
+	p, err = r.DispatchTaskRoute([]string{"agent:codex"}, task)
+	if err != nil || p.Agent != "opencode" {
+		t.Fatalf("pinned agent with consent: %+v %v", p, err)
+	}
+	task.FallbackAgents = []string{"other"}
+	if _, err = r.DispatchTaskRoute([]string{"agent:codex"}, task); err == nil {
+		t.Fatal("fallback escaped roster")
+	}
+	task.FallbackAgents = nil
 	r.SetAgentProber(func(name string, _ ledger.Agent) bool { return name != "opencode" })
 	p, err = r.DispatchTaskRoute([]string{"coding"}, task)
 	if err != nil || p.Agent != "codex" || len(p.Alternates) != 0 {

@@ -461,6 +461,7 @@ func (e *Engine) searchSessionTranscriptFTS(ctx context.Context, store *sessions
 		return []transcriptHit{}, true
 	}
 	tokens := strings.Fields(memory.PreTokenizeFTS(query))
+	const maxTranscriptFTSTerms = 32
 	var terms []string
 	seen := map[string]bool{}
 	for _, tok := range tokens {
@@ -470,6 +471,9 @@ func (e *Engine) searchSessionTranscriptFTS(ctx context.Context, store *sessions
 		}
 		seen[tok] = true
 		terms = append(terms, `"`+strings.ReplaceAll(tok, `"`, `""`)+`"`)
+		if len(terms) >= maxTranscriptFTSTerms {
+			break
+		}
 	}
 	if len(terms) == 0 {
 		return []transcriptHit{}, true

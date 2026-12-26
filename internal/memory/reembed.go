@@ -91,7 +91,7 @@ func (s *LongTermStore) ReembedPending(ctx context.Context, limit int) (int, err
 
 	n := 0
 	for _, id := range ids {
-		if n >= limit {
+		if n >= limit || embedderDegraded(s.embedder) {
 			break
 		}
 		rewrote, err := s.reembedDoc(ctx, id)
@@ -101,6 +101,9 @@ func (s *LongTermStore) ReembedPending(ctx context.Context, limit int) (int, err
 		if rewrote {
 			n++
 		}
+	}
+	if embedderDegraded(s.embedder) {
+		return n, nil
 	}
 	// Also backfill active non-private entries (and their trigger vectors) that
 	// lost their vector row after an edit or temporary embedder outage. Paginate
@@ -156,7 +159,7 @@ func (s *LongTermStore) ReembedPending(ctx context.Context, limit int) (int, err
 			last := batch[len(batch)-1]
 			hasCursor, cursorUpdatedAt, cursorID = 1, last.updatedAt, last.id
 			for _, it := range batch {
-				if n >= limit {
+				if n >= limit || embedderDegraded(s.embedder) {
 					break
 				}
 				entryText := it.attrKey + " " + it.content
@@ -171,7 +174,7 @@ func (s *LongTermStore) ReembedPending(ctx context.Context, limit int) (int, err
 					}
 				}
 				trigText := strings.TrimSpace(strings.Join(decodeStringList(it.triggers), " "))
-				if n < limit && !it.hasTrigVec && trigText != "" && security.ClassifySensitivity(trigText) == security.SensitivityS2 {
+				if n < limit && !embedderDegraded(s.embedder) && !it.hasTrigVec && trigText != "" && security.ClassifySensitivity(trigText) == security.SensitivityS2 {
 					tid := triggerVectorDocID(it.id)
 					if !seen[tid] {
 						seen[tid] = true
@@ -185,7 +188,7 @@ func (s *LongTermStore) ReembedPending(ctx context.Context, limit int) (int, err
 					}
 				}
 			}
-			if len(batch) < pageSize {
+			if embedderDegraded(s.embedder) || len(batch) < pageSize {
 				break
 			}
 		}
@@ -262,6 +265,9 @@ func (s *LongTermStore) reembedDoc(ctx context.Context, docID string) (bool, err
 	if err != nil {
 		return false, err
 	}
+	if embedderDegraded(s.embedder) {
+		return false, nil
+	}
 	if len(vec) == 0 {
 		return false, errors.New("memory: embedder returned an empty vector")
 	}
@@ -306,15 +312,27 @@ func (s *LongTermStore) docTextOfKind(ctx context.Context, docID, kind string) (
 	case "entry":
 		var visibility string
 		err = s.db.QueryRowContext(ctx, `SELECT attr_key || ' ' || content, visibility FROM memory_entries WHERE entry_id = ?`, docID).Scan(&text, &visibility)
-		if err == nil && Visibility(visibility) == VisibilityPrivate {
+		if err == nil && NormalizeVisibility(Visibility(visibility)) == VisibilityPrivate {
 			return "", false
 		}
 	case "fact":
-		err = s.db.QueryRowContext(ctx, `SELECT attr_key || ' ' || content FROM memory_facts WHERE fact_id = ?`, docID).Scan(&text)
+		var visibility string
+		err = s.db.QueryRowContext(ctx, `SELECT attr_key || ' ' || content, visibility FROM memory_facts WHERE fact_id = ? AND valid_to = 0`, docID).Scan(&text, &visibility)
+		if err == nil && NormalizeVisibility(Visibility(visibility)) == VisibilityPrivate {
+			return "", false
+		}
 	case "episode":
-		err = s.db.QueryRowContext(ctx, `SELECT summary FROM memory_episodes WHERE episode_id = ?`, docID).Scan(&text)
+		var visibility string
+		err = s.db.QueryRowContext(ctx, `SELECT summary, visibility FROM memory_episodes WHERE episode_id = ?`, docID).Scan(&text, &visibility)
+		if err == nil && NormalizeVisibility(Visibility(visibility)) == VisibilityPrivate {
+			return "", false
+		}
 	case "event":
-		err = s.db.QueryRowContext(ctx, `SELECT payload_json FROM memory_events WHERE event_id = ? AND deleted_at = 0`, docID).Scan(&text)
+		var visibility string
+		err = s.db.QueryRowContext(ctx, `SELECT payload_json, visibility FROM memory_events WHERE event_id = ? AND deleted_at = 0`, docID).Scan(&text, &visibility)
+		if err == nil && NormalizeVisibility(Visibility(visibility)) == VisibilityPrivate {
+			return "", false
+		}
 		if err == nil {
 			text = truncateRunes(text, 2000)
 		}

@@ -418,14 +418,8 @@ func looksLikeCheckout(prefix string) bool {
 // configs / license it drops. Anything else in the prefix (e.g. Linux XDG
 // storage roots) is not ours and stays.
 func distributionEntries(prefix string) []string {
-	entries := []string{
-		filepath.Join(prefix, "bin"),
-		filepath.Join(prefix, "adapters"),
-	}
-	// extensions/ (voice sidecars) joined the layout after adapters/ shipped,
-	// and drivers/ (reference actuator drivers) arrived later still — older
-	// prefixes legitimately lack both, so stat-guard them like the files.
-	for _, dir := range []string{"extensions", "drivers"} {
+	var entries []string
+	for _, dir := range []string{"bin", "adapters", "extensions", "drivers"} {
 		if st, err := os.Stat(filepath.Join(prefix, dir)); err == nil && st.IsDir() {
 			entries = append(entries, filepath.Join(prefix, dir))
 		}
@@ -434,8 +428,12 @@ func distributionEntries(prefix string) []string {
 		"config.example.yaml",
 		"capabilities.example-desktop.yaml",
 		"capabilities.example-edge.yaml",
+		"capabilities.example-windows.yaml",
 		"LICENSE",
 		"LICENSING.md",
+		"NOTICE",
+		"THIRD_PARTY_NOTICES.md",
+		"COMMERCIAL.md",
 		"README.md",
 	} {
 		if _, err := os.Stat(filepath.Join(prefix, name)); err == nil {
@@ -574,6 +572,18 @@ func Scan(in PlanInput) []Target {
 // user-asset directory (or anything inside one). It also catches a deletion
 // directory that would swallow an asset root (e.g. context_path pointed at
 // ~/projects by mistake).
+func isRootPath(p string) bool {
+	if p == "" || p == "." {
+		return true
+	}
+	clean := filepath.Clean(p)
+	if clean == "." || clean == string(filepath.Separator) || filepath.Dir(clean) == clean {
+		return true
+	}
+	vol := filepath.VolumeName(clean)
+	return vol != "" && strings.EqualFold(clean, vol+string(filepath.Separator))
+}
+
 func applyGuardrails(targets []Target, home string) {
 	var assets []string
 	for _, t := range targets {
@@ -588,13 +598,13 @@ func applyGuardrails(targets []Target, home string) {
 		}
 		bad := ""
 		switch {
-		case t.Path == "" || t.Path == "." || t.Path == string(filepath.Separator):
+		case isRootPath(t.Path):
 			bad = "refusing to touch a filesystem root"
-		case home != "" && (t.Path == home || within(home, t.Path)):
+		case home != "" && (samePath(t.Path, home) || within(home, t.Path)):
 			bad = "overlaps the home directory"
 		default:
 			for _, a := range assets {
-				if t.Path == a || within(t.Path, a) || a == t.Path {
+				if samePath(t.Path, a) || within(t.Path, a) || within(a, t.Path) {
 					bad = "overlaps user data at " + a
 					break
 				}
@@ -640,7 +650,13 @@ func within(child, parent string) bool {
 	if parent == "" {
 		return false
 	}
-	rel, err := filepath.Rel(parent, child)
+	c := filepath.Clean(child)
+	p := filepath.Clean(parent)
+	if runtime.GOOS == "windows" {
+		c = strings.ToLower(c)
+		p = strings.ToLower(p)
+	}
+	rel, err := filepath.Rel(p, c)
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
@@ -959,9 +975,9 @@ func ExecuteUninstall(targets []Target, opt UninstallOptions) UninstallOutcome {
 // deleted: a filesystem root, the home directory, or anything containing it.
 func purgeGuard(path, home string) string {
 	switch {
-	case path == "" || path == "." || path == string(filepath.Separator):
+	case isRootPath(path):
 		return "refusing to touch a filesystem root"
-	case home != "" && (path == home || within(home, path)):
+	case home != "" && (samePath(path, home) || within(home, path)):
 		return "overlaps the home directory"
 	}
 	return ""

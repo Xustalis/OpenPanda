@@ -12,6 +12,17 @@ function canForgetRef(m: RecalledRef): boolean {
   return Boolean(m.id) && m.source !== 'journal' && (m.kind === 'entry' || m.kind === 'fact' || m.kind === 'episode')
 }
 
+function sourceDisplay(m: RecalledRef): { label: string; cls: string } {
+  const s = (m.source || '').toLowerCase()
+  const k = (m.kind || '').toLowerCase()
+  if (s === 'user' || s.startsWith('user')) return { label: t('viz.intel.src.user'), cls: 'intel-src-user' }
+  if (s.startsWith('project') || s === 'memory') return { label: t('viz.intel.src.project'), cls: 'intel-src-project' }
+  if (s === 'world' || s === 'knowledge') return { label: t('viz.intel.src.world'), cls: 'intel-src-world' }
+  if (k === 'episode' || s === 'episode') return { label: t('viz.intel.src.episode'), cls: 'intel-src-episode' }
+  if (s === 'journal' || s === 'daily') return { label: t('viz.intel.src.journal'), cls: 'intel-src-journal' }
+  return { label: t('viz.intel.src.fact'), cls: 'intel-src-world' }
+}
+
 /** Quiet collapsible attribution pill rendered beside TurnMemoryNotes inside
  *  the existing transcript. Shows recalled memories, personal context counts,
  *  deep recall, routing rationale, and any cross-domain collision note so the
@@ -72,11 +83,13 @@ export function TurnContextPill({ intel }: { intel?: TurnIntelligence }) {
     }
   }
 
+  const lit = mems.length > 0 || Boolean(intel.deep_recall_used) || Boolean(intel.collision_note?.text)
+
   return (
     <div class="intel-wrap">
       <button
         type="button"
-        class={`intel-pill${open ? ' open' : ''}`}
+        class={`intel-pill${lit ? ' is-lit' : ''}${open ? ' open' : ''}`}
         aria-expanded={hasDetail ? open : undefined}
         aria-controls={hasDetail ? detailId : undefined}
         disabled={!hasDetail}
@@ -105,24 +118,27 @@ export function TurnContextPill({ intel }: { intel?: TurnIntelligence }) {
                     </button>
                   </div>
                   <ul class="intel-list">
-                    {mems.map((m, idx) => (
-                      <li key={`${m.id || idx}`} class="intel-item">
-                        <span class="intel-item-src mono">{m.source || 'mem'}</span>
-                        <span class="intel-item-text">{m.title}</span>
-                        {canForgetRef(m) && (
-                          <button
-                            type="button"
-                            class="intel-forget"
-                            disabled={forgetting === m.id}
-                            title={t('intel.forget')}
-                            aria-label={t('intel.forget')}
-                            onClick={() => void forgetRef(m)}
-                          >
-                            {t('intel.forget')}
-                          </button>
-                        )}
-                      </li>
-                    ))}
+                    {mems.map((m, idx) => {
+                      const src = sourceDisplay(m)
+                      return (
+                        <li key={`${m.id || idx}`} class="intel-item">
+                          <span class={`intel-item-src ${src.cls}`}>{src.label}</span>
+                          <span class="intel-item-text">{m.title}</span>
+                          {canForgetRef(m) && (
+                            <button
+                              type="button"
+                              class="intel-forget"
+                              disabled={forgetting === m.id}
+                              title={t('intel.forget')}
+                              aria-label={t('intel.forget')}
+                              onClick={() => void forgetRef(m)}
+                            >
+                              {t('intel.forget')}
+                            </button>
+                          )}
+                        </li>
+                      )
+                    })}
                   </ul>
                 </div>
               )}
@@ -140,20 +156,25 @@ export function TurnContextPill({ intel }: { intel?: TurnIntelligence }) {
                   ))}
                 </div>
               )}
-              {(route.model || route.pool || route.reason || route.fallback_from || intel.memory_tokens) && (
+              {(route.fast_path || intel.deep_recall_used || route.fallback_from || route.model || route.pool || route.reason || intel.memory_tokens) && (
                 <div class="intel-meta">
+                  {route.fast_path && <span class="intel-route-badge is-fast">{t('viz.intel.fastPath')}</span>}
+                  {intel.deep_recall_used && <span class="intel-route-badge is-deep">{t('viz.intel.deepRecall')}</span>}
+                  {route.fallback_from && <span class="intel-route-badge is-fallback">{t('viz.intel.fallback', { from: route.fallback_from })}</span>}
                   {route.model && <span>{t('intel.routeModel')}: {route.model}</span>}
                   {route.pool && <span class="mono">{route.pool}</span>}
                   {route.reason && <span>{route.reason}</span>}
-                  {route.fallback_from && <span>{t('intel.routeFallback', { from: route.fallback_from })}</span>}
                   {intel.memory_tokens ? <span>~{intel.memory_tokens} tok</span> : null}
                 </div>
               )}
               {intel.collision_note?.text && (
-                <p class="intel-collision">
-                  <Icon name="lightbulb" size={12} />
-                  <span>{intel.collision_note.text}</span>
-                </p>
+                <div class="intel-collision-card" role="note">
+                  <span class="intel-collision-head">
+                    <Icon name="lightbulb" size={12} />
+                    <span>{t('viz.intel.connection')}</span>
+                  </span>
+                  <span class="intel-item-text" style={{ whiteSpace: 'normal' }}>{intel.collision_note.text}</span>
+                </div>
               )}
             </div>
           </div>
@@ -178,10 +199,11 @@ export function MessageQuickActions({ text }: { text: string }) {
     if (busy || saved.mem) return
     setBusy('mem')
     try {
-      await api.assistantCreateFact(snippet, 'events', { subject: 'user' })
+      const result = await api.assistantCreateFact(snippet, 'events', { subject: 'user' })
+      if (!result.ok || !result.fact?.fact_id) throw new Error(t('common.error'))
       if (!aliveRef.current) return
       setSaved((prev) => ({ ...prev, mem: true }))
-      toast(t('intel.savedMemory'), 'success')
+      toast(t('memory.inlineAdded'), 'memory')
     } catch (err) {
       if (aliveRef.current) toastError(err)
     } finally {
@@ -207,7 +229,7 @@ export function MessageQuickActions({ text }: { text: string }) {
   return (
     <span class="intel-msg-actions">
       <button type="button" class={`intel-act-btn${saved.mem ? ' is-saved' : ''}`} disabled={busy !== '' || !!saved.mem} title={t('intel.remember')} onClick={() => void remember()}>
-        <Icon name={saved.mem ? 'check' : 'orbit'} size={12} />
+        <Icon name={saved.mem ? 'lightbulb' : 'orbit'} size={12} />
         <span>{t(saved.mem ? 'intel.savedMemory' : 'intel.remember')}</span>
       </button>
       <button type="button" class={`intel-act-btn${saved.commit ? ' is-saved' : ''}`} disabled={busy !== '' || !!saved.commit} title={t('intel.toCommitment')} onClick={() => void trackCommitment()}>

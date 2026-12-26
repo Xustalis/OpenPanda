@@ -51,10 +51,17 @@ func ContactNextHop(self ledger.Node, nodes []ledger.Node, dest string, exclude 
 	first := make(map[string]string)
 	visited := map[string]bool{}
 	for {
+		// Extract the unvisited node with the earliest arrival. The directory
+		// is a handful of rows, so a linear scan beats heap bookkeeping. Equal
+		// arrivals take the lowest node id — the same rule as graphFirstHop /
+		// RouteToFirstHop / DTNNextHop in route.go: map order is random, and a
+		// bundle whose earliest paths tie re-evaluates this fresh on every
+		// flush/retry (outbox, dtn.go), so an untied scan flaps custody between
+		// equal-cost relays across attempts.
 		var cur string
 		curDist := int64(math.MaxInt64)
 		for id, d := range dist {
-			if !visited[id] && d < curDist {
+			if !visited[id] && (d < curDist || (d == curDist && id < cur)) {
 				cur, curDist = id, d
 			}
 		}

@@ -91,6 +91,9 @@ type Deps struct {
 	// OnChannelReviewReady, when set, receives a callback that forwards
 	// tasks entering review to the panel's live mobile IM channel gateway.
 	OnChannelReviewReady func(func(core.Task))
+	// OnChannelProactiveReady, when set, receives a callback that mirrors
+	// eligible proactive partner turns to paired IM channels.
+	OnChannelProactiveReady func(func(context.Context, *sessions.Session, sessions.Turn, bool) int)
 	// OnMeshSync, when set, kicks an immediate cross-subnet memory & Vault pull
 	// across connected P2P mesh peers when triggered from /api/assistant/brain/sync-now.
 	OnMeshSync func(context.Context) int
@@ -201,6 +204,9 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/rejudge", h.rejudgeTask)
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", h.cancelTask)
 	mux.HandleFunc("POST /api/tasks/{id}/revert", h.revertTask)
+	mux.HandleFunc("GET /api/tasks/{id}/health", h.taskHealth)
+	mux.HandleFunc("GET /api/tasks/{id}/checkpoint", h.taskCheckpoint)
+	mux.HandleFunc("POST /api/tasks/{id}/handoff", h.taskHandoff)
 	mux.HandleFunc("POST /api/tasks/{id}/messages", h.sendTaskMessage)
 	mux.HandleFunc("GET /api/tasks/{id}/messages", h.listTaskMessages)
 	mux.HandleFunc("GET /api/tasks/{id}/operations/{operation}", h.getApprovalOperation)
@@ -224,6 +230,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/hardware/ask", h.askHardware)
 	mux.HandleFunc("GET /api/agents", h.listAgents)
 	mux.HandleFunc("POST /api/agents/{name}/test", h.testAgent)
+	mux.HandleFunc("POST /api/agents/{name}/install", h.installAgent)
 	mux.HandleFunc("GET /api/projects", h.listProjects)
 	mux.HandleFunc("POST /api/projects", h.createProject)
 	mux.HandleFunc("GET /api/projects/{name}", h.getProject)
@@ -286,7 +293,10 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/voice/transcribe", h.transcribeAudio)
 	// `/doctor`, `/context`, `/cost` and `/read` parity endpoints.
 	mux.HandleFunc("GET /api/onboarding", h.getOnboarding)
+	mux.HandleFunc("GET /api/onboarding/context", h.getOnboardingContext)
 	mux.HandleFunc("POST /api/onboarding", h.postOnboarding)
+	mux.HandleFunc("POST /api/onboarding/interview", h.postOnboardingInterview)
+	mux.HandleFunc("POST /api/onboarding/interview/stream", h.postOnboardingInterviewStream)
 	mux.HandleFunc("GET /api/doctor", h.getDoctor)
 	mux.HandleFunc("POST /api/doctor/fix", h.fixDoctor)
 	mux.HandleFunc("GET /api/context", h.getContext)
@@ -539,6 +549,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
 	mux.HandleFunc("GET /api/assistant/proactive/diagnostics", h.assistantProactiveDiagnostics)
 	mux.HandleFunc("POST /api/assistant/proactive/reach-now", h.assistantProactiveReachNow)
+	mux.HandleFunc("POST /api/assistant/partner/snooze", h.sessionSnoozePartner)
 	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/edit", h.assistantEditCardDraft)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/snooze", h.assistantSnoozeCard)
@@ -574,6 +585,9 @@ func New(d Deps) http.Handler {
 	h.reloadChannelGateway()
 	if d.OnChannelReviewReady != nil {
 		d.OnChannelReviewReady(h.pushChannelApproval)
+	}
+	if d.OnChannelProactiveReady != nil {
+		d.OnChannelProactiveReady(h.BroadcastProactiveTurn)
 	}
 	mux.Handle("/", staticHandler(d.StaticDir))
 	h.registerPrivacyRoutes(mux)
@@ -803,6 +817,7 @@ func authMiddlewareWithBrain(token string, sharedSecretFn func() string, brainAu
 					}
 					if okBody && brainAuth.Verify(r, body, secret) {
 						limiter.reset(ip)
+						r = r.WithContext(context.WithValue(r.Context(), brainMeshAuthCtxKey{}, true))
 						next.ServeHTTP(w, r)
 						return
 					}
@@ -1134,6 +1149,7 @@ type taskJSON struct {
 	// completed work. These fields also explain legacy needs_changed_input rows.
 	ReviewReason   string `json:"review_reason,omitempty"`
 	RetryAvailable bool   `json:"retry_available,omitempty"`
+	InstallAgent   string `json:"install_agent,omitempty"`
 	NeedsFollowup  bool   `json:"needs_followup,omitempty"`
 	// NeedsRejudge marks the one park an approval cannot resolve: a task with
 	// MAX objectives whose stored result carries no acceptance evidence, so
@@ -1549,6 +1565,9 @@ func (h *handler) attachReviewCauses(ctx context.Context, tasks []taskJSON) {
 			tasks[i].ReviewCause = cause.Cause
 			tasks[i].ReviewReason = cause.Reason
 			tasks[i].RetryAvailable = cause.RetryAvailable
+			if cause.InstallAttempt == tasks[i].AttemptID {
+				tasks[i].InstallAgent = cause.InstallAgent
+			}
 		}
 		tasks[i].NeedsRejudge = needsObjectiveRejudge(tasks[i])
 	}
@@ -1810,6 +1829,9 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request) {
 			out.ReviewCause = failure.Cause
 			out.ReviewReason = failure.Reason
 			out.RetryAvailable = failure.RetryAvailable
+			if failure.InstallAttempt == t.AttemptID {
+				out.InstallAgent = failure.InstallAgent
+			}
 		}
 		out.NeedsRejudge = needsObjectiveRejudge(out)
 	}
@@ -2196,6 +2218,9 @@ func (h *handler) startTaskOperation(w http.ResponseWriter, r *http.Request, eng
 	baseCtx := h.serviceCtx
 	if baseCtx == nil {
 		baseCtx = context.Background()
+	}
+	if kind == operationRetry && r.URL.Query().Has("installed_agent") {
+		baseCtx = core.WithInstallResume(baseCtx, r.URL.Query().Get("attempt_id"), r.URL.Query().Get("installed_agent"))
 	}
 	execCtx, cancel := context.WithCancel(baseCtx)
 	op := approvalOperation{ID: operationID, TaskID: id, Status: core.StateRunning, cancel: cancel, answer: answer, kind: kind}

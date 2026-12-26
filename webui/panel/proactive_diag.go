@@ -45,10 +45,13 @@ func (h *handler) assistantProactiveDiagnostics(w http.ResponseWriter, r *http.R
 		localeStr = c.UI.Locale
 		pushEnabled = c.Push.Enabled
 	})
+	qs, qe := auto.Outreach.EffectiveQuietHours()
 	runner := proactive.NewInnerMindRunner(h.db, proactive.InnerMindRunnerConfig{
 		Sessions:        h.sessions,
 		NodeID:          h.localNodeID(),
 		Locale:          localeStr,
+		QuietStartHour:  qs,
+		QuietEndHour:    qe,
 		ResolveAutonomy: func() config.AutonomyConfig { return auto },
 	})
 	diag := runner.Diagnose(r.Context())
@@ -69,6 +72,10 @@ func (h *handler) assistantProactiveDiagnostics(w http.ResponseWriter, r *http.R
 	if err := h.db.QueryRowContext(r.Context(), `SELECT COALESCE(MAX(last_heartbeat_at), 0) FROM brain_lease`).Scan(&lastHeartbeat); err == nil && lastHeartbeat > 0 {
 		runnerActive = time.Now().Unix()-lastHeartbeat <= int64(core.DefaultBrainOfflineAfter/time.Second)
 	}
+	imBindings := 0
+	if h.db != nil {
+		_ = h.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM channel_bindings WHERE revoked_at = 0 AND external_chat_id != ''`).Scan(&imBindings)
+	}
 	writeJSON(w, map[string]any{
 		"ok":          true,
 		"diagnostics": diag,
@@ -78,6 +85,8 @@ func (h *handler) assistantProactiveDiagnostics(w http.ResponseWriter, r *http.R
 			"push_enabled":       pushEnabled && h.push != nil,
 			"push_subscriptions": subscriptions,
 			"runner_active":      runnerActive,
+			"im_enabled":         auto.Outreach.IMEnabled,
+			"im_bindings":        imBindings,
 		},
 	})
 }
@@ -118,13 +127,22 @@ func (h *handler) assistantProactiveReachNow(w http.ResponseWriter, r *http.Requ
 		loc = i18n.Detect()
 	}
 	text := i18n.T(loc, "partner.reachNow")
+	var replies []string
+	for _, k := range []string{"partner.reply.test.1", "partner.reply.test.2"} {
+		if v := strings.TrimSpace(i18n.T(loc, k)); v != "" && v != k {
+			replies = append(replies, v)
+		}
+	}
 	turn := sessions.Turn{
-		Role:           "assistant",
-		Text:           text,
-		Kind:           "answer",
-		SourceName:     "reach-now",
-		IdempotencyKey: "proactive:test:" + uuid.NewString(),
-		TS:             time.Now().Unix(),
+		Role:             "assistant",
+		Text:             text,
+		Kind:             "answer",
+		SourceName:       "reach-now",
+		Urgency:          "gentle",
+		Category:         "test",
+		SuggestedReplies: replies,
+		IdempotencyKey:   "proactive:test:" + uuid.NewString(),
+		TS:               time.Now().Unix(),
 	}
 	updated, err := h.sessions.AppendProactiveTurn(sess.ID, turn)
 	if err != nil {
@@ -132,6 +150,7 @@ func (h *handler) assistantProactiveReachNow(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	notifyOSAsync("OpenPanda · "+title, text)
+	imSent := h.BroadcastProactiveTurn(ctx, updated, turn, true)
 	if h.push != nil {
 		svc := h.push
 		go func() {
@@ -143,5 +162,5 @@ func (h *handler) assistantProactiveReachNow(w http.ResponseWriter, r *http.Requ
 			})
 		}()
 	}
-	writeJSON(w, map[string]any{"ok": true, "session_id": updated.ID, "turn": turn})
+	writeJSON(w, map[string]any{"ok": true, "session_id": updated.ID, "turn": turn, "im_sent": imSent})
 }

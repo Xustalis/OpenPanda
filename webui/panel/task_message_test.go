@@ -453,3 +453,27 @@ func TestSendTaskMessageWithOnlyAttachment(t *testing.T) {
 		})
 	}
 }
+
+func TestHandoffStatusAndStaleRequest(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	task, err := store.Create(ctx, "", "proj", "transfer", "node", []string{"node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(Deps{Store: store, StaticDir: t.TempDir(), Token: testToken})
+	for _, path := range []string{"health", "checkpoint"} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, authedReq(http.MethodGet, "/api/tasks/"+task.TaskID+"/"+path, nil))
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), task.TaskID) {
+			t.Fatalf("%s response %d %s", path, rr.Code, rr.Body.String())
+		}
+	}
+	if _, err := store.PostUserNote(core.WithHandoffAttempt(ctx, "obsolete"), task.TaskID, "/switch", nil, core.MsgGradeSteer, "node"); err != core.ErrConflict {
+		t.Fatalf("accepted stale transfer %v", err)
+	}
+	notes, err := store.UserNotes(ctx, task.TaskID)
+	if err != nil || len(notes) != 0 {
+		t.Fatalf("stale transfer reached board %v %v", notes, err)
+	}
+}

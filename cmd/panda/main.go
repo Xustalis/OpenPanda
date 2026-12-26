@@ -834,16 +834,7 @@ func runDaemon(args []string) {
 		}
 		frags := memory.RecentEventFragments(db, time.Now(), 3, 24)
 		// Feed autonomous curiosity thread notes into the cross-domain collider.
-		if cNotes, cerr := proactive.NewCuriosityStore(db).ListActive(ctx); cerr == nil {
-			if len(cNotes) > 6 {
-				cNotes = cNotes[:6]
-			}
-			for _, cn := range cNotes {
-				if strings.TrimSpace(cn.Notes) != "" {
-					frags = append(frags, fmt.Sprintf("[curiosity:%s] %s", cn.Topic, cn.Notes))
-				}
-			}
-		}
+		frags = append(frags, proactive.NewCuriosityStore(db).ObservationFragments(ctx)...)
 		if len(frags) == 0 {
 			return
 		}

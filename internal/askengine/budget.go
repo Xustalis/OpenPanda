@@ -3,10 +3,12 @@
 package askengine
 
 import (
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 )
 
@@ -121,19 +123,93 @@ func (b *taskBudget) dropped() []string {
 	return out
 }
 
-// dispatchKey identifies one task_submit call by what it asks for, so a batch
-// the model re-sends after a refusal can be recognised as the same work rather
-// than dispatched twice.
+// Separating responsibilities is not a request to duplicate the output.
+// Look for affirmative delivery instructions within a clause, not bare
+// punctuation or words like "independently" in a research brief.
+var deliveryClauses = regexp.MustCompile(`[，,。；;！!？?\n]+`)
+var perMemberDelivery = regexp.MustCompile(`(?:各自?|分别|每人|每个员工)\s*(?:都|独立)?(?:做|画|写|出|生成|制作|交付|提交|实现|设计)\s*(?:一|1)|(?:each(?: agent)?|independently) (?:make|create|produce|build|deliver|submit|write) (?:an? |one )|(?:各自|それぞれ).{0,8}(?:一つ|1つ|一枚)|cada uno (?:haga|cree|una? )|jeweils ein`)
+
+func separateDeliveries(s string) bool {
+	for _, clause := range deliveryClauses.Split(s, -1) {
+		if hasAnyPhrase(clause, "不要", "不用", "无需", "禁止", "避免", "别做", "不需要", "do not", "don't", "not two", "avoid", "nicht ", "keine ", "no hag", "不要です") {
+			continue
+		}
+		if perMemberDelivery.MatchString(clause) || hasAnyPhrase(clause, "测试我选", "测试所有", "多个版本", "两个版本", "两份", "两项任务", "一人一份", "一人一版", "各一版", "one each", "one per agent", "test the agents", "test all agents", "two versions", "separate versions", "two variants", "dos versiones", "zwei versionen", "2つのバージョン", "二つのバージョン") {
+			return true
+		}
+	}
+	return false
+}
+
+// A team is a candidate pool unless the user requests separate work.
+// Explicitly assigned clauses and independent deliveries retain their own keys.
+func sharedTeamGoal(prompt string, roster []string) bool {
+	if len(roster) < 2 {
+		return false
+	}
+	s := strings.ToLower(prompt)
+	if separateDeliveries(s) {
+		return false
+	}
+	// Adjacent @mentions select a pool. Words between the names may
+	// assign independent deliverables, e.g. @a edit X, @b edit Y.
+	first := -1
+	for _, name := range roster {
+		if i := strings.Index(s, "@"+strings.ToLower(name)); i >= 0 && (first < 0 || i < first) {
+			first = i
+		}
+	}
+	if first >= 0 {
+		for _, name := range roster {
+			s = strings.ReplaceAll(s, "@"+strings.ToLower(name), "\x00")
+		}
+		parts := strings.Split(s, "\x00")
+		for i := 1; i < len(parts)-1; i++ {
+			gap := strings.Trim(strings.TrimSpace(parts[i]), ",，、&+ ")
+			if gap != "" && gap != "and" && gap != "和" && gap != "与" {
+				return false
+			}
+		}
+	}
+	if hasAnyPhrase(s, "另做", "以及一个", "再做一个", "再写一个", "并另", "also create", "also make", "and another", "separate tasks") {
+		return false
+	}
+	return true
+}
+
+// dispatchKey identifies one task_submit call by what it asks for.
 func dispatchKey(args map[string]any) string {
 	title, _ := args["title"].(string)
 	target, _ := args["target"].(string)
 	abilities := toStringSlice(args["abilities"])
+	paths := toStringSlice(args["paths"])
+	node, _ := args["node"].(string)
+	scope, _ := args["scope"].(string)
+	kind, _ := args["task_kind"].(string)
 	return strings.Join([]string{
 		strings.TrimSpace(title),
 		strings.TrimSpace(target),
 		strings.Join(abilities, ","),
-		strings.Join(toStringSlice(args["paths"]), "\x00"),
+		strings.Join(paths, "\x00"),
+		strings.TrimSpace(node),
+		strings.TrimSpace(scope),
+		strings.TrimSpace(kind),
 	}, "\x00")
+}
+
+// taskSpecDispatchKey uses the same fields as a task_submit call so a task
+// that crosses the tools and structured JSON paths inside one ask can be
+// recognized as the same dispatch.
+func taskSpecDispatchKey(spec *entry.TaskSpec) string {
+	if spec == nil {
+		return ""
+	}
+	return dispatchKey(map[string]any{
+		"title": spec.Title, "target": spec.Spec.Target,
+		"abilities": spec.Requires.Abilities, "paths": spec.Spec.Paths,
+		"node": spec.Spec.Node, "scope": spec.Spec.Scope,
+		"task_kind": string(spec.Spec.Kind),
+	})
 }
 
 // alreadyDispatchedNote is the tool result for a task_submit this ask already

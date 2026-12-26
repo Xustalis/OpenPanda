@@ -308,8 +308,10 @@ func (c *Core) handleHello(ctx context.Context, conn *bus.Conn, env bus.Envelope
 		}
 	}
 	// Refuse v2->legacy downgrade once a peer has presented a canonical v2
-	// Ed25519 hello signature (mirroring hello_bindings above).
-	if p.EdSigV2 == "" && c.db != nil && !conn.Outbound() && !ledger.SessionRowID(p.NodeID) {
+	// Ed25519 hello signature (mirroring hello_bindings above). Unlike
+	// hello_bindings, EdSigV2 is emitted on both outbound dials and inbound
+	// replies, so enforce it in both directions.
+	if p.EdSigV2 == "" && c.db != nil && !ledger.SessionRowID(p.NodeID) {
 		if helloV2Known(c.db, p.NodeID) {
 			c.logger.Warn("rejected hello: node that sends v2 hello signature sent a legacy one", "peer", p.NodeID)
 			c.rejectHello(conn, "binding")
@@ -381,7 +383,7 @@ func (c *Core) handleHello(ctx context.Context, conn *bus.Conn, env bus.Envelope
 			c.logger.Debug("record hello binding", "peer", p.NodeID, "err", err)
 		}
 	}
-	if p.EdSigV2 != "" && !conn.Outbound() && !ledger.SessionRowID(p.NodeID) {
+	if p.EdSigV2 != "" && !ledger.SessionRowID(p.NodeID) {
 		if err := recordHelloV2(c.db, p.NodeID); err != nil {
 			c.logger.Debug("record hello v2 binding", "peer", p.NodeID, "err", err)
 		}
@@ -455,8 +457,9 @@ func (c *Core) handleHello(ctx context.Context, conn *bus.Conn, env bus.Envelope
 			if verified {
 				// Record pub_key and x_pub atomically in one upsert so racing
 				// same-id hellos can never tear one hello's key into another's
-				// row. Under v2 hellos, x_pub is directly covered by EdSigV2.
-				c.recordPeerPubKey(ctx, p.NodeID, p.PubKey, p.XPub)
+				// row. Only v2 hellos sign x_pub; legacy hellos must not
+				// overwrite or seed an unauthenticated x_pub.
+				c.recordPeerPubKeyChecked(ctx, p.NodeID, p.PubKey, p.XPub, p.EdSigV2 != "")
 			}
 		}
 	}

@@ -23,18 +23,37 @@ BACKEND = os.environ.get("OPENPANDA_ASR_BACKEND", "faster-whisper")
 WHISPER_MODEL = os.environ.get("OPENPANDA_WHISPER_MODEL", "base")
 
 
+def _force_utf8():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main():
+    _force_utf8()
     try:
         import speech_recognition as sr
     except ImportError:
         _emit(False, "SpeechRecognition not installed (pip install SpeechRecognition pyaudio)", 3)
         return
 
+    try:
+        listen_timeout = max(0.5, float(os.environ.get("OPENPANDA_STT_TIMEOUT", "10.0")))
+        phrase_limit = max(1.0, float(os.environ.get("OPENPANDA_STT_PHRASE_LIMIT", "30.0")))
+    except ValueError:
+        listen_timeout, phrase_limit = 10.0, 30.0
+
     recognizer = sr.Recognizer()
     try:
         with sr.Microphone() as source:
             recognizer.adjust_for_ambient_noise(source, duration=0.5)
-            audio = recognizer.listen(source)
+            audio = recognizer.listen(source, timeout=listen_timeout, phrase_time_limit=phrase_limit)
+    except sr.WaitTimeoutError:
+        _emit(False, "listening timed out", 1)
+        return
     except Exception as exc:  # noqa: BLE001 — no mic / capture failure
         _emit(False, "microphone capture failed: %s" % exc, 4)
         return

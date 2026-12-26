@@ -4,6 +4,7 @@ package commander
 
 import (
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
@@ -75,6 +76,19 @@ func TestStandardModeDeniesCredentialWrites(t *testing.T) {
 	p := adapterSandboxPolicy("claude_code", "claude_code.py", "/tmp/work")
 	if contains(p.WritablePaths, ".config") {
 		t.Fatalf("shared .config root must not be writable: %v", p.WritablePaths)
+	}
+	if contains(p.WritablePaths, ".local") {
+		t.Fatalf("broad .local root must not be writable: %v", p.WritablePaths)
+	}
+	if !contains(p.WritablePaths, ".local/bin") || !contains(p.WritablePaths, ".local/lib") {
+		t.Fatalf("expected narrowed .local/bin and .local/lib writable: %v", p.WritablePaths)
+	}
+	codexPol := adapterSandboxPolicy("codex", "codex.py", "/tmp/work")
+	if runtime.GOOS == "darwin" && contains(codexPol.WritablePaths, "Library/Application Support/Claude") {
+		t.Fatalf("non-Claude agent must not have Claude App Support writable: %v", codexPol.WritablePaths)
+	}
+	if runtime.GOOS == "darwin" && !contains(codexPol.DenyWritePaths, "Library/Application Support/Claude") {
+		t.Fatalf("non-Claude agent must write-deny Claude App Support on darwin: %v", codexPol.DenyWritePaths)
 	}
 	for _, want := range []string{".ssh", ".config/gh", ".local/share/keyrings", ".codex", ".grok"} {
 		if !contains(p.DenyWritePaths, want) {

@@ -6,7 +6,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -69,7 +71,7 @@ type Collider struct {
 	unresolved         *UnresolvedStore
 	model              ColliderModel
 	maxDailyCollisions int
-	minConfidence      float64
+	minConfidence      atomic.Uint64
 	now                func() time.Time
 
 	// OnSpeak, when set, is called ONLY when a collision clears the expression
@@ -95,22 +97,23 @@ func NewCollider(db *sql.DB, unresolved *UnresolvedStore, model ColliderModel, o
 	if minConf <= 0 || minConf > 1 {
 		minConf = defaultMinConfidence
 	}
-	return &Collider{
+	c := &Collider{
 		db:                 db,
 		unresolved:         unresolved,
 		model:              model,
 		maxDailyCollisions: maxDaily,
-		minConfidence:      minConf,
 		now:                time.Now,
 		OnSpeak:            opts.OnSpeak,
 	}
+	c.minConfidence.Store(math.Float64bits(minConf))
+	return c
 }
 
 // SetMinConfidence adjusts ONLY the expression threshold (e.g. raised by the
 // weekly idea quality gate ) without touching Collider inputs or UNRESOLVED.
 func (c *Collider) SetMinConfidence(minConf float64) {
 	if minConf >= 0.5 && minConf <= 0.99 {
-		c.minConfidence = minConf
+		c.minConfidence.Store(math.Float64bits(minConf))
 	}
 }
 
@@ -181,7 +184,7 @@ func (c *Collider) RunWindow(ctx context.Context, unfilteredFragments []string) 
 		CreatedAt:       now,
 	}
 
-	shouldSpeak := !res.Silent && prop.InsightMD != "" && res.Confidence >= c.minConfidence
+	shouldSpeak := !res.Silent && prop.InsightMD != "" && res.Confidence >= math.Float64frombits(c.minConfidence.Load())
 	if shouldSpeak {
 		prop.Status = ColliderStatusPending
 	}

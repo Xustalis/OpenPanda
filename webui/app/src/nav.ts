@@ -14,7 +14,7 @@ import { teamFeatureEnabled } from './features.ts'
  *  as three unrelated destinations. */
 export type ControlTab = 'queue' | 'plans' | 'projects'
 
-export type InboxTab = 'cards' | 'commitments' | 'proposals'
+export type InboxTab = 'cards' | 'exploration' | 'commitments' | 'proposals'
 
 export type Route =
   | { view: 'sessions'; id: string | null; project?: string | null; ws?: string | null }
@@ -58,16 +58,14 @@ export const navViews: Array<[view: string, key: string]> = [
   // rebuilt. 技能 stayed behind — it is configuration.
   ['memory', 'nav.memory'],
   ['circle', 'partner.circleTitle'],
-  // The quiet inbox (#/inbox) stays a deep-link fallback reached from the
-  // notification window, the conversation, and ⌘K (without adding a desktop
-  // sidebar row); Peer Circle (#/circle) is a full destination.
+  // The autonomy rail opens the work inbox. Keep the policy editor directly addressable.
   ['inbox', 'inbox.title'],
   //
   // The two boards that are tabs rather than rows.
   ['control:plans', 'nav.plans'],
   ['control:projects', 'nav.projects'],
   ['profile', 'nav.profile'],
-  ['autonomy', 'nav.autonomy'],
+  ['autonomy', 'inbox.quickAutonomy'],
   ['inbox:commitments', 'nav.commitments'],
   ['settings', 'nav.settings'],
 ]
@@ -88,7 +86,7 @@ function parseControlTab(raw: string | null): ControlTab {
 }
 
 function parseInboxTab(raw: string | null): InboxTab {
-  return raw === 'commitments' || raw === 'proposals' ? raw : 'cards'
+  return raw === 'exploration' || raw === 'commitments' || raw === 'proposals' ? raw : 'cards'
 }
 
 export function parseHash(): Route {

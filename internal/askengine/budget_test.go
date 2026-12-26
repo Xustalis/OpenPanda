@@ -11,8 +11,62 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 )
+
+func TestDispatchKeyMatchesTaskJSONAndToolCall(t *testing.T) {
+	args := map[string]any{
+		"title": " build ", "target": "build widget", "abilities": []any{"coding", "test"},
+		"paths": []any{"src/widget.go"}, "node": "node-a", "scope": "project-x", "task_kind": "edit",
+	}
+	spec := &entry.TaskSpec{
+		Title: "build", Requires: entry.Requires{Abilities: []string{"coding", "test"}},
+		Spec: entry.TaskSpecDetail{Target: "build widget", Paths: []string{"src/widget.go"}, Node: "node-a", Scope: "project-x", Kind: entry.TaskEdit},
+	}
+	if got, want := taskSpecDispatchKey(spec), dispatchKey(args); got != want {
+		t.Fatalf("JSON key %q != tool key %q", got, want)
+	}
+	args["target"] = "build something else"
+	if dispatchKey(args) == taskSpecDispatchKey(spec) {
+		t.Fatal("different targets collided")
+	}
+}
+
+func TestTaskSubmitAndTaskJSONShareDuplicateGuard(t *testing.T) {
+	const title = "dual-route-task"
+	const target = "inspect the fixture and report the result"
+	var mu sync.Mutex
+	round := 0
+	e, _ := newBoundaryTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		round++
+		n := round
+		mu.Unlock()
+		w.Header().Set("content-type", "application/json")
+		switch n {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]any{{
+				"type": "tool_use", "id": "toolu_dual_route", "name": "task_submit",
+				"input": map[string]any{"objectives": fixtureTaskObjectives(), "title": title, "target": target, "abilities": []string{"agent:codex"}},
+			}}, "usage": map[string]int{"input_tokens": 8, "output_tokens": 6}})
+		case 2:
+			_ = json.NewEncoder(w).Encode(anthropicText(`{"kind":"task","task":{"title":"dual-route-task","context_type":"command","requires":{"abilities":["agent:codex"]},"spec":{"objectives":{"version":1,"revision":1,"dimensions":[{"dimension":"quality","weight":1,"priority":"MAX","requirement":"inspect the fixture and report the result","reason":"the requested outcome","criteria":["Report observed evidence"]}]},"scope":"","target":"inspect the fixture and report the result","constraints":[],"success_definition":"Report observed evidence"},"complexity":0.3,"risk":"low","resource_profile":{"cpu":1,"ram_gb":1,"gpu_vram_gb":0,"duration_hint":"short"}}}`))
+		default:
+			_ = json.NewEncoder(w).Encode(anthropicText("The existing task is already queued."))
+		}
+	})
+	res, err := e.AskTurnsScoped(context.Background(), nil, "inspect the fixture", AskScope{WorkDir: t.TempDir()}, false, StreamCallbacks{})
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if got := countTasksWithTitlePrefix(t, e, title); got != 1 {
+		t.Fatalf("matching task tool and JSON directives dispatched %d tasks, want exactly one", got)
+	}
+	if res == nil {
+		t.Fatal("ask returned nil result")
+	}
+}
 
 // TestTaskBudgetDerivesFromRoster pins the arithmetic that made a four-agent
 // team run only three: the floor is defaultTaskBudget, and the user's own
@@ -155,9 +209,13 @@ func rosterBudgetHandler(titles []string, toolsSeen *[]string) http.HandlerFunc 
 		}
 		content := make([]map[string]any, 0, len(titles))
 		for i, title := range titles {
+			agent := "opencode"
+			if strings.HasPrefix(title, "pelican-") {
+				agent = []string{"claude_code", "codex"}[i]
+			}
 			content = append(content, map[string]any{
 				"type": "tool_use", "id": fmt.Sprintf("toolu_budget_%d", i), "name": "task_submit",
-				"input": map[string]any{"objectives": fixtureTaskObjectives(), "title": title, "target": "probe " + title, "abilities": []string{"agent:opencode"}},
+				"input": map[string]any{"objectives": fixtureTaskObjectives(), "title": title, "target": "probe " + title, "abilities": []string{"agent:" + agent}},
 			})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -171,6 +229,35 @@ func rosterBudgetHandler(titles []string, toolsSeen *[]string) http.HandlerFunc 
 // conversation whose team is four agents dispatched three tasks and dropped
 // the fourth (opencode) with no card, no error and no mention. One task per
 // picked agent has to fit.
+func TestTeamDeliveryOnce(t *testing.T) {
+	for _, tc := range []struct {
+		prompt string
+		want   int
+	}{
+		{"@claude_code @codex 做一个鹈鹕骑车的 html", 1},
+		{"@claude_code @codex 各做一个鹈鹕骑车的 html", 2},
+		{"@claude_code @codex 不要分别做两份，只交付一个动画", 1},
+		{"@claude_code @codex 分别负责绘制和动画，合成一份", 1},
+		{"@claude_code @codex 画一个动画；要求能播放", 1},
+		{"@claude_code @codex independently research and deliver one report", 1},
+		{"@claude_code @codex do not make two versions", 1},
+		{"@claude_code @codex make two versions", 2},
+		{"@claude_code @codex 各出一版，再比较", 2},
+		{"@claude_code 修复前端，@codex 补后端接口", 2},
+		{"@claude_code @codex 做一个对比两个城市的 html", 1},
+		{"@claude_code @codex make a single page comparing the routes", 1},
+	} {
+		e, _ := newBoundaryTestEngine(t, rosterBudgetHandler([]string{"pelican-claude.html", "pelican-codex.html"}, nil))
+		_, err := e.AskTurnsScoped(context.Background(), nil, tc.prompt, AskScope{WorkDir: t.TempDir(), Agents: []string{"claude_code", "codex", "opencode"}}, false, StreamCallbacks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := countTasksWithTitlePrefix(t, e, "pelican-"); got != tc.want {
+			t.Errorf("%q got %d want %d", tc.prompt, got, tc.want)
+		}
+	}
+}
+
 func TestRosterRaisesDispatchBudget(t *testing.T) {
 	titles := []string{"roster-budget-claude", "roster-budget-codex", "roster-budget-dsh", "roster-budget-opencode"}
 	var toolsSeen []string

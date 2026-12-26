@@ -4,6 +4,7 @@ package panel
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,8 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
+	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
 
 type channelQRSession struct {
@@ -143,28 +146,102 @@ func (s *panelChannelSink) Ask(ctx context.Context, sessionID, text string, _ []
 	return i18n.T(loc, "channel.reply.done"), nil
 }
 
-func (s *panelChannelSink) ResolveApproval(ctx context.Context, taskID, action, _ string) (string, error) {
+func (s *panelChannelSink) ResolveApproval(ctx context.Context, taskID, action, scope string) (string, error) {
 	loc := s.h.locale()
-	if s.h.db == nil {
-		return "", errors.New("database not attached")
+	if s.h.store == nil {
+		return "", errors.New("task store not attached")
 	}
 	taskID = strings.TrimSpace(taskID)
-	if strings.ToLower(action) == "reject" {
-		_, err := s.h.db.ExecContext(ctx,
-			`UPDATE tasks SET state = 'rejected', updated_at = ? WHERE task_id = ? AND state = 'review'`,
-			time.Now().Unix(), taskID)
+	if taskID == "" {
+		return "", errors.New("task id is required")
+	}
+	action = strings.ToLower(strings.TrimSpace(action))
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	if scope != "" && scope != projectstore.ScopeOnce {
+		if err := projectstore.ValidateApprovalScope(scope); err != nil {
+			return "", err
+		}
+	}
+	eng := s.h.currentEngine()
+	remember := func(decision string) {
+		if eng == nil || scope == "" || scope == projectstore.ScopeOnce {
+			return
+		}
+		if t, err := s.h.store.Get(ctx, taskID); err == nil {
+			_ = eng.RememberApproval(t.SessionID, t.Project, scope, decision)
+		}
+	}
+	switch action {
+	case "reject":
+		if eng != nil {
+			if err := eng.RejectTask(ctx, taskID, "rejected from mobile channel"); err != nil {
+				return "", err
+			}
+		} else {
+			if err := s.h.store.Reject(ctx, taskID, "rejected from mobile channel"); err != nil {
+				return "", err
+			}
+		}
+		remember(projectstore.DecisionDeny)
+		return i18n.Tf(loc, "channel.reply.rejected", "id", taskID), nil
+	case "approve", "":
+		disposition, err := s.h.store.ApprovalDisposition(ctx, taskID)
 		if err != nil {
 			return "", err
 		}
-		return i18n.Tf(loc, "channel.reply.rejected", "id", taskID), nil
+		switch disposition {
+		case core.ApprovalNeedsChangedInput:
+			return "", core.ErrApprovalNeedsChangedInput
+		case core.ApprovalSelfMerge:
+			if s.h.sidecar {
+				return "", errors.New("self-merge proposals must be approved with `panda approve`")
+			}
+		case core.ApprovalResumeExecution:
+			if _, q := s.h.parkedQuestion(ctx, taskID); q != "" {
+				return "", errors.New("this task is waiting on an answer")
+			}
+		case core.ApprovalAcceptWork:
+			cur, gerr := s.h.store.Get(ctx, taskID)
+			if gerr != nil {
+				return "", gerr
+			}
+			if err := cur.ObjectiveApprovalError(); err != nil {
+				return "", err
+			}
+			if cur.NeedsFollowup() {
+				return "", core.ErrApprovalNeedsFollowup
+			}
+		}
+		remember(projectstore.DecisionApprove)
+		if disposition == core.ApprovalAcceptWork {
+			if eng != nil {
+				out := eng.ResumeApproved(ctx, taskID, "", askengine.StreamCallbacks{})
+				if out == nil {
+					return "", errors.New("approve failed")
+				}
+				if out.TaskState != core.StateDone {
+					if out.Stderr != "" {
+						return "", errors.New(out.Stderr)
+					}
+					return "", fmt.Errorf("approve failed: state=%s", out.TaskState)
+				}
+			} else {
+				if err := s.h.store.Approve(ctx, taskID); err != nil {
+					return "", err
+				}
+			}
+			return i18n.Tf(loc, "channel.reply.approved", "id", taskID), nil
+		}
+		if eng == nil {
+			return "", errors.New("task execution engine is unavailable")
+		}
+		if out := eng.ResumeApproved(ctx, taskID, "", askengine.StreamCallbacks{}); out == nil {
+			return "", errors.New("approve failed")
+		}
+		return i18n.Tf(loc, "channel.reply.approved", "id", taskID), nil
+	default:
+		return "", fmt.Errorf("unsupported approval action %q", action)
 	}
-	_, err := s.h.db.ExecContext(ctx,
-		`UPDATE tasks SET state = 'queued', approval_disposition = 'approved', updated_at = ? WHERE task_id = ? AND state = 'review'`,
-		time.Now().Unix(), taskID)
-	if err != nil {
-		return "", err
-	}
-	return i18n.Tf(loc, "channel.reply.approved", "id", taskID), nil
 }
 
 func (s *panelChannelSink) StatusSummary(ctx context.Context) (string, error) {
@@ -215,17 +292,43 @@ func (s *panelChannelSink) NodesSummary(ctx context.Context) (string, error) {
 
 func (s *panelChannelSink) CancelSession(ctx context.Context, sessionID string) (string, error) {
 	loc := s.h.locale()
-	if s.h.db == nil {
+	if s.h.store == nil {
 		return i18n.T(loc, "channel.cancel.none"), nil
 	}
-	res, err := s.h.db.ExecContext(ctx,
-		`UPDATE tasks SET state = 'canceled', updated_at = ? WHERE session_id = ? AND state IN ('queued','running','review')`,
-		time.Now().Unix(), sessionID)
+	tasks, err := s.h.store.ListBySession(ctx, sessionID)
 	if err != nil {
 		return "", err
 	}
-	n, _ := res.RowsAffected()
-	return i18n.Tf(loc, "channel.cancel.done", "count", strconv.FormatInt(n, 10)), nil
+	eng := s.h.currentEngine()
+	seen := make(map[string]bool)
+	for _, t := range tasks {
+		if seen[t.TaskID] || !core.CanTransition(t.State, core.StateCancelled) {
+			continue
+		}
+		var ids []string
+		var cerr error
+		if eng != nil {
+			ids, cerr = eng.CancelTask(ctx, t.TaskID)
+		} else {
+			ids, cerr = s.h.store.CancelCascade(ctx, t.TaskID)
+		}
+		if cerr != nil {
+			if errors.Is(cerr, core.ErrConflict) || errors.Is(cerr, core.ErrIllegal) || errors.Is(cerr, sql.ErrNoRows) {
+				continue
+			}
+			return "", cerr
+		}
+		for _, id := range ids {
+			seen[id] = true
+		}
+		if len(ids) == 0 {
+			seen[t.TaskID] = true
+		}
+	}
+	if len(seen) == 0 {
+		return i18n.T(loc, "channel.cancel.none"), nil
+	}
+	return i18n.Tf(loc, "channel.cancel.done", "count", strconv.Itoa(len(seen))), nil
 }
 
 func (s *panelChannelSink) TranscribeAudio(_ context.Context, _ string) (string, error) {
@@ -287,6 +390,56 @@ func (h *handler) pushChannelApproval(tk core.Task) {
 		Summary:  tk.Intent,
 		NodeName: nodeName,
 	})
+}
+
+func hourInQuietWindow(hour, start, end int) bool {
+	if start == end {
+		return false
+	}
+	if start > end {
+		return hour >= start || hour < end
+	}
+	return hour >= start && hour < end
+}
+
+// BroadcastProactiveTurn mirrors a Panda-initiated turn to paired IM bindings
+// when assistant.autonomy.outreach.im_enabled is true and urgency meets the
+// configured threshold. ignoreQuietHours is true only for explicit user tests.
+func (h *handler) BroadcastProactiveTurn(ctx context.Context, sess *sessions.Session, turn sessions.Turn, ignoreQuietHours bool) int {
+	h.channelMu.Lock()
+	gw := h.channelGW
+	h.channelMu.Unlock()
+	if gw == nil || strings.TrimSpace(turn.Text) == "" {
+		return 0
+	}
+	var outreach config.OutreachConfig
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			outreach = c.Assistant.Autonomy.Outreach
+		}
+	})
+	if !outreach.AllowsIM(turn.Urgency) {
+		return 0
+	}
+	if !ignoreQuietHours {
+		qs, qe := outreach.EffectiveQuietHours()
+		if hourInQuietWindow(time.Now().Hour(), qs, qe) {
+			return 0
+		}
+	}
+	partnerName := "Panda"
+	if sess != nil && strings.TrimSpace(sess.Title) != "" {
+		partnerName = strings.TrimSpace(sess.Title)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return gw.BroadcastProactive(pctx, channel.ProactiveNotice{
+		Key:         turn.IdempotencyKey,
+		Body:        turn.Text,
+		Category:    turn.Category,
+		Urgency:     turn.Urgency,
+		PartnerName: partnerName,
+	}, outreach.IMPlatforms)
 }
 
 // persistChannels validates, saves config.yaml (when configPath is set), updates
@@ -805,8 +958,13 @@ func (h *handler) createChannelPairCode(w http.ResponseWriter, r *http.Request) 
 	if r.Body != nil {
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
 	}
+	plat := strings.ToLower(strings.TrimSpace(req.Platform))
+	if plat != "" && !channel.IsValidPlatform(plat) {
+		writeErr(w, http.StatusBadRequest, errors.New("unsupported channel platform"))
+		return
+	}
 	store := channel.NewStore(h.db)
-	pc, err := store.CreatePairingCode(r.Context(), strings.ToLower(strings.TrimSpace(req.Platform)), channel.DefaultPairingTTL)
+	pc, err := store.CreatePairingCode(r.Context(), plat, channel.DefaultPairingTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

@@ -48,11 +48,12 @@ func TestDiscoveryAllowsS1RedactsAndSkipsS0(t *testing.T) {
 
 	slot := codeFixSlot()
 	slot.Purpose = "research"
+	slot.Model = "cheap"
 	slot.Level = config.AutonomyLevelDraft
 	slot.AllowedActions = nil
 	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced, Slots: []config.AutonomySlot{slot}}
 	stub := &plannerStub{reply: shortPlannerReply}
-	router := NewModelRouter(x.db, cfg, nil, func() memory.PromptCompleter { return stub }, func() time.Time { return now }).WithFallbackLocalCheck(func() bool { return true })
+	router := NewModelRouter(x.db, cfg, map[string]func() memory.PromptCompleter{"cheap": func() memory.PromptCompleter { return stub }}, nil, func() time.Time { return now }).WithFallbackLocalCheck(func() bool { return true })
 	runner := DiscoveryRunner{DB: x.db, Executor: x, Gate: NewTempoGate(cfg), Router: func() *ModelRouter { return router }}
 
 	ledger := defense.NewCommitmentLedger(x.db)

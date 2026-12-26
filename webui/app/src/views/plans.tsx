@@ -108,27 +108,122 @@ function PlanStages(props: { id: string }) {
   )
 }
 
+function lineageOf(stages: PlanStage[], rootId: string | null): Set<string> {
+  const lit = new Set<string>()
+  if (!rootId) return lit
+  const byId = new Map(stages.map((s) => [s.stage, s]))
+  lit.add(rootId)
+  // Upstream walk
+  const upQueue = [rootId]
+  while (upQueue.length > 0) {
+    const cur = byId.get(upQueue.pop()!)
+    for (const need of cur?.needs ?? []) {
+      if (!lit.has(need)) {
+        lit.add(need)
+        upQueue.push(need)
+      }
+    }
+  }
+  // Downstream walk
+  const downQueue = [rootId]
+  while (downQueue.length > 0) {
+    const curId = downQueue.pop()!
+    for (const s of stages) {
+      if ((s.needs ?? []).includes(curId) && !lit.has(s.stage)) {
+        lit.add(s.stage)
+        downQueue.push(s.stage)
+      }
+    }
+  }
+  return lit
+}
+
+function edgeStateClass(fromState: string, toState: string): 'done' | 'active' | 'review' | 'idle' {
+  if (toState === 'review') return 'review'
+  if (fromState === 'done' && (toState === 'running' || toState === 'dispatched')) return 'active'
+  if (fromState === 'done' && toState === 'done') return 'done'
+  return 'idle'
+}
+
 function PlanGraph({ stages }: { stages: PlanStage[] }) {
   const graph = planLayout(stages)
-  return <div class="plan-graph-wrap">
-    <p class="dim">{t('plans.flowHint')}</p>
-    {graph.incomplete && <p role="status">{t('plans.flowIncomplete')}</p>}
-    <div class="plan-graph-scroll" role="region" tabIndex={0} aria-label={t('plans.flow')}>
-      <div class="plan-graph" style={{ width: graph.width, height: graph.height }}>
-        <svg width={graph.width} height={graph.height} aria-hidden="true">
-          {graph.edges.map(({ from, to }) => {
-            const x = from.x + 232, y = from.y + 50, endX = to.x, endY = to.y + 50
-            return <path key={from.stage.stage + ':' + to.stage.stage} d={`M ${x} ${y} C ${x + 22} ${y}, ${endX - 22} ${endY}, ${endX} ${endY}`} />
+  const [focusId, setFocusId] = useState<string | null>(null)
+  const lit = lineageOf(stages, focusId)
+  const hasFocus = focusId !== null
+
+  return (
+    <div class="plan-graph-wrap">
+      <p class="dim">{t('viz.plan.lineageHint')}</p>
+      {graph.incomplete && <p role="status">{t('plans.flowIncomplete')}</p>}
+      <div class="plan-graph-scroll" role="region" tabIndex={0} aria-label={t('plans.flow')}>
+        <div class="plan-graph" style={{ width: graph.width, height: graph.height }}>
+          <svg width={graph.width} height={graph.height} aria-hidden="true">
+            {graph.edges.map(({ from, to }) => {
+              const x = from.x + 232
+              const y = from.y + 50
+              const endX = to.x
+              const endY = to.y + 50
+              const d = `M ${x} ${y} C ${x + 22} ${y}, ${endX - 22} ${endY}, ${endX} ${endY}`
+              const kind = edgeStateClass(from.stage.state, to.stage.state)
+              const edgeLit = hasFocus && lit.has(from.stage.stage) && lit.has(to.stage.stage)
+              const edgeDim = hasFocus && !edgeLit
+              const hasArtifact = Boolean(
+                from.stage.output_artifact &&
+                  to.stage.inputs?.some((inp) => inp.hash === from.stage.output_artifact || inp.stage === from.stage.stage),
+              )
+              const mx = (x + endX) / 2
+              const my = (y + endY) / 2
+              return (
+                <g
+                  key={from.stage.stage + ':' + to.stage.stage}
+                  class={`plan-edge-g is-${kind}${edgeDim ? ' is-dim' : ''}${edgeLit ? ' is-lit' : ''}`}
+                >
+                  <path class={`plan-edge is-${kind}`} d={d} />
+                  {kind === 'active' && !edgeDim && (
+                    <circle class="plan-edge-packet" r={3.5}>
+                      <animateMotion dur="1.8s" repeatCount="indefinite" {...({ path: d } as Record<string, string>)} />
+                    </circle>
+                  )}
+                  {hasArtifact && (
+                    <g class="plan-artifact-pill" transform={`translate(${mx}, ${my})`}>
+                      <rect x={-11} y={-8} width={22} height={16} rx={8} />
+                      <text text-anchor="middle" y={3.5} aria-label={t('viz.plan.artifactHandoff')}>
+                        ●
+                      </text>
+                      <title>{t('viz.plan.artifactHandoff')}</title>
+                    </g>
+                  )}
+                </g>
+              )
+            })}
+          </svg>
+          {graph.nodes.map(({ stage: s, x, y }) => {
+            const nodeDim = hasFocus && !lit.has(s.stage)
+            const nodeLit = hasFocus && lit.has(s.stage)
+            return (
+              <button
+                key={s.stage}
+                class={`plan-graph-node state-${s.state}${nodeDim ? ' is-dim' : ''}${nodeLit ? ' is-lit' : ''}`}
+                style={{ left: x, top: y }}
+                onMouseEnter={() => setFocusId(s.stage)}
+                onMouseLeave={() => setFocusId((cur) => (cur === s.stage ? null : cur))}
+                onFocus={() => setFocusId(s.stage)}
+                onBlur={() => setFocusId((cur) => (cur === s.stage ? null : cur))}
+                onClick={() => navigate({ view: 'detail', id: s.task_id })}
+              >
+                <span class="plan-graph-status">
+                  <span class={`badge state-${s.state}`}>{t(`state.${s.state}`, s.state)}</span>
+                  {s.final && <span>{t('plans.final')}</span>}
+                </span>
+                <strong>{s.title || s.stage}</strong>
+                <span class="dim mono" title={stageDevice(s)}>{stageDevice(s)}</span>
+              </button>
+            )
           })}
-        </svg>
-        {graph.nodes.map(({ stage: s, x, y }) => <button key={s.stage} class={`plan-graph-node state-${s.state}`} style={{ left: x, top: y }} onClick={() => navigate({ view: 'detail', id: s.task_id })}>
-          <span class="plan-graph-status"><span class={`badge state-${s.state}`}>{t(`state.${s.state}`, s.state)}</span>{s.final && <span>{t('plans.final')}</span>}</span>
-          <strong>{s.title || s.stage}</strong>
-          <span class="dim mono" title={stageDevice(s)}>{stageDevice(s)}</span>
-        </button>)}
+        </div>
       </div>
     </div>
-  </div>
+  )
 }
 
 function StageRow(props: { stage: PlanStage }) {

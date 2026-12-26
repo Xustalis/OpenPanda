@@ -13,8 +13,11 @@ import { lazy, Suspense } from 'preact/compat'
 import { SessionsView, type SessionGitOperation } from './views/sessions'
 import { installClickFeedback } from './components/click-feedback'
 import { SidebarHistory } from './views/sidebar-history'
+import { PartnerKnockToast } from './components/partner-knock'
 import type { TourPhase } from './views/onboarding-guide'
 import { ModelNotice, OnboardingBanner, useOnboardingState } from './views/onboarding'
+import { SetupFlow } from './views/setup-flow'
+import { setupRequired } from './utils/onboarding'
 
 // Only the thread shell is on the first-paint path. The boards, settings and
 // the graph are route-scoped; splitting them keeps the initial bundle from
@@ -118,23 +121,40 @@ export function App() {
   // connected" and left the reader on the token page with the URL token
   // already stripped — unable to retry, unable to get in.
   const [authed, setAuthed] = useState<boolean>(currentToken() !== '')
-  const [onboarding, setOnboarding] = useOnboardingState(authed)
+  const [onboarding, setOnboarding, checkingSetup] = useOnboardingState(authed)
+  const consoleReady = authed && !checkingSetup && !(onboarding && setupRequired(onboarding))
+  const openedPartnerHome = useRef(false)
+  useEffect(() => {
+    if (!authed) {
+      openedPartnerHome.current = false
+      return
+    }
+    if (!onboarding?.onboarded || openedPartnerHome.current) return
+    const hash = location.hash
+    if (hash && hash !== '#/' && hash !== '#') return
+    openedPartnerHome.current = true
+    loadPartnerSession().then((s) => {
+      if (s?.id && (location.hash === hash || location.hash === '' || location.hash === '#/')) {
+        navigate({ view: 'sessions', id: s.id }, true)
+      }
+    }).catch(() => {})
+  }, [authed, onboarding?.onboarded])
   const hadModel = useRef<boolean | undefined>(undefined)
   useEffect(() => {
     const configured = onboarding?.model_configured
     const firstSave = hadModel.current === false && configured === true
     hadModel.current = configured
-    if (!firstSave || !authed) return
+    if (!firstSave || !consoleReady) return
     const here = location.hash
     let alive = true
-    api.partnerSession().then((s) => {
+    loadPartnerSession(true).then((s) => {
       if (!alive || here !== location.hash || !s?.id || s.kind !== 'primary_partner') return
       if (s.turns?.length === 1 && s.turns[0]?.idempotency_key === 'partner:icebreaker') {
         navigate({ view: 'sessions', id: s.id }, true)
       }
     }).catch(() => {})
     return () => { alive = false }
-  }, [authed, onboarding?.model_configured])
+  }, [consoleReady, onboarding?.model_configured])
   const [gateError, setGateError] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const gitOperationRef = useRef<SessionGitOperation | null>(null)
@@ -214,16 +234,16 @@ export function App() {
   // opened against the token gate keeps its meaning — consuming it before the
   // bell mounted would lose the card.
   useEffect(() => {
-    if (!authed) return
+    if (!consoleReady) return
     const path = location.hash.replace(/^#\/?/, '')
     if (!path.startsWith('reminders') && !path.startsWith('notifications')) return
     history.replaceState(null, '', '#/chat')
     requestAnimationFrame(() => openNotifications())
-  }, [route, authed])
+  }, [route, consoleReady])
 
 
   useEffect(() => {
-    if (!authed) return
+    if (!consoleReady) return
     const handleShortcut = (event: KeyboardEvent) => {
       if (document.querySelector('dialog[open], [aria-modal=true]')) return
       if (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest('input, textarea, select, [role="textbox"]'))) return
@@ -247,7 +267,7 @@ export function App() {
     }
     window.addEventListener('keydown', handleShortcut)
     return () => window.removeEventListener('keydown', handleShortcut)
-  }, [authed, bindings])
+  }, [consoleReady, bindings])
 
   if (!authed) {
     return (
@@ -267,6 +287,15 @@ export function App() {
   const active: string = route.view === 'detail' ? 'control' : route.view === 'work' ? 'team' : route.view
   const newChatActive = route.view === 'sessions' && !route.id
   const reviewCount = useReviewCount()
+  if (checkingSetup) return <main class="view-loading" aria-busy="true" />
+  // Keep feedback mounted across the handoff from setup to the first chat.
+  const toasts = <ToastHost placement={base.view === 'workspace' ? 'top-center' : 'bottom-right'} />
+  // First-run setup is a full-screen flow before the console: the model must
+  // be configured, then the conversational pass. Skipping records `onboarded`
+  // too, so the shell opens with the existing terms/model notices instead.
+  if (onboarding && setupRequired(onboarding)) {
+    return <>{toasts}<SetupFlow state={onboarding} onState={setOnboarding} /></>
+  }
   const logout = () => {
     setMenuOpen(false)
     // Disconnecting from inside the settings sheet would otherwise leave the
@@ -278,9 +307,8 @@ export function App() {
     setAuthed(false)
   }
 
-  return (
+  const shell = (
     <div class="shell">
-      <ToastHost placement={base.view === 'workspace' ? 'top-center' : 'bottom-right'} />
       <ConfirmHost />
       <PaletteHost onLogout={logout} />
       {/* Ambient, not a route: a pairing request expires in four minutes, so
@@ -320,6 +348,11 @@ export function App() {
           </div>
         </div>
         <div class="sidebar-panel" id="sidebar-panel">
+        <SidebarPartner
+          activeId={route.view === 'sessions' ? route.id : null}
+          onOpen={(id) => navigate({ view: 'sessions', id })}
+        />
+
         <nav class="nav-quick" aria-label={t('nav.quickAria')}>
           <button
             type="button"
@@ -346,19 +379,10 @@ export function App() {
             <span class="nav-search-label">{t('palette.trigger')}</span>
             {chordOf('search', bindings) && <kbd class="nav-key">{shortcutKeys(chordOf('search', bindings)).join(' ')}</kbd>}
           </button>
-          <a
-            href="#/workspace"
-            data-tour-target="workspace"
-            class={`nav-item${active === 'workspace' ? ' active' : ''}`}
-            aria-current={active === 'workspace' ? 'page' : undefined}
-          >
-            <Icon name="devices" />
-            <span class="nav-label">{t('nav.workspace')}</span>
-          </a>
           <div class={`nav-item nav-destination${active === 'control' ? ' active' : ''}`}>
-            <a href="#/control" data-tour-target="control" class="nav-destination-link" aria-current={active === 'control' ? 'page' : undefined}>
+            <a href="#/control?tab=queue" data-tour-target="control" class="nav-destination-link" aria-current={active === 'control' ? 'page' : undefined}>
               <Icon name="list-checks" />
-              <span class="nav-label">{t('nav.control')}</span>
+              <span class="nav-label">{t('work.mine')}</span>
             </a>
             {reviewCount > 0 && (
               <button
@@ -372,6 +396,28 @@ export function App() {
               </button>
             )}
           </div>
+          <a
+            href="#/inbox"
+            class={`nav-item${route.view === 'inbox' ? ' active' : ''}`}
+            aria-current={route.view === 'inbox' ? 'page' : undefined}
+          >
+            <Icon name="target" />
+            <span class="nav-label">{t('nav.autonomy')}</span>
+          </a>
+          <details class="nav-more" open={route.view === 'workspace' || route.view === 'team' || route.view === 'memory' || route.view === 'circle'}>
+            <summary class={`nav-item nav-more-summary${route.view === 'workspace' || route.view === 'team' || route.view === 'memory' || route.view === 'circle' ? ' active' : ''}`}>
+              <Icon name="more-horizontal" />
+              <span class="nav-label">{t('nav.more')}</span>
+            </summary>
+          <a
+            href="#/workspace"
+            data-tour-target="workspace"
+            class={`nav-item${active === 'workspace' ? ' active' : ''}`}
+            aria-current={active === 'workspace' ? 'page' : undefined}
+          >
+            <Icon name="devices" />
+            <span class="nav-label">{t('nav.workspace')}</span>
+          </a>
           {teamEnabled && (
             <a
               href="#/team?tab=mine"
@@ -405,12 +451,8 @@ export function App() {
             <Icon name="message" />
             <span class="nav-label">{t('partner.circleTitle')}</span>
           </a>
+          </details>
         </nav>
-
-        <SidebarPartner
-          activeId={route.view === 'sessions' ? route.id : null}
-          onOpen={(id) => navigate({ view: 'sessions', id })}
-        />
 
         <nav class="primary-nav" aria-label={t('nav.aria')}>
           {/* The rail's tail, not a row inside it. The history is what the rail
@@ -470,6 +512,7 @@ export function App() {
             tourActive={tourPhase !== null}
             project={base.project ?? null}
             ws={base.ws ?? null}
+            needsModel={onboarding ? !onboarding.model_configured : false}
             onOpenSession={(id) => navigate({ view: 'sessions', id: id || null, project: base.project })}
             onExitProject={() => {
               api.exitProject().catch(() => {})
@@ -523,6 +566,17 @@ export function App() {
         </Suspense>
       </main>
     </div>
+  )
+  return (
+    <>
+      {toasts}
+      <PartnerKnockToast
+        activeView={route.view}
+        activeSessionId={route.view === 'sessions' ? route.id : null}
+        onOpenPartner={(id) => navigate({ view: 'sessions', id })}
+      />
+      {shell}
+    </>
   )
 }
 
@@ -775,6 +829,18 @@ function TokenGate(props: {
 }) {
   const [token, setTokenInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [copied, setCopied] = useState(false)
+
+  async function copyCommand() {
+    try {
+      await navigator.clipboard.writeText('panda web')
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1600)
+    } catch {
+      // Clipboard may be unavailable (insecure context); the command stays
+      // visible for the reader to type.
+    }
+  }
 
   async function submit(e: Event) {
     e.preventDefault()
@@ -822,6 +888,16 @@ function TokenGate(props: {
         <PandaLockup width={260} />
         <h1 class="gate-title">{t('token.title')}</h1>
         <p class="gate-lede">{t('token.description')}</p>
+        <div class="gate-command">
+          <span class="gate-command-label">{t('token.commandLabel')}</span>
+          <div class="gate-command-row">
+            <code>panda web</code>
+            <button type="button" class="btn small" onClick={copyCommand}>
+              {t(copied ? 'token.copied' : 'common.copy')}
+            </button>
+          </div>
+        </div>
+        <p class="gate-or">{t('token.or')}</p>
         <label for="token">{t('token.label')}</label>
         <input
           id="token"

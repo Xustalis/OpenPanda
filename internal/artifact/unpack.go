@@ -125,13 +125,36 @@ func unpack(r io.Reader, dst string, limit, minFree int64, skip map[string]bool)
 			continue
 		}
 		target := filepath.Join(root, rel)
-		if err := ancestorsInside(root, target); err != nil {
+		realTarget, err := ancestorsInside(root, target)
+		if err != nil {
 			return Manifest{}, err
+		}
+		if realRel, rerr := filepath.Rel(root, realTarget); rerr == nil && skippedEntry(realRel, skip) {
+			skipped++
+			if len(skippedPaths) < maxSkippedPaths {
+				skippedPaths = append(skippedPaths, filepath.ToSlash(realRel))
+			}
+			continue
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, dirMode(hdr)); err != nil {
+			if fi, lerr := os.Lstat(realTarget); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				if ln, rerr := os.Readlink(realTarget); rerr == nil {
+					linkDst, cerr := checkLinkTarget(root, filepath.Dir(realTarget), rel, ln)
+					if cerr != nil {
+						return Manifest{}, cerr
+					}
+					if linkRel, rerr2 := filepath.Rel(root, linkDst); rerr2 == nil && skippedEntry(linkRel, skip) {
+						skipped++
+						if len(skippedPaths) < maxSkippedPaths {
+							skippedPaths = append(skippedPaths, filepath.ToSlash(rel))
+						}
+						continue
+					}
+				}
+			}
+			if err := os.MkdirAll(realTarget, dirMode(hdr)); err != nil {
 				return Manifest{}, fmt.Errorf("artifact: mkdir %s: %w", rel, err)
 			}
 		case tar.TypeReg:
@@ -149,19 +172,29 @@ func unpack(r io.Reader, dst string, limit, minFree int64, skip map[string]bool)
 					return Manifest{}, fmt.Errorf("%w: entry %s declares %d bytes with %d free (min %d)", ErrNoSpace, rel, hdr.Size, avail, minFree)
 				}
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(realTarget), 0o755); err != nil {
 				return Manifest{}, fmt.Errorf("artifact: mkdir %s: %w", filepath.Dir(rel), err)
 			}
-			landed, err := writeRegular(tr, target, fileMode(hdr), hdr.Size)
+			landed, err := writeRegular(tr, realTarget, fileMode(hdr), hdr.Size)
 			if err != nil {
 				return Manifest{}, fmt.Errorf("artifact: write %s: %w", rel, err)
 			}
 			meta = append(meta, EntryMeta{Path: filepath.ToSlash(rel), Mode: landed, ArchiveMode: fileMode(hdr), Size: hdr.Size})
 		case tar.TypeSymlink:
-			if err := checkLinkTarget(root, rel, hdr.Linkname); err != nil {
+			linkDst, err := checkLinkTarget(root, filepath.Dir(realTarget), rel, hdr.Linkname)
+			if err != nil {
 				return Manifest{}, err
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if len(skip) > 0 {
+				if linkRel, rerr := filepath.Rel(root, linkDst); rerr == nil && skippedEntry(linkRel, skip) {
+					skipped++
+					if len(skippedPaths) < maxSkippedPaths {
+						skippedPaths = append(skippedPaths, filepath.ToSlash(rel))
+					}
+					continue
+				}
+			}
+			if err := os.MkdirAll(filepath.Dir(realTarget), 0o755); err != nil {
 				return Manifest{}, fmt.Errorf("artifact: mkdir %s: %w", filepath.Dir(rel), err)
 			}
 			// Same read-only trap as writeRegular: Windows refuses to remove
@@ -172,11 +205,11 @@ func unpack(r io.Reader, dst string, limit, minFree int64, skip map[string]bool)
 			// "not a symlink": os.Chmod follows links, so chmodding a link
 			// that happens to sit at target would retag whatever it points
 			// at — the link itself needs no permission to be removed.
-			if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink == 0 {
-				_ = os.Chmod(target, 0o666)
+			if fi, lerr := os.Lstat(realTarget); lerr == nil && fi.Mode()&os.ModeSymlink == 0 {
+				_ = os.Chmod(realTarget, 0o666)
 			}
-			_ = os.Remove(target)
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			_ = os.Remove(realTarget)
+			if err := os.Symlink(hdr.Linkname, realTarget); err != nil {
 				return Manifest{}, fmt.Errorf("artifact: symlink %s: %w", rel, err)
 			}
 		case tar.TypeLink:
@@ -213,10 +246,10 @@ func skippedEntry(rel string, skip map[string]bool) bool {
 	if len(skip) == 0 {
 		return false
 	}
-	sep := string(filepath.Separator)
+	normRel := strings.ToLower(filepath.ToSlash(rel))
 	for k := range skip {
-		k = filepath.FromSlash(k)
-		if rel == k || strings.HasPrefix(rel, k+sep) {
+		normK := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(k), "/"))
+		if normRel == normK || strings.HasPrefix(normRel, normK+"/") {
 			return true
 		}
 	}
@@ -250,23 +283,92 @@ func safeRel(name string) (string, error) {
 	return clean, nil
 }
 
+const maxSymlinkHops = 40
+
+func isAbsoluteOrDriveTarget(p string) bool {
+	slash := filepath.ToSlash(p)
+	if filepath.IsAbs(p) || strings.HasPrefix(slash, "/") || strings.HasPrefix(p, `\`) {
+		return true
+	}
+	return len(slash) >= 2 && slash[1] == ':'
+}
+
+// resolveUnderRoot walks relPath segment-by-segment starting from startDir
+// (which must already lie within root) without pre-running filepath.Clean, so
+// symlink-plus-".." sequences such as "l1/.." resolve l1 before stepping up.
+// Every intermediate hop and parent step must stay inside root.
+func resolveUnderRoot(root, startDir, relPath string, hops *int) (string, error) {
+	if !contains(root, startDir) {
+		return "", fmt.Errorf("artifact: refusing %q: target resolves outside the destination", relPath)
+	}
+	cur := startDir
+	for _, seg := range strings.Split(filepath.ToSlash(relPath), "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			if !contains(root, cur) {
+				return "", fmt.Errorf("artifact: refusing %q: target resolves outside the destination", relPath)
+			}
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				cur = next
+				continue
+			}
+			return "", fmt.Errorf("artifact: stat %s: %w", next, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			*hops++
+			if *hops > maxSymlinkHops {
+				return "", fmt.Errorf("artifact: refusing %q: too many symlink hops", relPath)
+			}
+			target, rerr := os.Readlink(next)
+			if rerr != nil {
+				return "", fmt.Errorf("artifact: readlink %s: %w", next, rerr)
+			}
+			if isAbsoluteOrDriveTarget(target) {
+				return "", fmt.Errorf("artifact: refusing symlink %q -> %q: absolute target escapes the destination", relPath, target)
+			}
+			resolved, rerr := resolveUnderRoot(root, cur, target, hops)
+			if rerr != nil {
+				return "", rerr
+			}
+			cur = resolved
+			continue
+		}
+		cur = next
+	}
+	if !contains(root, cur) {
+		return "", fmt.Errorf("artifact: refusing %q: target resolves outside the destination", relPath)
+	}
+	return cur, nil
+}
+
 // checkLinkTarget is the check the audit flagged as missing in updater's
 // untargz (P3-12): a symlink's *name* being safe says nothing about where it
-// points. The target is resolved relative to the link's own directory and must
-// land inside root.
-func checkLinkTarget(root, rel, linkname string) error {
+// points. The target is resolved component-by-component relative to the
+// resolved parent directory holding the link and must stay inside root.
+func checkLinkTarget(root, realParent, rel, linkname string) (string, error) {
 	if linkname == "" {
-		return fmt.Errorf("artifact: refusing symlink %q with empty target", rel)
+		return "", fmt.Errorf("artifact: refusing symlink %q with empty target", rel)
 	}
-	if filepath.IsAbs(linkname) || strings.HasPrefix(filepath.ToSlash(linkname), "/") {
-		return fmt.Errorf("artifact: refusing symlink %q -> %q: absolute target escapes the destination", rel, linkname)
+	if isAbsoluteOrDriveTarget(linkname) {
+		return "", fmt.Errorf("artifact: refusing symlink %q -> %q: absolute target escapes the destination", rel, linkname)
 	}
-	// Resolve as the filesystem would: relative to the directory holding the link.
-	resolved := filepath.Clean(filepath.Join(root, filepath.Dir(rel), filepath.FromSlash(linkname)))
+	hops := 0
+	resolved, err := resolveUnderRoot(root, realParent, linkname, &hops)
+	if err != nil {
+		return "", fmt.Errorf("artifact: refusing symlink %q -> %q: %w", rel, linkname, err)
+	}
 	if !contains(root, resolved) {
-		return fmt.Errorf("artifact: refusing symlink %q -> %q: target resolves outside the destination", rel, linkname)
+		return "", fmt.Errorf("artifact: refusing symlink %q -> %q: target resolves outside the destination", rel, linkname)
 	}
-	return nil
+	return resolved, nil
 }
 
 // contains reports whether path is root itself or lies beneath it. The
@@ -279,41 +381,22 @@ func contains(root, path string) bool {
 }
 
 // ancestorsInside verifies that path's parent chain stays under root in the
-// filesystem, not just textually: safeRel vets the entry's own name and
-// checkLinkTarget the archive's own links, but dst is often a pre-existing
-// tree (the project checkout an adoption writes over) whose already-present
-// symlinked directories MkdirAll and OpenFile follow without comment — an
-// entry below one of those writes straight outside the destination. The
-// probe resolves the deepest existing ancestor for real and re-appends the
-// not-yet-created tail textually, so the verdict reflects what the entry
-// will hit, not the layout the archive claimed.
-func ancestorsInside(root, path string) error {
-	probe := filepath.Dir(path)
-	var tail []string
-	for {
-		if _, err := os.Lstat(probe); err == nil {
-			break
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("artifact: stat %s: %w", probe, err)
-		}
-		parent := filepath.Dir(probe)
-		if parent == probe {
-			return fmt.Errorf("artifact: %q has no existing ancestor under the destination", path)
-		}
-		tail = append([]string{filepath.Base(probe)}, tail...)
-		probe = parent
-	}
-	resolved, err := filepath.EvalSymlinks(probe)
+// filesystem, not just textually, and returns the resolved destination path
+// with the leaf base name attached.
+func ancestorsInside(root, path string) (string, error) {
+	rel, err := filepath.Rel(root, filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("artifact: resolve %s: %w", probe, err)
+		return "", fmt.Errorf("artifact: refusing %q: outside the destination", path)
 	}
-	for _, seg := range tail {
-		resolved = filepath.Join(resolved, seg)
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("artifact: refusing %q: outside the destination", path)
 	}
-	if !contains(root, resolved) {
-		return fmt.Errorf("artifact: refusing %q: lands at %q outside the destination through a pre-existing link", path, resolved)
+	hops := 0
+	resolvedParent, err := resolveUnderRoot(root, root, rel, &hops)
+	if err != nil {
+		return "", fmt.Errorf("artifact: refusing %q: lands outside the destination through a pre-existing link: %w", path, err)
 	}
-	return nil
+	return filepath.Join(resolvedParent, filepath.Base(path)), nil
 }
 
 // createTempBeside creates the empty staging file writeRegular renames onto

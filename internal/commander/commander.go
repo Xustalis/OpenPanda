@@ -519,6 +519,7 @@ type TaskRouting struct {
 	Traits         []string
 	Effort         []string
 	PreferredAgent string
+	FallbackAgents []string
 }
 
 func (r *Router) rankAgents(required []string, task TaskRouting) []AgentCandidate {
@@ -740,6 +741,14 @@ func (r *Router) route(required []string, task TaskRouting) (Plan, error) {
 			}
 		}
 	}
+	// Apply the primary/backup boundary before probing as well as after
+	// injection ordering. A cheap backup must never be reported as the
+	// original assignee when the primary was available all along.
+	if !agentPinned && len(task.FallbackAgents) > 0 {
+		sort.SliceStable(cands, func(i, j int) bool {
+			return !slices.Contains(task.FallbackAgents, cands[i].Name) && slices.Contains(task.FallbackAgents, cands[j].Name)
+		})
+	}
 	if len(cands) > 0 {
 		top := cands[0]
 		// Agent plans carry a tier like native ones, and an undeclared tier now
@@ -757,7 +766,7 @@ func (r *Router) route(required []string, task TaskRouting) (Plan, error) {
 			tier = defense.TierReversible
 		}
 		plan := Plan{Kind: "agent", Ability: top.Name, Agent: top.Name, Adapter: top.Agent.Adapter, Tier: tier}
-		// An explicit `agent:<name>` pin never gets alternates. A pin is a
+		// An explicit `agent:<name>` pin defaults to no alternates. A pin is a
 		// statement about WHO must do the work ("test that claude_code can
 		// run this"): silently re-running it on a different CLI turns a
 		// failed dispatch into a green pass for an agent that never started,
@@ -766,6 +775,16 @@ func (r *Router) route(required []string, task TaskRouting) (Plan, error) {
 		if !agentPinned {
 			for _, c := range cands[1:] {
 				plan.Alternates = append(plan.Alternates, c.Name)
+			}
+		}
+		// For non-coding tasks retain the original capability and pin.
+		// Only the explicit one-turn backup grant can relax it, and
+		// only within the already restricted execution roster.
+		if agentPinned && len(task.FallbackAgents) > 0 && len(r.allowedAgents) > 0 {
+			for _, name := range task.FallbackAgents {
+				if name != top.Name && r.agentAllowed(name) && !slices.Contains(plan.Alternates, name) {
+					plan.Alternates = append(plan.Alternates, name)
+				}
 			}
 		}
 		return plan, nil
@@ -781,6 +800,15 @@ func (r *Router) route(required []string, task TaskRouting) (Plan, error) {
 func (r *Router) DispatchRoute(required []string, traits ...string) (Plan, error) {
 	return r.DispatchTaskRoute(required, TaskRouting{Traits: traits})
 }
+
+// MissingCLIError is emitted only by the pre-launch readiness check. A
+// model's output must never be able to request a package installation.
+type MissingCLIError struct {
+	Agent  string
+	reason string
+}
+
+func (e *MissingCLIError) Error() string { return e.reason }
 
 func (r *Router) DispatchTaskRoute(required []string, task TaskRouting) (Plan, error) {
 	p, err := r.route(required, task)
@@ -837,14 +865,35 @@ func (r *Router) DispatchTaskRoute(required []string, task TaskRouting) (Plan, e
 		}
 	}
 	ready = append(ready, deferred...)
+	// Keep the task's ranked order within each group. A cheap backup
+	// cannot preempt an available employee explicitly named by the user.
+	if len(task.FallbackAgents) > 0 {
+		sort.SliceStable(ready, func(i, j int) bool {
+			return !slices.Contains(task.FallbackAgents, ready[i]) && slices.Contains(task.FallbackAgents, ready[j])
+		})
+	}
 	if len(ready) == 0 {
-		return Plan{}, fmt.Errorf("no usable agent for %v (%s)", required, strings.Join(reasons, "; "))
+		reason := fmt.Sprintf("no usable agent for %v (%s)", required, strings.Join(reasons, "; "))
+		for i, name := range candidates {
+			k, ok := agents.ByName(name)
+			if !ok || k.Adapter != r.card.Agents[name].Adapter || !strings.HasPrefix(k.InstallHint, "npm install -g ") {
+				continue
+			}
+			if reasons[i] == name+": cli "+k.PrimaryBinary()+" not found on PATH" {
+				return Plan{}, &MissingCLIError{Agent: name, reason: reason}
+			}
+		}
+		return Plan{}, errors.New(reason)
 	}
 	name := ready[0]
 	if p.Agent != name {
 		p.FallbackFrom, p.FallbackReason = p.Agent, reasons[0]
 		if p.FallbackReason == "" {
-			p.FallbackReason = "trying a native provider before model injection"
+			if slices.Contains(task.FallbackAgents, p.Agent) {
+				p.FallbackReason = "prioritizing the explicitly requested team"
+			} else {
+				p.FallbackReason = "trying a native provider before model injection"
+			}
 		}
 	}
 	ag := r.card.Agents[name]
@@ -1346,7 +1395,7 @@ func agentFallbackEligible(ar AgentResult) bool {
 	if ar.OK {
 		return false
 	}
-	if ar.ExitCode == 124 || ar.promptAccepted || ar.hasWorkEvidence() || ar.SessionDead {
+	if ar.ExitCode == 124 || ar.outcomeUnconfirmed || ar.promptAccepted || ar.hasWorkEvidence() || ar.SessionDead {
 		return false // interrupted work belongs to core recovery, never fresh fallback
 	}
 	if ar.SessionID != "" {
@@ -1362,6 +1411,9 @@ func agentFallbackEligible(ar AgentResult) bool {
 	msg := strings.ToLower(strings.TrimSpace(ar.Result + "\n" + ar.Stderr))
 	if msg == "" {
 		// The adapter said nothing at all: nothing ran, nothing reported.
+		return true
+	}
+	if dshStartupRefusal.MatchString(msg) {
 		return true
 	}
 	for _, pat := range agentDispatchFailurePatterns {
@@ -1668,6 +1720,8 @@ func injectedRescueResult(res AgentResult, cause, model, checkpoint string) Agen
 	return res
 }
 
+var dshStartupRefusal = regexp.MustCompile("(?im)^dsh: NO_ADAPTER: no adapter registered for provider [^\n]+$")
+
 func providerRescueEligible(ctx context.Context, adapter string, res AgentResult) bool {
 	// Claude emits a session id before its first provider response. Its
 	// api_retry failure envelope can precede any work. Tool activity, token
@@ -1675,6 +1729,9 @@ func providerRescueEligible(ctx context.Context, adapter string, res AgentResult
 	text := res.Result + " " + res.Stderr
 	if res.outcomeUnconfirmed || (ResumeID(ctx) != "" && (ResumeAdapter(ctx) == "" || ResumeAdapter(ctx) == adapter)) {
 		return false
+	}
+	if adapter == "deepseek_harness.py" && res.ProviderStartupFailure && dshStartupRefusal.MatchString(res.Result) {
+		return !res.OK && !res.hasWorkEvidence() && !res.SessionDead && !commanderKill(res)
 	}
 	if adapter == "opencode.py" && res.ProviderStartupFailure && strings.HasPrefix(res.Result, "provider failure: ") {
 		res.SessionID = ""

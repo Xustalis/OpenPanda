@@ -208,18 +208,25 @@ func (h *handler) getSelf(w http.ResponseWriter, r *http.Request) {
 			UptimeSec:  int64(time.Since(processStart).Seconds()),
 		}
 	}
-	if h.cfg != nil {
-		out.NodeName = h.cfg.Node.Name
-		out.NodeID = localNodeID(h.cfg)
-		out.NodeKind = h.cfg.Node.Kind
-		out.NodeIdentity = h.cfg.Node.EffectiveIdentity()
-		held, err := nodeidentity.Held(h.cfg.Node.Kind, h.cfg.Node.EffectiveIdentity())
+	hasCfg := false
+	var nodeKind, nodeIdent string
+	h.readCfg(func(c *config.Config) {
+		hasCfg = true
+		out.NodeName = c.Node.Name
+		out.NodeID = localNodeID(c)
+		nodeKind = c.Node.Kind
+		nodeIdent = c.Node.EffectiveIdentity()
+		out.NodeKind = nodeKind
+		out.NodeIdentity = nodeIdent
+	})
+	if hasCfg {
+		held, err := nodeidentity.Held(nodeKind, nodeIdent)
 		out.NodeRunning = err == nil && held
 	}
 	if h.db != nil && out.NodeName != "" {
 		if nodes, err := ledger.Query(h.db, "", ""); err == nil {
 			for _, n := range nodes {
-				if n.ID != localNodeID(h.cfg) {
+				if n.ID != out.NodeID {
 					continue
 				}
 				row := toNodeRow(n)

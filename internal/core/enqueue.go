@@ -530,7 +530,7 @@ func (c *Core) forwardScheduled(ctx context.Context, t Task) bool {
 		if err != nil {
 			c.logger.Warn("queue forward: evicted executors", "task", t.TaskID, "err", err)
 		}
-		eligible := c.eligibleForSend(ctx, needsForTask(t), c.onlineEmployees(ctx))
+		eligible := c.eligibleExecutors(ctx, needsForTask(t), t.SpecJSON)
 		resReq := resourceRequirement(t.ResourceJSON)
 		if len(evicted) > 0 {
 			decision = scheduler.RouteP(c.nodeID, append(slices.Clone(seenChain), evicted...),
@@ -569,6 +569,9 @@ func (c *Core) forwardScheduled(ctx context.Context, t Task) bool {
 		// Fail here with the enriched reason instead: the operator learns a
 		// busy node refused, not that nobody has the ability.
 		if decision.Action == scheduler.ActionDecline {
+			if !pinned && len(excluded) == 0 && c.canOfferInstall(ctx, t) {
+				return false
+			}
 			reason := c.enrichDeclineReason(ctx, t.TaskID, decision.Reason)
 			c.failLocal(ctx, t.TaskID, fmt.Errorf("%s", reason), t.AttemptID)
 			c.signalResult(t.TaskID, bus.TaskResultPayload{

@@ -44,9 +44,9 @@ func wrapSubprocess(cmd *exec.Cmd, p Policy) error {
 // is denied, which is what turns "write whatever the uid can" into "write the
 // task directory plus the whitelisted homes a CLI actually needs".
 //
-// Ordering is deliberate but not semantic — seatbelt denies win over allows no
-// matter where they sit; denies are emitted first purely so a reader sees the
-// holes before the surface.
+// Ordering matters: macOS SBPL evaluates rules last-match-wins, so denies
+// MUST be emitted after allows so DenyWritePaths and DenyReadPaths override
+// broader writable roots such as WorkDir or toolchain directories.
 func seatbeltProfile(p Policy) string {
 	var sb strings.Builder
 	sb.WriteString("(version 1)\n(deny default)\n")
@@ -54,22 +54,7 @@ func seatbeltProfile(p Policy) string {
 	workDir := p.resolveWorkDir()
 	writable := canonicalPaths(append(append([]string{workDir}, p.WritablePaths...), p.WritableFiles...))
 	denyWrite := canonicalPaths(p.DenyWritePaths)
-
-	// Holes first. DenyWritePaths lose write access in every mode; under
-	// ModeStrict, DenyReadPaths lose both read and write access while
-	// DenyWritePaths remain readable. A deny on a path that is also writable
-	// still wins — that is what makes it a deny.
-	sb.WriteString(";; deny list\n")
-	for _, d := range denyWrite {
-		for _, dp := range canonicalPaths([]string{d}) {
-			fmt.Fprintf(&sb, "(deny file-write* (literal %q) (subpath %q))\n", dp, dp)
-		}
-	}
-	if p.Mode == ModeStrict {
-		for _, d := range canonicalPaths(p.DenyReadPaths) {
-			fmt.Fprintf(&sb, "(deny file-read* file-write* (literal %q) (subpath %q))\n", d, d)
-		}
-	}
+	denyRead := canonicalPaths(p.DenyReadPaths)
 
 	sb.WriteString(";; process lifecycle: fork/exec itself, and signals so job\n")
 	sb.WriteString(";; control (and our own process-group cleanup) still works.\n")
@@ -93,6 +78,22 @@ func seatbeltProfile(p Policy) string {
 		fmt.Fprintf(&sb, "        (literal %q) (subpath %q)\n", w, w)
 	}
 	sb.WriteString(")\n")
+	// Holes last (SBPL is last-match-wins). DenyWritePaths lose write access
+	// in every mode; DenyReadPaths lose both read and write under ModeStrict,
+	// and lose write access under ModeStandard.
+	sb.WriteString(";; deny list\n")
+	for _, dp := range denyWrite {
+		fmt.Fprintf(&sb, "(deny file-write* (literal %q) (subpath %q))\n", dp, dp)
+	}
+	if p.Mode == ModeStrict {
+		for _, dp := range denyRead {
+			fmt.Fprintf(&sb, "(deny file-read* file-write* (literal %q) (subpath %q))\n", dp, dp)
+		}
+	} else {
+		for _, dp := range denyRead {
+			fmt.Fprintf(&sb, "(deny file-write* (literal %q) (subpath %q))\n", dp, dp)
+		}
+	}
 	if p.AllowNetwork {
 		// Endpoint-level allow-listing stays with NetworkGuard, which decides
 		// which model URL the adapter is told about. Allowing the syscall

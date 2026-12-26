@@ -444,8 +444,12 @@ func agentRosterLine(names []string) string {
 	list := strings.Join(names, ", ")
 	return "The user picked these agents for this conversation: " + list + ".\n" +
 		"Only these agents may run this thread's tasks. A task whose requires pin an agent outside this list is refused.\n" +
+		"For one deliverable, use one task or a dependency plan with a single final output. Never clone a deliverable for each mention. The roster is permission and staffing context, not an instruction to fan out every request. For a request for one employee, emit one task pinned to that employee. When the user explicitly asks for multiple employees or parallel work, emit separate tasks for independent pieces and pin each to the intended employee; keep dependent work in one task or a plan with clear stage dependencies.\n" +
+		"If the user asks for multiple versions or variants, preserve every requested version in the task or plan. Do not turn a request for multiple versions into multiple employees unless the user also asks for that staffing.\n" +
 		"When the user asks you to test, compare, or exercise \"the agents I picked\", emit one task per agent on this list, each with requires [\"agent:<name>\"] — do not invent agents that are not on it, and do not assume a single task covers the whole team.\n" +
 		"本会话团队：" + list + "。只有名单内的 agent 可以执行本会话的任务；requires 点名名单外 agent 的任务会被拒绝。\n" +
+		"单一交付物只能创建一个任务，或创建有依赖关系且只有一个最终产出的计划，禁止按点名人数复制交付物。团队名单只是权限和人员背景，不代表每个请求都要并行派发。用户只要求一名成员时，只发一个指定该成员的任务。用户明确要求多名成员或并行工作时，才为彼此独立的部分分别派发并指定成员；有依赖的工作放在一个任务，或用阶段依赖明确的计划。\n" +
+		"用户要求多个版本或变体时，必须在任务或计划中保留每个版本的要求。除非用户也要求多名成员，否则不要把多个版本误解为要派给多个员工。\n" +
 		"用户要求「测试我选的这几个 agent」时，为名单内每个 agent 各发一个任务，requires 用 [\"agent:<name>\"]；不得编造名单外的 agent，也不要用一个任务代表整个团队。"
 }
 

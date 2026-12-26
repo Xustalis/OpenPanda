@@ -236,18 +236,14 @@ func (e *Engine) registerTeamSearch(reg *entry.Registry, scope AskScope, project
 					} else {
 						draftPreview = w.Prepared
 					}
-					if len(draftPreview) > 2000 {
-						draftPreview = draftPreview[:2000] + "…"
-					}
+					draftPreview = cutRunes(draftPreview, 2000)
 				}
 			}
 			var researchBrief string
 			if project == "" {
 				if briefs, err := tf.Research(ctx, connID, taskKey); err == nil && len(briefs) > 0 {
 					researchBrief = briefs[0].Brief
-					if len(researchBrief) > 1500 {
-						researchBrief = researchBrief[:1500] + "…"
-					}
+					researchBrief = cutRunes(researchBrief, 1500)
 				}
 			}
 			b, err := json.Marshal(struct {

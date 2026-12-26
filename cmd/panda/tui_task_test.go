@@ -430,3 +430,34 @@ func TestIsLeakedEscapeFragment(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskProgressRenderLiveWithContext(t *testing.T) {
+	th := newTheme(i18n.ChineseSimp)
+	th.color = true
+	t0 := time.Now()
+	tp := newTaskProgress("Parallel fix", t0, i18n.ChineseSimp)
+	tp.advance(askengine.ProgressRoute, "本地节点", t0.Add(time.Second))
+	tp.advance(askengine.ProgressExec, "claude_code", t0.Add(2*time.Second))
+
+	peers := []core.Task{
+		{TaskID: "a", State: core.StateRunning},
+		{TaskID: "b", State: core.StateRunning},
+		{TaskID: "c", State: core.StateReview},
+	}
+	wide := ansi.Strip(tp.renderLiveWithContext(th, i18n.ChineseSimp, "SPIN", t0.Add(5*time.Second), 2, peers, 72))
+	if !strings.Contains(wide, "50%") {
+		t.Errorf("expected block progress percentage in wide render:\n%s", wide)
+	}
+	if !strings.Contains(wide, "协作中") || !strings.Contains(wide, "2 运行中") || !strings.Contains(wide, "1 待你确认") {
+		t.Errorf("expected peer swarm summary in wide render:\n%s", wide)
+	}
+	if !strings.Contains(wide, "╭") && !strings.Contains(wide, "+") {
+		t.Errorf("expected border frame on wide terminal:\n%s", wide)
+	}
+
+	// Narrow terminal omits the rounded border frame cleanly.
+	narrow := ansi.Strip(tp.renderLiveWithContext(th, i18n.ChineseSimp, "SPIN", t0.Add(5*time.Second), 2, peers, 40))
+	if strings.Contains(narrow, "╭") {
+		t.Errorf("narrow render should omit border frame:\n%s", narrow)
+	}
+}

@@ -1,4 +1,4 @@
-; SPDX-License-Identifier: AGPL-3.0-or-later
+﻿; SPDX-License-Identifier: AGPL-3.0-or-later
 ; Inno Setup script for the OpenPanda Windows installer.
 ;
 ; Built by scripts/build-windows-installer.ps1, which passes:
@@ -46,7 +46,9 @@ DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
+#ifdef HaveChineseSimplified
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]

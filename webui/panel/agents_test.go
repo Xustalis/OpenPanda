@@ -3,6 +3,7 @@
 package panel
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -119,11 +120,34 @@ func TestProbeVersionCachesFailure(t *testing.T) {
 		t.Fatal("cached failure lost its error")
 	}
 	if version != "boom" {
-		// stderr carries it for CLIs that print the banner there and exit
-		// non-zero; the fixture prints on stdout before failing.
 		t.Fatalf("version = %q, want the banner even when the exit code is bad", version)
 	}
 	if got := spawnCount(t, counter); got != 1 {
 		t.Fatalf("spawns = %d, want 1 (a failure is cached too)", got)
+	}
+}
+
+func TestInstallAgentRequiresExplicitConfirmation(t *testing.T) {
+	h := New(Deps{Store: newTestStore(t), StaticDir: t.TempDir(), Token: testToken})
+	code, _ := doJSON(t, h, authedReq(http.MethodPost, "/api/agents/codex/install", nil))
+	if code != http.StatusBadRequest {
+		t.Fatalf("install without confirmation status = %d, want %d", code, http.StatusBadRequest)
+	}
+}
+
+func TestTurnBackupsRequireExistingAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		primary, requested []string
+		allowed            bool
+	}{
+		{[]string{"codex"}, []string{"opencode"}, true},
+		{[]string{"codex"}, []string{"codex"}, false},
+		{[]string{"codex"}, []string{"removed"}, false},
+		{nil, []string{"opencode"}, false},
+	} {
+		got, err := turnBackups(tc.primary, []string{"codex", "opencode"}, tc.requested)
+		if (err == nil) != tc.allowed || (tc.allowed && len(got) != 1) {
+			t.Errorf("%+v: %v %v", tc, got, err)
+		}
 	}
 }

@@ -80,6 +80,7 @@ flowchart TB
 
 | 文档 | 核心范围 |
 |---|---|
+| [`personal-agent-acceptance.md`](personal-agent-acceptance.md) | 开发分支的任务接管、首次对话、主动工作与真实 Harness 联调验收 |
 | [`memory-and-innerlife.md`](memory-and-innerlife.md) | 10 年不可变事件日志与分形摘要、开放本地 Vault 与 Obsidian 安全双向共编、零 CGO FTS5/int8 混合检索、心智镜像、独立内在生命（世界观/大局观/审美/情绪）与三合一人格共成长 |
 | [`intent-and-decision.md`](intent-and-decision.md) | 统一 `Intent` 模型（`Concern → Campaign → Task` 跨十年长程战役）、反劫持决策引擎（生存底线/人情与非对称期权硬约束、反 Accept 机器动态收敛、异构魔鬼代言人） |
 | [`sensory-work-and-proactive.md`](sensory-work-and-proactive.md) | 三层无缝能力栈与 `BriefCompiler`、全息被动信源总线、本地四维 Work Engine（代码算力、`BrowserDriver`/`ego-browser`、Computer Use、文档交付与每日排程）、认知分身、主动预制干活闭环与低摩擦双向反馈 |

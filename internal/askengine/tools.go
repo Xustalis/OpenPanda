@@ -471,15 +471,22 @@ func executeToolChecked(ctx context.Context, reg *entry.Registry, call *entry.To
 // may emit several task_submit calls. One capture belongs to one synchronous
 // AskTurns invocation.
 type taskDispatchCapture struct {
-	results []*Result
+	items []capturedTaskDispatch
 }
 
-func (c *taskDispatchCapture) add(result *Result) { c.results = append(c.results, result) }
+type capturedTaskDispatch struct {
+	result *Result
+	key    string
+}
 
-func (c *taskDispatchCapture) takeAll() []*Result {
-	results := c.results
-	c.results = nil
-	return results
+func (c *taskDispatchCapture) add(result *Result, key string) {
+	c.items = append(c.items, capturedTaskDispatch{result: result, key: key})
+}
+
+func (c *taskDispatchCapture) takeAll() []capturedTaskDispatch {
+	items := c.items
+	c.items = nil
+	return items
 }
 
 // dispatchTaskTool builds task_submit — the dispatch bridge for entry models
@@ -579,7 +586,16 @@ func (e *Engine) dispatchTaskTool(prompt string, scope AskScope, authorize bool,
 			kind, _ := args["task_kind"].(string)
 			var policy *objectives.Policy
 			if args["objectives"] == nil {
-				return "", fmt.Errorf("newly generated task requires objectives")
+				// Recover only when the generation already contains an explicit
+				// acceptance criterion. Never fabricate evidence or a verdict.
+				if strings.TrimSpace(successDef) == "" {
+					return "", fmt.Errorf("newly generated task requires objectives; retry task_submit with objectives={\"version\":1,\"revision\":1,\"dimensions\":[{\"dimension\":\"delivery\",\"weight\":1,\"priority\":\"NORMAL\",\"requirement\":\"<original goal>\",\"reason\":\"<user requirement>\",\"criteria\":[\"<observable result>\"]}]} or provide success_definition")
+				}
+				var err error
+				policy, err = entry.DeliveryObjectives(target, successDef)
+				if err != nil {
+					return "", err
+				}
 			}
 			if raw, ok := args["objectives"]; ok && raw != nil {
 				blob, err := json.Marshal(raw)
@@ -651,6 +667,7 @@ func (e *Engine) dispatchTaskTool(prompt string, scope AskScope, authorize bool,
 			if err := entry.ValidateTaskSpec(spec); err != nil {
 				return "", err
 			}
+			dispatchID := taskSpecDispatchKey(spec)
 			if e.sched.Load() == nil {
 				e.tryAutoInitScheduler()
 			}
@@ -667,7 +684,7 @@ func (e *Engine) dispatchTaskTool(prompt string, scope AskScope, authorize bool,
 			// the scheduler at once and run in parallel instead of serializing
 			// inside the tool loop.
 			res := e.submitTask(ctx, spec, prompt, authorize, scope, "", cb, false)
-			capture.add(res)
+			capture.add(res, dispatchID)
 			switch {
 			case res.NeedsApproval:
 				if targetLoc == i18n.English {

@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/skills"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 	"gopkg.in/yaml.v3"
 )
@@ -352,7 +353,21 @@ func TestFsRevealOpensAllowedDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, out := doJSON(t, h, jsonReq(http.MethodPost, "/api/fs/reveal", string(body)))
+	localReq := func(body string) *http.Request {
+		r := jsonReq(http.MethodPost, "/api/fs/reveal", body)
+		r.RemoteAddr = "127.0.0.1:5000"
+		return r
+	}
+	// Remote callers are refused before the path is inspected.
+	remoteReq := jsonReq(http.MethodPost, "/api/fs/reveal", string(body))
+	remoteReq.RemoteAddr = "192.168.1.9:5000"
+	code, _ := doJSON(t, h, remoteReq)
+	if code != http.StatusForbidden || got != "" {
+		t.Fatalf("remote reveal status=%d opened=%q, want 403 and empty", code, got)
+	}
+
+	var out map[string]any
+	code, out = doJSON(t, h, localReq(string(body)))
 	if code != http.StatusOK {
 		t.Fatalf("reveal status = %d", code)
 	}
@@ -375,7 +390,7 @@ func TestFsRevealOpensAllowedDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _ = doJSON(t, h, jsonReq(http.MethodPost, "/api/fs/reveal", string(body)))
+	code, _ = doJSON(t, h, localReq(string(body)))
 	if code != http.StatusForbidden {
 		t.Fatalf("outside reveal status = %d", code)
 	}
@@ -393,16 +408,66 @@ func TestFsRevealOpensAllowedDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _ = doJSON(t, h, jsonReq(http.MethodPost, "/api/fs/reveal", string(body)))
+	code, _ = doJSON(t, h, localReq(string(body)))
 	if code != http.StatusNotFound {
 		t.Fatalf("file reveal status = %d", code)
 	}
-	code, _ = doJSON(t, h, jsonReq(http.MethodPost, "/api/fs/reveal", `{"path":"  "}`))
+	code, _ = doJSON(t, h, localReq(`{"path":"  "}`))
 	if code != http.StatusBadRequest {
 		t.Fatalf("empty reveal status = %d", code)
 	}
 	if got != "" {
 		t.Fatalf("refused reveal still opened %q", got)
+	}
+}
+
+func TestSkillImportLocalPathConfinement(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Storage.WorkPath = tmp
+	cfg.Storage.MemoryPath = filepath.Join(tmp, "memory")
+	cfg.Storage.ProjectsPath = filepath.Join(tmp, "projects")
+	cfg.Storage.SkillsPath = filepath.Join(tmp, "skills")
+	h := New(Deps{
+		Store:      newTestStore(t),
+		DB:         testdb.Open(t),
+		Cfg:        cfg,
+		SkillStore: skills.NewStore(cfg.Storage.SkillsPath),
+		StaticDir:  t.TempDir(),
+		Token:      testToken,
+	})
+	skillDir := filepath.Join(tmp, "work", "demo-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: demo-skill\ndescription: demo\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret-skill")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte("---\nname: secret-skill\ndescription: secret\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	send := func(remote, src string) int {
+		raw, _ := json.Marshal(map[string]string{"source": src})
+		r := jsonReq(http.MethodPost, "/api/skills/import", string(raw))
+		r.RemoteAddr = remote
+		code, _ := doJSON(t, h, r)
+		return code
+	}
+	if got := send("192.168.1.9:5000", skillDir); got != http.StatusForbidden {
+		t.Fatalf("remote local-path import = %d, want 403", got)
+	}
+	if got := send("127.0.0.1:5000", outside); got != http.StatusForbidden {
+		t.Fatalf("outside existing import = %d, want 403", got)
+	}
+	if got := send("127.0.0.1:5000", filepath.Join(t.TempDir(), "missing")); got != http.StatusForbidden {
+		t.Fatalf("outside missing import = %d, want 403 (no existence oracle)", got)
+	}
+	if got := send("127.0.0.1:5000", skillDir); got != http.StatusOK {
+		t.Fatalf("allowed local import = %d, want 200", got)
 	}
 }
 
