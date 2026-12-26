@@ -552,6 +552,10 @@ func (c *Client) streamGoogle(ctx context.Context, system string, turns []Turn, 
 	acc := &googleAccumulator{}
 	var raw strings.Builder
 	sawData := false
+	// sawEnd records the marker that proves the provider finished writing: a
+	// candidate finishReason, or a bare [DONE] from a relay that rewrites the
+	// stream.
+	sawEnd := false
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), sseMaxEventBytes)
 	for scanner.Scan() {
@@ -569,7 +573,11 @@ func (c *Client) streamGoogle(ctx context.Context, system string, turns []Turn, 
 		}
 		sawData = true
 		data := strings.TrimSpace(after)
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawEnd = true
 			continue
 		}
 		var chunk googleResponse
@@ -578,6 +586,11 @@ func (c *Client) streamGoogle(ctx context.Context, system string, turns []Turn, 
 		}
 		if err := acc.feed(&chunk, onDelta, onReasoning); err != nil {
 			return Response{}, err
+		}
+		for _, cand := range chunk.Candidates {
+			if cand.FinishReason != "" {
+				sawEnd = true
+			}
 		}
 		// usageMetadata rides the chunks Gemini finishes a turn with; a
 		// provider that sends it on every chunk gets the throttle, not a
@@ -593,6 +606,10 @@ func (c *Client) streamGoogle(ctx context.Context, system string, turns []Turn, 
 		if err := feedGoogleJSON(strings.TrimSpace(raw.String()), acc, onDelta, onReasoning); err != nil {
 			return Response{}, err
 		}
+	} else if !sawEnd {
+		// The SSE body ended without a finishReason: the answer was cut short,
+		// and the partial text must not be filed as the whole reply.
+		return Response{}, errStreamTruncated("google")
 	}
 	// Final usage report before addUsage: the accumulator's counts are still
 	// this attempt's own, so the observer sees the attempt's true total rather

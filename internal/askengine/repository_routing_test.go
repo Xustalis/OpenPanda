@@ -472,7 +472,12 @@ func TestQueuedReceiptCannotBecomeCompletedAnswer(t *testing.T) {
 									delta = map[string]any{"type": "input_json_delta", "partial_json": string(input)}
 								}
 								emit(map[string]any{"type": "content_block_delta", "index": i, "delta": delta})
+								emit(map[string]any{"type": "content_block_stop", "index": i})
 							}
+							// A real Anthropic stream ends with message_stop; without it
+							// the client now (correctly) reads the body as a stream that
+							// was cut short.
+							emit(map[string]any{"type": "message_stop"})
 							return
 						}
 						_ = json.NewEncoder(w).Encode(response)

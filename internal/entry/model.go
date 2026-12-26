@@ -1578,7 +1578,14 @@ func retryable(err error) bool {
 		return true
 	}
 	var te *transientError
-	return errors.As(err, &te)
+	if errors.As(err, &te) {
+		return true
+	}
+	// A stream that ended before its completion marker is a transport drop:
+	// replaying it is the right move whenever nothing has reached the user yet
+	// (streamWithRetry still refuses once a delta was delivered).
+	var tr *truncatedStreamError
+	return errors.As(err, &tr)
 }
 
 // requestTimedOut reports that the client's own deadline elapsed (a whole

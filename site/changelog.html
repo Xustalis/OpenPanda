@@ -151,6 +151,9 @@
       <section class="pg-section" id="unreleased">
         <h2 data-i18n="cl.unreleased.t">开发中（尚未发版）</h2>
         <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.1 之后的改动记录在仓库 CHANGELOG.md 的 [Unreleased] 段。</p>
+        <ul>
+          <li data-i18n="cl.unreleased.stream">模型回答在流中途被截断时不再被当作完整回复落库：四种方言都要求服务商给出完成标记（[DONE]/finish_reason、message_stop/stop_reason、response.completed、Gemini finishReason），缺少标记即按「截断」报错；已经在流式输出之后才断开的失败不再触发熔断冷却，也不会用备用模型把第二份完整回答流进同一个气泡。</li>
+        </ul>
       </section>
 
       <article class="pg-release pg-release-current" id="v021">
