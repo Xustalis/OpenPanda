@@ -424,6 +424,9 @@ func TestInnerMindRunnerCuriositySharesOnlyOnCollisionAndFamiliarStage(t *testin
 		Sessions: store,
 		CuriosityFetcher: func(_ context.Context, topic string) (string, int64, error) {
 			roamCalls++
+			if strings.Contains(topic, "SQLite") {
+				t.Error("project entered independent curiosity topic")
+			}
 			return "发现 modernc SQLite WAL 在 busy_timeout 下的并发锁优化笔记（" + topic + "）", 300, nil
 		},
 		DisableQuietHours: true,
@@ -438,7 +441,21 @@ func TestInnerMindRunnerCuriositySharesOnlyOnCollisionAndFamiliarStage(t *testin
 	if roamCalls == 0 {
 		t.Fatalf("expected curiosity fetcher to run in abundant tempo")
 	}
+	threads, err := NewCuriosityStore(db).ListActive(ctx)
+	hasEvidenceLabel := false
+	for _, thread := range threads {
+		hasEvidenceLabel = hasEvidenceLabel || strings.Contains(thread.Notes, "Evidence (unverified snippet):")
+	}
+	if err != nil || !hasEvidenceLabel {
+		t.Fatalf("curiosity evidence provenance missing from notes: threads=%+v err=%v", threads, err)
+	}
 
+	if cand := runner.pickCuriosityCollision(ctx, map[string]bool{}); cand != nil {
+		t.Fatal("project alone triggered curiosity sharing")
+	}
+	if _, err := lt.UpsertEntry(ctx, memory.Entry{Subject: "user", Category: "interest", AttrKey: "sqlite_interest", Content: "SQLite WAL 并发", Visibility: memory.VisibilityShared, Status: memory.EntryStatusActive}); err != nil {
+		t.Fatal(err)
+	}
 	// 2) Advance relationship stage to familiar (6 curated self milestones -> score 48 >= 45) -> collision spark is now shared once!
 	for i := 0; i < 6; i++ {
 		_, _ = lt.UpsertEntry(ctx, memory.Entry{

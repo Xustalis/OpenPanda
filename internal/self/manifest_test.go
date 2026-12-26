@@ -344,6 +344,50 @@ index 1..2 100644
 	}
 }
 
+func TestPatchTouchedPathsPrefixesCaseAndSymlink(t *testing.T) {
+	// Custom -p1 prefixes (old/new, i/w mnemonicPrefix), copy from/to, case variants, and mode 120000.
+	customPrefix := `diff --git old/internal/security/audit.go new/internal/security/audit.go
+index 1..2 100644
+--- old/internal/security/audit.go
++++ new/internal/security/audit.go
+@@ -1 +1 @@
+-a
++b
+`
+	paths := PatchTouchedPaths([]byte(customPrefix))
+	if len(paths) != 1 || paths[0] != "internal/security/audit.go" || !IsCriticalPath(paths[0]) {
+		t.Fatalf("custom -p1 prefix bypassed critical check: %v", paths)
+	}
+	if !IsCriticalPath("INTERNAL/SECURITY/audit.go") || !IsCriticalPath("makefile") {
+		t.Fatal("case variants bypassed IsCriticalPath")
+	}
+	if !IsCriticalPath("../etc/passwd") {
+		t.Fatal("traversal path must fail closed")
+	}
+	copyDiff := "diff --git i/docs/a.md w/internal/core/b.go\ncopy from docs/a.md\ncopy to internal/core/b.go\n"
+	cpaths := PatchTouchedPaths([]byte(copyDiff))
+	hasCore := false
+	for _, p := range cpaths {
+		if p == "internal/core/b.go" {
+			hasCore = true
+		}
+	}
+	if !hasCore {
+		t.Fatalf("copy/mnemonicPrefix headers missed critical target: %v", cpaths)
+	}
+	symDiff := "diff --git a/docs/link b/docs/link\nnew file mode 120000\n--- /dev/null\n+++ b/docs/link\n"
+	spaths := PatchTouchedPaths([]byte(symDiff))
+	crit := false
+	for _, p := range spaths {
+		if IsCriticalPath(p) {
+			crit = true
+		}
+	}
+	if !crit {
+		t.Fatalf("symlink mode 120000 patch must flag critical: %v", spaths)
+	}
+}
+
 // TestPinnedBaseAcceptsBothObjectFormats pins the base grammar: a full SHA-1
 // or SHA-256 commit id, never a ref and never a truncated prefix.
 func TestPinnedBaseAcceptsBothObjectFormats(t *testing.T) {

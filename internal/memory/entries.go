@@ -51,19 +51,47 @@ func entryLineHash(e Entry) string {
 // overwritten, so preference history stays inspectable. S0 content is refused;
 // S1 content is indexed for FTS5 but never vectorized.
 func (s *LongTermStore) UpsertEntry(ctx context.Context, e Entry) (Entry, error) {
+	docVec, trigVec := s.precomputeEntryVectors(ctx, e)
+	return s.upsertEntryWithVecs(ctx, e, docVec, trigVec)
+}
+
+func (s *LongTermStore) upsertEntryWithVecs(ctx context.Context, e Entry, docVec, trigVec precomputedVec) (Entry, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Entry{}, err
 	}
 	defer tx.Rollback()
-	e, err = s.upsertEntryTx(ctx, tx, e)
+	e, err = s.upsertEntryTx(ctx, tx, e, docVec, trigVec)
 	if err != nil {
 		return Entry{}, err
 	}
 	return e, tx.Commit()
 }
 
-func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) (Entry, error) {
+func (s *LongTermStore) precomputeEntryVectors(ctx context.Context, e Entry) (docVec, trigVec precomputedVec) {
+	if s == nil || s.embedder == nil || strings.TrimSpace(e.Content) == "" || !ValidSubject(e.Subject) {
+		return precomputedVec{}, precomputedVec{}
+	}
+	if security.ClassifySensitivity(e.Content) == security.SensitivityS0 {
+		return precomputedVec{}, precomputedVec{}
+	}
+	if NormalizeVisibility(e.Visibility) == VisibilityPrivate {
+		return precomputedVec{}, precomputedVec{}
+	}
+	if security.ClassifySensitivity(e.Content) == security.SensitivityS2 &&
+		security.ClassifySensitivity(e.AttrKey) == security.SensitivityS2 {
+		docVec = s.precomputeEmbed(ctx, e.AttrKey+" "+e.Content)
+	}
+	if len(e.Triggers) > 0 {
+		triggerText := strings.Join(e.Triggers, " ")
+		if security.ClassifySensitivity(triggerText) == security.SensitivityS2 {
+			trigVec = s.precomputeEmbed(ctx, triggerText)
+		}
+	}
+	return docVec, trigVec
+}
+
+func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry, docVec, trigVec precomputedVec) (Entry, error) {
 	if strings.TrimSpace(e.Content) == "" {
 		return Entry{}, errors.New("memory: entry content must not be empty")
 	}
@@ -183,17 +211,12 @@ func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) 
 		return Entry{}, err
 	}
 	// Privacy boundary: private entries and S0/S1 content are never vectorized.
-	embedText := e.AttrKey + " " + e.Content
-	if s.embedder != nil && e.Visibility != VisibilityPrivate &&
-		security.ClassifySensitivity(e.Content) == security.SensitivityS2 &&
-		security.ClassifySensitivity(e.AttrKey) == security.SensitivityS2 {
-		if vec, verr := s.embedder.EmbedInt8(ctx, embedText); verr == nil && len(vec) > 0 {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				e.EntryID, s.embedder.ModelTag(), len(vec), vec, now); err != nil {
-				return Entry{}, err
-			}
+	if e.Visibility != VisibilityPrivate && len(docVec.vec) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			e.EntryID, docVec.tag, len(docVec.vec), docVec.vec, now); err != nil {
+			return Entry{}, err
 		}
 	} else if e.Visibility == VisibilityPrivate {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id IN (?, ?)`, e.EntryID, triggerVectorDocID(e.EntryID)); err != nil {
@@ -202,17 +225,12 @@ func (s *LongTermStore) upsertEntryTx(ctx context.Context, tx *sql.Tx, e Entry) 
 	}
 	// Trigger phrases get their own vector so MatchTriggers can prefilter
 	// against the message without embedding the whole entry.
-	if s.embedder != nil && e.Visibility != VisibilityPrivate && len(e.Triggers) > 0 {
-		triggerText := strings.Join(e.Triggers, " ")
-		if security.ClassifySensitivity(triggerText) == security.SensitivityS2 {
-			if vec, verr := s.embedder.EmbedInt8(ctx, triggerText); verr == nil && len(vec) > 0 {
-				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-					 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-					triggerVectorDocID(e.EntryID), s.embedder.ModelTag(), len(vec), vec, now); err != nil {
-					return Entry{}, err
-				}
-			}
+	if e.Visibility != VisibilityPrivate && len(trigVec.vec) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			triggerVectorDocID(e.EntryID), trigVec.tag, len(trigVec.vec), trigVec.vec, now); err != nil {
+			return Entry{}, err
 		}
 	}
 	return e, nil
@@ -406,61 +424,59 @@ func (s *LongTermStore) AppendEntryToVaultCAS(ctx context.Context, v *Vault, e E
 	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return Entry{}, errors.New("memory: refusing symlink curated vault path")
 	}
+	// Precompute embeddings before acquiring the vault lock so lockRoot is
+	// never held across HTTP embedding calls, then keep file write + DB upsert
+	// serialized under the same lock against SyncEntriesFromVault.
+	docVec, trigVec := s.precomputeEntryVectors(ctx, e)
 	release, err := lockRoot(v.Root())
 	if err != nil {
 		return Entry{}, err
 	}
-	lineNo, writeErr := func() (int, error) {
-		defer release()
-		existing, rerr := os.ReadFile(path)
-		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return 0, rerr
-		}
-		if expectedFileSHA256 != "" && rerr == nil && sha256Hex(existing) != expectedFileSHA256 {
-			conflict := strings.TrimSuffix(path, ".md") + ".conflict-" + v.now().UTC().Format("20060102T150405Z") + ".md"
-			_ = util.WriteFileAtomic(conflict, []byte(FormatEntryLine(e)+"\n"), 0o600)
-			return 0, ErrVaultConflict
-		}
+	defer release()
+	existing, rerr := os.ReadFile(path)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return Entry{}, rerr
+	}
+	if expectedFileSHA256 != "" && rerr == nil && sha256Hex(existing) != expectedFileSHA256 {
+		conflict := strings.TrimSuffix(path, ".md") + ".conflict-" + v.now().UTC().Format("20060102T150405Z") + ".md"
+		_ = util.WriteFileAtomic(conflict, []byte(FormatEntryLine(e)+"\n"), 0o600)
+		return Entry{}, ErrVaultConflict
+	}
 
-		body := string(existing)
-		lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
-		if body == "" {
-			lines = nil
-		}
-		rendered := FormatEntryLine(e)
-		ln := 0
-		if e.AttrKey != "" {
-			for i, line := range lines {
-				parsed, ok := ParseEntryLine(line)
-				if !ok || parsed.Status != EntryStatusActive {
-					continue
-				}
-				if parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey {
-					lines[i] = rendered
-					ln = i + 1
-					break
-				}
+	body := string(existing)
+	lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
+	if body == "" {
+		lines = nil
+	}
+	rendered := FormatEntryLine(e)
+	ln := 0
+	if e.AttrKey != "" {
+		for i, line := range lines {
+			parsed, ok := ParseEntryLine(line)
+			if !ok || parsed.Status != EntryStatusActive {
+				continue
+			}
+			if parsed.Subject == e.Subject && parsed.AttrKey == e.AttrKey {
+				lines[i] = rendered
+				ln = i + 1
+				break
 			}
 		}
-		if ln == 0 {
-			lines = append(lines, rendered)
-			ln = len(lines)
-		}
-		next := strings.Join(lines, "\n") + "\n"
-		if err := util.WriteFileAtomic(path, []byte(next), 0o600); err != nil {
-			return 0, err
-		}
-		return ln, nil
-	}()
-	if writeErr != nil {
-		return Entry{}, writeErr
+	}
+	if ln == 0 {
+		lines = append(lines, rendered)
+		ln = len(lines)
+	}
+	next := strings.Join(lines, "\n") + "\n"
+	if err := util.WriteFileAtomic(path, []byte(next), 0o600); err != nil {
+		return Entry{}, err
 	}
 
 	if rel, rerr := filepath.Rel(v.Root(), path); rerr == nil {
 		e.File = filepath.ToSlash(rel)
 	}
-	e.LineNo = lineNo
-	return s.UpsertEntry(ctx, e)
+	e.LineNo = ln
+	return s.upsertEntryWithVecs(ctx, e, docVec, trigVec)
 }
 
 // SyncEntriesFromVault re-indexes the curated files. A line whose hash differs
@@ -473,6 +489,11 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 	if err := v.EnsureScaffold(); err != nil {
 		return 0, err
 	}
+	release, err := lockRoot(v.Root())
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	files, err := v.CuratedFiles()
 	if err != nil {
 		return 0, err
@@ -549,23 +570,33 @@ func (s *LongTermStore) SyncEntriesFromVault(ctx context.Context, v *Vault) (int
 			break
 		}
 	}
-	now := s.now().Unix()
-	for _, id := range retireIDs {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE memory_entries SET status = 'superseded', valid_to = ?, updated_at = ? WHERE entry_id = ?`,
-			now, now, id); err != nil {
+	if len(retireIDs) > 0 {
+		now := s.now().Unix()
+		tx, terr := s.db.BeginTx(ctx, nil)
+		if terr != nil {
+			return changed, terr
+		}
+		defer tx.Rollback()
+		for _, id := range retireIDs {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE memory_entries SET status = 'superseded', valid_to = ?, updated_at = ? WHERE entry_id = ?`,
+				now, now, id); err != nil {
+				return changed, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id); err != nil {
+				return changed, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id); err != nil {
+				return changed, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(id)); err != nil {
+				return changed, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
 			return changed, err
 		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE doc_id = ?`, id); err != nil {
-			return changed, err
-		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, id); err != nil {
-			return changed, err
-		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_vectors WHERE doc_id = ?`, triggerVectorDocID(id)); err != nil {
-			return changed, err
-		}
-		changed++
+		changed += len(retireIDs)
 	}
 	return changed, nil
 }

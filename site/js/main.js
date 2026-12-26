@@ -326,6 +326,20 @@ for (const tab of installTabs) tab.addEventListener('click', () => setInstall(ta
 wireTabKeys(installTabs, setInstall)
 if (installTabs.length) markTabs(installTabs, installTabs.find((t) => t.classList.contains('active')) || installTabs[0])
 
+/* ── hero install: pick the command for this platform ──────────────────── */
+// The install section has explicit tabs; the hero has one pill, so it picks
+// the Windows PowerShell command on Windows and keeps the Unix one elsewhere.
+
+const heroPill = $('hero-install')
+const heroCmd = $('hero-command')
+const heroPrompt = $('hero-prompt')
+if (heroPill && heroCmd) {
+  const isWindows = /win/i.test(navigator.platform || navigator.userAgent || '')
+  const cmd = isWindows ? heroPill.dataset.cmdWin : heroPill.dataset.cmdUnix
+  if (cmd) heroCmd.textContent = cmd
+  if (heroPrompt && isWindows && heroPill.dataset.promptWin) heroPrompt.textContent = heroPill.dataset.promptWin
+}
+
 /* ── pointer tilt ──────────────────────────────────────────────────────── */
 // A few degrees, only for fine pointers: enough that the diagrams feel like
 // objects on the page, not enough to smear the type.
@@ -425,6 +439,16 @@ for (const tab of viewTabs) tab.addEventListener('click', () => setView(tab.data
 wireTabKeys(viewTabs, (tab) => setView(tab.dataset.view))
 if (viewTabs.length) markTabs(viewTabs, viewTabs.find((t) => t.classList.contains('on')) || viewTabs[0])
 
+// The hero's demo link jumps to #product; select the terminal tab and start
+// the recording so the visitor lands on the thing that was promised.
+for (const link of document.querySelectorAll('[data-demo-play]')) {
+  link.addEventListener('click', () => {
+    setView('term')
+    const video = document.querySelector('#view-term video')
+    if (video) video.play().catch(() => { /* autoplay may be blocked; controls remain */ })
+  })
+}
+
 /* ── toast ─────────────────────────────────────────────────────────────── */
 // Only the palette needs it: a copy action otherwise gives no feedback at all.
 
@@ -468,7 +492,7 @@ const COMMANDS = [
   { kind: 'sec', label: { zh: '路线图', en: 'Roadmap' }, hint: { zh: '08 · 飞行计划', en: '08 · flight plan' }, kv: 'roadmap 版本 计划 release version', go: '#roadmap' },
   { kind: 'sec', label: { zh: '许可', en: 'Licensing' }, hint: { zh: '09 · 开源，但不假装免费', en: '09 · open source, not pretend-free' }, kv: 'license 价格 授权 商业 agpl 收费 purchase pricing commercial', go: '#license' },
   { kind: 'sec', label: { zh: '常见问题', en: 'FAQ' }, hint: { zh: '10 · 你可能想问的', en: '10 · things you might ask' }, kv: 'faq 问答 问题 gpu 平台 platform questions', go: '#faq' },
-  { kind: 'sec', label: { zh: '安装', en: 'Install' }, hint: { zh: '11 · 三条命令入轨', en: '11 · three commands to orbit' }, kv: 'install 下载 download 开始 上手 setup', go: '#install' },
+  { kind: 'sec', label: { zh: '安装', en: 'Install' }, hint: { zh: '11 · 四条命令入轨', en: '11 · four commands to orbit' }, kv: 'install 下载 download 开始 上手 setup', go: '#install' },
   { kind: 'act', label: { zh: '复制安装命令', en: 'Copy install command' }, hint: { zh: 'curl … install.sh | sh', en: 'curl … install.sh | sh' }, kv: 'copy 复制 curl shell unix', copy: INSTALL_SH },
   { kind: 'act', label: { zh: '复制 Homebrew 命令', en: 'Copy Homebrew command' }, hint: { zh: 'brew tap … && brew install', en: 'brew tap … && brew install' }, kv: 'brew homebrew copy 复制 macos', copy: 'brew tap Xustalis/openpanda && brew install openpanda' },
   { kind: 'link', label: { zh: 'GitHub 仓库', en: 'GitHub repository' }, hint: { zh: 'github.com/Xustalis/OpenPanda', en: 'github.com/Xustalis/OpenPanda' }, kv: 'github repo star 源码 收藏 source', url: REPO },

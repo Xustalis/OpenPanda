@@ -433,7 +433,11 @@ var openInFileManager = func(dir string) error {
 	default:
 		cmd = exec.Command("xdg-open", dir)
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // mkdir serves POST /api/fs/mkdir — "create this folder" from the working
@@ -450,6 +454,10 @@ var openInFileManager = func(dir string) error {
 // directory is a 404 rather than a silent no-op, because the console shows
 // the failure instead of a menu that appears to work.
 func (h *handler) revealPath(w http.ResponseWriter, r *http.Request) {
+	if !callerIsLocal(r) {
+		writeErr(w, http.StatusForbidden, errors.New("file manager can only be opened from this machine"))
+		return
+	}
 	var req struct {
 		Path string `json:"path"`
 	}

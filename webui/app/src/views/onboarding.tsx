@@ -25,12 +25,13 @@ import { GuideTour, type TourPhase } from './onboarding-guide'
 
 // First-run onboarding: `panda web` boots zero-config — the panel is fully
 // reachable but chat cannot answer until a model is set up, and the TUI
-// additionally walks language → terms → approval before the first prompt.
-// The browser includes a tour over the live console between consent and
-// approvals. Both entry points share the saved onboarding configuration.
+// additionally walks language → terms → model before the first prompt.
+// The browser ends with a tour over the live console once the blocking
+// configuration is done. Both entry points share the saved onboarding
+// configuration.
 
-type Step = 'language' | 'terms' | 'guide' | 'approval' | 'model'
-const STEPS: Step[] = ['language', 'terms', 'guide', 'approval', 'model']
+type Step = 'language' | 'terms' | 'model' | 'approval' | 'guide'
+const STEPS: Step[] = ['language', 'terms', 'model', 'approval', 'guide']
 
 /** First-run gate rendered at the top of the main pane. Fresh installs
  *  (no answer recorded yet) get the full wizard immediately; a recorded
@@ -47,6 +48,7 @@ type TourControls = {
 export function useOnboardingState(enabled: boolean) {
   const token = enabled ? currentToken() : ''
   const [state, setState] = useState<OnboardingState | null>(null)
+  const [checking, setChecking] = useState(true)
   const revision = useRef(0)
   const acceptSnapshot = useCallback((result: OnboardingState) => {
     if (!token || token !== currentToken()) return
@@ -56,8 +58,12 @@ export function useOnboardingState(enabled: boolean) {
   }, [token])
   useEffect(() => {
     setState(null)
+    setChecking(true)
     if (!token) return
     let alive = true
+    // Don't briefly open a partner thread before setup. A slow or unavailable
+    // status endpoint must still leave the existing console accessible.
+    const fallback = setTimeout(() => setChecking(false), 1500)
     async function check() {
       const mine = ++revision.current
       try {
@@ -65,16 +71,22 @@ export function useOnboardingState(enabled: boolean) {
         if (alive && mine === revision.current) setState(result)
       } catch {
         // Keep the last successful state if a background refresh fails.
+      } finally {
+        if (alive) {
+          clearTimeout(fallback)
+          setChecking(false)
+        }
       }
     }
     void check()
     const unsubscribe = onModelSaved(check)
     return () => {
       alive = false
+      clearTimeout(fallback)
       unsubscribe()
     }
   }, [token])
-  return [state, acceptSnapshot] as const
+  return [state, acceptSnapshot, checking && !state] as const
 }
 
 export function OnboardingBanner({ state, onState, onPhase }: {
@@ -181,10 +193,11 @@ export function ModelNotice({ state }: { state: OnboardingState | null }) {
   )
 }
 
-/** The first-run wizard, plus the terms-only pass. The model step lives at the
- *  end of the tour (a fresh install has no other place to land), but it is not
- *  a standalone destination: "already onboarded, still no model" is a settings
- *  job, and the rail's no-model card opens 设置 → 模型 instead of this modal. */
+/** The first-run wizard, plus the terms-only pass. The model step comes before
+ *  the tour because chat cannot answer without it; the tour ends the wizard so
+ *  a fresh install lands in a configured console. "Already onboarded, still
+ *  no model" is a settings job, and the rail's no-model card opens 设置 → 模型
+ *  instead of this modal. */
 function OnboardingWizard(props: {
   state: OnboardingState
   termsOnly: boolean
@@ -205,7 +218,7 @@ function OnboardingWizard(props: {
   const box = useRef<HTMLDivElement>(null)
   const touring = step === 'guide'
   useModalFocus(box, !touring)
-  const finishTour = useCallback(() => setStepIdx(STEPS.indexOf('approval')), [])
+  function finishTour() { void finish() }
 
   async function pickLanguage(l: Locale) {
     setLanguage(l)
@@ -262,7 +275,7 @@ function OnboardingWizard(props: {
     if (state) props.onDone(state)
   }
 
-  // The tour handles Escape itself so closing it continues to approvals.
+  // The tour handles Escape itself so closing it finishes the wizard.
   useEffect(() => {
     if (touring) return
     const on = (e: KeyboardEvent) => {
@@ -307,7 +320,7 @@ function OnboardingWizard(props: {
             busy={busy}
           />
         )}
-        {step === 'model' && <ModelStep onSaved={finish} />}
+        {step === 'model' && <ModelStep onSaved={() => setStepIdx(stepIdx + 1)} />}
 
         {error && <p class="gate-error">{error}</p>}
 
@@ -435,7 +448,7 @@ const EXAMPLES: Record<ApiType, { base: string; model: string }> = {
  *  full wire shape for "custom". Saving goes through POST /api/models,
  *  which activates the first entry automatically — exactly the zero-config
  *  path this wizard exists for. */
-function ModelStep(props: { onSaved(): void }) {
+export function ModelStep(props: { onSaved(): void; onSkip?: () => void; skipLabel?: string; requireConnection?: boolean }) {
   const [providers, setProviders] = useState<ProviderInfo[] | null>(null)
   const [provider, setProvider] = useState<ProviderInfo | null>(null)
   const [model, setModel] = useState('')
@@ -514,8 +527,11 @@ function ModelStep(props: { onSaved(): void }) {
       : model.trim() !== '' || provider.default_model !== '') &&
     (!needsKey || apiKey.trim() !== '')
 
+  const [testedRef, setTestedRef] = useState('')
+  const verified = testResult?.ok && testedRef === JSON.stringify(refPayload())
   async function test() {
     if (busy !== '' || !ready) return
+    setTestedRef(JSON.stringify(refPayload()))
     setBusy('test')
     setTestResult(null)
     try {
@@ -545,7 +561,7 @@ function ModelStep(props: { onSaved(): void }) {
 
   async function save(e: Event) {
     e.preventDefault()
-    if (!ready || busy !== '') return
+    if (!ready || busy !== '' || (props.requireConnection && !verified)) return
     setBusy('save')
     setError('')
     try {
@@ -563,7 +579,7 @@ function ModelStep(props: { onSaved(): void }) {
           : {}),
       })
       notifyModelSaved()
-      toast(t('onboarding.saved'), 'success')
+      if (!props.requireConnection) toast(t('onboarding.saved'), 'success')
       props.onSaved()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -577,9 +593,18 @@ function ModelStep(props: { onSaved(): void }) {
   if (!provider) {
     return (
       <>
-        <h2 class="modal-title">{t('onboarding.modelTitle')}</h2>
-        <p class="modal-msg">{t('onboarding.subtitle')}</p>
-        <p class="hint">{t('models.pickProvider')}</p>
+        {props.requireConnection ? (
+          <>
+            <h1>{t('onboarding.modelTitle')}</h1>
+            <p class="modal-msg">{t('models.pickProviderShort')}</p>
+          </>
+        ) : (
+          <>
+            <h2 class="modal-title">{t('onboarding.modelTitle')}</h2>
+            <p class="modal-msg">{t('onboarding.subtitle')}</p>
+            <p class="hint">{t('models.pickProvider')}</p>
+          </>
+        )}
         <div class="wizard-scroll">
           {(['global', 'cn'] as const).map(
             (r) =>
@@ -596,9 +621,11 @@ function ModelStep(props: { onSaved(): void }) {
           )}
         </div>
         <div class="modal-actions">
-          <button type="button" class="btn" onClick={props.onSaved}>
-            {t('onboarding.skip')}
-          </button>
+          {!props.requireConnection && (
+            <button type="button" class="btn" onClick={props.onSkip ?? props.onSaved}>
+              {props.skipLabel ?? t('onboarding.skip')}
+            </button>
+          )}
         </div>
       </>
     )
@@ -607,7 +634,9 @@ function ModelStep(props: { onSaved(): void }) {
   // Phase 2: only the fields the pick still needs.
   return (
     <form onSubmit={save}>
-      <h2 class="modal-title">{t('onboarding.modelTitle')}</h2>
+      {props.requireConnection
+        ? <h1>{t('onboarding.modelTitle')}</h1>
+        : <h2 class="modal-title">{t('onboarding.modelTitle')}</h2>}
       <div class="wizard-picked">
         <button class="btn small ghost" type="button" onClick={() => setProvider(null)}>
           ← {provider.label}
@@ -709,7 +738,10 @@ function ModelStep(props: { onSaved(): void }) {
             autocomplete="off"
             placeholder={provider.key_saved ? t('models.keyReuseHint') : 'sk-…'}
             value={apiKey}
-            onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
+            onInput={(e) => {
+              setApiKey((e.target as HTMLInputElement).value)
+              setTestResult(null)
+            }}
           />
           {provider.key_saved && <p class="hint">{t('models.keyReuseHelp')}</p>}
         </div>
@@ -739,14 +771,16 @@ function ModelStep(props: { onSaved(): void }) {
       {error && <p class="gate-error">{error}</p>}
 
       <div class="modal-actions">
-        <button type="button" class="btn" onClick={props.onSaved}>
-          {t('onboarding.skip')}
-        </button>
+        {!props.requireConnection && (
+          <button type="button" class="btn" onClick={props.onSkip ?? props.onSaved}>
+            {props.skipLabel ?? t('onboarding.skip')}
+          </button>
+        )}
         <button type="button" class="btn" disabled={busy !== '' || !ready} onClick={test}>
           {busy === 'test' ? t('settings.testing') : t('settings.test')}
         </button>
-        <button type="submit" class="btn primary" disabled={!ready || busy === 'save'}>
-          {busy === 'save' ? t('common.save') + '…' : t('onboarding.finish')}
+        <button type="submit" class="btn primary" disabled={!ready || busy !== '' || (props.requireConnection === true && !verified)}>
+          {busy === 'save' ? t('common.save') + '…' : t(props.requireConnection ? 'onboarding.next' : 'onboarding.finish')}
         </button>
       </div>
     </form>

@@ -4,7 +4,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 import type { OnboardingState } from '../api/client.ts'
-import { onboardingGate } from './onboarding.ts'
+import { interviewFollowUp, onboardingGate, setupRequired } from './onboarding.ts'
 
 const BASE: OnboardingState = {
   locale: '',
@@ -73,5 +73,37 @@ describe('onboardingGate', () => {
     )
     assert.equal(gate.needsWizard, false)
     assert.equal(gate.banner, 'none')
+  })
+})
+
+describe('setupRequired', () => {
+  it('shows the setup flow on a fresh install', () => {
+    assert.equal(setupRequired(state({})), true)
+  })
+
+  it('hides it once the flow was finished or skipped', () => {
+    assert.equal(setupRequired(state({ onboarded: true })), false)
+  })
+})
+
+describe('interviewFollowUp', () => {
+  const name = { kind: 'user_name', value: 'Lin' } as const
+  const task = { kind: 'routine', value: 'Weekly report' } as const
+  const style = { kind: 'preference', value: 'Conclusion first' } as const
+
+  it('lets a greeting or name lead to a concrete routine', () => {
+    assert.equal(interviewFollowUp('intro', []), 'routine')
+    assert.equal(interviewFollowUp('intro', [name]), 'routine')
+    assert.equal(interviewFollowUp('intro', [name, style]), 'routine')
+  })
+  it('never requires names or asks again for a disclosed topic', () => {
+    assert.equal(interviewFollowUp('intro', [task]), 'preference')
+    assert.equal(interviewFollowUp('intro', [style, task]), null)
+  })
+  it('ends after the optional answer even when nothing was extracted', () => {
+    for (const focus of ['routine', 'preference'] as const) {
+      assert.equal(interviewFollowUp(focus, []), null)
+      assert.equal(interviewFollowUp(focus, [name]), null)
+    }
   })
 })

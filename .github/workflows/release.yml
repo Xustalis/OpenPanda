@@ -9,11 +9,7 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  # Needed by the preflight job to read the Gate workflow's runs for this
-  # commit. Declaring `contents` alone would set everything else to none.
-  actions: read
+permissions: {}
 
 jobs:
   # A tag push and a main-branch push are two independent events with no
@@ -28,6 +24,8 @@ jobs:
   # nearly free: the release either waits for that run to finish green or
   # refuses to publish.
   preflight:
+    permissions:
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -75,6 +73,8 @@ jobs:
   # distributed.
   macos-app:
     needs: preflight
+    permissions:
+      contents: read
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -100,6 +100,7 @@ jobs:
       - name: Build the app bundle and dmg
         env:
           OPENPANDA_RELEASE_KEY: ${{ secrets.OPENPANDA_RELEASE_KEY }}
+          OPENPANDA_REQUIRE_RELEASE_KEY: "true"
           OPENPANDA_CODESIGN_IDENTITY: ${{ secrets.OPENPANDA_CODESIGN_IDENTITY }}
         run: make package-macos-app VERSION="${GITHUB_REF_NAME#v}"
 
@@ -132,6 +133,8 @@ jobs:
   # and the build log says SmartScreen will block it.
   windows-installer:
     needs: preflight
+    permissions:
+      contents: read
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -170,14 +173,15 @@ jobs:
           OPENPANDA_RELEASE_KEY: ${{ secrets.OPENPANDA_RELEASE_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = "$env:GITHUB_REF_NAME".TrimStart('v')
-          $ldflags = "-s -w -X github.com/Xustalis/OpenPanda/internal/version.Version=$ver -X github.com/Xustalis/OpenPanda/internal/version.Provenance=release"
-          if (-not [string]::IsNullOrWhiteSpace($env:OPENPANDA_RELEASE_KEY)) {
-            $pub = (go run ./scripts/sign-release -pub).Trim()
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pub)) { throw 'failed to derive ReleasePubKey from OPENPANDA_RELEASE_KEY' }
-            $ldflags = "$ldflags -X github.com/Xustalis/OpenPanda/internal/version.ReleasePubKey=$pub"
-            Write-Host "release key pinned: $($pub.Substring(0, [Math]::Min(32, $pub.Length)))..."
+          $ver = "$env:GITHUB_REF_NAME" -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($env:OPENPANDA_RELEASE_KEY)) {
+            throw 'OPENPANDA_RELEASE_KEY is required for release installer builds'
           }
+          $ldflags = "-s -w -X github.com/Xustalis/OpenPanda/internal/version.Version=$ver -X github.com/Xustalis/OpenPanda/internal/version.Provenance=release"
+          $pub = (go run ./scripts/sign-release -pub).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pub)) { throw 'failed to derive ReleasePubKey from OPENPANDA_RELEASE_KEY' }
+          $ldflags = "$ldflags -X github.com/Xustalis/OpenPanda/internal/version.ReleasePubKey=$pub"
+          Write-Host "release key pinned: $($pub.Substring(0, [Math]::Min(32, $pub.Length)))..."
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           go build -ldflags $ldflags -o "dist/panda-$ver-windows-amd64.exe" ./cmd/panda
           if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
@@ -187,7 +191,7 @@ jobs:
         env:
           OPENPANDA_WIN_CERT_PFX: ${{ secrets.OPENPANDA_WIN_CERT_PFX }}
           OPENPANDA_WIN_CERT_PASSWORD: ${{ secrets.OPENPANDA_WIN_CERT_PASSWORD }}
-        run: pwsh -File scripts/build-windows-installer.ps1 -Version "${{ github.ref_name }}" -Arch amd64
+        run: pwsh -File scripts/build-windows-installer.ps1 -Version "$env:GITHUB_REF_NAME" -Arch amd64
 
       - name: Upload the installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -198,6 +202,8 @@ jobs:
 
   release:
     needs: [preflight, macos-app, windows-installer]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -407,6 +413,7 @@ jobs:
           GH_TOKEN: ${{ env.HOMEBREW_TAP_TOKEN }}
         run: |
           work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
           gh repo clone Xustalis/homebrew-openpanda "$work/tap"
           mkdir -p "$work/tap/Formula"
           cp dist/openpanda.rb "$work/tap/Formula/openpanda.rb"
@@ -415,6 +422,6 @@ jobs:
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add Formula/openpanda.rb
           git diff --cached --quiet || git commit -m "openpanda ${GITHUB_REF_NAME}"
-          # gh repo clone leaves an unauthenticated https remote; push with the
-          # token embedded so git never prompts for credentials in CI.
-          git push "https://x-access-token:${GH_TOKEN}@github.com/Xustalis/homebrew-openpanda.git"
+          auth_header="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push "https://github.com/Xustalis/homebrew-openpanda.git" HEAD

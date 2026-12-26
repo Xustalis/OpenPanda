@@ -301,7 +301,9 @@ def _popen(*args, **kw) -> "subprocess.Popen":
     # Popen changes the kernel cwd but inherits the launcher's PWD. Some
     # CLIs use that variable to select the project for their file tools.
     if kw.get("cwd") and os.name == "posix":
-        kw["env"]["PWD"] = os.path.abspath(kw["cwd"])
+        env = dict(kw["env"]) if kw.get("env") is not None else os.environ.copy()
+        env["PWD"] = os.path.abspath(kw["cwd"])
+        kw["env"] = env
     proc = subprocess.Popen(*args, **kw)
     _LIVE_PROCS.add(proc)
     return proc
@@ -1171,12 +1173,30 @@ def run_stream(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, on_line=None, on_stderr=N
 
     finished = threading.Event()
     expired = threading.Event()
+    proc_lock = threading.Lock()
+    reaped = {"done": False}
+    deadline = time.monotonic() + timeout
+
+    def safe_kill():
+        with proc_lock:
+            if reaped["done"]:
+                return
+            kill_tree(proc)
+
+    def safe_wait(wait_timeout=None):
+        if wait_timeout is None:
+            rc = proc.wait()
+        else:
+            rc = proc.wait(timeout=wait_timeout)
+        with proc_lock:
+            reaped["done"] = True
+        return rc
 
     def watchdog():
         if finished.wait(timeout):
             return  # completed within the deadline
         expired.set()
-        kill_tree(proc)
+        safe_kill()
 
     threading.Thread(target=watchdog, daemon=True).start()
 
@@ -1195,7 +1215,7 @@ def run_stream(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, on_line=None, on_stderr=N
             if armed and quiet >= idle_timeout:
                 with idle_lock:
                     idle_state["fired"] = True
-                kill_tree(proc)
+                safe_kill()
                 return
 
     if idle_after is not None:
@@ -1213,7 +1233,7 @@ def run_stream(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, on_line=None, on_stderr=N
                 # The answer is in hand; the CLI simply does not exit (see the
                 # docstring). Kill the tree and stop reading, so the caller
                 # gets the run back now instead of at the watchdog.
-                kill_tree(proc)
+                safe_kill()
                 break
             if idle_after is not None:
                 with idle_lock:
@@ -1221,20 +1241,25 @@ def run_stream(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, on_line=None, on_stderr=N
                     idle_state["last"] = time.monotonic()
         if drain_exc:
             raise drain_exc[0]
-        proc.wait(timeout=timeout)
+        safe_wait(max(0.1, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        kill_tree(proc)
-        proc.wait()
+        safe_kill()
+        safe_wait()
         timed_out = True
     except Exception:
-        kill_tree(proc)
-        proc.wait()
+        safe_kill()
+        safe_wait()
         raise
     finally:
         finished.set()
+        try:
+            stdout.close()
+        except Exception:
+            pass
+        _LIVE_PROCS.discard(proc)
         t.join(timeout=2)
     if expired.is_set():
-        proc.wait()
+        safe_wait()
         timed_out = True
     return proc.returncode, "".join(err_chunks), timed_out
 
@@ -1537,9 +1562,11 @@ class TurnDeadline:
         self._proc = proc
         self._timer = None
         self._gen = 0
+        self.expired = False
 
     def start(self, seconds):
         self.cancel()
+        self.expired = False
         self._gen += 1
         gen = self._gen
         self._timer = threading.Timer(seconds, self._fire, args=(gen,))
@@ -1557,6 +1584,7 @@ class TurnDeadline:
     def _fire(self, gen):
         if gen != self._gen:
             return
+        self.expired = True
         kill_tree(self._proc)
 
 
@@ -1578,4 +1606,16 @@ def selected_model(native=""):
     """
     if native or os.environ.get("OPENPANDA_INJECTED_MODEL") == "1":
         return native
-    return next(iter(json.loads(os.environ.get("OPENPANDA_AGENT_MODELS", "[]"))), "")
+    raw = os.environ.get("OPENPANDA_AGENT_MODELS", "").strip()
+    if not raw:
+        return ""
+    try:
+        models = json.loads(raw)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(models, list):
+        return ""
+    for m in models:
+        if isinstance(m, str) and m.strip():
+            return m.strip()
+    return ""

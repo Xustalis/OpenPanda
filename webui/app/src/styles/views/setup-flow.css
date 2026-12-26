@@ -1,0 +1,225 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* Use the shell's own surface and theme through the entire first run. */
+.setup-flow {
+  height: 100dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: max(24px, env(safe-area-inset-top)) clamp(16px, 3vw, 48px)
+    max(24px, env(safe-area-inset-bottom));
+  background: var(--bg);
+  color: var(--text);
+}
+.setup-panel {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: min(100%, 680px);
+  margin: auto;
+}
+.setup-flow h1 {
+  margin: 0;
+  font: 550 clamp(23px, 3vw, 29px)/1.35 var(--font-ui);
+  letter-spacing: -.025em;
+  text-wrap: balance;
+}
+.setup-flow .gate-error, .setup-model .test-result { overflow-wrap: anywhere; }
+.setup-flow .btn { white-space: normal; }
+
+/* Only the first visit draws the actual mark. The streaks end at its centre. */
+.setup-language { text-align: center; padding-bottom: 7dvh; }
+.setup-logo {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  margin: auto;
+}
+.setup-logo .panda-mark { width: 100%; height: 100%; }
+.setup-meteors { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .setup-meteors { display: block; pointer-events: none; }
+  .setup-meteors i {
+    position: absolute;
+    top: 50%;
+    right: 50%;
+    width: clamp(68px, 16vw, 200px);
+    height: 2px;
+    background: linear-gradient(90deg, transparent, var(--brand));
+    transform-origin: right center;
+    animation: setup-streak .64s cubic-bezier(.35,0,.5,1) both;
+    --angle: 29deg;
+  }
+  .setup-meteors i::after {
+    content: '';
+    position: absolute;
+    top: -1px;
+    right: -2px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--brand);
+    box-shadow: 0 0 10px var(--brand);
+  }
+  .setup-meteors i:nth-child(2) { --angle: 158deg; animation-delay: .07s; }
+  .setup-meteors i:nth-child(3) { --angle: -47deg; animation-delay: .12s; }
+  .setup-flow:not(.visited) .setup-logo { animation: setup-rise 1.35s both; }
+  .setup-flow:not(.visited) .setup-logo ellipse { animation: setup-trace .6s .46s both; }
+  .setup-flow:not(.visited) .setup-logo path {
+    stroke: var(--brand-star);
+    stroke-width: .8;
+    animation: setup-trace .52s .53s both, setup-fill .4s .77s backwards;
+  }
+  .setup-flow:not(.visited) .setup-logo circle { animation: setup-fill .3s .86s backwards; }
+  .setup-flow:not(.visited) .setup-choices { animation: setup-reveal .38s .94s backwards; }
+}
+@keyframes setup-streak {
+  from { opacity: 0; transform: rotate(var(--angle)) translateX(-36vw) scaleX(.2); }
+  28% { opacity: .85; }
+  78% { opacity: 1; transform: rotate(var(--angle)) translateX(0) scaleX(.8); }
+  to { opacity: 0; transform: rotate(var(--angle)) scaleX(0); }
+}
+@keyframes setup-rise {
+  0%, 62% { transform: translateY(80px) scale(1.32); }
+  100% { transform: none; }
+}
+/* Both the orbit and the four-point star fit a 132-unit stroke on the 64px grid. */
+@keyframes setup-trace {
+  from { opacity: 0; stroke-dasharray: 0 132; }
+  5% { opacity: 1; }
+  99% { stroke-dasharray: 132 0; }
+}
+@keyframes setup-fill { from { fill-opacity: 0; } }
+@keyframes setup-reveal {
+  from { opacity: 0; transform: translateY(5px); visibility: hidden; }
+}
+
+.setup-name { font-size: 31px; font-weight: 630; letter-spacing: -.04em; line-height: 1.2; }
+.setup-name b { color: var(--brand); font-weight: inherit; }
+.setup-language h1 {
+  margin: 40px 0 16px;
+  font-size: 15px;
+  font-weight: 450;
+  letter-spacing: normal;
+  color: var(--text-secondary);
+}
+.setup-language-stars { display: flex; justify-content: center; gap: 6px; }
+.setup-language-star {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px;
+  min-height: 44px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-lg);
+  font-weight: 500;
+}
+.setup-language-star > [aria-hidden] { color: var(--text-tertiary); }
+.setup-language-star:hover:not(:disabled) { background: var(--bg-hover); }
+
+.setup-terms { display: grid; gap: 20px; }
+.setup-terms .wizard-terms { background: var(--bg); max-height: min(54dvh, 520px); }
+.setup-actions { display: flex; justify-content: flex-end; }
+.setup-model .modal-msg { margin: 8px 0 20px; color: var(--text-secondary); }
+.setup-model .wizard-picked { margin: 12px 0 18px; }
+.setup-model .modal-actions:empty { display: none; }
+.setup-model .wizard-scroll { max-height: min(54dvh, 520px); padding: 4px; }
+.setup-model .wizard-scroll > div + div { margin-top: 18px; }
+.setup-model .segmented, .setup-model .modal-actions { flex-wrap: wrap; }
+.setup-model .field-row > :first-child { min-width: 0; }
+.setup-model .provider-body { max-width: 100%; }
+.setup-model .provider-name { overflow-wrap: anywhere; }
+.setup-skip { align-self: flex-end; margin-top: -12px; }
+
+/* Share the width, input surface and focus feedback of a new conversation. */
+.setup-flow.is-interview .setup-panel { width: 100%; }
+/* Keep the user's message still while suggestions arrive below it. */
+.setup-flow.is-interview .setup-panel:has(.setup-bubble) {
+  margin-top: clamp(0px, 50dvh - 244px, 180px);
+}
+.setup-interview.new-chat-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: min(100%, var(--composer-measure));
+  margin: auto;
+  padding-block: 8px 8dvh;
+  overflow: visible;
+}
+.setup-hello { overflow-wrap: anywhere; text-align: center; margin-bottom: 10px; }
+.setup-hello .panda-mark { width: 52px; height: 52px; margin-bottom: 10px; }
+.setup-compose .composer-input {
+  display: block;
+  resize: none;
+  font-size: 16px;
+  field-sizing: content;
+}
+.setup-compose .composer-actions { justify-content: flex-end; padding: 4px 0; }
+.setup-compose .composer-actions .btn.primary {
+  width: 35px;
+  height: 35px;
+  padding: 0;
+  border-radius: 50%;
+}
+.setup-bubble {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 10px 16px;
+  border-radius: 18px;
+  background: var(--bg-chrome);
+  white-space: pre-wrap;
+}
+.setup-reply { display: flex; align-items: center; gap: 10px; }
+.setup-reply .panda-mark { flex: none; width: 28px; height: 28px; }
+.setup-bubble, .setup-reply { overflow-wrap: anywhere; font-size: 16px; line-height: 1.6; }
+.setup-proposals { border-block: 1px solid var(--border-soft); }
+.setup-proposal {
+  display: grid;
+  grid-template-columns: minmax(84px, 21%) minmax(0, 1fr) 36px;
+  gap: 6px;
+  align-items: center;
+  padding-block: 7px;
+}
+.setup-proposal + .setup-proposal { border-top: 1px solid var(--border-soft); }
+.setup-proposal label, .setup-interview small {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+.setup-proposal input, .setup-proposal button {
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+  padding: 8px;
+  min-width: 0;
+}
+.setup-proposal input:is(:hover, :focus) { border-color: var(--border); }
+.setup-proposal button { display: grid; place-items: center; color: var(--text-tertiary); }
+.setup-proposal button:hover { background: var(--bg-hover); color: var(--danger); }
+.setup-saved { color: var(--good); }
+.setup-decisions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; }
+.setup-decisions .btn { min-height: 36px; }
+.setup-decisions .setup-leave:not(:only-child) { margin-right: auto; }
+
+@media (max-width: 640px) {
+  .setup-language { padding: 0; }
+  .setup-language h1 { margin-top: 24px; }
+  .setup-language-stars { flex-direction: column; width: min(280px, 100%); margin: auto; }
+  .setup-language-star { justify-content: flex-start; gap: 12px; min-height: 48px; }
+  .setup-model .provider-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .setup-model .provider-card { min-width: 0; }
+  .setup-model .field-row { flex-wrap: wrap; }
+  .setup-model .segmented { max-width: 100%; }
+  .setup-model .seg { white-space: normal; overflow-wrap: anywhere; }
+  .setup-model .input, .setup-proposal input { font-size: 16px; }
+  .setup-decisions { flex-direction: column-reverse; align-items: stretch; }
+  .setup-decisions .setup-leave:not(:only-child) { margin-right: 0; }
+}

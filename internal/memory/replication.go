@@ -77,6 +77,31 @@ type SyncTombstone struct {
 
 // SyncPullRequest asks the primary Brain for all memory, cognitive state,
 // deletion receipts, tombstones, and Open Vault diffs past the requester's cursor.
+// SyncStateCursors tracks per-table (Since, PK) continuation watermarks across
+// paginated cognitive-state replication pulls so same-timestamp rows never loop
+// and cross-table timestamp skew never skips rows.
+type SyncStateCursors struct {
+	IntentSince       int64  `json:"intent_since,omitempty"`
+	IntentID          string `json:"intent_id,omitempty"`
+	TwinSince         int64  `json:"twin_since,omitempty"`
+	TwinAspect        string `json:"twin_aspect,omitempty"`
+	TwinKey           string `json:"twin_key,omitempty"`
+	InnerLifeSince    int64  `json:"innerlife_since,omitempty"`
+	InnerLifeEmotion  string `json:"innerlife_emotion,omitempty"`
+	PersonSince       int64  `json:"person_since,omitempty"`
+	PersonID          string `json:"person_id,omitempty"`
+	ConflictSince     int64  `json:"conflict_since,omitempty"`
+	ConflictID        string `json:"conflict_id,omitempty"`
+	DecisionSince     int64  `json:"decision_since,omitempty"`
+	DecisionDimension string `json:"decision_dimension,omitempty"`
+	PolicySince       int64  `json:"policy_since,omitempty"`
+	PolicyKey         string `json:"policy_key,omitempty"`
+	GrantSince        int64  `json:"grant_since,omitempty"`
+	GrantID           string `json:"grant_id,omitempty"`
+	CommitmentSince   int64  `json:"commitment_since,omitempty"`
+	CommitmentID      string `json:"commitment_id,omitempty"`
+}
+
 type SyncPullRequest struct {
 	RequesterNode      string            `json:"requester_node"`
 	RequesterEpoch     int64             `json:"requester_epoch"`
@@ -88,6 +113,7 @@ type SyncPullRequest struct {
 	EpisodesSince      int64             `json:"episodes_since"`
 	AfterEpisodeID     string            `json:"after_episode_id,omitempty"`
 	StateSince         int64             `json:"state_since"`
+	StateCursors       *SyncStateCursors `json:"state_cursors,omitempty"`
 	TombstonesSince    int64             `json:"tombstones_since"`
 	AfterTombstoneKind string            `json:"after_tombstone_kind,omitempty"`
 	AfterTombstoneID   string            `json:"after_tombstone_id,omitempty"`
@@ -243,38 +269,40 @@ type SyncPushBundle struct {
 	NextDeletionID         string                  `json:"next_deletion_id,omitempty"`
 	NextTombstoneKind      string                  `json:"next_tombstone_kind,omitempty"`
 	NextTombstoneID        string                  `json:"next_tombstone_id,omitempty"`
+	NextStateCursors       *SyncStateCursors       `json:"next_state_cursors,omitempty"`
 	HasMore                bool                    `json:"has_more,omitempty"`
 	AckedOutboxKeys        []string                `json:"acked_outbox_keys,omitempty"`
 }
 
 // SyncApplyResult summarizes one applied replication bundle on a replica.
 type SyncApplyResult struct {
-	PeerKey           string   `json:"peer_key"`
-	PeerName          string   `json:"peer_name,omitempty"`
-	Transport         string   `json:"transport,omitempty"`
-	EventsApplied     int      `json:"events_applied"`
-	FactsApplied      int      `json:"facts_applied"`
-	EpisodesApplied   int      `json:"episodes_applied"`
-	StateRowsApplied  int      `json:"state_rows_applied"`
-	DeletionsApplied  int      `json:"deletions_applied"`
-	TombstonesApplied int      `json:"tombstones_applied"`
-	VaultFilesApplied int      `json:"vault_files_applied"`
-	VaultFilesDeleted int      `json:"vault_files_deleted"`
-	VaultConflicts    []string `json:"vault_conflicts,omitempty"`
-	OrphanArchived    bool     `json:"orphan_archived,omitempty"`
-	OrphanID          string   `json:"orphan_id,omitempty"`
-	LocalHeadSeq      int64    `json:"local_head_seq"`
-	LocalHeadHash     string   `json:"local_head_hash,omitempty"`
-	PrimaryHeadSeq    int64    `json:"primary_head_seq"`
-	Lag               int64    `json:"lag"`
-	HasMore           bool     `json:"has_more"`
-	NextVaultCursor   string   `json:"next_vault_cursor,omitempty"`
-	NextFactID        string   `json:"next_fact_id,omitempty"`
-	NextEpisodeID     string   `json:"next_episode_id,omitempty"`
-	NextDeletionID    string   `json:"next_deletion_id,omitempty"`
-	NextTombstoneKind string   `json:"next_tombstone_kind,omitempty"`
-	NextTombstoneID   string   `json:"next_tombstone_id,omitempty"`
-	AckedOutboxKeys   []string `json:"acked_outbox_keys,omitempty"`
+	PeerKey           string            `json:"peer_key"`
+	PeerName          string            `json:"peer_name,omitempty"`
+	Transport         string            `json:"transport,omitempty"`
+	EventsApplied     int               `json:"events_applied"`
+	FactsApplied      int               `json:"facts_applied"`
+	EpisodesApplied   int               `json:"episodes_applied"`
+	StateRowsApplied  int               `json:"state_rows_applied"`
+	DeletionsApplied  int               `json:"deletions_applied"`
+	TombstonesApplied int               `json:"tombstones_applied"`
+	VaultFilesApplied int               `json:"vault_files_applied"`
+	VaultFilesDeleted int               `json:"vault_files_deleted"`
+	VaultConflicts    []string          `json:"vault_conflicts,omitempty"`
+	OrphanArchived    bool              `json:"orphan_archived,omitempty"`
+	OrphanID          string            `json:"orphan_id,omitempty"`
+	LocalHeadSeq      int64             `json:"local_head_seq"`
+	LocalHeadHash     string            `json:"local_head_hash,omitempty"`
+	PrimaryHeadSeq    int64             `json:"primary_head_seq"`
+	Lag               int64             `json:"lag"`
+	HasMore           bool              `json:"has_more"`
+	NextVaultCursor   string            `json:"next_vault_cursor,omitempty"`
+	NextFactID        string            `json:"next_fact_id,omitempty"`
+	NextEpisodeID     string            `json:"next_episode_id,omitempty"`
+	NextDeletionID    string            `json:"next_deletion_id,omitempty"`
+	NextTombstoneKind string            `json:"next_tombstone_kind,omitempty"`
+	NextTombstoneID   string            `json:"next_tombstone_id,omitempty"`
+	NextStateCursors  *SyncStateCursors `json:"next_state_cursors,omitempty"`
+	AckedOutboxKeys   []string          `json:"acked_outbox_keys,omitempty"`
 }
 
 // SyncCursorRecord persists per-peer incremental replication state in SQLite.
@@ -623,8 +651,8 @@ func (r *Replicator) ServePull(ctx context.Context, localLease SyncLeaseInfo, re
 	}
 	_ = epRows.Close()
 
-	// 6. Cognitive & governance state tables (>= StateSince).
-	if err := r.collectCognitiveState(ctx, req.StateSince, &bundle); err != nil {
+	// 6. Cognitive & governance state tables with keyset tie-breaker pagination.
+	if err := r.collectCognitiveStatePaged(ctx, req.StateSince, req.StateCursors, &bundle); err != nil {
 		return SyncPushBundle{}, err
 	}
 
@@ -857,10 +885,29 @@ func jsonValueContainsS0(v any) bool {
 }
 
 func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *SyncPushBundle) error {
+	return r.collectCognitiveStatePaged(ctx, since, nil, b)
+}
+
+func (r *Replicator) collectCognitiveStatePaged(ctx context.Context, since int64, cur *SyncStateCursors, b *SyncPushBundle) error {
+	var base SyncStateCursors
+	if cur != nil {
+		base = *cur
+	}
+	next := SyncStateCursors{
+		IntentSince: since, TwinSince: since, InnerLifeSince: since,
+		PersonSince: since, ConflictSince: since, DecisionSince: since,
+		PolicySince: since, GrantSince: since, CommitmentSince: since,
+	}
+	if cur != nil {
+		next = *cur
+	}
+	truncated := false
+
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT intent_id, kind, origin, horizon, title, north_star_md, done_criteria, owner, current_phase, key_bottleneck,
 		        opportunity_patterns, domain_safety, salience, stagnation_days, next_review_at, status, linked_goal_id, created_at, updated_at
-		 FROM intents WHERE updated_at >= ? ORDER BY updated_at ASC, intent_id ASC LIMIT 201`, since)
+		 FROM intents WHERE (updated_at > ? OR (updated_at = ? AND intent_id > ?))
+		 ORDER BY updated_at ASC, intent_id ASC LIMIT 201`, next.IntentSince, next.IntentSince, base.IntentID)
 	if err != nil {
 		return err
 	}
@@ -877,6 +924,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.Intents) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.Intents[len(b.Intents)-1]
+			next.IntentSince = last.UpdatedAt
+			next.IntentID = last.IntentID
 			break
 		}
 		b.Intents = append(b.Intents, it)
@@ -886,9 +937,15 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.IntentID == base.IntentID {
+		next.IntentID = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
-		`SELECT aspect, key, value_json, confidence, updated_at FROM cognitive_twin WHERE updated_at >= ? ORDER BY updated_at ASC, aspect ASC, key ASC LIMIT 201`, since)
+		`SELECT aspect, key, value_json, confidence, updated_at FROM cognitive_twin
+		 WHERE (updated_at > ? OR (updated_at = ? AND (aspect > ? OR (aspect = ? AND key > ?))))
+		 ORDER BY updated_at ASC, aspect ASC, key ASC LIMIT 201`,
+		next.TwinSince, next.TwinSince, base.TwinAspect, base.TwinAspect, base.TwinKey)
 	if err != nil {
 		return err
 	}
@@ -903,6 +960,11 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.CognitiveTwin) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.CognitiveTwin[len(b.CognitiveTwin)-1]
+			next.TwinSince = last.UpdatedAt
+			next.TwinAspect = last.Aspect
+			next.TwinKey = last.Key
 			break
 		}
 		b.CognitiveTwin = append(b.CognitiveTwin, row)
@@ -912,9 +974,15 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.TwinAspect == base.TwinAspect && next.TwinKey == base.TwinKey {
+		next.TwinAspect, next.TwinKey = "", ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
-		`SELECT emotion, level, last_trigger, enabled, updated_at FROM innerlife_state WHERE updated_at >= ? ORDER BY updated_at ASC, emotion ASC LIMIT 65`, since)
+		`SELECT emotion, level, last_trigger, enabled, updated_at FROM innerlife_state
+		 WHERE (updated_at > ? OR (updated_at = ? AND emotion > ?))
+		 ORDER BY updated_at ASC, emotion ASC LIMIT 65`,
+		next.InnerLifeSince, next.InnerLifeSince, base.InnerLifeEmotion)
 	if err != nil {
 		return err
 	}
@@ -929,6 +997,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.InnerLife) >= 64 {
 			b.HasMore = true
+			truncated = true
+			last := b.InnerLife[len(b.InnerLife)-1]
+			next.InnerLifeSince = last.UpdatedAt
+			next.InnerLifeEmotion = last.Emotion
 			break
 		}
 		b.InnerLife = append(b.InnerLife, row)
@@ -938,9 +1010,15 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.InnerLifeEmotion == base.InnerLifeEmotion {
+		next.InnerLifeEmotion = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
-		`SELECT person_id, name, relation, status, note, updated_at FROM protected_relationships WHERE updated_at >= ? ORDER BY updated_at ASC, person_id ASC LIMIT 201`, since)
+		`SELECT person_id, name, relation, status, note, updated_at FROM protected_relationships
+		 WHERE (updated_at > ? OR (updated_at = ? AND person_id > ?))
+		 ORDER BY updated_at ASC, person_id ASC LIMIT 201`,
+		next.PersonSince, next.PersonSince, base.PersonID)
 	if err != nil {
 		return err
 	}
@@ -955,6 +1033,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.ProtectedRelationships) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.ProtectedRelationships[len(b.ProtectedRelationships)-1]
+			next.PersonSince = last.UpdatedAt
+			next.PersonID = last.PersonID
 			break
 		}
 		b.ProtectedRelationships = append(b.ProtectedRelationships, row)
@@ -964,10 +1046,16 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.PersonID == base.PersonID {
+		next.PersonID = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
 		`SELECT conflict_id, scope, attr_key, existing_fact_id, existing_content, proposed_content, status, created_at, resolved_at
-		 FROM preference_conflicts WHERE created_at >= ? OR resolved_at >= ? ORDER BY created_at ASC, conflict_id ASC LIMIT 201`, since, since)
+		 FROM preference_conflicts
+		 WHERE (MAX(created_at, resolved_at) > ? OR (MAX(created_at, resolved_at) = ? AND conflict_id > ?))
+		 ORDER BY MAX(created_at, resolved_at) ASC, conflict_id ASC LIMIT 201`,
+		next.ConflictSince, next.ConflictSince, base.ConflictID)
 	if err != nil {
 		return err
 	}
@@ -982,6 +1070,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.PrefConflicts) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.PrefConflicts[len(b.PrefConflicts)-1]
+			next.ConflictSince = max(last.CreatedAt, last.ResolvedAt)
+			next.ConflictID = last.ConflictID
 			break
 		}
 		b.PrefConflicts = append(b.PrefConflicts, row)
@@ -991,9 +1083,15 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.ConflictID == base.ConflictID {
+		next.ConflictID = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
-		`SELECT dimension, weight, samples, updated_at FROM decision_weights WHERE updated_at >= ? ORDER BY updated_at ASC, dimension ASC LIMIT 65`, since)
+		`SELECT dimension, weight, samples, updated_at FROM decision_weights
+		 WHERE (updated_at > ? OR (updated_at = ? AND dimension > ?))
+		 ORDER BY updated_at ASC, dimension ASC LIMIT 65`,
+		next.DecisionSince, next.DecisionSince, base.DecisionDimension)
 	if err != nil {
 		return err
 	}
@@ -1008,6 +1106,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.DecisionWeights) >= 64 {
 			b.HasMore = true
+			truncated = true
+			last := b.DecisionWeights[len(b.DecisionWeights)-1]
+			next.DecisionSince = last.UpdatedAt
+			next.DecisionDimension = last.Dimension
 			break
 		}
 		b.DecisionWeights = append(b.DecisionWeights, row)
@@ -1017,10 +1119,16 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.DecisionDimension == base.DecisionDimension {
+		next.DecisionDimension = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
 		`SELECT policy_key, dimension, value_json, weight, sample_count, paused, updated_at
-		 FROM proactive_policy WHERE updated_at >= ? ORDER BY updated_at ASC, policy_key ASC LIMIT 201`, since)
+		 FROM proactive_policy
+		 WHERE (updated_at > ? OR (updated_at = ? AND policy_key > ?))
+		 ORDER BY updated_at ASC, policy_key ASC LIMIT 201`,
+		next.PolicySince, next.PolicySince, base.PolicyKey)
 	if err != nil {
 		return err
 	}
@@ -1035,6 +1143,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.ProactivePolicies) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.ProactivePolicies[len(b.ProactivePolicies)-1]
+			next.PolicySince = last.UpdatedAt
+			next.PolicyKey = last.PolicyKey
 			break
 		}
 		b.ProactivePolicies = append(b.ProactivePolicies, row)
@@ -1044,10 +1156,16 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.PolicyKey == base.PolicyKey {
+		next.PolicyKey = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
 		`SELECT grant_id, action_class, scope_json, expires_at, revoked_at, source, epoch, created_at
-		 FROM action_grants WHERE created_at >= ? OR revoked_at >= ? ORDER BY created_at ASC, grant_id ASC LIMIT 201`, since, since)
+		 FROM action_grants
+		 WHERE (MAX(created_at, revoked_at) > ? OR (MAX(created_at, revoked_at) = ? AND grant_id > ?))
+		 ORDER BY MAX(created_at, revoked_at) ASC, grant_id ASC LIMIT 201`,
+		next.GrantSince, next.GrantSince, base.GrantID)
 	if err != nil {
 		return err
 	}
@@ -1062,6 +1180,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.ActionGrants) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.ActionGrants[len(b.ActionGrants)-1]
+			next.GrantSince = max(last.CreatedAt, last.RevokedAt)
+			next.GrantID = last.GrantID
 			break
 		}
 		b.ActionGrants = append(b.ActionGrants, row)
@@ -1071,11 +1193,17 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.GrantID == base.GrantID {
+		next.GrantID = ""
+	}
 
 	rows, err = r.db.QueryContext(ctx,
 		`SELECT commitment_id, counterparty, summary, action_class, grant_id, status, due_at, epoch, created_at, updated_at,
 		        direction, source_kind, source_ref, evidence_ref, confidence, dedupe_hash, waiting_since, last_followup_at
-		 FROM commitment_ledger WHERE updated_at >= ? ORDER BY updated_at ASC, commitment_id ASC LIMIT 201`, since)
+		 FROM commitment_ledger
+		 WHERE (updated_at > ? OR (updated_at = ? AND commitment_id > ?))
+		 ORDER BY updated_at ASC, commitment_id ASC LIMIT 201`,
+		next.CommitmentSince, next.CommitmentSince, base.CommitmentID)
 	if err != nil {
 		return err
 	}
@@ -1091,6 +1219,10 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		}
 		if len(b.Commitments) >= 200 {
 			b.HasMore = true
+			truncated = true
+			last := b.Commitments[len(b.Commitments)-1]
+			next.CommitmentSince = last.UpdatedAt
+			next.CommitmentID = last.CommitmentID
 			break
 		}
 		b.Commitments = append(b.Commitments, row)
@@ -1100,6 +1232,41 @@ func (r *Replicator) collectCognitiveState(ctx context.Context, since int64, b *
 		return err
 	}
 	_ = rows.Close()
+	if next.CommitmentID == base.CommitmentID {
+		next.CommitmentID = ""
+	}
+	if truncated {
+		if next.IntentID == "" && len(b.Intents) > 0 {
+			next.IntentSince = b.Intents[len(b.Intents)-1].UpdatedAt + 1
+		}
+		if next.TwinKey == "" && len(b.CognitiveTwin) > 0 {
+			next.TwinSince = b.CognitiveTwin[len(b.CognitiveTwin)-1].UpdatedAt + 1
+		}
+		if next.InnerLifeEmotion == "" && len(b.InnerLife) > 0 {
+			next.InnerLifeSince = b.InnerLife[len(b.InnerLife)-1].UpdatedAt + 1
+		}
+		if next.PersonID == "" && len(b.ProtectedRelationships) > 0 {
+			next.PersonSince = b.ProtectedRelationships[len(b.ProtectedRelationships)-1].UpdatedAt + 1
+		}
+		if next.ConflictID == "" && len(b.PrefConflicts) > 0 {
+			last := b.PrefConflicts[len(b.PrefConflicts)-1]
+			next.ConflictSince = max(last.CreatedAt, last.ResolvedAt) + 1
+		}
+		if next.DecisionDimension == "" && len(b.DecisionWeights) > 0 {
+			next.DecisionSince = b.DecisionWeights[len(b.DecisionWeights)-1].UpdatedAt + 1
+		}
+		if next.PolicyKey == "" && len(b.ProactivePolicies) > 0 {
+			next.PolicySince = b.ProactivePolicies[len(b.ProactivePolicies)-1].UpdatedAt + 1
+		}
+		if next.GrantID == "" && len(b.ActionGrants) > 0 {
+			last := b.ActionGrants[len(b.ActionGrants)-1]
+			next.GrantSince = max(last.CreatedAt, last.RevokedAt) + 1
+		}
+		if next.CommitmentID == "" && len(b.Commitments) > 0 {
+			next.CommitmentSince = b.Commitments[len(b.Commitments)-1].UpdatedAt + 1
+		}
+		b.NextStateCursors = &next
+	}
 	return nil
 }
 
@@ -1131,6 +1298,7 @@ func (r *Replicator) ApplyPush(
 		NextDeletionID:    bundle.NextDeletionID,
 		NextTombstoneKind: bundle.NextTombstoneKind,
 		NextTombstoneID:   bundle.NextTombstoneID,
+		NextStateCursors:  bundle.NextStateCursors,
 		AckedOutboxKeys:   bundle.AckedOutboxKeys,
 	}
 	if bundle.Lease.Epoch > 0 && localLease.Epoch > 0 && bundle.Lease.Epoch < localLease.Epoch {
@@ -1222,7 +1390,21 @@ func (r *Replicator) ApplyPush(
 		}
 	}
 
-	// 3. Apply fork quarantine, optional HMAC key adoption, and verified events atomically.
+	// 3. Precompute event embeddings outside the SQLite write transaction so
+	// HTTP embedding latency never starves concurrent writers.
+	evVecs := make(map[string]precomputedVec, len(events))
+	if r.store != nil && r.store.embedder != nil {
+		for _, ev := range events {
+			if ev.DeletedAt != 0 || strings.TrimSpace(ev.PayloadJSON) == "" || NormalizeVisibility(ev.Visibility) == VisibilityPrivate {
+				continue
+			}
+			if v := r.store.precomputeEventVec(ctx, ev.PayloadJSON); len(v.vec) > 0 {
+				evVecs[ev.EventID] = v
+			}
+		}
+	}
+
+	// 4. Apply fork quarantine, optional HMAC key adoption, and verified events atomically.
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return res, err
@@ -1292,14 +1474,12 @@ func (r *Replicator) ApplyPush(
 					ev.EventID, ev.Scope, PreTokenizeFTS(ev.PayloadJSON)); err != nil {
 					return res, err
 				}
-				if r.store != nil && r.store.embedder != nil && security.ClassifySensitivity(ev.PayloadJSON) == security.SensitivityS2 {
-					if vec, verr := r.store.embedder.EmbedInt8(ctx, truncateRunes(ev.PayloadJSON, 2000)); verr == nil && len(vec) > 0 {
-						if _, err := tx.ExecContext(ctx,
-							`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-							 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-							ev.EventID, r.store.embedder.ModelTag(), len(vec), vec, ev.CreatedAt); err != nil {
-							return res, err
-						}
+				if v, ok := evVecs[ev.EventID]; ok && len(v.vec) > 0 {
+					if _, err := tx.ExecContext(ctx,
+						`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+						 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+						ev.EventID, v.tag, len(v.vec), v.vec, ev.CreatedAt); err != nil {
+						return res, err
 					}
 				}
 			}
@@ -1360,9 +1540,13 @@ func (r *Replicator) ApplyPush(
 		}
 	}
 
-	// 6. Apply cognitive and governance state rows.
+	// 6. Apply cognitive and governance state rows. Only advance persisted
+	// StateSince once all state tables finish draining (NextStateCursors == nil).
 	stateApplied, maxStateAt := r.applyCognitiveState(ctx, bundle, cur.StateSince)
 	res.StateRowsApplied = stateApplied
+	if bundle.NextStateCursors != nil {
+		maxStateAt = cur.StateSince
+	}
 
 	// 7. Propagate cascaded true deletions from primary deletion receipts.
 	var vault *Vault
@@ -1588,6 +1772,10 @@ func (r *Replicator) applyReplicatedFact(ctx context.Context, f LongTermFact) er
 	if f.ShareableToAgents {
 		shareable = 1
 	}
+	var factVec precomputedVec
+	if f.ValidTo == 0 && r.store != nil {
+		factVec = r.store.precomputeFactVec(ctx, f)
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1623,17 +1811,13 @@ func (r *Replicator) applyReplicatedFact(ctx context.Context, f LongTermFact) er
 		); err != nil {
 			return err
 		}
-		if r.store.embedder != nil &&
-			security.ClassifySensitivity(f.Content) == security.SensitivityS2 &&
-			security.ClassifySensitivity(f.AttrKey) == security.SensitivityS2 {
-			if vec, verr := r.store.embedder.EmbedInt8(ctx, f.AttrKey+" "+f.Content); verr == nil && len(vec) > 0 {
-				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-					 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-					f.FactID, r.store.embedder.ModelTag(), len(vec), vec, f.UpdatedAt,
-				); err != nil {
-					return err
-				}
+		if len(factVec.vec) > 0 {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+				f.FactID, factVec.tag, len(factVec.vec), factVec.vec, f.UpdatedAt,
+			); err != nil {
+				return err
 			}
 		}
 	}
@@ -1644,6 +1828,10 @@ func (r *Replicator) applyReplicatedEpisode(ctx context.Context, ep Episode) err
 	vis := NormalizeVisibility(ep.Visibility)
 	if vis == VisibilityPrivate {
 		return nil
+	}
+	var epVec precomputedVec
+	if r.store != nil {
+		epVec = r.store.precomputeEpisodeVec(ctx, ep)
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1676,15 +1864,13 @@ func (r *Replicator) applyReplicatedEpisode(ctx context.Context, ep Episode) err
 	); err != nil {
 		return err
 	}
-	if r.store.embedder != nil && security.ClassifySensitivity(ep.Summary) == security.SensitivityS2 {
-		if vec, verr := r.store.embedder.EmbedInt8(ctx, ep.Summary); verr == nil && len(vec) > 0 {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				ep.EpisodeID, r.store.embedder.ModelTag(), len(vec), vec, ep.CreatedAt,
-			); err != nil {
-				return err
-			}
+	if len(epVec.vec) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			ep.EpisodeID, epVec.tag, len(epVec.vec), epVec.vec, ep.CreatedAt,
+		); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()

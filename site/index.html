@@ -159,6 +159,9 @@
     <a href="#graph"><b>02</b><span data-i18n="nav.graph">星状 → 图状</span></a>
     <a href="#product"><b>03</b><span data-i18n="nav.product">产品</span></a>
     <a href="#constitution"><b>04</b><span data-i18n="nav.constitution">薄宪法</span></a>
+    <a href="#capabilities"><b>05</b><span data-i18n="nav.capabilities">能力</span></a>
+    <a href="#proof"><b>06</b><span data-i18n="nav.proof">实证</span></a>
+    <a href="#scales"><b>07</b><span data-i18n="nav.scales">三个尺度</span></a>
     <a href="#roadmap"><b>08</b><span data-i18n="nav.roadmap">路线图</span></a>
     <a href="#license"><b>09</b><span data-i18n="nav.license">许可</span></a>
     <a href="#faq"><b>10</b><span data-i18n="nav.faq">常见问题</span></a>
@@ -196,14 +199,19 @@
       <p class="hero-en reveal" lang="en" data-i18n="hero.en">Not another AI — the one that runs them all.</p>
       <p class="hero-sub reveal" data-i18n="hero.sub">你只说一句话。交代标准、跨机执行、高危审批、独立验收，它全包。真正动手的，是你早就装好的 Claude Code、Codex，和桌上那几台机器。</p>
       <div class="hero-cta reveal">
-        <div class="install-pill">
-          <span class="prompt">$</span>
+        <div class="install-pill" id="hero-install"
+             data-cmd-unix="curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.sh | sh"
+             data-cmd-win="irm https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.ps1 | iex"
+             data-prompt-win="PS&gt;">
+          <span class="prompt" id="hero-prompt">$</span>
           <code id="hero-command">curl -fsSL https://raw.githubusercontent.com/Xustalis/OpenPanda/main/scripts/install.sh | sh</code>
           <button class="copy-btn" data-copy-target="hero-command" data-i18n-aria="hero.copy" aria-label="复制安装命令">
             <svg class="ic-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
             <svg class="ic-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
           </button>
         </div>
+        <a class="hero-link" href="#product" data-demo-play data-i18n="hero.demo">看 50 秒演示</a>
+        <a class="hero-link" href="download.html" data-i18n="hero.download">下载桌面版</a>
         <a class="hero-link" href="#why" data-i18n="hero.learn">读懂这张网</a>
         <a class="hero-gh" href="https://github.com/Xustalis/OpenPanda" target="_blank" rel="noopener">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
@@ -214,16 +222,15 @@
     </div>
   </div>
 
-  <!-- Index numbers are the chapter pages of the whole eleven-section story,
-       not 1..N of this shortlist: "Install" is 11 / 11 in the section label,
-       11 in the mobile index and 11 here. Keep them in step with the
-       `NN / 11` labels and the palette hints in js/main.js. -->
+  <!-- Shortcut row, not a table of contents: the chapter numbers stay on the
+       section labels (`NN / 11`) and in the ⌘K palette. The index carries
+       labels only so a five-item shortlist does not read like missing pages. -->
   <div class="wrap hero-index">
-    <a href="#why"><b>01</b><span data-i18n="hero.idx.why">四堵墙</span></a>
-    <a href="#graph"><b>02</b><span data-i18n="hero.idx.graph">星状 → 图状</span></a>
-    <a href="#product"><b>03</b><span data-i18n="hero.idx.product">产品</span></a>
-    <a href="#constitution"><b>04</b><span data-i18n="hero.idx.constitution">薄宪法</span></a>
-    <a href="#install"><b>11</b><span data-i18n="hero.idx.install">安装</span></a>
+    <a href="#why"><span data-i18n="hero.idx.why">四堵墙</span></a>
+    <a href="#graph"><span data-i18n="hero.idx.graph">星状 → 图状</span></a>
+    <a href="#product"><span data-i18n="hero.idx.product">产品</span></a>
+    <a href="#constitution"><span data-i18n="hero.idx.constitution">薄宪法</span></a>
+    <a href="#install"><span data-i18n="hero.idx.install">安装</span></a>
     <div class="hero-meta">
       <span class="mono-label" data-i18n="hero.credit">ESO/S. BRUNIER · CC BY 4.0 · NASA BLUE MARBLE / DNB · PUBLIC DOMAIN</span>
       <span class="hero-scroll" data-i18n="hero.scroll">SCROLL</span>
@@ -702,8 +709,9 @@
       </div>
       <div class="quickstart">
         <div class="qs"><span class="qs-num">01</span><code>panda init</code><p data-i18n="s9.s1">初始化节点、模型提供方与能力卡。</p></div>
-        <div class="qs"><span class="qs-num">02</span><code>panda</code><p data-i18n="s9.s2">进入交互式 TUI 控制台。</p></div>
-        <div class="qs"><span class="qs-num">03</span><code>panda ask "check system status"</code><p data-i18n="s9.s3">一次性：回答、工具调用或派发。</p></div>
+        <div class="qs"><span class="qs-num">02</span><code>panda web</code><p data-i18n="s9.sweb">打开本地控制台，或使用桌面 App。</p></div>
+        <div class="qs"><span class="qs-num">03</span><code>panda</code><p data-i18n="s9.s2">进入交互式 TUI 控制台。</p></div>
+        <div class="qs"><span class="qs-num">04</span><code>panda ask "check system status"</code><p data-i18n="s9.s3">一次性：回答、工具调用或派发。</p></div>
       </div>
       <div class="install-foot">
         <span data-i18n="s9.license"><a href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0-or-later</a> · <a href="https://github.com/Xustalis/OpenPanda/blob/main/COMMERCIAL.zh-CN.md" target="_blank" rel="noopener">商业许可</a> · <a href="https://github.com/Xustalis/OpenPanda/blob/main/TERMS.zh-CN.md" target="_blank" rel="noopener">使用条款</a></span>

@@ -4,6 +4,7 @@ package panel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os/exec"
@@ -12,6 +13,9 @@ import (
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/agents"
+	"github.com/Xustalis/OpenPanda/internal/commander"
+	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/ledger"
 )
 
 // agentJSON is the wire form of one probed agent. It carries the install
@@ -45,6 +49,14 @@ type agentJSON struct {
 // team picker, so without a cache one open of the console re-spawns every
 // installed agent several times over.
 func probeAgent(k agents.Known) agentJSON {
+	out := locateAgent(k)
+	if out.Installed {
+		out.Version, _ = probeVersion(out.Path, false)
+	}
+	return out
+}
+
+func locateAgent(k agents.Known) agentJSON {
 	out := agentJSON{
 		Name:        k.Name,
 		DisplayName: k.DisplayName,
@@ -65,7 +77,6 @@ func probeAgent(k agents.Known) agentJSON {
 		out.Binary = k.PrimaryBinary()
 		return out
 	}
-	out.Version, _ = probeVersion(out.Path, false)
 	return out
 }
 
@@ -190,6 +201,36 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// installAgent runs only the registry's supported non-elevated package-manager
+// flow. The client reaches this handler after an explicit confirmation dialog.
+func (h *handler) installAgent(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Confirmed bool `json:"confirmed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Confirmed {
+		writeErr(w, http.StatusBadRequest, errors.New("explicit install confirmation required"))
+		return
+	}
+	name := r.PathValue("name")
+	k, ok := agents.ByName(name)
+	if !ok {
+		writeErr(w, http.StatusNotFound, errors.New("unknown agent"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	if err := agents.Install(ctx, k); err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	// Only the installed binary needs a new probe. Invalidate the roster
+	// without starting every unrelated CLI in the installation request.
+	h.agentList.mu.Lock()
+	h.agentList.entries = nil
+	h.agentList.mu.Unlock()
+	h.checkInstalledAgent(w, k)
+}
+
 // testAgent serves POST /api/agents/{name}/test — a connectivity check for one
 // agent: runs `<cli> --version` and reports the outcome.
 //
@@ -204,15 +245,53 @@ func (h *handler) testAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("unknown agent"))
 		return
 	}
-	agent := probeAgent(k)
+	h.checkInstalledAgent(w, k)
+}
+
+func (h *handler) checkInstalledAgent(w http.ResponseWriter, k agents.Known) {
+	name := k.Name
+	agent := locateAgent(k)
+
 	if !agent.Installed {
-		writeJSON(w, map[string]any{"name": name, "ok": false, "error": agent.Binary + " not found on PATH"})
+		writeJSON(w, map[string]any{"name": name, "ok": false, "installed": false, "error": agent.Binary + " not found on PATH"})
 		return
 	}
 	version, err := probeVersion(agent.Path, true)
+	if err == nil && version == "" {
+		err = errors.New("CLI did not report a version")
+	}
 	if err != nil {
-		writeJSON(w, map[string]any{"name": name, "ok": false, "path": agent.Path, "error": err.Error()})
+		writeJSON(w, map[string]any{"name": name, "ok": false, "installed": true, "ready": false, "path": agent.Path, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"name": name, "ok": true, "path": agent.Path, "version": version})
+	ready, reason := h.agentReadiness(k)
+	writeJSON(w, map[string]any{"name": name, "ok": true, "installed": true, "running": true, "path": agent.Path, "version": version, "ready": ready, "readiness": reason})
+}
+
+func (h *handler) agentReadiness(k agents.Known) (bool, string) {
+	var snapshot *config.Config
+	h.readCfg(func(cfg *config.Config) {
+		if cfg != nil {
+			copy := *cfg
+			snapshot = &copy
+		}
+	})
+	if snapshot == nil {
+		return false, "installed and responds to --version; configuration unavailable for credential/provider check"
+	}
+	ag := ledger.Agent{Adapter: k.Adapter}
+	card := ledger.Card{Agents: map[string]ledger.Agent{k.Name: ag}}
+	router := commander.NewRouter(card, commander.NewExecutor(), snapshot.Model, snapshot.Injection, snapshot.Routing)
+	check := router.CheckAgent(k.Name, ag)
+	if check.Endpoint != "" {
+		router.ProbeAgentFresh(k.Name, ag)
+		check = router.CheckAgent(k.Name, ag)
+	}
+	if !check.Usable {
+		return false, check.Reason
+	}
+	if check.Endpoint == "" || !check.Reachable || check.Rejected {
+		return false, "Provider access has not been verified. Check the login and endpoint."
+	}
+	return true, "CLI responds, model credentials are available, and configured provider is reachable"
 }

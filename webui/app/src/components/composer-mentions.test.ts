@@ -11,6 +11,7 @@ import {
   formatAgentCompletionHint,
   isFilePathAtToken,
   mergeMentionsIntoTeam,
+  turnRoster,
   planTeamMentionEdits,
   shouldOfferAgentCompletion,
   stepEnabledIndex,
@@ -178,4 +179,12 @@ test('planTeamMentionEdits orders removals end-to-start', () => {
   assert.equal(removals.length, 2)
   assert.ok(removals[0]!.start > removals[1]!.start)
   assert.deepEqual(additions, ['@opencode'])
+})
+
+test('mentions narrow the current team even with Chinese punctuation and unavailable employees', () => {
+  const team = ['claude_code', 'codex', 'opencode']
+  assert.deepEqual(turnRoster(team, '@Codex，继续', team), { primary: ['codex'], backups: ['claude_code', 'opencode'] })
+  assert.deepEqual(turnRoster(team, '@codex、@opencode 画一份动画', team), { primary: ['codex', 'opencode'], backups: ['claude_code'] })
+  assert.deepEqual(turnRoster(team, 'email@codex @codex/foo', team), { primary: team, backups: [] })
+  assert.deepEqual(turnRoster([], '@codex 继续', team), { primary: ['codex'], backups: [] })
 })

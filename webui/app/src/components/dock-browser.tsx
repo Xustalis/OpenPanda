@@ -403,7 +403,7 @@ export function DockBrowser(props: DockBrowserProps) {
         setNotice(null)
         setLoading(false)
         if (data.title) setTitle(data.title)
-        if (data.url) {
+        if (typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) {
           setLiveUrl(data.url)
           // The address bar follows the document, including a server-side
           // redirect the console never saw. Typing wins while the field has
@@ -480,6 +480,7 @@ export function DockBrowser(props: DockBrowserProps) {
   const openExternal = () => {
     if (!page) return
     const url = page.direct ? page.url : liveUrl || page.url
+    if (!/^https?:\/\//i.test(url)) return
     window.open(url, '_blank', 'noopener,noreferrer')
   }
 

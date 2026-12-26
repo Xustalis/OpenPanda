@@ -2537,17 +2537,25 @@ func openAIChatCompletionsURL(base string) string {
 	return u.String()
 }
 
+var defaultMultimodalTransport = &http.Transport{
+	Proxy:                 security.ProxyForRequest,
+	DialContext:           security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   8,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
 func guardedMultimodalHTTPClient(base *http.Client, allowPlaintext bool) *http.Client {
 	var cl http.Client
 	if base != nil {
 		cl = *base
 	} else {
 		cl = http.Client{
-			Timeout: 25 * time.Second,
-			Transport: &http.Transport{
-				Proxy:       security.ProxyForRequest,
-				DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
-			},
+			Timeout:   25 * time.Second,
+			Transport: defaultMultimodalTransport,
 		}
 	}
 	prevRedirect := cl.CheckRedirect

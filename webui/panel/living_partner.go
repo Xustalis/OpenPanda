@@ -1425,6 +1425,9 @@ func (v panelVisionRecognizer) RecognizeSchedule(ctx context.Context, img []byte
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
+	if err := checkCustomBaseURL(endpoint); err != nil {
+		return "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return "", err
@@ -1433,7 +1436,7 @@ func (v panelVisionRecognizer) RecognizeSchedule(ctx context.Context, img []byte
 	if key := strings.TrimSpace(v.cfg.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	cl := &http.Client{Timeout: 25 * time.Second}
+	cl := newGuardedHTTPClient(25 * time.Second)
 	resp, err := cl.Do(req)
 	if err != nil {
 		return "", err

@@ -197,7 +197,8 @@ func (c *Core) runHere(ctx context.Context, taskID, intent string, required []st
 	c.refreshModel(ctx)
 	router, model, supervisor := c.executionSnapshot()
 	plan, router, breakerKey, err := c.resolveRunPlanWithRouter(ctx, taskID, required, router)
-	if err != nil {
+	var missing *commander.MissingCLIError
+	if err != nil && !errors.As(err, &missing) {
 		return bus.TaskResultPayload{}, err
 	}
 	task, unlockActuator, err := c.claimForRun(ctx, taskID, intent, &plan, releaseSlot)
@@ -214,6 +215,26 @@ func (c *Core) runHere(ctx context.Context, taskID, intent string, required []st
 	attemptID = task.AttemptID
 	defer unlockActuator()
 	taskChain = task.Chain
+
+	if missing != nil {
+		// No adapter has started. Before offering an installation, exhaust
+		// authorized, compatible peers. Never offer local setup for inbound
+		// work, a prior execution or an interrupted native session.
+		retries, countErr := c.store.RetryCount(ctx, taskID)
+		if countErr != nil || retries != 0 || task.Remote || task.AgentSessionID != "" || task.State != StateDispatched || task.SpawnDepth > 0 {
+			return bus.TaskResultPayload{}, missing
+		}
+		if allow, _ := ctx.Value(peerFallbackKey{}).(bool); allow {
+			if peer := c.providerFallbackPeer(ctx, task, missing.Error()); peer != nil {
+				return bus.TaskResultPayload{}, peer
+			}
+		}
+		reason := missing.Error()
+		if err := c.store.pauseWithReviewResult(ctx, taskID, c.nodeID, map[string]any{"ok": false, "stderr": reason}, ApprovalNeedsChangedInput, map[string]any{"reason": reason, "execution_failed": true, "install_agent": missing.Agent, "attempt_id": attemptID}, attemptID); err != nil {
+			return bus.TaskResultPayload{}, err
+		}
+		return bus.TaskResultPayload{TaskID: taskID, AttemptID: attemptID, State: StateReview, ApprovalDisposition: string(ApprovalNeedsChangedInput), Stderr: reason, ExitCode: 1}, nil
+	}
 
 	// Trust-zone executor-side credential guard (experimental): the task's
 	// admission tier — folded over its whole stored chain — decides whether
@@ -563,7 +584,7 @@ func effortTraits(complexity float64) []string {
 // of the three and silently route on a partial picture.
 func routingTraits(task Task, spec entry.TaskSpecDetail) commander.TaskRouting {
 	traits := append(agentTaskTraits(spec), task.Title, task.Intent)
-	return commander.TaskRouting{Traits: traits, Effort: effortTraits(task.Complexity), PreferredAgent: spec.PreferredAgent}
+	return commander.TaskRouting{Traits: traits, Effort: effortTraits(task.Complexity), PreferredAgent: spec.PreferredAgent, FallbackAgents: spec.FallbackAgents}
 }
 
 func taskRosterRouter(router *commander.Router, spec entry.TaskSpecDetail, required []string) (*commander.Router, error) {
@@ -1674,9 +1695,12 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 	// episode's posts against the per-task budget.
 	boardSeen := msgSeen{}
 	refreshNotes := func() {
-		pendingSteers = c.refreshRoundSteers(execCtx, taskID, boardSeen, pendingSteers)
+		pendingSteers = c.refreshRoundSteers(execCtx, taskID, boardSeen, pendingSteers, true)
 		intentSteers = make([]string, 0, len(pendingSteers)+len(steerHistory))
 		for _, note := range pendingSteers {
+			if isUserSender(note.msg.Sender) && HandoffTarget(note.body) != "" {
+				continue
+			}
 			intentSteers = append(intentSteers, note.label+"\n"+note.body)
 		}
 		intentSteers = append(intentSteers, steerHistory...)
@@ -1691,10 +1715,11 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		}
 	}
 	msgsSent := 0
+	var switchedSlot string
+	previousRound := before
+	havePreviousRound := beforeOK
+	repeated := 0
 	for round := 0; round < maxRounds; round++ {
-		// Evidence is per round: the judge of this round must see what THIS
-		// round did, not a pile that includes earlier tries.
-		evidence.reset()
 		// Fold delegate children that resolved since the last round before
 		// the agent runs again: a result that arrived after its wait window
 		// still reaches the prompt, so "the child answered too late" stops
@@ -1710,6 +1735,11 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		if lines := c.drainTaskMessages(execCtx, task, boardSeen); len(lines) > 0 {
 			intentNotes = append(intentNotes, "[sibling board]\n"+strings.Join(lines, "\n"))
 		}
+		// The agent can spawn children itself (a CLI `task add
+		// --parent-id $PANDA_TASK_ID`), which the episode's opening snapshot
+		// never saw: re-read the rows so a mid-run child enters the pending
+		// set and later rounds fold its result like any other delegate's.
+		c.mergeLiveChildren(execCtx, taskID, &pendingChildren)
 		// User inject (steer.go): a message sent in "inject" mode leads this
 		// round's intent — ahead of the task spec and any folded notes — so
 		// the user's directive sets the course instead of reading as context.
@@ -1722,12 +1752,75 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// queued for whoever can actually take it.
 		if plan.Kind == "agent" {
 			refreshNotes()
+			if note := pendingHandoff(pendingSteers); note != nil {
+				if target := HandoffTarget(note.body); target != "" && target != plan.Agent && switchedSlot != note.slot {
+					next, ok := handoffPlan(*plan, router, target, commander.Restricted(execCtx) || taskPermissionMode(task.SpecJSON) == defense.ModePlan, c.breaker.Allow)
+					movingDevice := target == peerHandoffTarget
+					if movingDevice {
+						// An opaque interruption is not permission to replay
+						// a mutation. Only transfer a fresh, untouched task
+						// before provider work or in enforced read-only mode.
+						ok = plan.Tier < defense.TierIrreversible && task.AgentSessionID == "" && round <= 1 &&
+							(round == 0 || res.NoProviderWork || (taskPermissionMode(task.SpecJSON) == defense.ModePlan && commander.AdapterSupportsRestricted(plan.Adapter))) &&
+							!evidence.hasWorkActivity() && len(steerHistory) == 0 && len(pendingQueued) == 0 && len(w.checks) == 0
+					}
+					if !beforeOK || before.Truncated() || before.Skipped() > 0 {
+						ok = false
+					} else {
+						if after, err := defense.SnapshotDir(workDir); err == nil && !after.Truncated() && after.Skipped() == 0 {
+							previousRound, havePreviousRound = after, true
+							lastChanged = c.filterHostDrift(workDir, defense.DropVCSBookkeeping(before.Changed(after)))
+							if !scope.Empty() && len(scope.DriftUnder(workDir, lastChanged)) > 0 {
+								ok = false
+							}
+						} else {
+							ok = false
+						}
+					}
+					if movingDevice && ok && !res.OutcomeUnconfirmed && len(pendingChildren) == 0 && len(lastChanged) == 0 {
+						if peer := c.providerFallbackPeer(execCtx, task, "user_device_handoff"); peer != nil && peer.includeDirectives(pendingSteers) {
+							return roundOutcome{}, peer
+						} else {
+							ok = false
+						}
+					}
+					if movingDevice && len(lastChanged) > 0 {
+						ok = false
+					}
+					if !ok || res.OutcomeUnconfirmed || len(pendingChildren) > 0 {
+						reason := "Cannot safely transfer this attempt to " + target + ". Check eligible agents and pending work."
+						if movingDevice {
+							key := "handoff.deviceBlocked"
+							if len(lastChanged) > 0 {
+								key = "handoff.deviceChanges"
+							} else if res.OutcomeUnconfirmed {
+								key = "handoff.devicePending"
+							}
+							reason = i18n.T(i18n.Parse(task.UserLocale), key)
+						}
+						if err := c.store.PauseAttempt(ctx, taskID, c.nodeID, attemptID, reason); err != nil {
+							return roundOutcome{}, err
+						}
+						return roundOutcome{done: true, payload: bus.TaskResultPayload{TaskID: taskID, AttemptID: attemptID, State: StateReview, ApprovalDisposition: string(ApprovalNeedsChangedInput), Stderr: reason, ExitCode: 1}}, nil
+					}
+					checkpoint := newLocalHandoff(plan.Agent, next.Agent, "user_handoff", workDir, lastChanged, evidence)
+					if err := c.store.recordLocalHandoff(execCtx, taskID, c.nodeID, attemptID, checkpoint); err != nil {
+						return roundOutcome{}, err
+					}
+					*plan = next
+					switchedSlot = note.slot
+					repeated = 0
+					sessionID, sessionAdapter, deliveredSession, deliveredStatic = "", "", "", ""
+					modelRecovery = commander.Result{}
+					breakerKey = "agent:" + plan.Agent
+					intentNotes = []string{checkpoint.note()}
+					lastOutput, lastStderr, lastAgent = "", "", ""
+				}
+			}
 		}
-		// The agent can spawn children itself (a CLI `task add
-		// --parent-id $PANDA_TASK_ID`), which the episode's opening snapshot
-		// never saw: re-read the rows so a mid-run child enters the pending
-		// set and later rounds fold its result like any other delegate's.
-		c.mergeLiveChildren(execCtx, taskID, &pendingChildren)
+		// Keep the stopped round's evidence until any handoff is recorded.
+		// The next judge must only see the new round's observations.
+		evidence.reset()
 		// docs/design/routing-and-scheduling.md token budget: a task whose quota is already spent — by an
 		// earlier round's judge charge, or before it ever reached this
 		// executor — must not run another metered round. The check reads the
@@ -2170,6 +2263,24 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		// tokens even though the round's surviving result is the retry's.
 		res.Tokens += extraTokens
 		res.Cost += extraCost
+		// Interrupted attempts can also have real provider usage. Charge it
+		// before handing off, so the replacement sees the remaining budget.
+		// docs/design/routing-and-scheduling.md token budget: the adapter's reported usage is billed against
+		// the task's mesh-wide quota as soon as the round lands. The spend is
+		// atomic in the row, so this charge and a judge charge cannot both
+		// draw on the same remainder. An exhausted task stops spending — the
+		// judge call below is itself metered, so it must not run either; the
+		// result parks in review for a human to top up or close out.
+		tokenExhausted := false
+		if res.Tokens > 0 {
+			left, serr := c.store.SpendTokens(context.WithoutCancel(ctx), taskID, int64(res.Tokens))
+			if serr != nil {
+				c.logger.Warn("spend task tokens", "task", taskID, "err", serr)
+			} else if left < 0 {
+				tokenExhausted = true
+			}
+		}
+
 		if interrupted {
 			steerRounds++
 			maxRounds++ // the steer round is on the house — it must not eat the task's budget
@@ -2204,22 +2315,6 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 			// cancellation that makes the row worth writing.
 			if err := c.store.SetAgentSession(context.WithoutCancel(execCtx), taskID, sessionID, c.nodeID, res.Adapter); err != nil {
 				c.logger.Warn("persist agent session", "task", taskID, "err", err)
-			}
-		}
-
-		// docs/design/routing-and-scheduling.md token budget: the adapter's reported usage is billed against
-		// the task's mesh-wide quota as soon as the round lands. The spend is
-		// atomic in the row, so this charge and a judge charge cannot both
-		// draw on the same remainder. An exhausted task stops spending — the
-		// judge call below is itself metered, so it must not run either; the
-		// result parks in review for a human to top up or close out.
-		tokenExhausted := false
-		if res.Tokens > 0 {
-			left, serr := c.store.SpendTokens(context.WithoutCancel(ctx), taskID, int64(res.Tokens))
-			if serr != nil {
-				c.logger.Warn("spend task tokens", "task", taskID, "err", serr)
-			} else if left < 0 {
-				tokenExhausted = true
 			}
 		}
 
@@ -2610,6 +2705,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 		collectFailureEvidence := !res.OK && (supervisor != nil || (allowPeer && res.NoProviderWork)) && execCtx.Err() == nil &&
 			!commander.IsAuthorizationRefusal(res.Stderr)
 		afterSnapshotFailed := false
+		unchangedRound := false
 		if plan.Kind == "agent" && beforeOK && (res.OK || collectFailureEvidence) {
 			after, err := defense.SnapshotDir(workDir)
 			if err != nil {
@@ -2619,6 +2715,8 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 					filesTruncated = true
 				}
 			} else {
+				unchangedRound = havePreviousRound && !previousRound.Truncated() && previousRound.Skipped() == 0 && !after.Truncated() && after.Skipped() == 0 && len(defense.DropVCSBookkeeping(previousRound.Changed(after))) == 0
+				previousRound, havePreviousRound = after, true
 				filesTruncated = after.Truncated()
 				if collectFailureEvidence {
 					filesTruncated = filesTruncated || before.Truncated() || before.Skipped() > 0 || after.Skipped() > 0
@@ -2725,7 +2823,7 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 			// describes nothing. The evidence checks below (no changed files,
 			// no checks, no prior checkpoint) are what prove the workspace is
 			// untouched, so the handoff does not need an empty local session.
-			if allowPeer && res.NoProviderWork && round == 0 && task.AgentSessionID == "" && beforeOK && !filesTruncated && len(lastChanged) == 0 && len(w.checks) == 0 && execCtx.Err() == nil {
+			if allowPeer && res.NoProviderWork && !res.OutcomeUnconfirmed && len(pendingChildren) == 0 && !evidence.hasWorkActivity() && round == 0 && task.AgentSessionID == "" && beforeOK && !filesTruncated && len(lastChanged) == 0 && len(w.checks) == 0 && execCtx.Err() == nil {
 				if handoff := c.providerFallbackPeer(ctx, task, res.Stderr); handoff != nil {
 					return roundOutcome{}, handoff
 				}
@@ -3071,24 +3169,34 @@ func (w *runWork) executeRounds(ctx context.Context) (roundOutcome, error) {
 			break
 		}
 
-		// Stagnation detection: if this agent repeated identical output across rounds on a continue verdict,
-		// it is stuck in a loop. Failover to an alternate agent if available, or stop early.
-		if round > 0 && res.Agent == lastAgent && isOutputStagnant(res.Stdout, lastOutput, res.Stderr, lastStderr) {
-			alt, promoted := promoteAlternateAgent(plan, router, c.breaker.Allow)
-			if promoted {
-				c.audit(ctx, taskID, "agent:stagnation_failover", lastAgent, "failover", "agent "+lastAgent+" stagnated across rounds; failing over to "+alt)
-				if recErr := c.store.RecordEvent(context.WithoutCancel(ctx), taskID, EvAgentFallback, map[string]any{
-					"from": lastAgent, "to": alt, "reason": "stagnation",
-				}); recErr != nil {
-					c.logger.Warn("record agent stagnation fallback event", "task", taskID, "err", recErr)
+		// A matching summary alone says nothing about progress. Require
+		// three completed, unchanged rounds, including two corrections.
+		if unchangedRound && res.Agent == lastAgent && isOutputStagnant(res.Stdout, lastOutput, res.Stderr, lastStderr) {
+			repeated++
+		} else if unchangedRound {
+			repeated = 1
+		} else {
+			repeated = 0
+		}
+		if repeated >= 3 {
+			next, promoted := handoffPlan(*plan, router, "auto", commander.Restricted(execCtx) || taskPermissionMode(task.SpecJSON) == defense.ModePlan, c.breaker.Allow)
+			if promoted && !res.OutcomeUnconfirmed && len(pendingChildren) == 0 && round+1 < maxRounds {
+				alt := next.Agent
+				checkpoint := newLocalHandoff(lastAgent, alt, "stagnation", workDir, lastChanged, evidence)
+				if err := c.store.recordLocalHandoff(execCtx, taskID, c.nodeID, attemptID, checkpoint); err != nil {
+					return roundOutcome{}, err
 				}
+				*plan = next
+				repeated = 0
+				lastAgent, lastOutput, lastStderr = "", "", ""
+				c.audit(ctx, taskID, "agent:stagnation_failover", res.Agent, "failover", "stagnation; transferring to "+alt)
 				breakerKey = "agent:" + alt
 				sessionID = ""
 				sessionAdapter = ""
-				// A different agent owns no handle to the old one's
-				// conversation; leaving it persisted would resume the
-				// wrong adapter's session on the next interruption.
-				_ = c.store.SetAgentSession(context.WithoutCancel(execCtx), taskID, "", "", "")
+				modelRecovery = commander.Result{}
+				intentNotes = []string{checkpoint.note()}
+				deliveredSession, deliveredStatic = "", ""
+				continue
 			} else {
 				c.audit(ctx, taskID, "agent:stalled", res.Agent, "stalled", "no progress across rounds and no alternate agents available")
 				verdict.Status = entry.VerdictReview

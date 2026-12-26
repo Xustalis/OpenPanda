@@ -95,6 +95,9 @@ func (m tuiModel) onClarifyKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if cur.MultiSelect {
 			return m.answerMultiClarify(cur)
 		}
+		if q.sel < 0 || q.sel >= len(cur.Options) {
+			return m, nil
+		}
 		return m.answerClarify(entry.ClarifyAnswer{ID: cur.ID, Selected: []string{cur.Options[q.sel].Label}})
 	case "1", "2", "3", "4":
 		idx := int(key[0] - '1')
@@ -103,13 +106,19 @@ func (m tuiModel) onClarifyKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		q.sel = idx
 		if cur.MultiSelect {
+			if q.picked == nil {
+				q.picked = map[string]bool{}
+			}
 			label := cur.Options[idx].Label
 			q.picked[label] = !q.picked[label]
 			return m, nil
 		}
 		return m.answerClarify(entry.ClarifyAnswer{ID: cur.ID, Selected: []string{cur.Options[idx].Label}})
 	case " ":
-		if cur.MultiSelect && q.sel < len(cur.Options) {
+		if cur.MultiSelect && q.sel >= 0 && q.sel < len(cur.Options) {
+			if q.picked == nil {
+				q.picked = map[string]bool{}
+			}
 			label := cur.Options[q.sel].Label
 			q.picked[label] = !q.picked[label]
 		}

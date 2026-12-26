@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 
 # test-installers.ps1 — exercise scripts/install.ps1 the way a Windows user does.
 #
@@ -219,7 +219,7 @@ try {
     # reason rather than a failure, because install.ps1 itself warns instead of
     # failing there — the suite must not be stricter than the thing it tests.
     Write-Host "-> install (-Yes, logon task registration)"
-    $SvcPrefix = Join-Path $Work "prefix-service"
+    $SvcPrefix = Join-Path $Work "prefix service"
     # Sections 4 and 5 pointed the download base at a tampered tree and at an
     # empty directory on purpose. -Version only skips the API lookup, so
     # without this the archive 404s and section 6 fails for a reason that has

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, ApiError, workTaskKey, type WorkAuthorization, type WorkConnection, type WorkInput, type WorkOverview, type WorkSpaceStatus, type WorkTask } from '../api/client'
+import { api, ApiError, workTaskKey, type AgentInfo, type WorkAuthorization, type WorkConnection, type WorkInput, type WorkOverview, type WorkSpaceStatus, type WorkTask } from '../api/client'
 import { useChangeSignal, useLocaleRerender, useVisibleInterval } from '../hooks'
 import { navigate } from '../nav'
 import { t } from '../i18n'
@@ -12,6 +12,17 @@ import { PrivateResearch, RunDisclosure, SpacePolicy, WorkResults, WorkRunList, 
 import { TaskBoard, TaskFacts, spaceKey, type Directory, type Member } from './work-board'
 import { workRequestId } from '../api/request-id'
 import { useWorkRead } from './work-read'
+import { confirmDialog } from '../components/confirm'
+
+function safeHttpUrl(raw?: string): string | undefined {
+  if (!raw) return undefined
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** Business intentions and their execution history share one source with CLI. */
 export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
@@ -27,7 +38,10 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
   const detail = useWorkRead(() => taskKey ? api.workTask(taskKey, connection) : Promise.resolve(null), [taskKey, connection], tick + signal)
   const history = useWorkRead(() => taskKey ? api.workHistory(taskKey, connection) : Promise.resolve([]), [taskKey, connection], tick + signal)
   const grants = useWorkRead(() => api.workConnections(), [], tick + signal)
+  const agents = useWorkRead(() => api.agents(), [], tick + signal)
   const [bucketFilter, setBucketFilter] = useState('')
+  const [agentBusy, setAgentBusy] = useState('')
+  const [agentMessage, setAgentMessage] = useState('')
   const [preparingKey, setPreparingKey] = useState('')
   const quickPrepare = async (task: WorkTask) => {
     const k = task.connectionId + ':' + workTaskKey(task)
@@ -104,6 +118,29 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
   const open = (task: WorkTask) => navigate({ view: 'work', key: workTaskKey(task), connection: task.connectionId })
   const failure = error || list.error || detail.error || history.error || grants.error
   const ov = overview.data
+  const recommendedAgent = agents.data?.find(a => !a.installed && a.install_hint?.startsWith('npm install -g '))
+  const installAgent = async (agent: AgentInfo) => {
+    if (agentBusy) return
+    const confirmed = await confirmDialog({ title: t('team.installTitle', { name: agent.display_name || agent.name }), message: t('team.installConfirm', { name: agent.display_name || agent.name }), confirmLabel: t('team.install'), danger: false })
+    if (!confirmed) return
+    setAgentBusy(agent.name); setAgentMessage('')
+    try {
+      const check = await api.installAgent(agent.name)
+      if (!check.installed) throw new Error(check.error || t('team.installFailed'))
+      setAgentMessage(check.ready ? t('team.ready', { name: agent.display_name || agent.name }) : t('team.needsAuth', { name: agent.display_name || agent.name, detail: check.readiness || check.error || t('team.installed') }))
+      reload()
+    } catch (e) { setAgentMessage(e instanceof Error ? e.message : String(e)) }
+    finally { setAgentBusy('') }
+  }
+  const checkAgent = async (agent: AgentInfo) => {
+    if (agentBusy) return
+    setAgentBusy(agent.name); setAgentMessage('')
+    try {
+      const result = await api.testAgent(agent.name)
+      setAgentMessage(result.ready ? t('team.ready', { name: agent.display_name || agent.name }) : t('team.needsAuth', { name: agent.display_name || agent.name, detail: result.readiness || result.error || t('team.installed') }))
+    } catch (e) { setAgentMessage(e instanceof Error ? e.message : String(e)) }
+    finally { setAgentBusy('') }
+  }
   const unfinishedCount = ov ? ov.counts.needsAttention + ov.counts.inProgress + ov.counts.todo : 0
   const reviewBadge = ov ? ov.counts.needsAttention + ov.counts.pendingReviews : 0
   return <section class="tm-page work-page" aria-busy={busy}>
@@ -111,6 +148,17 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
       <div><div class="team-feature-heading"><Icon name="users" class="work-head-icon" /><h1 class="page-title">{current?.snapshot.title || t('nav.team')}</h1><span class="badge yellow experimental-badge">{t('team.experimental')}</span></div><p class="page-sub">{t('team.subtitle')}</p></div>
       <button class="btn" type="button" onClick={reload} disabled={busy}><Icon name="refresh" size={15} />{t('common.refresh')}</button>
     </header>
+    {!taskKey && agents.data && agents.data.length > 0 && <section class="card" aria-label={t('team.readiness')}>
+      <h2>{t('team.readiness')}</h2>
+      {agents.data.every(a => !a.installed) && <p class="hint">{t('team.noAgents')}</p>}
+      {agents.data.every(a => !a.installed) && recommendedAgent && <div class="card">
+        <p>{t('team.recommend', { name: recommendedAgent.display_name || recommendedAgent.name })}</p>
+        <button class="btn primary" type="button" disabled={!!agentBusy} onClick={() => void installAgent(recommendedAgent)}>{agentBusy === recommendedAgent.name ? t('common.loading') : t('team.installTitle', { name: recommendedAgent.display_name || recommendedAgent.name })}</button>
+      </div>}
+      {agentMessage && <p role="status">{agentMessage}</p>}
+      <div class="work-actions">{agents.data.filter(a => !a.installed && (a.name !== recommendedAgent?.name || agents.data?.some(item => item.installed)) && a.install_hint?.startsWith('npm install -g ')).map(a => <button key={a.name} class="btn small" type="button" disabled={!!agentBusy} onClick={() => void installAgent(a)}>{agentBusy === a.name ? t('common.loading') : t('team.installTitle', { name: a.display_name || a.name })}</button>)}</div>
+      {agents.data.filter(a => a.installed).map(a => <div class="work-actions" key={a.name}><span class="hint">{a.display_name || a.name}: {a.version || t('team.installed')}</span><button class="btn small" type="button" disabled={!!agentBusy} onClick={() => void checkAgent(a)}>{t('team.readiness')}</button></div>)}
+    </section>}
     {!taskKey && ov && <div class="work-overview-bar" role="region" aria-label={t('work.overview')}>
       <button type="button" class="work-ov-chip" data-tone="attention" aria-pressed={tab === 'mine' && bucketFilter === 'attention'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'attention' ? '' : 'attention') }}>
         <strong>{ov.counts.needsAttention + ov.counts.pendingReviews}</strong><span>{t('work.ov.attention')}</span>
@@ -295,11 +343,14 @@ function ConnectionManager({ connections, directory, tasks, ready, open, tick, r
       {!grant && <button class="btn" disabled={busy} onClick={() => editor ? setEditor(null) : edit('new')}>{t(editor ? 'common.cancel' : 'work.addAccount')}</button>}</header>}
     {showForm && <SpaceConnectForm key={editor && editor !== 'new' ? editor.connectionId : 'new'} existingRoot={editor && editor !== 'new' ? editor.rootUrl : undefined} scopes={scopes} setScopes={setScopes} busy={busy} connect={url => connect(url, editor && editor !== 'new' ? editor.connectionId : undefined)} />}
     {error && <p role="alert" class="work-error">{error}</p>}
-    {grant && <div class="card" role="status">
-      <p>{t('work.authorizationCode')} <strong>{grant.auth.userCode}</strong></p>
-      <a class="btn primary" href={grant.auth.verificationUriComplete || grant.auth.verificationUri} target="_blank" rel="noopener noreferrer">{t('work.signInTSync')}<Icon name="external" size={15} /></a>
-      <p class="hint">{t('work.authorizationExpires')} {new Date(grant.auth.expiresAt * 1000).toLocaleString()}</p>
-    </div>}
+    {grant && (() => {
+      const verifyHref = safeHttpUrl(grant.auth.verificationUriComplete) ?? safeHttpUrl(grant.auth.verificationUri)
+      return <div class="card" role="status">
+        <p>{t('work.authorizationCode')} <strong>{grant.auth.userCode}</strong></p>
+        {verifyHref && <a class="btn primary" href={verifyHref} target="_blank" rel="noopener noreferrer">{t('work.signInTSync')}<Icon name="external" size={15} /></a>}
+        <p class="hint">{t('work.authorizationExpires')} {new Date(grant.auth.expiresAt * 1000).toLocaleString()}</p>
+      </div>
+    })()}
     {connections?.map(c => <details class="account-disclosure" key={c.connectionId} open={c.state !== 'connected' || !!c.lastError}>
       <summary><Icon name="globe" size={16} /><strong>{c.rootUrl}</strong><span class="space-state" data-state={c.state}>{t('work.connection.' + c.state, c.state)}</span><Icon name="chevron-down" size={15} /></summary>
       <div class="account-bar">

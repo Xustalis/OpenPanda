@@ -114,6 +114,23 @@ function startBusIfNeeded(): void {
   })
 }
 
+/** Tear down any stopped/active SSE bus and re-dial immediately if listeners
+ *  are attached (e.g. after a LAN device claims its session token). */
+export function restartEventBus(): void {
+  if (busGraceTimer !== null) {
+    clearTimeout(busGraceTimer)
+    busGraceTimer = null
+  }
+  if (busStop) {
+    const prev = busStop
+    busStop = null
+    prev.abort()
+  }
+  if (changeListeners.size + traceListeners.size > 0) {
+    startBusIfNeeded()
+  }
+}
+
 function maybeReleaseBus(): void {
   if (changeListeners.size + traceListeners.size > 0) return
   if (busGraceTimer !== null || !busStop) return

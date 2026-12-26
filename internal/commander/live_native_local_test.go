@@ -4,7 +4,9 @@ package commander
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -65,14 +67,46 @@ func TestLiveDshConfiguredModelRescue(t *testing.T) {
 
 func TestLiveNativeHarnessSwitch(t *testing.T) {
 	if os.Getenv("OPENPANDA_TEST_LIVE_NATIVE_SWITCH") != "1" {
-		t.Skip("requires a failing native dsh profile and working native Claude")
+		t.Skip("requires dsh and a working native alternate")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX launcher for the isolated dsh profile")
+	}
+	// A healthy dsh would finish before the alternate could run. Exercise
+	// the real CLI's startup refusal in an isolated home with a one-run
+	// overlay. Neither the user's profile nor its credentials are edited.
+	dsh, err := exec.LookPath("dsh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	patch := filepath.Join(tmp, "provider.yml")
+	if err := os.WriteFile(patch, []byte("- id: agent-default-model\n  config:\n    provider: panda-test-unavailable\n    model: test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+	launcher := "#!/bin/sh\nexport DSH_HOME=" + quote(tmp) + "\nexec " + quote(dsh) + " --patch " + quote(patch) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(tmp, "dsh"), []byte(launcher), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got, err := exec.LookPath("dsh"); err != nil || got != filepath.Join(tmp, "dsh") {
+		t.Fatal("isolated dsh launcher unavailable")
+	}
+	target := os.Getenv("OPENPANDA_TEST_SWITCH_TARGET")
+	switch target {
+	case "":
+		target = "claude_code"
+	case "claude_code", "codex":
+	default:
+		t.Fatal("OPENPANDA_TEST_SWITCH_TARGET must be claude_code or codex")
 	}
 	dir, err := filepath.Abs("../../adapters")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(adapterDirEnv, dir)
-	card := ledger.Card{Agents: map[string]ledger.Agent{"deepseek_harness": {Adapter: "deepseek_harness.py"}, "claude_code": {Adapter: "claude_code.py"}}}
+	card := ledger.Card{Agents: map[string]ledger.Agent{"deepseek_harness": {Adapter: "deepseek_harness.py"}, target: {Adapter: target + ".py"}}}
 	r := NewRouter(card, NewExecutor(), config.ModelConfig{}, config.InjectionConfig{Model: config.InjectionModelNever}, config.RoutingConfig{})
 	ctx, cancel := context.WithTimeout(WithRestricted(context.Background()), 90*time.Second)
 	defer cancel()
@@ -80,12 +114,15 @@ func TestLiveNativeHarnessSwitch(t *testing.T) {
 	ctx = WithExecutionProfiles(ctx, func(p AdapterExecutionProfile) { launches = append(launches, p.Agent) })
 	var switched bool
 	ctx = WithProgress(ctx, func(note, kind string) {
-		if kind == "agent_switch" && strings.Contains(note, "deepseek_harness") && strings.Contains(note, "claude_code") {
+		if kind == "agent_switch" && strings.Contains(note, "deepseek_harness") && strings.Contains(note, target) {
 			switched = true
 		}
 	})
-	res := r.Execute(ctx, Plan{Kind: "agent", Agent: "deepseek_harness", Alternates: []string{"claude_code"}, Tier: 1}, "Reply with just PANDA_SWITCH_OK. Do not use tools.", t.TempDir(), false)
-	if !res.OK || res.Injected || res.Agent != "claude_code" || res.FallbackFrom != "deepseek_harness" || !switched || strings.Join(launches, ",") != "deepseek_harness,claude_code" || !strings.Contains(res.Stdout, "PANDA_SWITCH_OK") {
+	res := r.Execute(ctx, Plan{Kind: "agent", Agent: "deepseek_harness", Alternates: []string{target}, Tier: 1}, "Reply with just PANDA_SWITCH_OK. Do not use tools.", t.TempDir(), false)
+	if !strings.Contains(res.FallbackReason, "NO_ADAPTER") || !strings.Contains(res.FallbackReason, "panda-test-unavailable") {
+		t.Fatal("test did not reproduce the isolated dsh startup rejection")
+	}
+	if !res.OK || res.Injected || res.Agent != target || res.FallbackFrom != "deepseek_harness" || !switched || strings.Join(launches, ",") != "deepseek_harness,"+target || !strings.Contains(res.Stdout, "PANDA_SWITCH_OK") {
 		t.Fatalf("launches=%v switch=%t final=%s ok=%t", launches, switched, res.Agent, res.OK)
 	}
 	t.Logf("launches=%v switch=%t final=%s injected=%t", launches, switched, res.Agent, res.Injected)

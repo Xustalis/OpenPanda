@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"sync"
 	"time"
 )
@@ -121,7 +123,30 @@ func lastHash(ctx context.Context, tx *sql.Tx) (string, error) {
 	return hashAudit(prev.PrevHash, prev.TS, prev.Who, prev.What, prev.Target, prev.Result, prev.Detail), nil
 }
 
+const auditHashV2Prefix = "v2:"
+
+func writeAuditField(w io.Writer, s string) {
+	fmt.Fprintf(w, "%d:", len(s))
+	_, _ = io.WriteString(w, s)
+	_, _ = io.WriteString(w, "\x00")
+}
+
+// hashAudit computes the unambiguous, length-prefixed v2 audit chain hash.
+// Pre-v2 rows are still verified via hashAuditV1 in VerifyChain.
 func hashAudit(prevHash string, ts int64, who, what, target, result, detail string) string {
+	h := sha256.New()
+	h.Write([]byte("openpanda-audit-v2\x00"))
+	writeAuditField(h, prevHash)
+	fmt.Fprintf(h, "%d\x00", ts)
+	writeAuditField(h, who)
+	writeAuditField(h, what)
+	writeAuditField(h, target)
+	writeAuditField(h, result)
+	writeAuditField(h, detail)
+	return auditHashV2Prefix + hex.EncodeToString(h.Sum(nil))
+}
+
+func hashAuditV1(prevHash string, ts int64, who, what, target, result, detail string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%d|%s|%s|%s|%s|%s", prevHash, ts, who, what, target, result, detail)
 	return hex.EncodeToString(h.Sum(nil))
@@ -183,14 +208,32 @@ func (a *Audit) VerifyChain(ctx context.Context) error {
 		expected = hex.EncodeToString(a.pub)
 	}
 	a.keyMu.RUnlock()
-	var prevHash string
+	var wantV1, wantV2 string
+	v2Seen := false
 	signedSeen := false
 	for i, r := range rows {
-		if r.PrevHash != prevHash {
-			return fmt.Errorf("audit row %d (id=%d) prev_hash mismatch: got %s, want %s",
-				i+1, r.ID, r.PrevHash, prevHash)
+		if i == 0 {
+			if r.PrevHash != "" {
+				return fmt.Errorf("audit row %d (id=%d) prev_hash mismatch: got %s, want empty",
+					i+1, r.ID, r.PrevHash)
+			}
+		} else if strings.HasPrefix(r.PrevHash, auditHashV2Prefix) {
+			if r.PrevHash != wantV2 {
+				return fmt.Errorf("audit row %d (id=%d) prev_hash mismatch: got %s, want %s",
+					i+1, r.ID, r.PrevHash, wantV2)
+			}
+			v2Seen = true
+		} else {
+			if v2Seen {
+				return fmt.Errorf("audit row %d (id=%d) legacy v1 prev_hash after v2 row", i+1, r.ID)
+			}
+			if r.PrevHash != wantV1 {
+				return fmt.Errorf("audit row %d (id=%d) prev_hash mismatch: got %s, want %s",
+					i+1, r.ID, r.PrevHash, wantV1)
+			}
 		}
-		h := hashAudit(r.PrevHash, r.TS, r.Who, r.What, r.Target, r.Result, r.Detail)
+		hV2 := hashAudit(r.PrevHash, r.TS, r.Who, r.What, r.Target, r.Result, r.Detail)
+		hV1 := hashAuditV1(r.PrevHash, r.TS, r.Who, r.What, r.Target, r.Result, r.Detail)
 		if r.Sig == "" {
 			if signedSeen {
 				return fmt.Errorf("audit row %d (id=%d) unsigned after signed rows — signature stripped", i+1, r.ID)
@@ -200,12 +243,17 @@ func (a *Audit) VerifyChain(ctx context.Context) error {
 				return fmt.Errorf("audit row %d (id=%d) signed by key %s, want this node's key %s",
 					i+1, r.ID, r.SigPub, expected)
 			}
-			if err := verifyAuditSig(r.SigPub, h, r.Sig); err != nil {
-				return fmt.Errorf("audit row %d (id=%d) signature invalid: %w", i+1, r.ID, err)
+			if verifyAuditSig(r.SigPub, hV2, r.Sig) == nil {
+				v2Seen = true
+				signedSeen = true
+			} else if !v2Seen && verifyAuditSig(r.SigPub, hV1, r.Sig) == nil {
+				signedSeen = true
+			} else {
+				return fmt.Errorf("audit row %d (id=%d) signature invalid", i+1, r.ID)
 			}
-			signedSeen = true
 		}
-		prevHash = h
+		wantV2 = hV2
+		wantV1 = hV1
 	}
 	return nil
 }

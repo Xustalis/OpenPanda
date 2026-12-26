@@ -494,8 +494,12 @@ export type TraceKind =
 
 export interface ScoreBreakdown {
   resource_efficiency: number
+  user_priority?: number
   scheduler_tier: number
   wait_time: number
+  project_residence?: number
+  link_latency?: number
+  reputation?: number
   // heartbeat_age is the wire-contract age in seconds: 0 = brand-new
   // heartbeat, higher = stale. heartbeat_freshness is the internal (0,1]
   // weight used by routing; both are populated so the orbit can show either
@@ -683,6 +687,7 @@ export interface Task {
   review_reason?: string
   /** Explicit re-execution is available; this never accepts failed work. */
   retry_available?: boolean
+  install_agent?: string
   needs_followup?: boolean
   /** Review rows only: approving cannot succeed because the MAX-objective
    *  evidence gate has no assessments to check (the reviewing model answered
@@ -756,6 +761,10 @@ export type AgentTestResult = {
   path?: string
   version?: string
   error?: string
+  installed?: boolean
+  running?: boolean
+  ready?: boolean
+  readiness?: string
 }
 
 export type CreateTaskResult = {
@@ -1321,6 +1330,13 @@ export interface OnboardingPatch {
   approval_mode?: 'always' | 'on-request' | 'never'
 }
 
+export type InterviewFocus = 'intro' | 'routine' | 'preference'
+export interface InterviewChange {
+  kind: 'user_name' | 'panda_name' | 'preference' | 'routine' | 'interest'
+  value: string
+}
+export interface OnboardingInterviewResult { reply: string; changes: InterviewChange[] }
+
 /** Native CLI model selections and effective local execution limits. */
 export interface ExecutionSettings {
   agent_models: Record<string, string[]> | null
@@ -1519,12 +1535,13 @@ export const api = {
   },
   assistantCreateFact(
     content: string,
-    category: AssistantMemoryCategory,
-    opts?: { subject?: string; visibility?: string },
+    category: AssistantMemoryCategory | 'interest',
+    opts?: { subject?: string; visibility?: string; attr_key?: string },
   ): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
     return request('POST', '/api/assistant/memory/facts', {
       content,
       category,
+      ...(opts?.attr_key ? { attr_key: opts.attr_key } : {}),
       ...(opts?.subject ? { subject: opts.subject } : {}),
       ...(opts?.visibility ? { visibility: opts.visibility } : {}),
     })
@@ -1813,6 +1830,9 @@ export const api = {
    *  modes: queue (board context the agent reads at its next round) or
    *  inject (a steer that leads the next round, aborting the in-flight one
    *  when this console runs the task). */
+  handoffTask(id: string, attempt_id: string, agent = '', device = false): Promise<TaskMessageResult> {
+    return request('POST', '/api/tasks/' + encodeURIComponent(id) + '/handoff', { attempt_id, agent, device })
+  },
   sendTaskMessage(id: string, text: string, inject: boolean, attachments: string[] = []): Promise<TaskMessageResult> {
     return request('POST', `/api/tasks/${encodeURIComponent(id)}/messages`, { text, inject, attachments })
   },
@@ -1887,6 +1907,10 @@ export const api = {
     return request('POST', `/api/agents/${encodeURIComponent(name)}/test`)
   },
 
+  installAgent(name: string): Promise<AgentTestResult> {
+    return request('POST', `/api/agents/${encodeURIComponent(name)}/install`, { confirmed: true }, { timeoutMs: 660_000 })
+  },
+
   /** One task's row. `after` asks for the timeline past that event id: the
    *  row and its rollups (traces, hops, supervision) stay complete, only the
    *  events are incremental — a page following a long run would otherwise
@@ -1926,8 +1950,9 @@ export const api = {
     return request('POST', `/api/tasks/${id}/approve`, scope && scope !== 'once' ? { scope } : undefined)
   },
 
-  async retryTask(id: string): Promise<ApprovalResult> {
-    const operation = await request<ApprovalOperation>('POST', `/api/tasks/${encodeURIComponent(id)}/retry`)
+  async retryTask(id: string, install?: { attempt_id: string; installed_agent: string }): Promise<ApprovalResult> {
+    const query = install ? '?' + new URLSearchParams(install) : ''
+    const operation = await request<ApprovalOperation>('POST', `/api/tasks/${encodeURIComponent(id)}/retry${query}`)
     // A detached operation can refuse before it claims the task (for example,
     // its executor was removed). Surface that error instead of a false success
     // toast while the card remains on the old failure.
@@ -2260,6 +2285,12 @@ export const api = {
 
   postOnboarding(patch: OnboardingPatch): Promise<OnboardingState> {
     return request('POST', '/api/onboarding', patch)
+  },
+
+  onboardingInterview(content: string, focus: InterviewFocus, signal: AbortSignal): Promise<OnboardingInterviewResult> {
+    return request('POST', '/api/onboarding/interview', {
+      focus, turns: [{ role: 'user', content }],
+    }, { signal, timeoutMs: 30_000 })
   },
 
   // ---- App policy settings (injection / routing / memory caps / approval) ----
@@ -4017,6 +4048,7 @@ export async function askSessionStream(
    *  retiring the newer proposal. */
   planVersion?: number,
   replyTo?: string,
+  fallbackAgents?: string[],
 ): Promise<void> {
   await openSSE(`/api/sessions/${encodeURIComponent(id)}/ask`, {
     method: 'POST',
@@ -4025,6 +4057,7 @@ export async function askSessionStream(
       authorize,
       node: node || undefined,
       agents,
+      fallback_agents: fallbackAgents,
       permission_mode: permissionMode || undefined,
       resume_queued: resumeQueued || undefined,
       mode,

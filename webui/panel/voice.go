@@ -199,6 +199,9 @@ func transcribe(ctx context.Context, target config.ASRConfig, name string, clip 
 
 	ctx, cancel := context.WithTimeout(ctx, asrTimeout)
 	defer cancel()
+	if err := checkCustomBaseURL(target.BaseURL); err != nil {
+		return "", errors.New("speech recognition endpoint is blocked")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		target.BaseURL+"/audio/transcriptions", &body)
 	if err != nil {
@@ -209,7 +212,7 @@ func transcribe(ctx context.Context, target config.ASRConfig, name string, clip 
 		req.Header.Set("Authorization", "Bearer "+target.APIKey)
 	}
 
-	resp, err := (&http.Client{Timeout: asrTimeout}).Do(req)
+	resp, err := newGuardedHTTPClient(asrTimeout).Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return "", errors.New("speech recognition timed out")
@@ -285,10 +288,7 @@ func upstreamReason(raw []byte) string {
 // toast, and an HTML error page pasted into a toast is worse than a summary.
 func clipReason(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 300 {
-		s = s[:300] + "…"
-	}
-	return s
+	return truncateRunes(s, 300)
 }
 
 // mimeForName maps the outgoing filename back to a content type.

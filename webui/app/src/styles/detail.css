@@ -1145,7 +1145,7 @@
   /* auto-fit on the container, not a viewport media query: the page is capped
      at 980px but sits beside a 290px sidebar, so an 820px window leaves the
      grid 476px wide — two 232px columns were narrower than a file path. */
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   /* start, not stretch: expanding the brief should not leave the facts card
      beside it standing at the same height with nothing in it. */
   align-items: start;
@@ -1337,6 +1337,14 @@
   min-height: 0;
   padding: 0;
 }
+.dp .tt-steps {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.dp .tt-step {
+  flex: none;
+  max-width: 100%;
+}
 .dp .tt-detail {
   margin-top: 10px;
   padding: 11px 0 0;
@@ -1369,6 +1377,20 @@
 /* ---- Narrow screens ----------------------------------------------------- */
 
 @media (max-width: 720px) {
+  .dp-head {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .dp-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .dp .tt-steps {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .dp .tt-link { display: none; }
+  .dp .tt-tail:empty { display: none; }
   .dt-head {
     flex-direction: column;
     gap: 12px;
@@ -1392,3 +1414,20 @@
     margin-left: 0;
   }
 }
+
+.dt-transfers {
+  margin-top: 14px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.dt-transfers summary { cursor: pointer; color: var(--text); }
+.dt-transfers small { display: block; margin-top: 6px; }
+.dt-transfer {
+  margin: 10px 0;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border);
+}
+.dt-transfer > div { display: flex; flex-wrap: wrap; gap: 4px 12px; line-height: 1.7; }
+.dt-transfer strong { color: var(--text); }
+.dt-transfer .is-error { color: var(--semantic-danger); }

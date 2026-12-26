@@ -286,6 +286,7 @@ func (f *FractalCompactor) replacePeriodEpisode(ctx context.Context, granularity
 	if security.ClassifySensitivity(ep.Summary) == security.SensitivityS0 {
 		return Episode{}, security.ErrS0Blocked
 	}
+	epVec := f.store.precomputeEpisodeVec(ctx, ep)
 	tx, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Episode{}, err
@@ -294,7 +295,7 @@ func (f *FractalCompactor) replacePeriodEpisode(ctx context.Context, granularity
 	if err := deleteEpisodesForPeriodTx(ctx, tx, granularity, periodKey); err != nil {
 		return Episode{}, err
 	}
-	ep, err = f.store.recordEpisodeTx(ctx, tx, ep)
+	ep, err = f.store.recordEpisodeTx(ctx, tx, ep, epVec)
 	if err != nil {
 		return Episode{}, err
 	}
@@ -516,8 +517,8 @@ func (f *FractalCompactor) buildAndPersistEpisode(
 
 func (f *FractalCompactor) synthesize(ctx context.Context, granularity, periodKey string, parts []string) string {
 	joined := strings.Join(parts, "\n")
-	if len(joined) > 6000 {
-		joined = joined[:6000] + "\n..."
+	if r := []rune(joined); len(r) > 6000 {
+		joined = string(r[:6000]) + "\n..."
 	}
 	if f.completer != nil && security.ClassifySensitivity(joined) != security.SensitivityS0 {
 		ctx = security.WithEgressSourceIfAbsent(ctx, security.EgressSource{Kind: "dream", ID: granularity})

@@ -8,7 +8,7 @@
 # Administrators can write, or -PubKey with the key itself, and pin the file
 # with -PubKeySha256 when the key travels out of band.
 param(
-  [string]$PubKeyPath = 'C:\Windows\Temp\panda_pubkey.txt',
+  [string]$PubKeyPath = '',
   [string]$PubKey = '',
   [string]$PubKeySha256 = ''
 )
@@ -18,14 +18,29 @@ $dir = 'C:\ProgramData\ssh'
 if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 $auth = Join-Path $dir 'administrators_authorized_keys'
 if (-not (Test-Path $auth)) { New-Item -ItemType File -Path $auth -Force | Out-Null }
+# Lock down ACLs immediately before writing any key bytes.
+icacls $auth /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  throw "icacls failed with exit code $LASTEXITCODE"
+}
 
 if ($PubKey) {
   $content = $PubKey
 } else {
-  if (-not (Test-Path -LiteralPath $PubKeyPath)) {
-    throw "public key not found: $PubKeyPath"
+  if (-not $PubKeyPath) {
+    throw 'pass either -PubKey or an explicit administrator-owned -PubKeyPath'
   }
-  $rawBytes = [System.IO.File]::ReadAllBytes($PubKeyPath)
+  $resolvedKeyPath = [System.IO.Path]::GetFullPath($PubKeyPath)
+  $tempDirs = @('C:\Windows\Temp', [System.IO.Path]::GetTempPath())
+  foreach ($td in $tempDirs) {
+    if ($td -and $resolvedKeyPath.StartsWith([System.IO.Path]::GetFullPath($td), [System.StringComparison]::OrdinalIgnoreCase) -and -not $PubKeySha256) {
+      throw "refusing unpinned key inside shared temp directory ($resolvedKeyPath); pass -PubKeySha256"
+    }
+  }
+  if (-not (Test-Path -LiteralPath $resolvedKeyPath)) {
+    throw "public key not found: $resolvedKeyPath"
+  }
+  $rawBytes = [System.IO.File]::ReadAllBytes($resolvedKeyPath)
   if ($PubKeySha256) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -39,7 +54,7 @@ if ($PubKey) {
   }
   $content = [System.Text.Encoding]::UTF8.GetString($rawBytes)
 }
-$content = $content.Trim()
+$content = $content.TrimStart([char]0xFEFF).Trim()
 if ($content -match '[\r\n\x00]') {
   throw 'refusing a multi-line public key: administrators_authorized_keys would gain more than the one key'
 }
@@ -48,14 +63,11 @@ if ($content -notmatch $keyPattern) {
   throw 'refusing content that is not a single SSH public key (the first field must be a supported key type)'
 }
 
-if (Select-String -Path $auth -SimpleMatch $content -Quiet) {
+$existing = @(Get-Content -LiteralPath $auth -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() })
+if ($existing -contains $content) {
   Write-Output 'key already present'
 } else {
-  Add-Content -Path $auth -Value $content
+  [System.IO.File]::AppendAllText($auth, $content + "`r`n", [System.Text.UTF8Encoding]::new($false))
   Write-Output 'key added'
 }
-icacls $auth /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  throw "icacls failed with exit code $LASTEXITCODE"
-}
-Write-Output ('auth file: ' + (Get-Content $auth -Raw).Trim())
+Write-Output ('auth file: ' + (Get-Content -LiteralPath $auth -Raw).Trim())

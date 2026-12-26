@@ -818,7 +818,7 @@ type factResponse struct {
 
 func entryCategoryForUI(e memory.Entry) string {
 	switch strings.ToLower(strings.TrimSpace(e.Category)) {
-	case "preference", "taste", "style", "convention":
+	case "preference", "taste", "style", "convention", "interest":
 		return "preferences"
 	case "project", "environment", "workflow", "tool":
 		return "projects"
@@ -943,6 +943,16 @@ func (h *handler) assistantCreateFact(w http.ResponseWriter, r *http.Request) {
 	var projectKeys []string
 	catLower := strings.ToLower(strings.TrimSpace(body.Category))
 	switch catLower {
+	case "interest":
+		// Creating an interest is never consent to use it as a web query.
+		// Sharing is a separate choice on the saved memory.
+		if body.Subject != "" && body.Subject != "user" {
+			writeErr(w, http.StatusBadRequest, errors.New("expected user interest"))
+			return
+		}
+		prefix = "interest.note."
+		entryCat = "interest"
+		body.Visibility = string(memory.VisibilityPrivate)
 	case "preferences":
 		prefix = "preference.note."
 		entryCat = "preference"
@@ -1034,7 +1044,7 @@ func (h *handler) assistantCreateFact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := entryToFactResponse(saved)
-	if strings.TrimSpace(body.Category) != "" {
+	if strings.TrimSpace(body.Category) != "" && catLower != "interest" {
 		resp.Category = strings.ToLower(strings.TrimSpace(body.Category))
 	}
 	writeJSON(w, map[string]any{
@@ -2365,6 +2375,7 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var watchDirs []string
+	var prepLocale string
 	var watchURLs []proactive.WatchURLTarget
 	var rssFeeds []intake.RSSFeedTarget
 	var vaultMounts []memory.VaultMount
@@ -2379,6 +2390,7 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		if c == nil {
 			return
 		}
+		prepLocale = c.UI.Locale
 		autoCfg = c.Assistant.Autonomy
 		autoCfg.NormalizeForModels(c.Models)
 		tempoOff = autoCfg.EffectiveTempo() == config.TempoOff
@@ -2469,6 +2481,7 @@ func (h *handler) assistantSensoryScan(w http.ResponseWriter, r *http.Request) {
 		browserDriver = ego
 	}
 	runner := proactive.NewSensoryRunner(h.db, proactive.SensoryRunnerConfig{
+		Locale:            prepLocale,
 		WatchDirs:         watchDirs,
 		WatchURLs:         watchURLs,
 		RSSFeeds:          rssFeeds,

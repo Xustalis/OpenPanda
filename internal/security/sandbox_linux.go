@@ -81,6 +81,12 @@ func wrapSubprocess(cmd *exec.Cmd, p Policy) error {
 				args = append(args, "--ro-bind", "/dev/null", d)
 			}
 		}
+	} else {
+		for _, d := range canonicalPaths(p.DenyReadPaths) {
+			if _, err := os.Stat(d); err == nil {
+				args = append(args, "--ro-bind", d, d)
+			}
+		}
 	}
 	if !p.AllowNetwork {
 		args = append(args, "--unshare-net")

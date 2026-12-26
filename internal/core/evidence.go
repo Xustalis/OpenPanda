@@ -509,3 +509,13 @@ func isReadTool(name string) bool {
 	}
 	return false
 }
+
+// A provider refusal cannot override evidence of actual tool activity.
+func (e *execEvidence) hasWorkActivity() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.reads > 0 || e.edits > 0 || len(e.cmds) > 0 || len(e.external) > 0
+}

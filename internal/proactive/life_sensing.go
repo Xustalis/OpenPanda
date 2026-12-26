@@ -238,15 +238,21 @@ func FetchReadOnlyWebCuriosity(ctx context.Context, client *http.Client, topic s
 	}
 
 	note := fetchWikipediaSummary(ctx, client, topic)
+	source := "https://en.wikipedia.org/wiki/"
+	if hasCJKRunes(topic) {
+		source = "https://zh.wikipedia.org/wiki/"
+	}
+	source += url.PathEscape(strings.ReplaceAll(topic, " ", "_"))
 	if note == "" {
 		note = fetchDuckDuckGoInstant(ctx, client, topic)
+		source = "https://duckduckgo.com/?q=" + url.QueryEscape(topic)
 	}
 	note = strings.TrimSpace(note)
 	if note != "" && security.ClassifySensitivity(note) != security.SensitivityS2 {
 		note = ""
 	}
 	if note != "" {
-		note = truncateUTF8(note, 320)
+		note = truncateUTF8(note, 320) + " · " + source
 	}
 	curiosityWebMu.Lock()
 	curiosityCache[key] = cachedCuriosity{note: note, at: time.Now()}

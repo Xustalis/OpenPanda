@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type { OnboardingState } from '../api/client'
+import type { InterviewChange, InterviewFocus, OnboardingState } from '../api/client'
 
 export interface OnboardingGate {
   /** Consent is missing or stale — something must still be acknowledged. */
@@ -36,4 +36,20 @@ export function onboardingGate(state: OnboardingState): OnboardingGate {
     termsOnly: needsWizard && recorded,
     banner: needsWizard ? 'terms' : state.model_configured ? 'none' : 'model',
   }
+}
+
+/** The full-screen setup flow (model → conversation) runs until the user
+ *  finishes it or skips it. Both outcomes record `onboarded: true`, so that
+ *  flag is the only gate the shell has to check. */
+export function setupRequired(state: OnboardingState): boolean {
+  return !state.onboarded
+}
+
+/** Pick at most one optional question from the first response. Choose before
+ * editing so deleting a suggestion or retrying a partial save never re-asks it. */
+export function interviewFollowUp(focus: InterviewFocus, changes: InterviewChange[]) {
+  if (focus !== 'intro') return null
+  if (!changes.some(c => c.kind === 'routine')) return 'routine'
+  if (!changes.some(c => c.kind === 'preference')) return 'preference'
+  return null
 }

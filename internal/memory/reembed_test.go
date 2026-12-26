@@ -284,3 +284,82 @@ func TestReembedPendingBlankTriggersAndPaginatesPastUnembeddable(t *testing.T) {
 		t.Fatalf("older valid entry was starved by unembeddable newer rows: count=%d err=%v", cnt, err)
 	}
 }
+
+type flakyDegradingEmbedder struct {
+	calls    int
+	failFrom int
+	degraded bool
+}
+
+func (e *flakyDegradingEmbedder) EmbedInt8(_ context.Context, _ string) ([]byte, error) {
+	e.calls++
+	if e.calls >= e.failFrom {
+		e.degraded = true
+		return []byte{1, 2, 3, 4}, nil
+	}
+	e.degraded = false
+	return []byte{9, 8, 7, 6, 5, 4, 3, 2}, nil
+}
+
+func (e *flakyDegradingEmbedder) ModelTag() string {
+	if e.degraded {
+		return "local-ngram-int8-v1-4"
+	}
+	return "local-http:test-8"
+}
+
+func (e *flakyDegradingEmbedder) Degraded() bool { return e.degraded }
+
+func TestReembedPendingStopsOnMidSweepDegradationAndPurgesPrivateDocs(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	st := NewLongTermStore(db)
+	// Seed a private fact, private episode, and private event with stale vectors.
+	f, err := st.UpsertFact(ctx, LongTermFact{
+		Scope: "user", AttrKey: "k.priv", Content: "private fact text", Visibility: VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := st.RecordEpisode(ctx, Episode{
+		Summary: "private episode summary", Visibility: VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES (?, 'old', 4, ?, 0), (?, 'old', 4, ?, 0)`,
+		f.FactID, []byte{1, 2, 3, 4}, ep.EpisodeID, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a public entry with an old good endpoint vector.
+	pub, err := st.UpsertEntry(ctx, Entry{
+		Subject: "world", AttrKey: "w.pub", Content: "public architecture note", Status: EntryStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES (?, 'old-good', 8, ?, 0)
+		ON CONFLICT(doc_id) DO UPDATE SET model_tag='old-good', dims=8, vec=excluded.vec`,
+		pub.EntryID, []byte{7, 7, 7, 7, 7, 7, 7, 7}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe call (#1) succeeds, then call #2 degrades mid-sweep.
+	emb := &flakyDegradingEmbedder{failFrom: 2}
+	st.WithEmbedder(emb)
+	if _, err := st.ReembedPending(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	var privCount int
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_vectors WHERE doc_id IN (?, ?)`, f.FactID, ep.EpisodeID).Scan(&privCount)
+	if privCount != 0 {
+		t.Fatalf("expected private fact/episode vectors purged, remaining=%d", privCount)
+	}
+	var pubTag string
+	if err := db.QueryRowContext(ctx, `SELECT model_tag FROM memory_vectors WHERE doc_id = ?`, pub.EntryID).Scan(&pubTag); err != nil {
+		t.Fatal(err)
+	}
+	if pubTag != "old-good" {
+		t.Fatalf("mid-sweep degradation overwrote good vector: tag=%q, want old-good", pubTag)
+	}
+}

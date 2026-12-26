@@ -506,6 +506,11 @@ func TestBuildPromptCarriesAgentRoster(t *testing.T) {
 	if !strings.Contains(p, `requires ["agent:<name>"]`) {
 		t.Fatalf("prompt does not say how to test a whole team:\n%s", p)
 	}
+	for _, want := range []string{"For a request for one employee, emit one task", "explicitly asks for multiple employees", "multiple versions or variants"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt missing roster guidance %q", want)
+		}
+	}
 	// No pick, no section: a thread without a roster must not be told it has
 	// one, or the model would treat an arbitrary agent as authorised.
 	if bare := BuildPrompt(PromptOptions{}); strings.Contains(bare, "═══ This Thread's Team ═══") {

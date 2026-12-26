@@ -130,7 +130,9 @@ git commit -q -m "openpanda v$VERSION"
 
 if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
     token="${GH_TOKEN:-$GITHUB_TOKEN}"
-    git push "https://x-access-token:${token}@github.com/${TAP_REPO}.git" HEAD
+    auth_header="$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')"
+    git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+        push "https://github.com/${TAP_REPO}.git" HEAD
 else
     # Local run: gh's credential helper is already configured for github.com.
     git push
