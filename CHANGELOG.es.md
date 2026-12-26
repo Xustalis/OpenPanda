@@ -40,6 +40,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Corregido
+- **Una respuesta del modelo cortada a mitad de flujo ya no se guarda como respuesta completa.** Cada dialecto exige ahora el marcador de finalización del proveedor (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, `finishReason` de Gemini); un cuerpo que termina sin él se informa como truncado en lugar de devolver el texto a medias como la respuesta entera. Una caída que llega después de haber transmitido texto se muestra como respuesta cortada en vez de tratarse como un proveedor caído — sin enfriamiento del cortacircuitos ni una segunda respuesta completa transmitida en la misma burbuja mediante un fallback.
+
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
 Configuración inicial conversacional, interfaz de colaboración rediseñada, visibilidad del trabajo autónomo y estabilidad del planificador.

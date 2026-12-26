@@ -263,6 +263,15 @@ func (c *Client) streamWithRetry(ctx context.Context, stream func(onDelta, onRea
 			noBackoff = true // ...nor an extra backoff before the replay
 		}
 	}
+	// The caller has already been shown text, so this failure is neither
+	// replayable nor a verdict on the provider: mark it, and the ask engine
+	// surfaces it instead of opening the breaker and re-running the round
+	// through a fallback that would stream a second answer into the same
+	// bubble. A cancelled context keeps its own identity — surfaces phrase a
+	// stop as "interrupted", not as a model failure.
+	if delivered && ctx.Err() == nil {
+		return Response{}, &interruptedStreamError{err: lastErr}
+	}
 	return Response{}, lastErr
 }
 
@@ -750,13 +759,21 @@ func (c *Client) streamAnthropic(ctx context.Context, system string, turns []Tur
 	defer body.Close()
 
 	acc := &anthAccumulator{}
+	// sawEnd records the event that proves the provider finished writing:
+	// message_stop, or a message_delta carrying a stop_reason. A relay that
+	// closes with a bare [DONE] instead counts too.
+	sawEnd := false
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), sseMaxEventBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if after, ok := strings.CutPrefix(line, "data:"); ok {
 			data := strings.TrimSpace(after)
-			if data == "" || data == "[DONE]" {
+			if data == "" {
+				continue
+			}
+			if data == "[DONE]" {
+				sawEnd = true
 				continue
 			}
 			var ev anthropicStreamEvent
@@ -774,9 +791,14 @@ func (c *Client) streamAnthropic(ctx context.Context, system string, turns []Tur
 				// output count on every message_delta, so this is the one
 				// dialect whose total is live from the first token onward.
 				em.emit(acc.usage(c), false)
-				if ev.Type == "message_delta" && ev.Delta.StopReason == "max_tokens" {
-					acc.truncated = true
+				if ev.Type == "message_delta" && ev.Delta.StopReason != "" {
+					sawEnd = true
+					if ev.Delta.StopReason == "max_tokens" {
+						acc.truncated = true
+					}
 				}
+			case "message_stop":
+				sawEnd = true
 			case "error":
 				// The provider reported the failure in-band, after 200. Use the
 				// event's own type so the shared ladder can retry an overload
@@ -788,6 +810,11 @@ func (c *Client) streamAnthropic(ctx context.Context, system string, turns []Tur
 	}
 	if err := streamEnded(ctx, scanner.Err()); err != nil {
 		return Response{}, err
+	}
+	if !sawEnd {
+		// A clean EOF at an event boundary is indistinguishable from a
+		// finished message unless the terminal event is required.
+		return Response{}, errStreamTruncated("anthropic")
 	}
 	// Final usage report before addUsage: the accumulator's counts are still
 	// this attempt's own, so the observer sees the attempt's true total rather
@@ -996,6 +1023,10 @@ func (c *Client) streamOpenAI(ctx context.Context, system string, turns []Turn, 
 	defer body.Close()
 
 	acc := &oaiAccumulator{}
+	// sawEnd records the marker that proves the provider finished writing:
+	// the [DONE] sentinel, or a chunk carrying a non-empty finish_reason (a
+	// relay may send the reason and close without the sentinel).
+	sawEnd := false
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), sseMaxEventBytes)
 	for scanner.Scan() {
@@ -1006,6 +1037,7 @@ func (c *Client) streamOpenAI(ctx context.Context, system string, turns []Turn, 
 				continue
 			}
 			if data == "[DONE]" {
+				sawEnd = true
 				break
 			}
 			var chunk oaiChunk
@@ -1019,6 +1051,11 @@ func (c *Client) streamOpenAI(ctx context.Context, system string, turns []Turn, 
 				return Response{}, inBandError(chunk.Error.Type, chunk.Error.Message)
 			}
 			acc.feed(&chunk, onDelta, onReasoning)
+			for _, ch := range chunk.Choices {
+				if ch.FinishReason != nil && *ch.FinishReason != "" {
+					sawEnd = true
+				}
+			}
 			// Chat Completions delivers usage on the final chunk only, when
 			// the provider honours stream_options.include_usage; this keeps
 			// the closing number live for surfaces that read it mid-turn.
@@ -1029,6 +1066,11 @@ func (c *Client) streamOpenAI(ctx context.Context, system string, turns []Turn, 
 	}
 	if err := streamEnded(ctx, scanner.Err()); err != nil {
 		return Response{}, err
+	}
+	if !sawEnd {
+		// EOF before [DONE] and without a finish_reason is a stream the
+		// provider never finished writing, not a complete answer.
+		return Response{}, errStreamTruncated("openai")
 	}
 	// Final usage report before addUsage: the accumulator's counts are still
 	// this attempt's own, so the observer sees the attempt's true total rather
