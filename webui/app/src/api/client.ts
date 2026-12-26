@@ -1320,6 +1320,9 @@ export interface OnboardingState {
   terms_version_current: number
   onboarded: boolean
   approval_mode: 'always' | 'on-request' | 'never'
+  sandbox_mode?: 'off' | 'standard' | 'strict'
+  autonomy_tempo?: 'off' | 'light' | 'balanced' | 'abundant'
+  model_count?: number
   model_configured: boolean
 }
 
@@ -1328,14 +1331,62 @@ export interface OnboardingPatch {
   terms_accepted?: boolean
   onboarded?: boolean
   approval_mode?: 'always' | 'on-request' | 'never'
+  sandbox_mode?: 'off' | 'standard' | 'strict'
+  autonomy_tempo?: 'off' | 'light' | 'balanced'
+}
+
+export interface OnboardingAgentSummary {
+  name: string
+  display_name: string
+}
+
+export interface OnboardingContext {
+  os: string
+  arch: string
+  model_name: string
+  model_count: number
+  installed_agents: OnboardingAgentSummary[]
+  approval_mode: 'always' | 'on-request' | 'never'
+  sandbox_mode: 'off' | 'standard' | 'strict'
+  autonomy_tempo: 'off' | 'light' | 'balanced' | 'abundant'
 }
 
 export type InterviewFocus = 'intro' | 'routine' | 'preference'
+export type InterviewChangeKind =
+  | 'user_name'
+  | 'panda_name'
+  | 'about'
+  | 'preference'
+  | 'routine'
+  | 'interest'
+  | 'approval_mode'
+  | 'sandbox_mode'
+  | 'autonomy_tempo'
+  | 'theme'
 export interface InterviewChange {
-  kind: 'user_name' | 'panda_name' | 'preference' | 'routine' | 'interest'
+  kind: InterviewChangeKind
   value: string
+  origin?: 'confirmed' | 'inferred'
+  reason?: string
 }
-export interface OnboardingInterviewResult { reply: string; changes: InterviewChange[] }
+export interface InterviewTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+export interface OnboardingInterviewResult {
+  reply: string
+  reasoning?: string
+  changes: InterviewChange[]
+  quick_replies?: string[]
+  done?: boolean
+}
+export interface OnboardingStreamHandlers {
+  onReasoning?(text: string): void
+  onDelta?(text: string): void
+  onPatch?(changes: InterviewChange[]): void
+  onDone?(result: OnboardingInterviewResult): void
+  onError?(message: string): void
+}
 
 /** Native CLI model selections and effective local execution limits. */
 export interface ExecutionSettings {
@@ -1591,6 +1642,9 @@ export const api = {
   },
   assistantSetPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
     return request('POST', '/api/assistant/proactive/pause', { paused })
+  },
+  assistantSnoozePartnerTurn(session_id: string, turn_key: string, minutes: number): Promise<{ ok: boolean; snoozed_until: number; session: Session }> {
+    return request('POST', '/api/assistant/partner/snooze', { session_id, turn_key, minutes })
   },
   assistantAutonomy(): Promise<AssistantAutonomy> {
     return request('GET', '/api/assistant/autonomy')
@@ -2283,14 +2337,51 @@ export const api = {
     return request('GET', '/api/onboarding')
   },
 
+  onboardingContext(): Promise<OnboardingContext> {
+    return request('GET', '/api/onboarding/context')
+  },
+
   postOnboarding(patch: OnboardingPatch): Promise<OnboardingState> {
     return request('POST', '/api/onboarding', patch)
   },
 
-  onboardingInterview(content: string, focus: InterviewFocus, signal: AbortSignal): Promise<OnboardingInterviewResult> {
+  onboardingInterview(turns: InterviewTurn[], collected: InterviewChange[], signal: AbortSignal): Promise<OnboardingInterviewResult> {
     return request('POST', '/api/onboarding/interview', {
-      focus, turns: [{ role: 'user', content }],
-    }, { signal, timeoutMs: 30_000 })
+      turns, collected,
+    }, { signal, timeoutMs: 50_000 })
+  },
+
+  onboardingInterviewStream(
+    turns: InterviewTurn[],
+    collected: InterviewChange[],
+    handlers: OnboardingStreamHandlers,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return openSSE('/api/onboarding/interview/stream', {
+      method: 'POST',
+      body: { turns, collected },
+      signal,
+      idleTimeoutMs: 60_000,
+      onEvent(event, data) {
+        if (!data) return
+        try {
+          const parsed = JSON.parse(data)
+          if (event === 'reasoning' && typeof parsed.text === 'string') {
+            handlers.onReasoning?.(parsed.text)
+          } else if (event === 'delta' && typeof parsed.text === 'string') {
+            handlers.onDelta?.(parsed.text)
+          } else if (event === 'patch' && Array.isArray(parsed.changes)) {
+            handlers.onPatch?.(parsed.changes as InterviewChange[])
+          } else if (event === 'done') {
+            handlers.onDone?.(parsed as OnboardingInterviewResult)
+          } else if (event === 'error' && typeof parsed.error === 'string') {
+            handlers.onError?.(parsed.error)
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      },
+    })
   },
 
   // ---- App policy settings (injection / routing / memory caps / approval) ----
@@ -3631,6 +3722,10 @@ export interface OperationActivity {
 export interface SessionTurn {
   warning?: string
   idempotency_key?: string
+  urgency?: 'quiet' | 'gentle' | 'urgent'
+  category?: string
+  suggested_replies?: string[]
+  snoozed_until?: number
   delivery_status?: 'manual' | 'verified' | 'unverified'
   approval_wait_ms?: number
   activities?: OperationActivity[]
@@ -4501,6 +4596,28 @@ export interface AssistantGrant {
   created_at: number
 }
 
+export interface OutreachConfig {
+  im_enabled: boolean
+  im_min_urgency: 'urgent' | 'gentle' | 'all' | string
+  im_platforms: string[]
+  morning_briefing: boolean
+  evening_review: boolean
+  idle_check_in: boolean
+  quiet_start_hour: number
+  quiet_end_hour: number
+}
+
+export interface SensorySourcesSummary {
+  imap_count: number
+  calendar_dir: boolean
+  rss_count: number
+  watch_url_count: number
+  vault_count: number
+  watch_dir_count: number
+  im_bindings: number
+  im_platforms: string[]
+}
+
 export interface AssistantAutonomy {
   simple_mode?: boolean
   tempo: AssistantModelPoolsResponse['tempo']
@@ -4517,6 +4634,8 @@ export interface AssistantAutonomy {
   grants_detail?: AssistantGrant[]
   policy?: AutonomyPolicy
   summary?: string[]
+  outreach?: OutreachConfig
+  sources?: SensorySourcesSummary
   recommended_model?: string
   local_model?: string
   registered_models?: RegisteredModelView[]
@@ -4527,6 +4646,7 @@ export interface AssistantAutonomy {
 export interface AssistantAutonomyRequest {
   enabled?: boolean
   policy?: AutonomyPolicy
+  outreach?: Partial<OutreachConfig>
   slots?: Array<{
     pool?: AssistantModelPool
     purpose: string
@@ -4920,7 +5040,15 @@ export interface ProactiveSilenceReason {
   params?: Record<string, unknown>
 }
 
+export interface ExplorationSnapshot {
+  allowed: boolean
+  source_paused: boolean
+  topics: { topic: string; interest: boolean; visited?: number; observation?: string; hypothesis?: string }[]
+  background?: { used: number; limit: number }
+}
+
 export interface ProactiveDiagnostics {
+  exploration?: ExplorationSnapshot
   paused: boolean
   tempo: 'off' | 'light' | 'balanced' | 'abundant'
   can_speak: boolean

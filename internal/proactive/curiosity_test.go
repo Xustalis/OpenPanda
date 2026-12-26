@@ -12,6 +12,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
 
@@ -325,11 +326,73 @@ func TestCuriosityRevokedInterestAndRepeatedHypotheses(t *testing.T) {
 	if err := m.SetVisibility(ctx, e.EntryID, memory.VisibilityPrivate); err != nil {
 		t.Fatal(err)
 	}
+	if updated, err := cs.updateTopicVisit(ctx, th[0], "stale", time.Now().Unix()); err != nil || updated {
+		t.Fatalf("stale write after revocation: updated=%v, err=%v", updated, err)
+	}
+	if got, err := cs.ListActive(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("revoked interest visible before next sweep: %+v, %v", got, err)
+	}
 	if _, err := cs.Roam(ctx, 200); err != nil {
 		t.Fatal(err)
 	}
 	th, err = cs.ListActive(ctx)
 	if err != nil || len(th) != 0 || calls != 2 {
 		t.Fatalf("revoked interest still active: %v calls=%d err=%v", th, calls, err)
+	}
+}
+
+func TestRoamDueAndExplorationSnapshot(t *testing.T) {
+	ctx, db := t.Context(), testdb.Open(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	cs := NewCuriosityStore(db)
+	cs.now = func() time.Time { return now }
+	var calls []string
+	cs.WithReadOnlyFetcher(func(_ context.Context, topic string) (string, int64, error) {
+		calls = append(calls, topic)
+		return observationLabel + "Field report on " + topic + "\nHypothesis: Needs more evidence", 0, nil
+	})
+	if err := cs.Seed(ctx, []string{"migration"}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := cs.Roam(ctx, 100); err != nil || rep.VisitedThreads != 1 {
+		t.Fatalf("initial observation: %+v %v", rep, err)
+	}
+	now = now.Add(time.Hour)
+	if err := cs.Seed(ctx, []string{"urban heat"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := cs.RoamDue(ctx, 100, 4*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(3 * time.Hour)
+	if _, err := cs.RoamDue(ctx, 100, 4*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, ","); got != "migration,urban heat,migration" {
+		t.Fatal(got)
+	}
+	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced}
+	r := NewInnerMindRunner(db, InnerMindRunnerConfig{ResolveAutonomy: func() config.AutonomyConfig { return cfg }})
+	r.now = cs.now
+	if err := NewBudgetManager(db).WithNow(cs.now).Consume(ctx, poolBucket("background"), 321); err != nil {
+		t.Fatal(err)
+	}
+	snap := r.explorationSnapshot(ctx, NewTempoGate(cfg), false)
+	if snap == nil || !snap.Allowed || len(snap.Topics) != 2 || snap.Topics[0].Hypothesis != "Needs more evidence" || snap.Topics[0].Observation != "Field report on migration" || snap.Background == nil || snap.Background.Used != 321 || snap.Background.Limit > 20000 {
+		t.Fatalf("bad snapshot %+v", snap)
+	}
+	if fragments := cs.ObservationFragments(ctx); len(fragments) != 2 || strings.Contains(strings.Join(fragments, ""), "Needs more evidence") {
+		t.Fatalf("hypothesis reused: %v", fragments)
+	}
+	if err := security.NewEgressPolicy(db, nil).SetPause(ctx, security.ScopeSource, "curiosity", true, "private"); err != nil {
+		t.Fatal(err)
+	}
+	if len(cs.ObservationFragments(ctx)) != 0 {
+		t.Fatal("paused topic in collider")
+	}
+	if snap := r.explorationSnapshot(ctx, NewTempoGate(cfg), false); snap.Allowed || !snap.SourcePaused || len(snap.Topics) != 0 {
+		t.Fatalf("paused snapshot %+v", snap)
 	}
 }

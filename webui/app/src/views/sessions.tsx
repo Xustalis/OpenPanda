@@ -106,7 +106,7 @@ import { shortcutFor, useBindings } from '../shortcuts'
 import { projectForDir, waitDevReady } from './sessions/session-project'
 import { ChatEmpty, ChatSkeleton, ChatTurn, QuietPresenceView, reportFallbackRefs, RunSummaryRow, useSessionTasks } from './sessions/transcript'
 import { openNotifications } from '../components/notifications'
-import { isProactiveTurn, latestInitiativeKey } from './sessions/quiet-presence'
+import { activeUnreadProactiveTurns, latestInitiativeKey } from './sessions/quiet-presence'
 import { hydrateTurns, localMsgId, statusNote, type ChatMsg } from './sessions/transcript-state'
 
 export {
@@ -667,15 +667,25 @@ export function SessionsView({
   // — is what marks Panda's proactive message read. Merely opening the console
   // must not: the arrival is a knock, and clearing it on display would make the
   // message vanish on the next load before the user had read it.
-  const markPartnerRead = useCallback((id: string) => {
-    const key = latestInitiativeKey(msgsRef.current)
+  const markPartnerRead = useCallback((id: string, targetKey?: string) => {
+    const key = targetKey || latestInitiativeKey(msgsRef.current)
     if (!key || sessionRef.current?.id !== id) return
     api.markSessionRead(id, key).then(() => {
-      const clear = (s: Session) => s.id === id && s.unread_count && latestInitiativeKey(s.turns) === key
-        ? { ...s, unread_count: 0, last_read_turn_id: key } : s
+      const clear = (s: Session) => s.id === id && s.unread_count
+        ? { ...s, unread_count: targetKey && latestInitiativeKey(s.turns) !== targetKey ? Math.max(0, s.unread_count - 1) : 0, last_read_turn_id: key } : s
       setSession(s => s && clear(s))
       setSessions(ls => ls.map(clear))
     }).catch(toastError)
+  }, [])
+  const snoozePartnerTurn = useCallback(async (id: string, turnKey: string, minutes: number) => {
+    try {
+      const res = await api.assistantSnoozePartnerTurn(id, turnKey, minutes)
+      setSession(s => s && s.id === id ? { ...s, turns: res.session.turns } : s)
+      setMsgs(cur => cur.map(m => m.idempotency_key === turnKey ? { ...m, snoozed_until: res.snoozed_until } : m))
+      toast(t('partner.snooze.done'), 'success')
+    } catch (err) {
+      toastError(err)
+    }
   }, [])
   // Poll the pending queue only while there is something to watch: a live turn
   // produces notes, and a waiting note disappears the moment a round folds it.
@@ -2974,7 +2984,10 @@ export function SessionsView({
   // The task read that feeds this line (and the live employee rows, and the
   // composer's Stop button) is taken at the top of the pane, where `busy`
   // needs it; it is not gated on the rail being open.
-  const showRail = !newChatPage
+  const isQuietPartner = Boolean(
+    session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart === null,
+  )
+  const showRail = !newChatPage && !(isQuietPartner && !busy && (sessionTasks?.length ?? 0) === 0)
 
   // "Context used" is the last request's billed total: the prompt the thread
   // actually sent. The newest assistant turn carries it — live, while the
@@ -3236,27 +3249,37 @@ export function SessionsView({
           }}
         >
           {msgs.length === 0 && loading && <ChatSkeleton />}
-          {session && session.id !== activeId ? null : session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart === null ? (
+          {session && session.id !== activeId ? null : session && isQuietPartner ? (
             <QuietPresenceView
               partnerName={partnerName}
               partnerBio={partnerBio}
               hasHistory={msgs.length > 0}
-              proactiveMessage={
-                !loading && (session.unread_count ?? 0) > 0 && isProactiveTurn(msgs.at(-1))
-                  ? {
-                      id: msgs[msgs.length - 1]?.k ?? 'last',
-                      role: 'assistant',
-                      text: msgs[msgs.length - 1]?.text ?? '',
-                      idempotency_key: msgs.at(-1)?.idempotency_key,
-                      source_name: msgs[msgs.length - 1]?.source_name,
-                      ref: msgs[msgs.length - 1]?.ref,
-                    }
-                  : null
+              proactiveMessages={
+                !loading && (session.unread_count ?? 0) > 0
+                  ? activeUnreadProactiveTurns(
+                      msgs.map((m) => ({
+                        id: m.k,
+                        role: m.role,
+                        text: m.text ?? '',
+                        idempotency_key: m.idempotency_key,
+                        source_name: m.source_name,
+                        ref: m.ref,
+                        urgency: m.urgency,
+                        category: m.category,
+                        suggested_replies: m.suggested_replies,
+                        snoozed_until: m.snoozed_until,
+                        ts: m.ts,
+                      })),
+                      session.unread_count ?? 0,
+                    )
+                  : []
               }
               onRevealHistory={() => {
                 setPartnerHistoryRevealed(true)
                 markPartnerRead(session.id)
               }}
+              onMarkRead={(turnKey) => markPartnerRead(session.id, turnKey)}
+              onSnooze={(turnKey, minutes) => snoozePartnerTurn(session.id, turnKey, minutes)}
               onOpenBundles={() => openNotifications('reminder')}
               onQuickReply={(text) => {
                 useStarter(text)
@@ -3272,7 +3295,10 @@ export function SessionsView({
                 />
               )}
               {session?.kind === 'primary_partner' && !partnerHistoryRevealed && partnerStart !== null && partnerStart > 0 && (
-                <button type="button" class="qp-history-btn" onClick={() => setPartnerHistoryRevealed(true)}>{t('partner.revealHistory')}</button>
+                <button type="button" class="qp-history-btn" onClick={() => setPartnerHistoryRevealed(true)}>
+                  <Icon name="arrow-up" size={12} />
+                  <span>{t('partner.revealHistory')}</span>
+                </button>
               )}
               {msgs.map((m, i) => session?.kind === 'primary_partner' && !partnerHistoryRevealed && i < (partnerStart ?? msgs.length) ? null : (
                 <div class="session-chat-turn" key={m.k}>

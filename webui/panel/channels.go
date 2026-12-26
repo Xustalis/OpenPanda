@@ -22,6 +22,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 	projectstore "github.com/Xustalis/OpenPanda/internal/projects"
+	"github.com/Xustalis/OpenPanda/internal/sessions"
 )
 
 type channelQRSession struct {
@@ -389,6 +390,56 @@ func (h *handler) pushChannelApproval(tk core.Task) {
 		Summary:  tk.Intent,
 		NodeName: nodeName,
 	})
+}
+
+func hourInQuietWindow(hour, start, end int) bool {
+	if start == end {
+		return false
+	}
+	if start > end {
+		return hour >= start || hour < end
+	}
+	return hour >= start && hour < end
+}
+
+// BroadcastProactiveTurn mirrors a Panda-initiated turn to paired IM bindings
+// when assistant.autonomy.outreach.im_enabled is true and urgency meets the
+// configured threshold. ignoreQuietHours is true only for explicit user tests.
+func (h *handler) BroadcastProactiveTurn(ctx context.Context, sess *sessions.Session, turn sessions.Turn, ignoreQuietHours bool) int {
+	h.channelMu.Lock()
+	gw := h.channelGW
+	h.channelMu.Unlock()
+	if gw == nil || strings.TrimSpace(turn.Text) == "" {
+		return 0
+	}
+	var outreach config.OutreachConfig
+	h.readCfg(func(c *config.Config) {
+		if c != nil {
+			outreach = c.Assistant.Autonomy.Outreach
+		}
+	})
+	if !outreach.AllowsIM(turn.Urgency) {
+		return 0
+	}
+	if !ignoreQuietHours {
+		qs, qe := outreach.EffectiveQuietHours()
+		if hourInQuietWindow(time.Now().Hour(), qs, qe) {
+			return 0
+		}
+	}
+	partnerName := "Panda"
+	if sess != nil && strings.TrimSpace(sess.Title) != "" {
+		partnerName = strings.TrimSpace(sess.Title)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return gw.BroadcastProactive(pctx, channel.ProactiveNotice{
+		Key:         turn.IdempotencyKey,
+		Body:        turn.Text,
+		Category:    turn.Category,
+		Urgency:     turn.Urgency,
+		PartnerName: partnerName,
+	}, outreach.IMPlatforms)
 }
 
 // persistChannels validates, saves config.yaml (when configPath is set), updates

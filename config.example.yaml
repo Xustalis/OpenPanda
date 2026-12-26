@@ -869,3 +869,16 @@ channels:
 #         bucket: work
 #         daily_limit_tokens: 100000
 
+#     # How Panda reaches out on its own: console, desktop notifications and paired IM channels.
+#     # IM mirroring is off by default. The urgency floor is urgent | gentle (default) | all,
+#     # and an empty im_platforms list means every paired binding.
+#     # Quiet hours are local-clock hours in [0,23]; the default window is 23 -> 7.
+#     outreach:
+#       im_enabled: false
+#       im_min_urgency: gentle          # urgent | gentle | all
+#       im_platforms: []                # e.g. [feishu, telegram]; empty = every paired binding
+#       morning_briefing: true
+#       evening_review: true
+#       idle_check_in: true
+#       quiet_start_hour: 23
+#       quiet_end_hour: 7

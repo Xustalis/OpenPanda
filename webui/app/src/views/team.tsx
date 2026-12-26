@@ -7,6 +7,8 @@ import { navigate } from '../nav'
 import { t } from '../i18n'
 import { toast } from '../components/toast'
 import { Icon } from '../components/icons'
+import { agentLogo } from '../format/agent-logo'
+import { agentInitial } from '../format/agent-role'
 import { assistScopes, basicScopes, SpaceConnectForm } from './space-connect-form'
 import { PrivateResearch, RunDisclosure, SpacePolicy, WorkResults, WorkRunList, RemoteTaskForm } from './workflow'
 import { TaskBoard, TaskFacts, spaceKey, type Directory, type Member } from './work-board'
@@ -40,8 +42,9 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
   const grants = useWorkRead(() => api.workConnections(), [], tick + signal)
   const agents = useWorkRead(() => api.agents(), [], tick + signal)
   const [bucketFilter, setBucketFilter] = useState('')
+  const [agentsOpen, setAgentsOpen] = useState(true)
   const [agentBusy, setAgentBusy] = useState('')
-  const [agentMessage, setAgentMessage] = useState('')
+  const [agentStatuses, setAgentStatuses] = useState<Record<string, { state: 'ok' | 'warn' | 'err'; detail?: string }>>({})
   const [preparingKey, setPreparingKey] = useState('')
   const quickPrepare = async (task: WorkTask) => {
     const k = task.connectionId + ':' + workTaskKey(task)
@@ -118,27 +121,51 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
   const open = (task: WorkTask) => navigate({ view: 'work', key: workTaskKey(task), connection: task.connectionId })
   const failure = error || list.error || detail.error || history.error || grants.error
   const ov = overview.data
-  const recommendedAgent = agents.data?.find(a => !a.installed && a.install_hint?.startsWith('npm install -g '))
+  const installedAgents = (agents.data || []).filter(a => a.installed)
+  const installableAgents = (agents.data || []).filter(a => !a.installed && a.install_hint?.startsWith('npm install -g '))
+  const recommendedAgent = installableAgents[0]
   const installAgent = async (agent: AgentInfo) => {
     if (agentBusy) return
-    const confirmed = await confirmDialog({ title: t('team.installTitle', { name: agent.display_name || agent.name }), message: t('team.installConfirm', { name: agent.display_name || agent.name }), confirmLabel: t('team.install'), danger: false })
+    const label = agent.display_name || agent.name
+    const confirmed = await confirmDialog({ title: t('team.installTitle', { name: label }), message: t('team.installConfirm', { name: label }), confirmLabel: t('team.install'), danger: false })
     if (!confirmed) return
-    setAgentBusy(agent.name); setAgentMessage('')
+    setAgentBusy(agent.name)
     try {
       const check = await api.installAgent(agent.name)
       if (!check.installed) throw new Error(check.error || t('team.installFailed'))
-      setAgentMessage(check.ready ? t('team.ready', { name: agent.display_name || agent.name }) : t('team.needsAuth', { name: agent.display_name || agent.name, detail: check.readiness || check.error || t('team.installed') }))
+      if (check.ready) {
+        setAgentStatuses(prev => ({ ...prev, [agent.name]: { state: 'ok' } }))
+        toast(t('team.ready', { name: label }), 'success')
+      } else {
+        const detail = check.readiness || check.error || t('team.installed')
+        setAgentStatuses(prev => ({ ...prev, [agent.name]: { state: 'warn', detail } }))
+        toast(t('team.needsAuth', { name: label, detail }))
+      }
       reload()
-    } catch (e) { setAgentMessage(e instanceof Error ? e.message : String(e)) }
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e)
+      setAgentStatuses(prev => ({ ...prev, [agent.name]: { state: 'err', detail } }))
+      toast(detail, 'error')
+    }
     finally { setAgentBusy('') }
   }
   const checkAgent = async (agent: AgentInfo) => {
     if (agentBusy) return
-    setAgentBusy(agent.name); setAgentMessage('')
+    const label = agent.display_name || agent.name
+    setAgentBusy(agent.name)
     try {
       const result = await api.testAgent(agent.name)
-      setAgentMessage(result.ready ? t('team.ready', { name: agent.display_name || agent.name }) : t('team.needsAuth', { name: agent.display_name || agent.name, detail: result.readiness || result.error || t('team.installed') }))
-    } catch (e) { setAgentMessage(e instanceof Error ? e.message : String(e)) }
+      if (result.ready) {
+        setAgentStatuses(prev => ({ ...prev, [agent.name]: { state: 'ok' } }))
+        toast(t('team.ready', { name: label }), 'success')
+      } else {
+        const detail = result.readiness || result.error || t('team.installed')
+        setAgentStatuses(prev => ({ ...prev, [agent.name]: { state: 'warn', detail } }))
+      }
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e)
+      setAgentStatuses(prev => ({ ...prev, [agent.name]: { state: 'err', detail } }))
+    }
     finally { setAgentBusy('') }
   }
   const unfinishedCount = ov ? ov.counts.needsAttention + ov.counts.inProgress + ov.counts.todo : 0
@@ -148,41 +175,113 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
       <div><div class="team-feature-heading"><Icon name="users" class="work-head-icon" /><h1 class="page-title">{current?.snapshot.title || t('nav.team')}</h1><span class="badge yellow experimental-badge">{t('team.experimental')}</span></div><p class="page-sub">{t('team.subtitle')}</p></div>
       <button class="btn" type="button" onClick={reload} disabled={busy}><Icon name="refresh" size={15} />{t('common.refresh')}</button>
     </header>
-    {!taskKey && agents.data && agents.data.length > 0 && <section class="card" aria-label={t('team.readiness')}>
-      <h2>{t('team.readiness')}</h2>
-      {agents.data.every(a => !a.installed) && <p class="hint">{t('team.noAgents')}</p>}
-      {agents.data.every(a => !a.installed) && recommendedAgent && <div class="card">
-        <p>{t('team.recommend', { name: recommendedAgent.display_name || recommendedAgent.name })}</p>
-        <button class="btn primary" type="button" disabled={!!agentBusy} onClick={() => void installAgent(recommendedAgent)}>{agentBusy === recommendedAgent.name ? t('common.loading') : t('team.installTitle', { name: recommendedAgent.display_name || recommendedAgent.name })}</button>
+    {!taskKey && agents.data && agents.data.length > 0 && <section class="team-agents-panel" aria-label={t('team.readiness')}>
+      <button type="button" class="team-agents-head" aria-expanded={agentsOpen} onClick={() => setAgentsOpen(v => !v)}>
+        <span class="team-agents-title">
+          <Icon name="cpu" size={16} />
+          <strong>{t('team.readiness')}</strong>
+          <span class="team-agents-count">{t('team.installedCount', { n: installedAgents.length })}</span>
+        </span>
+        <span class="team-agents-toggle">
+          <span>{t(agentsOpen ? 'team.collapse' : 'team.expand')}</span>
+          <Icon name="chevron-down" size={15} class={agentsOpen ? 'is-open' : ''} />
+        </span>
+      </button>
+      {agentsOpen && <div class="team-agents-body">
+        {installedAgents.length === 0 && <div class="team-agents-empty">
+          <div>
+            <strong>{t('team.noAgents')}</strong>
+            {recommendedAgent && <p class="hint">{t('team.recommend', { name: recommendedAgent.display_name || recommendedAgent.name })}</p>}
+          </div>
+          {recommendedAgent && <button class="btn primary" type="button" disabled={!!agentBusy} onClick={() => void installAgent(recommendedAgent)}>
+            <Icon name="plus" size={15} />
+            {agentBusy === recommendedAgent.name ? t('common.loading') : t('team.installTitle', { name: recommendedAgent.display_name || recommendedAgent.name })}
+          </button>}
+        </div>}
+        {installedAgents.length > 0 && <div class="team-agent-grid">
+          {installedAgents.map(a => {
+            const label = a.display_name || a.name
+            const logo = agentLogo(a.name)
+            const status = agentStatuses[a.name]
+            const isTesting = agentBusy === a.name
+            const pillClass = isTesting ? 'testing' : status?.state === 'ok' ? 'ok' : status?.state === 'warn' ? 'warn' : status?.state === 'err' ? 'bad' : ''
+            const pillText = isTesting
+              ? t('team.checking')
+              : status?.state === 'ok'
+                ? t('team.readyShort')
+                : status?.state === 'warn'
+                  ? t('team.needsSetupShort')
+                  : status?.state === 'err'
+                    ? t('team.installFailed')
+                    : t('team.installed')
+            return <article class={`team-agent-card${status?.state === 'ok' ? ' is-ready' : status?.state === 'err' ? ' is-error' : ''}`} key={a.name}>
+              <div class="team-agent-top">
+                <span class={`agent-face ${logo ? `plate-${logo.plate}` : 'fallback'}`} aria-hidden="true">
+                  {logo ? <img src={`/agents/${logo.file}`} alt="" /> : agentInitial(label)}
+                </span>
+                <div class="team-agent-info">
+                  <strong class="team-agent-name" title={label}>{label}</strong>
+                  <span class="team-agent-ver" title={a.version || t('team.installed')}>{a.version || t('team.installed')}</span>
+                </div>
+              </div>
+              <div class="team-agent-foot">
+                <span class={`agent-pill ${pillClass}`}><span class="agent-pill-dot" aria-hidden="true" />{pillText}</span>
+                <button class="btn small ghost team-agent-check" type="button" disabled={!!agentBusy} onClick={() => void checkAgent(a)}>
+                  {isTesting ? '…' : t('team.check')}
+                </button>
+              </div>
+              {status?.detail && <p class="team-agent-detail" role="status" title={status.detail}>{status.detail}</p>}
+            </article>
+          })}
+        </div>}
+        {installableAgents.filter(a => installedAgents.length > 0 || a.name !== recommendedAgent?.name).length > 0 && <div class="team-agents-install-bar">
+          <span class="team-install-label">{t('team.optionalAgents')}</span>
+          <div class="team-install-list">
+            {installableAgents.filter(a => installedAgents.length > 0 || a.name !== recommendedAgent?.name).map(a => {
+              const label = a.display_name || a.name
+              return <button key={a.name} class="btn small" type="button" disabled={!!agentBusy} onClick={() => void installAgent(a)}>
+                <Icon name="plus" size={13} />
+                {agentBusy === a.name ? t('common.loading') : t('team.installTitle', { name: label })}
+              </button>
+            })}
+          </div>
+        </div>}
       </div>}
-      {agentMessage && <p role="status">{agentMessage}</p>}
-      <div class="work-actions">{agents.data.filter(a => !a.installed && (a.name !== recommendedAgent?.name || agents.data?.some(item => item.installed)) && a.install_hint?.startsWith('npm install -g ')).map(a => <button key={a.name} class="btn small" type="button" disabled={!!agentBusy} onClick={() => void installAgent(a)}>{agentBusy === a.name ? t('common.loading') : t('team.installTitle', { name: a.display_name || a.name })}</button>)}</div>
-      {agents.data.filter(a => a.installed).map(a => <div class="work-actions" key={a.name}><span class="hint">{a.display_name || a.name}: {a.version || t('team.installed')}</span><button class="btn small" type="button" disabled={!!agentBusy} onClick={() => void checkAgent(a)}>{t('team.readiness')}</button></div>)}
     </section>}
-    {!taskKey && ov && <div class="work-overview-bar" role="region" aria-label={t('work.overview')}>
-      <button type="button" class="work-ov-chip" data-tone="attention" aria-pressed={tab === 'mine' && bucketFilter === 'attention'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'attention' ? '' : 'attention') }}>
-        <strong>{ov.counts.needsAttention + ov.counts.pendingReviews}</strong><span>{t('work.ov.attention')}</span>
+    {!taskKey && ov && <div class="work-overview-grid" role="region" aria-label={t('work.overview')}>
+      <button type="button" class="work-ov-card" data-tone="attention" aria-pressed={tab === 'mine' && bucketFilter === 'attention'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'attention' ? '' : 'attention') }}>
+        <span class="work-ov-top"><Icon name="alert" size={15} /><span>{t('work.ov.attention')}</span></span>
+        <strong>{ov.counts.needsAttention + ov.counts.pendingReviews}</strong>
       </button>
-      <button type="button" class="work-ov-chip" data-tone="progress" aria-pressed={tab === 'mine' && bucketFilter === 'in_progress'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'in_progress' ? '' : 'in_progress') }}>
-        <strong>{ov.counts.inProgress}</strong><span>{t('work.ov.inProgress')}</span>
+      <button type="button" class="work-ov-card" data-tone="progress" aria-pressed={tab === 'mine' && bucketFilter === 'in_progress'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'in_progress' ? '' : 'in_progress') }}>
+        <span class="work-ov-top"><Icon name="activity" size={15} /><span>{t('work.ov.inProgress')}</span></span>
+        <strong>{ov.counts.inProgress}</strong>
       </button>
-      <button type="button" class="work-ov-chip" data-tone="todo" aria-pressed={tab === 'mine' && bucketFilter === 'todo'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'todo' ? '' : 'todo') }}>
-        <strong>{ov.counts.todo}</strong><span>{t('work.ov.todo')}</span>
+      <button type="button" class="work-ov-card" data-tone="todo" aria-pressed={tab === 'mine' && bucketFilter === 'todo'} onClick={() => { navigate({ view: 'team', tab: 'mine' }); setBucketFilter(bucketFilter === 'todo' ? '' : 'todo') }}>
+        <span class="work-ov-top"><Icon name="list-checks" size={15} /><span>{t('work.ov.todo')}</span></span>
+        <strong>{ov.counts.todo}</strong>
       </button>
-      {ov.counts.syncIssues > 0 && <button type="button" class="work-ov-chip" data-tone="warn" onClick={() => navigate({ view: 'team', tab: 'spaces' })}>
-        <strong>{ov.counts.syncIssues}</strong><span>{t('work.ov.syncIssues')}</span>
+      {ov.counts.syncIssues > 0 && <button type="button" class="work-ov-card" data-tone="warn" onClick={() => navigate({ view: 'team', tab: 'spaces' })}>
+        <span class="work-ov-top"><Icon name="refresh" size={15} /><span>{t('work.ov.syncIssues')}</span></span>
+        <strong>{ov.counts.syncIssues}</strong>
       </button>}
     </div>}
-    <nav class="work-tabs" aria-label={t('nav.team')}>
-      {(['mine', 'spaces', 'review'] as const).map(k => {
-        const badge = k === 'mine' ? unfinishedCount : k === 'review' ? reviewBadge : 0
-        return <button key={k} disabled={busy} onClick={() => { setBucketFilter(''); navigate({ view: 'team', tab: k }) }} aria-current={!taskKey && tab === k ? 'page' : undefined}>
-          <Icon name={k === 'mine' ? 'list-checks' : k === 'spaces' ? 'users' : 'shield'} size={16} />
-          <span>{t(`work.${k}`)}</span>
-          {badge > 0 && <span class="work-tab-badge" data-tone={k === 'review' ? 'attention' : 'neutral'}>{badge}</span>}
-        </button>
-      })}
-    </nav>
+    <div class="team-control-bar">
+      <nav class="work-tabs" aria-label={t('nav.team')}>
+        {(['mine', 'spaces', 'review'] as const).map(k => {
+          const badge = k === 'mine' ? unfinishedCount : k === 'review' ? reviewBadge : 0
+          return <button key={k} disabled={busy} onClick={() => { setBucketFilter(''); navigate({ view: 'team', tab: k }) }} aria-current={!taskKey && tab === k ? 'page' : undefined}>
+            <Icon name={k === 'mine' ? 'list-checks' : k === 'spaces' ? 'users' : 'shield'} size={15} />
+            <span>{t(`work.${k}`)}</span>
+            {badge > 0 && <span class="work-tab-badge" data-tone={k === 'review' ? 'attention' : 'neutral'}>{badge}</span>}
+          </button>
+        })}
+      </nav>
+      {!taskKey && tab === 'mine' && <button class="btn primary team-new-btn" type="button" onClick={() => setEditing(!editing)} disabled={busy}>
+        <Icon name={editing ? 'x' : 'plus'} size={15} />
+        {editing ? t('common.cancel') : t('work.add')}
+      </button>}
+    </div>
     {failure && <p class="work-error" role="alert">{failure}</p>}
     {taskKey ? <>
       {!current && !failure && <p>{t('common.loading')}</p>}
@@ -221,10 +320,9 @@ export function TeamView({ tab = 'mine', taskKey, connection = 'local' }: {
         </article>)}</div>
       </>}
     </> : tab === 'mine' ? <>
-      <div class="work-toolbar"><button class="btn primary" onClick={() => setEditing(!editing)} disabled={busy}>{editing ? t('common.cancel') : t('work.add')}</button></div>
       {editing && <WorkForm busy={busy} onSave={body => mutate(JSON.stringify(body), async key => { const task = await api.createWork(body, key); open(task) })} />}
       {!list.data && !list.error && <p>{t('common.loading')}</p>}
-      <TaskBoard tasks={mine} directory={directories.data} open={open} ready={!!list.data} signals={ov?.signals} bucketFilter={bucketFilter} onClearBucket={() => setBucketFilter('')} onPrepare={quickPrepare} preparingKey={preparingKey} />
+      <TaskBoard tasks={mine} directory={directories.data} open={open} ready={!!list.data} signals={ov?.signals} bucketFilter={bucketFilter} onClearBucket={() => setBucketFilter('')} onPrepare={quickPrepare} preparingKey={preparingKey} onCreate={!editing ? () => setEditing(true) : undefined} />
     </> : tab === 'spaces' ? <>
       <ConnectionManager connections={grants.data} directory={directories.data} tasks={tasks} ready={!!list.data} open={open} tick={tick + signal} reload={reload} overview={ov} onPrepare={quickPrepare} preparingKey={preparingKey} />
     </> : <ReviewInbox tick={tick + signal} reload={reload} overview={ov} />}

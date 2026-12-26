@@ -491,3 +491,25 @@ func TestMergedDraftRechecksEverySource(t *testing.T) {
 		t.Fatal("local mail leaked into calendar evidence")
 	}
 }
+
+func TestMissingSignalHashAndRestart(t *testing.T) {
+	ctx, db := t.Context(), testdb.Open(t)
+	if _, err := intent.NewStore(db).Create(ctx, intent.Intent{
+		Kind: intent.KindCampaign, Horizon: "quarter", Title: "Orbit review", OpportunityPatterns: []string{"orbit"}, Status: intent.StatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sig := intake.SensorySignal{ID: "one", Source: "workspace_watch", Title: "orbit update", Snippet: "orbit review"}
+	cfg := SensoryRunnerConfig{SpeculativeRoot: t.TempDir(), ExtraSource: func(_ context.Context, now time.Time) []intake.SensorySignal {
+		sig.ObservedAt = now
+		return []intake.SensorySignal{sig}
+	}}
+	for i, want := range []int{1, 0, 1} {
+		if i == 2 {
+			sig.DueAt = time.Now().Add(time.Hour).Unix()
+		}
+		if n, err := NewSensoryRunner(db, cfg).RunOnce(ctx); err != nil || n != want {
+			t.Fatalf("sweep %d: created=%d want=%d err=%v", i, n, want, err)
+		}
+	}
+}

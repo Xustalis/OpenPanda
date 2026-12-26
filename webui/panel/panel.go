@@ -91,6 +91,9 @@ type Deps struct {
 	// OnChannelReviewReady, when set, receives a callback that forwards
 	// tasks entering review to the panel's live mobile IM channel gateway.
 	OnChannelReviewReady func(func(core.Task))
+	// OnChannelProactiveReady, when set, receives a callback that mirrors
+	// eligible proactive partner turns to paired IM channels.
+	OnChannelProactiveReady func(func(context.Context, *sessions.Session, sessions.Turn, bool) int)
 	// OnMeshSync, when set, kicks an immediate cross-subnet memory & Vault pull
 	// across connected P2P mesh peers when triggered from /api/assistant/brain/sync-now.
 	OnMeshSync func(context.Context) int
@@ -290,8 +293,10 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/voice/transcribe", h.transcribeAudio)
 	// `/doctor`, `/context`, `/cost` and `/read` parity endpoints.
 	mux.HandleFunc("GET /api/onboarding", h.getOnboarding)
+	mux.HandleFunc("GET /api/onboarding/context", h.getOnboardingContext)
 	mux.HandleFunc("POST /api/onboarding", h.postOnboarding)
 	mux.HandleFunc("POST /api/onboarding/interview", h.postOnboardingInterview)
+	mux.HandleFunc("POST /api/onboarding/interview/stream", h.postOnboardingInterviewStream)
 	mux.HandleFunc("GET /api/doctor", h.getDoctor)
 	mux.HandleFunc("POST /api/doctor/fix", h.fixDoctor)
 	mux.HandleFunc("GET /api/context", h.getContext)
@@ -544,6 +549,7 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/assistant/proactive/correct", h.assistantCorrect)
 	mux.HandleFunc("GET /api/assistant/proactive/diagnostics", h.assistantProactiveDiagnostics)
 	mux.HandleFunc("POST /api/assistant/proactive/reach-now", h.assistantProactiveReachNow)
+	mux.HandleFunc("POST /api/assistant/partner/snooze", h.sessionSnoozePartner)
 	mux.HandleFunc("GET /api/assistant/cards/{id}/preview", h.assistantPreviewCard)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/edit", h.assistantEditCardDraft)
 	mux.HandleFunc("POST /api/assistant/cards/{id}/snooze", h.assistantSnoozeCard)
@@ -579,6 +585,9 @@ func New(d Deps) http.Handler {
 	h.reloadChannelGateway()
 	if d.OnChannelReviewReady != nil {
 		d.OnChannelReviewReady(h.pushChannelApproval)
+	}
+	if d.OnChannelProactiveReady != nil {
+		d.OnChannelProactiveReady(h.BroadcastProactiveTurn)
 	}
 	mux.Handle("/", staticHandler(d.StaticDir))
 	h.registerPrivacyRoutes(mux)

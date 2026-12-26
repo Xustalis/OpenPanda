@@ -4,8 +4,11 @@ package proactive
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -360,6 +363,13 @@ func (r *SensoryRunner) aggregateAllowed(ctx context.Context, signals []intake.S
 	tiers := map[string]string{}
 	var standard, restricted []intake.SensorySignal
 	for _, s := range signals {
+		// Fingerprint before merging so a change in any contributor survives.
+		// ObservedAt is the poll time, not part of the resource revision.
+		if strings.TrimSpace(s.Hash) == "" {
+			raw, _ := json.Marshal([]any{s.Source, s.ID, s.Kind, s.URL, s.Title, s.Snippet, s.DueAt})
+			sum := sha256.Sum256(raw)
+			s.Hash = hex.EncodeToString(sum[:])
+		}
 		if _, ok := tiers[s.Source]; !ok {
 			tiers[s.Source] = p.TierOf(ctx, s.Source)
 		}
@@ -429,15 +439,19 @@ func aggregateSensorySignals(signals []intake.SensorySignal) []intake.SensorySig
 // collectSensorySignals polls configured passive sources (workspace dirs,
 // mounted Obsidian vaults, macro RSS feeds, WebWatcher URLs, read-only IMAP).
 func (r *SensoryRunner) collectSensorySignals(ctx context.Context, gate *TempoGate, now time.Time) ([]intake.SensorySignal, []intake.SensorySignal, error) {
-	signals, err := r.watcher.Scan(now)
-	if err != nil {
-		return nil, nil, err
-	}
-
+	var signals []intake.SensorySignal
 	// Enforce per-source privacy/pause policy BEFORE polling any external or
 	// local sensory source so paused sources never make outbound fetches.
 	loop := NewLoopStore(r.db)
 	loop.now = r.now
+
+	if loop.SourceAllowed(ctx, "workspace_watch") {
+		var err error
+		signals, err = r.watcher.Scan(now)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 
 	// Sync mounted external Obsidian vaults incrementally into FTS5 + signal stream.
 	if r.vaultSyncer != nil && loop.SourceAllowed(ctx, "obsidian_vault") {
@@ -470,7 +484,7 @@ func (r *SensoryRunner) collectSensorySignals(ctx context.Context, gate *TempoGa
 		}
 	}
 
-	if gate.Allow("curiosity") && len(macroSignals) > 0 {
+	if gate.Allow("curiosity") && len(macroSignals) > 0 && loop.SourceAllowed(ctx, "curiosity") && loop.SourceAllowed(ctx, "rss_macro") {
 		r.rememberFeedNotes(macroSignals)
 	}
 
@@ -620,6 +634,14 @@ func (r *SensoryRunner) processMatchedSignals(
 			continue
 		}
 		top := matched[0]
+
+		// Survive restarts and overlapping web/daemon sweeps. Only a usable
+		// draft takes the durable ID, so a failed write can be tried again.
+		revision, _ := json.Marshal([]string{top.ID, sig.Source, sig.Hash})
+		cardID := fmt.Sprintf("card-prep-%x", sha256.Sum256(revision))
+		if _, err := loop.GetCard(ctx, cardID); !errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
 
 		r.mu.Lock()
 		prevHash := r.lastIntentHash[top.ID]
@@ -772,15 +794,20 @@ func (r *SensoryRunner) processMatchedSignals(
 		})
 		summary := i18n.Tf(loc, "prep.ready", "title", sig.Title)
 		if draftDir == "" {
+			cardID = ""
 			summary = i18n.Tf(loc, "prep.failed", "title", sig.Title)
 		}
 		if _, err := loop.CreateCard(ctx, ProactiveCard{
+			CardID:       cardID,
 			Kind:         "speculative_draft",
 			Title:        title,
 			Summary:      summary,
 			ArtifactPath: draftDir,
 			WhyJSON:      string(whyBytes),
 		}); err != nil {
+			if draftDir != "" {
+				_ = os.RemoveAll(draftDir)
+			}
 			continue
 		}
 		created++
@@ -1298,16 +1325,22 @@ func (r *SensoryRunner) acquireSensorySweep(ctx context.Context, now time.Time) 
 }
 
 func (r *SensoryRunner) CuriosityNote(ctx context.Context, topic string) (string, int64, error) {
-	r.mu.Lock()
-	for i := len(r.feedNotes) - 1; i >= 0; i-- {
-		if ok, _ := NewCuriosityStore(r.db).ShouldShare(ctx, r.feedNotes[i], memory.Entry{Content: topic}); ok {
-			note := r.feedNotes[i]
-			r.feedNotes = append(r.feedNotes[:i], r.feedNotes[i+1:]...)
-			r.mu.Unlock()
-			return note, 0, nil
-		}
+	loop := NewLoopStore(r.db)
+	if !loop.SourceAllowed(ctx, "curiosity") {
+		return "", 0, nil
 	}
-	r.mu.Unlock()
+	if loop.SourceAllowed(ctx, "rss_macro") && security.NewEgressPolicy(r.db, nil).TierOf(ctx, "rss_macro") == security.TierStandard {
+		r.mu.Lock()
+		for i := len(r.feedNotes) - 1; i >= 0; i-- {
+			if ok, _ := NewCuriosityStore(r.db).ShouldShare(ctx, r.feedNotes[i], memory.Entry{Content: topic}); ok {
+				note := r.feedNotes[i]
+				r.feedNotes = append(r.feedNotes[:i], r.feedNotes[i+1:]...)
+				r.mu.Unlock()
+				return note, 0, nil
+			}
+		}
+		r.mu.Unlock()
+	}
 	if r.cfg.EnableWebCuriosity {
 		return FetchReadOnlyWebCuriosity(ctx, r.cfg.WebClient, topic)
 	}

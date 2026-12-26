@@ -122,6 +122,21 @@ func (c *CuriosityStore) seed(ctx context.Context, topics []string, sources map[
 
 // ListActive returns all active curiosity threads ordered by created_at ASC.
 func (c *CuriosityStore) ListActive(ctx context.Context) ([]CuriosityThread, error) {
+	threads, err := c.listThreads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visible := threads[:0]
+	for _, th := range threads {
+		if c.topicAllowed(ctx, th, false) {
+			visible = append(visible, th)
+		}
+	}
+	return visible, nil
+}
+
+// Finish scanning before consulting memory, including on single-connection stores.
+func (c *CuriosityStore) listThreads(ctx context.Context) ([]CuriosityThread, error) {
 	rows, err := c.db.QueryContext(ctx,
 		`SELECT thread_id, topic, notes, last_visited_at, status, created_at,source_entry_id
 		 FROM curiosity_threads WHERE status = 'active' AND source_entry_id IS NOT NULL ORDER BY created_at ASC,rowid ASC`)
@@ -149,7 +164,7 @@ func (c *CuriosityStore) ListActive(ctx context.Context) ([]CuriosityThread, err
 
 // The source can be revoked, edited or deleted between sweeps. Never
 // infer continued consent from an archived copy of the topic itself.
-func (c *CuriosityStore) topicAllowed(ctx context.Context, th CuriosityThread) bool {
+func (c *CuriosityStore) topicAllowed(ctx context.Context, th CuriosityThread, archive bool) bool {
 	if th.SourceEntryID == "" {
 		return true
 	}
@@ -160,6 +175,9 @@ func (c *CuriosityStore) topicAllowed(ctx context.Context, th CuriosityThread) b
 	if err == nil && e.Status == memory.EntryStatusActive && e.Subject == "user" && e.Category == "interest" && e.Visibility == memory.VisibilityShared && strings.TrimSpace(e.Content) == th.Topic {
 		return true
 	}
+	if !archive {
+		return false
+	}
 	_, _ = c.db.ExecContext(ctx, "UPDATE curiosity_threads SET status='archived' WHERE thread_id=? AND source_entry_id=?", th.ThreadID, th.SourceEntryID)
 	return false
 }
@@ -167,19 +185,82 @@ func (c *CuriosityStore) topicAllowed(ctx context.Context, th CuriosityThread) b
 const observationLabel = "Evidence (unverified snippet): "
 
 func lastObservation(notes string) string {
+	obs, _ := latestEvidence(notes)
+	return obs
+}
+
+// A hypothesis only belongs to the immediately preceding fetched observation.
+// Ignore legacy free text and standalone model output.
+func latestEvidence(notes string) (string, string) {
 	lines := strings.Split(notes, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		if obs, ok := strings.CutPrefix(lines[i], observationLabel); ok {
-			return strings.TrimSpace(obs)
+			var hypothesis string
+			if i+1 < len(lines) {
+				hypothesis, _ = strings.CutPrefix(lines[i+1], "Hypothesis: ")
+			}
+			return strings.TrimSpace(obs), strings.TrimSpace(hypothesis)
 		}
 	}
-	return ""
+	return "", ""
+}
+
+// ObservationFragments excludes model-generated hypotheses from the inputs
+// to future idea generation. Even a true observation remains untrusted.
+func (c *CuriosityStore) ObservationFragments(ctx context.Context) []string {
+	if !NewLoopStore(c.db).SourceAllowed(ctx, "curiosity") {
+		return nil
+	}
+	threads, err := c.ListActive(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, th := range threads {
+		obs := lastObservation(th.Notes)
+		if obs != "" && security.ClassifySensitivity(obs) == security.SensitivityS2 {
+			out = append(out, memory.FenceData(observationLabel+obs))
+		}
+		if len(out) >= CuriosityMaxThreads {
+			break
+		}
+	}
+	return out
+}
+
+func (c *CuriosityStore) updateTopicVisit(ctx context.Context, th CuriosityThread, notes string, at int64) (bool, error) {
+	result, err := c.db.ExecContext(ctx, `UPDATE curiosity_threads SET notes=?, last_visited_at=?
+		WHERE thread_id=? AND status='active' AND (
+			source_entry_id='' OR EXISTS(
+				SELECT 1 FROM memory_entries WHERE entry_id=curiosity_threads.source_entry_id
+				AND subject='user' AND category='interest' AND status='active' AND visibility='shared' AND trim(content)=curiosity_threads.topic
+			)
+		)`, notes, at, th.ThreadID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 // Roam performs a bounded read-only pass over active curiosity threads within
 // budget tokens. It stops immediately when tempo is off or budget is exhausted,
 // never falling back to primary and never escalating execution permissions.
 func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, error) {
+	return c.roam(ctx, budget, 0)
+}
+
+// RoamDue visits only topics whose last successful observation is older than
+// maxAge. This keeps one stale thread from causing every fresh thread to fetch
+// again on the same sweep.
+func (c *CuriosityStore) RoamDue(ctx context.Context, budget int64, maxAge time.Duration) (RoamReport, error) {
+	if maxAge <= 0 {
+		return c.Roam(ctx, budget)
+	}
+	return c.roam(ctx, budget, int64(maxAge.Seconds()))
+}
+
+func (c *CuriosityStore) roam(ctx context.Context, budget int64, dueAfter int64) (RoamReport, error) {
 	if c.gate != nil && !c.gate.Allow("curiosity") {
 		return RoamReport{}, ErrTempoOff
 	}
@@ -189,13 +270,19 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 	if c.fetcher == nil {
 		return RoamReport{}, ErrCuriosityNoFetcher
 	}
-	active, err := c.ListActive(ctx)
+	active, err := c.listThreads(ctx)
 	if err != nil {
 		return RoamReport{}, err
 	}
 	var rep RoamReport
 	now := c.now().UTC().Unix()
 	for _, th := range active {
+		if !c.topicAllowed(ctx, th, true) {
+			continue
+		}
+		if dueAfter > 0 && !th.LastVisitedAt.IsZero() && now-th.LastVisitedAt.Unix() < dueAfter {
+			continue
+		}
 		if rep.TokensSpent >= budget {
 			rep.BudgetStopped = true
 			break
@@ -205,9 +292,6 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 		}
 		if c.gate != nil && !c.gate.Allow("curiosity") {
 			return rep, ErrTempoOff
-		}
-		if !c.topicAllowed(ctx, th) {
-			continue
 		}
 		note, spent, ferr := c.fetcher(ctx, th.Topic)
 		if ferr != nil {
@@ -222,16 +306,22 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 			continue
 		}
 		rep.TokensSpent += spent
-		if !c.topicAllowed(ctx, th) {
+		if ctx.Err() != nil {
+			return rep, ctx.Err()
+		}
+		if !c.topicAllowed(ctx, th, true) {
 			continue
 		}
 		// Rewriting a hypothesis about the same fetched snippet is not a
 		// second observation. Advance the visit clock without growing notes.
 		if obs := lastObservation(note); obs != "" && strings.Contains("\n"+th.Notes+"\n", "\n"+observationLabel+obs+"\n") {
-			if _, err := c.db.ExecContext(ctx, "UPDATE curiosity_threads SET last_visited_at=? WHERE thread_id=?", now, th.ThreadID); err != nil {
+			updated, err := c.updateTopicVisit(ctx, th, th.Notes, now)
+			if err != nil {
 				return rep, err
 			}
-			rep.VisitedThreads++
+			if updated {
+				rep.VisitedThreads++
+			}
 			continue
 		}
 		merged := strings.TrimSpace(th.Notes)
@@ -243,19 +333,19 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 		if len(lines) > 32 {
 			merged = strings.Join(lines[len(lines)-32:], "\n")
 		}
-		if _, err := c.db.ExecContext(ctx,
-			`UPDATE curiosity_threads SET notes = ?, last_visited_at = ? WHERE thread_id = ?`,
-			merged, now, th.ThreadID); err != nil {
+		updated, err := c.updateTopicVisit(ctx, th, merged, now)
+		if err != nil {
 			return rep, err
 		}
-		rep.VisitedThreads++
+		if updated {
+			rep.VisitedThreads++
+		}
 	}
 	return rep, nil
 }
 
-// RotateStale archives active curiosity threads that have outlived maxAge (and
-// been visited at least once) or accumulated >= maxNotes lines, freeing slots
-// so fresh questions can be seeded instead of freezing on the initial 3 topics.
+// RotateStale archives inactive or oversized topics so fresh questions can
+// enter the bounded exploration set.
 func (c *CuriosityStore) RotateStale(ctx context.Context, maxAge time.Duration, maxNotes int) (int, error) {
 	active, err := c.ListActive(ctx)
 	if err != nil {
@@ -270,7 +360,11 @@ func (c *CuriosityStore) RotateStale(ctx context.Context, maxAge time.Duration, 
 				lines++
 			}
 		}
-		staleByAge := maxAge > 0 && !th.LastVisitedAt.IsZero() && !th.CreatedAt.IsZero() && now.Sub(th.CreatedAt) >= maxAge
+		lastActivity := th.LastVisitedAt
+		if lastActivity.IsZero() {
+			lastActivity = th.CreatedAt
+		}
+		staleByAge := maxAge > 0 && !lastActivity.IsZero() && now.Sub(lastActivity) >= maxAge
 		staleByVolume := maxNotes > 0 && lines >= maxNotes
 		if !staleByAge && !staleByVolume {
 			continue

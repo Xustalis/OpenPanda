@@ -64,3 +64,28 @@ func TestTsyncClassifyAndEmitOnce(t *testing.T) {
 		t.Fatalf("changed sweep = %+v, want one task_blocked for Assigned", changed)
 	}
 }
+
+func TestTsyncClosedDateOnlyAndReopened(t *testing.T) {
+	ctx, db := t.Context(), testdb.Open(t)
+	now := time.Date(2026, 12, 26, 18, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	task := tsyncTask("remote", "report", "open", time.Time{}, "me")
+	task.Snapshot.DueAt = &taskproviders.TypedTime{Kind: "date", Value: "2026-12-26"}
+	emit := func(status string, want int) {
+		t.Helper()
+		task.Snapshot.Status = status
+		got := tsyncSignalsSince(ctx, db, []taskhub.Task{task}, now)
+		if len(got) != want || want > 0 && got[0].Kind != "task_due_soon" {
+			t.Fatalf("%s: %+v", status, got)
+		}
+	}
+	emit("open", 1)
+	emit("open", 0)
+	task.Snapshot.Title = "different title"
+	emit("open", 1)
+	emit("open", 0)
+	task.Snapshot.Priority = 4
+	emit("open", 1)
+	emit("done", 0)
+	emit("cancelled", 0)
+	emit("open", 1)
+}

@@ -254,6 +254,87 @@ var autonomyBuckets = map[string]bool{"organize": true, "work": true}
 
 var activeHoursRe = regexp.MustCompile(`^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$`)
 
+// OutreachConfig controls how and when Panda gently reaches out across the
+// console, desktop notifications, and paired external IM channels.
+type OutreachConfig struct {
+	IMEnabled       bool     `yaml:"im_enabled,omitempty" json:"im_enabled"`
+	IMMinUrgency    string   `yaml:"im_min_urgency,omitempty" json:"im_min_urgency,omitempty"` // "urgent" | "gentle" | "all"
+	IMPlatforms     []string `yaml:"im_platforms,omitempty" json:"im_platforms,omitempty"`
+	MorningBriefing *bool    `yaml:"morning_briefing,omitempty" json:"morning_briefing,omitempty"`
+	EveningReview   *bool    `yaml:"evening_review,omitempty" json:"evening_review,omitempty"`
+	IdleCheckIn     *bool    `yaml:"idle_check_in,omitempty" json:"idle_check_in,omitempty"`
+	QuietStartHour  *int     `yaml:"quiet_start_hour,omitempty" json:"quiet_start_hour,omitempty"`
+	QuietEndHour    *int     `yaml:"quiet_end_hour,omitempty" json:"quiet_end_hour,omitempty"`
+}
+
+func (o OutreachConfig) EffectiveIMMinUrgency() string {
+	switch strings.ToLower(strings.TrimSpace(o.IMMinUrgency)) {
+	case "urgent", "gentle", "all":
+		return strings.ToLower(strings.TrimSpace(o.IMMinUrgency))
+	default:
+		return "gentle"
+	}
+}
+
+// AllowsIM reports whether an outreach urgency meets the configured IM floor.
+func (o OutreachConfig) AllowsIM(urgency string) bool {
+	if !o.IMEnabled {
+		return false
+	}
+	u := strings.ToLower(strings.TrimSpace(urgency))
+	if u == "" {
+		u = "gentle"
+	}
+	switch o.EffectiveIMMinUrgency() {
+	case "all":
+		return true
+	case "urgent":
+		return u == "urgent"
+	default: // "gentle"
+		return u == "gentle" || u == "urgent"
+	}
+}
+
+func (o OutreachConfig) MorningEnabled() bool {
+	return o.MorningBriefing == nil || *o.MorningBriefing
+}
+
+func (o OutreachConfig) EveningEnabled() bool {
+	return o.EveningReview == nil || *o.EveningReview
+}
+
+func (o OutreachConfig) IdleCheckInEnabled() bool {
+	return o.IdleCheckIn == nil || *o.IdleCheckIn
+}
+
+func (o OutreachConfig) EffectiveQuietHours() (start, end int) {
+	start, end = 23, 7
+	if o.QuietStartHour != nil {
+		start = *o.QuietStartHour
+	}
+	if o.QuietEndHour != nil {
+		end = *o.QuietEndHour
+	}
+	return start, end
+}
+
+func (o OutreachConfig) Validate() error {
+	if raw := strings.ToLower(strings.TrimSpace(o.IMMinUrgency)); raw != "" {
+		switch raw {
+		case "urgent", "gentle", "all":
+		default:
+			return fmt.Errorf("assistant.autonomy.outreach.im_min_urgency: unknown level %q (want urgent, gentle, or all)", o.IMMinUrgency)
+		}
+	}
+	if o.QuietStartHour != nil && (*o.QuietStartHour < 0 || *o.QuietStartHour > 23) {
+		return fmt.Errorf("assistant.autonomy.outreach.quiet_start_hour: %d out of range [0,23]", *o.QuietStartHour)
+	}
+	if o.QuietEndHour != nil && (*o.QuietEndHour < 0 || *o.QuietEndHour > 23) {
+		return fmt.Errorf("assistant.autonomy.outreach.quiet_end_hour: %d out of range [0,23]", *o.QuietEndHour)
+	}
+	return nil
+}
+
 // AutonomyConfig is the model schedule of autonomous work: global tempo tier
 // (default light = light initiative; explicit off = 0 tokens), optional 6-slot
 // model pools, and per-purpose slots.
@@ -264,6 +345,7 @@ type AutonomyConfig struct {
 	Enabled       bool                 `yaml:"enabled,omitempty" json:"enabled"`
 	ModelPools    map[string]ModelPool `yaml:"model_pools,omitempty" json:"model_pools,omitempty"`
 	Slots         []AutonomySlot       `yaml:"slots,omitempty" json:"slots,omitempty"`
+	Outreach      OutreachConfig       `yaml:"outreach,omitempty" json:"outreach,omitempty"`
 	LegacyEnabled bool                 `yaml:"-" json:"-"`
 }
 
@@ -412,6 +494,9 @@ func (a AutonomyConfig) Validate() error {
 		if err := s.validate(); err != nil {
 			return fmt.Errorf("assistant.autonomy.slots[%d] (%s): %w", i, s.Purpose, err)
 		}
+	}
+	if err := a.Outreach.Validate(); err != nil {
+		return err
 	}
 	return nil
 }

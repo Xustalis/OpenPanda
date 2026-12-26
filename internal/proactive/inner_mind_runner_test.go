@@ -737,3 +737,61 @@ func TestInnerMindRunnerCommitmentSweepSkippedWhenNotPrimary(t *testing.T) {
 		t.Fatalf("non-primary wrote commitments = %d err=%v", n, err)
 	}
 }
+
+func TestInnerMindRunnerMorningBriefingAndEveningReview(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	store := sessions.NewStore(t.TempDir())
+	// Seed a pending card so morning briefing and evening review have real material.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO proactive_cards(card_id, kind, title, summary, status, created_at, updated_at, expires_at)
+		 VALUES('c-brief', 'draft', '周报初稿', '已整理本周提交', 'pending', unixepoch(), unixepoch(), unixepoch()+86400)`,
+	); err != nil {
+		t.Fatalf("seed card: %v", err)
+	}
+	loc := time.FixedZone("CST", 8*3600)
+	morning := time.Date(2026, 12, 26, 9, 0, 0, 0, loc)
+	runner := NewInnerMindRunner(db, InnerMindRunnerConfig{
+		Sessions:          store,
+		Locale:            "zh-CN",
+		DisableQuietHours: true,
+	}).WithTempoGate(NewTempoGate(config.AutonomyConfig{Tempo: config.TempoLight}))
+	runner.now = func() time.Time { return morning }
+
+	sess, _ := store.EnsurePrimaryPartner("Panda")
+	// Mark card already announced so Priority 3.7 morning briefing triggers cleanly.
+	_, _ = store.AppendProactiveTurn(sess.ID, sessions.Turn{
+		Role:           "assistant",
+		Text:           "already announced",
+		IdempotencyKey: "proactive:card:c-brief",
+		TS:             morning.Add(-24 * time.Hour).Unix(),
+	})
+
+	spoke, err := runner.RunOnce(ctx)
+	if err != nil || !spoke {
+		t.Fatalf("morning RunOnce = (%v, %v), want (true, nil)", spoke, err)
+	}
+	got, _ := store.Get(sess.ID)
+	last := got.Turns[len(got.Turns)-1]
+	if last.Category != "briefing" || last.Urgency != "gentle" || len(last.SuggestedReplies) == 0 {
+		t.Fatalf("unexpected morning briefing turn: %+v", last)
+	}
+	if !strings.HasPrefix(last.IdempotencyKey, "proactive:briefing:") {
+		t.Fatalf("unexpected key: %q", last.IdempotencyKey)
+	}
+
+	// Same evening should fire a quiet review turn.
+	evening := time.Date(2026, 12, 26, 20, 0, 0, 0, loc)
+	runner.now = func() time.Time { return evening }
+	// Record a user turn so unanswered streak allows a second outreach.
+	_, _ = store.AppendTurn(sess.ID, sessions.Turn{Role: "user", Text: "收到", TS: morning.Add(time.Hour).Unix()})
+	spoke, err = runner.RunOnce(ctx)
+	if err != nil || !spoke {
+		t.Fatalf("evening RunOnce = (%v, %v), want (true, nil)", spoke, err)
+	}
+	got, _ = store.Get(sess.ID)
+	last = got.Turns[len(got.Turns)-1]
+	if last.Category != "review" || last.Urgency != "quiet" {
+		t.Fatalf("unexpected evening review turn: %+v", last)
+	}
+}

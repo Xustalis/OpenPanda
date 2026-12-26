@@ -13,6 +13,7 @@ import { lazy, Suspense } from 'preact/compat'
 import { SessionsView, type SessionGitOperation } from './views/sessions'
 import { installClickFeedback } from './components/click-feedback'
 import { SidebarHistory } from './views/sidebar-history'
+import { PartnerKnockToast } from './components/partner-knock'
 import type { TourPhase } from './views/onboarding-guide'
 import { ModelNotice, OnboardingBanner, useOnboardingState } from './views/onboarding'
 import { SetupFlow } from './views/setup-flow'
@@ -396,9 +397,9 @@ export function App() {
             )}
           </div>
           <a
-            href="#/autonomy"
-            class={`nav-item${route.view === 'settings' && route.tab === 'autonomy' ? ' active' : ''}`}
-            aria-current={route.view === 'settings' && route.tab === 'autonomy' ? 'page' : undefined}
+            href="#/inbox"
+            class={`nav-item${route.view === 'inbox' ? ' active' : ''}`}
+            aria-current={route.view === 'inbox' ? 'page' : undefined}
           >
             <Icon name="target" />
             <span class="nav-label">{t('nav.autonomy')}</span>
@@ -566,7 +567,17 @@ export function App() {
       </main>
     </div>
   )
-  return <>{toasts}{shell}</>
+  return (
+    <>
+      {toasts}
+      <PartnerKnockToast
+        activeView={route.view}
+        activeSessionId={route.view === 'sessions' ? route.id : null}
+        onOpenPartner={(id) => navigate({ view: 'sessions', id })}
+      />
+      {shell}
+    </>
+  )
 }
 
 /** The rail's update chip: "a newer build exists" (or "the update check gave

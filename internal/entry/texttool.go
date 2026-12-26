@@ -294,6 +294,111 @@ func ParseTextualToolCalls(text string) (names []string, prose string, ok bool) 
 	return nil, strings.TrimSpace(text), false
 }
 
+// ExtractTextualToolCalls recovers structured tool invocations embedded as
+// DSML or GLM <tool_call> markup and returns them alongside the markup-free
+// prose. When no markup is present it returns (nil, text).
+func ExtractTextualToolCalls(text string) (uses []ToolUse, cleanText string) {
+	hasDSML := ContainsDSMLToolCall(text)
+	hasXML := strings.Contains(text, xmlToolOpen)
+	if !hasDSML && !hasXML {
+		return nil, text
+	}
+	if hasDSML {
+		if dsmlUses, _, ok := parseDSMLToolCalls(text); ok {
+			uses = append(uses, dsmlUses...)
+		}
+	}
+	if hasXML {
+		if xmlUses, _, ok := parseXMLToolCalls(text); ok {
+			uses = append(uses, xmlUses...)
+		}
+	}
+	return uses, StripTextualToolCalls(text)
+}
+
+// TextToolStreamGuard filters DSML and GLM <tool_call> markup out of live
+// streaming deltas, holding back only the shortest tail that could still
+// complete an opening/closing marker split across chunks. Once markup begins,
+// all subsequent bytes on this stream are suppressed so raw tags never reach
+// the UI.
+type TextToolStreamGuard struct {
+	emit       func(string)
+	pending    string
+	suppressed bool
+}
+
+// NewTextToolStreamGuard creates a streaming guard forwarding clean prose to emit.
+func NewTextToolStreamGuard(emit func(string)) *TextToolStreamGuard {
+	return &TextToolStreamGuard{emit: emit}
+}
+
+func firstTextToolMarker(s string) int {
+	best := dsmlStartIndex(s)
+	for _, m := range dsmlCloseMarkers {
+		if i := strings.Index(s, m); i >= 0 && (best < 0 || i < best) {
+			best = i
+		}
+	}
+	if i := strings.Index(s, xmlToolOpen); i >= 0 && (best < 0 || i < best) {
+		best = i
+	}
+	return best
+}
+
+func textToolHoldbackLen(s string) int {
+	n := dsmlHoldbackLen(s)
+	for _, markers := range [][]string{dsmlCloseMarkers, {xmlToolOpen}} {
+		for _, m := range markers {
+			for l := len(m) - 1; l > n; l-- {
+				if l <= len(s) && strings.HasSuffix(s, m[:l]) {
+					n = l
+					break
+				}
+			}
+		}
+	}
+	return n
+}
+
+// Write inspects chunk, emits safe prose immediately, and withholds any tail
+// that could still complete a textual tool-call marker.
+func (g *TextToolStreamGuard) Write(chunk string) {
+	if chunk == "" || g.suppressed {
+		return
+	}
+	s := g.pending + chunk
+	if idx := firstTextToolMarker(s); idx >= 0 {
+		if idx > 0 && g.emit != nil {
+			g.emit(s[:idx])
+		}
+		g.pending = ""
+		g.suppressed = true
+		return
+	}
+	hold := textToolHoldbackLen(s)
+	if len(s) > hold {
+		if g.emit != nil {
+			g.emit(s[:len(s)-hold])
+		}
+		g.pending = s[len(s)-hold:]
+		return
+	}
+	g.pending = s
+}
+
+// Flush releases any trailing buffered prose that never turned into a marker.
+func (g *TextToolStreamGuard) Flush() {
+	if g.suppressed || g.pending == "" {
+		g.pending = ""
+		return
+	}
+	tail := g.pending
+	g.pending = ""
+	if g.emit != nil {
+		g.emit(tail)
+	}
+}
+
 // xmlToolCallStartIndex is the stream guard's detector: markup at the very
 // start of a response is withheld like any other structured output. A marker
 // in the middle of prose is left alone — unlike DSML's private delimiters,

@@ -358,8 +358,8 @@ a.sidebar-node:hover {
    version's own `margin-left: auto` already pushes it to the right edge, so
    the name only has to be as wide as its text. */
 .sidebar-node .sidebar-node-name {
-  flex: 0 1 auto;
-  min-width: 36px;
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -370,9 +370,9 @@ a.sidebar-node:hover {
    while allowing unexpectedly long dev strings to truncate gracefully. */
 .sidebar-node .ver {
   margin-left: auto;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 60%;
+  max-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

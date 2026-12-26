@@ -388,7 +388,7 @@ func CollectLocalCalendarSignals(calDir string, now time.Time) []intake.SensoryS
 		hashHex := hex.EncodeToString(sum[:12])
 		out = append(out, intake.SensorySignal{
 			ID:         "ics:" + hashHex,
-			Source:     "local_calendar",
+			Source:     "calendar_ics",
 			Title:      summary,
 			Snippet:    snippet,
 			Hash:       hashHex,

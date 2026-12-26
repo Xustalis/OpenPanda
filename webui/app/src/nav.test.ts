@@ -71,6 +71,8 @@ test('no palette destination silently falls back to the thread list', () => {
   assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
   location.hash = '#/inbox'
   assert.deepEqual(parseHash(), { view: 'inbox', tab: 'cards' })
+  location.hash = '#/inbox?tab=exploration'
+  assert.deepEqual(parseHash(), { view: 'inbox', tab: 'exploration' })
   location.hash = '#/inbox?tab=commitments'
   assert.deepEqual(parseHash(), { view: 'inbox', tab: 'commitments' })
 })

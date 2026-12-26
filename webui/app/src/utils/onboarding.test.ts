@@ -4,7 +4,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 import type { OnboardingState } from '../api/client.ts'
-import { interviewFollowUp, onboardingGate, setupRequired } from './onboarding.ts'
+import { blueprintReadiness, interviewFollowUp, mergeInterviewChanges, onboardingGate, setupRequired } from './onboarding.ts'
 
 const BASE: OnboardingState = {
   locale: '',
@@ -105,5 +105,76 @@ describe('interviewFollowUp', () => {
       assert.equal(interviewFollowUp(focus, []), null)
       assert.equal(interviewFollowUp(focus, [name]), null)
     }
+  })
+})
+
+describe('mergeInterviewChanges', () => {
+  it('replaces singleton fields and deduplicates list fields', () => {
+    const merged = mergeInterviewChanges(
+      [
+        { kind: 'user_name', value: 'Lin' },
+        { kind: 'preference', value: 'Conclusion first' },
+        { kind: 'approval_mode', value: 'always' },
+      ],
+      [
+        { kind: 'user_name', value: 'Xenith' },
+        { kind: 'preference', value: 'conclusion first' },
+        { kind: 'routine', value: 'Weekly reports' },
+        { kind: 'approval_mode', value: 'on-request' },
+        { kind: 'autonomy_tempo', value: 'light' },
+      ],
+    )
+    assert.deepEqual(merged, [
+      { kind: 'user_name', value: 'Xenith' },
+      { kind: 'preference', value: 'Conclusion first' },
+      { kind: 'approval_mode', value: 'on-request' },
+      { kind: 'routine', value: 'Weekly reports' },
+      { kind: 'autonomy_tempo', value: 'light' },
+    ])
+  })
+
+  it('ignores blank values and respects maxItems cap', () => {
+    const merged = mergeInterviewChanges(
+      [{ kind: 'routine', value: 'A' }],
+      [{ kind: 'routine', value: '   ' }, { kind: 'routine', value: 'B' }, { kind: 'routine', value: 'C' }],
+      2,
+    )
+    assert.deepEqual(merged, [
+      { kind: 'routine', value: 'A' },
+      { kind: 'routine', value: 'B' },
+    ])
+  })
+
+  it('preserves origin and reason metadata and handles about/sandbox/theme singletons', () => {
+    const merged = mergeInterviewChanges(
+      [{ kind: 'about', value: 'Student', origin: 'inferred', reason: 'guess' }],
+      [
+        { kind: 'about', value: 'OpenPanda developer', origin: 'confirmed' },
+        { kind: 'sandbox_mode', value: 'standard', origin: 'inferred', reason: 'safe default' },
+        { kind: 'theme', value: 'dark', origin: 'confirmed' },
+      ],
+    )
+    assert.deepEqual(merged, [
+      { kind: 'about', value: 'OpenPanda developer', origin: 'confirmed' },
+      { kind: 'sandbox_mode', value: 'standard', origin: 'inferred', reason: 'safe default' },
+      { kind: 'theme', value: 'dark', origin: 'confirmed' },
+    ])
+  })
+})
+
+describe('blueprintReadiness', () => {
+  it('scores coverage across the five core dimensions', () => {
+    assert.deepEqual(blueprintReadiness([]), { pct: 0, covered: 0, total: 5 })
+    assert.deepEqual(
+      blueprintReadiness([
+        { kind: 'user_name', value: 'Xenith' },
+        { kind: 'about', value: 'Developer' },
+        { kind: 'preference', value: 'Brief' },
+        { kind: 'approval_mode', value: 'on-request' },
+        { kind: 'sandbox_mode', value: 'standard' },
+        { kind: 'autonomy_tempo', value: 'light' },
+      ]),
+      { pct: 100, covered: 5, total: 5 },
+    )
   })
 })

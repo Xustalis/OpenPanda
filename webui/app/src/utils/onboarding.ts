@@ -53,3 +53,58 @@ export function interviewFollowUp(focus: InterviewFocus, changes: InterviewChang
   if (!changes.some(c => c.kind === 'preference')) return 'preference'
   return null
 }
+
+const SINGLETON_INTERVIEW_KINDS = new Set<InterviewChange['kind']>([
+  'user_name',
+  'panda_name',
+  'about',
+  'approval_mode',
+  'sandbox_mode',
+  'autonomy_tempo',
+  'theme',
+])
+
+/** Merge newly extracted suggestions into the live configuration blueprint.
+ *  Singleton fields replace earlier values; list fields deduplicate by
+ *  normalized text while preserving origin and reason metadata. */
+export function mergeInterviewChanges(
+  existing: InterviewChange[],
+  incoming: InterviewChange[],
+  maxItems = 14,
+): InterviewChange[] {
+  const next = existing.map(item => ({ ...item }))
+  for (const raw of incoming) {
+    const value = raw.value.trim()
+    if (!value) continue
+    const entry: InterviewChange = { kind: raw.kind, value }
+    if (raw.origin) entry.origin = raw.origin
+    if (raw.reason?.trim()) entry.reason = raw.reason.trim()
+    if (SINGLETON_INTERVIEW_KINDS.has(raw.kind)) {
+      const idx = next.findIndex(item => item.kind === raw.kind)
+      if (idx >= 0) next[idx] = entry
+      else if (next.length < maxItems) next.push(entry)
+      continue
+    }
+    const lower = value.toLocaleLowerCase()
+    const duplicate = next.some(
+      item => item.kind === raw.kind && item.value.trim().toLocaleLowerCase() === lower,
+    )
+    if (!duplicate && next.length < maxItems) {
+      next.push(entry)
+    }
+  }
+  return next
+}
+
+/** Measure how complete the core onboarding blueprint is across 5 dimensions:
+ *  identity (name/about), style/routine, approval, sandbox, and autonomy. */
+export function blueprintReadiness(changes: InterviewChange[]): { pct: number; covered: number; total: number } {
+  const total = 5
+  let covered = 0
+  if (changes.some(c => c.kind === 'user_name' || c.kind === 'about')) covered += 1
+  if (changes.some(c => c.kind === 'preference' || c.kind === 'routine')) covered += 1
+  if (changes.some(c => c.kind === 'approval_mode')) covered += 1
+  if (changes.some(c => c.kind === 'sandbox_mode')) covered += 1
+  if (changes.some(c => c.kind === 'autonomy_tempo')) covered += 1
+  return { pct: Math.round((covered / total) * 100), covered, total }
+}

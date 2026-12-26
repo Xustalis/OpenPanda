@@ -372,6 +372,55 @@ func (h *handler) autonomyPayload(ctx context.Context, preferredLocale ...string
 	if grantsDetail == nil {
 		grantsDetail = []defense.Grant{}
 	}
+	var imBindings int
+	var imPlatforms []string
+	if h.db != nil {
+		_ = h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_bindings WHERE revoked_at = 0 AND external_chat_id != ''`).Scan(&imBindings)
+		rows, rerr := h.db.QueryContext(ctx, `SELECT DISTINCT platform FROM channel_bindings WHERE revoked_at = 0 AND external_chat_id != '' ORDER BY platform`)
+		if rerr == nil {
+			for rows.Next() {
+				var p string
+				if rows.Scan(&p) == nil && strings.TrimSpace(p) != "" {
+					imPlatforms = append(imPlatforms, p)
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	if imPlatforms == nil {
+		imPlatforms = []string{}
+	}
+	var sources map[string]any
+	h.readCfg(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		sources = map[string]any{
+			"imap_count":      len(c.Assistant.IMAPAccounts),
+			"calendar_dir":    strings.TrimSpace(c.Assistant.CalendarDir) != "",
+			"rss_count":       len(c.Assistant.RSSFeeds),
+			"watch_url_count": len(c.Assistant.WatchURLs),
+			"vault_count":     len(c.Assistant.VaultMounts),
+			"watch_dir_count": len(c.Assistant.EffectiveWatchDirs()),
+			"im_bindings":     imBindings,
+			"im_platforms":    imPlatforms,
+		}
+	})
+	qs, qe := auto.Outreach.EffectiveQuietHours()
+	imList := auto.Outreach.IMPlatforms
+	if imList == nil {
+		imList = []string{}
+	}
+	outreachView := map[string]any{
+		"im_enabled":       auto.Outreach.IMEnabled,
+		"im_min_urgency":   auto.Outreach.EffectiveIMMinUrgency(),
+		"im_platforms":     imList,
+		"morning_briefing": auto.Outreach.MorningEnabled(),
+		"evening_review":   auto.Outreach.EveningEnabled(),
+		"idle_check_in":    auto.Outreach.IdleCheckInEnabled(),
+		"quiet_start_hour": qs,
+		"quiet_end_hour":   qe,
+	}
 	return map[string]any{
 		"ok":                true,
 		"tempo":             string(auto.EffectiveTempo()),
@@ -390,6 +439,8 @@ func (h *handler) autonomyPayload(ctx context.Context, preferredLocale ...string
 		"grants_detail":     grantsDetail,
 		"policy":            policy,
 		"summary":           summary,
+		"outreach":          outreachView,
+		"sources":           sources,
 		"recommended_model": config.RecommendBackgroundModel(registeredModels, config.ModelStrategyAuto),
 		"local_model":       config.RecommendBackgroundModel(registeredModels, config.ModelStrategyLocalOnly),
 		"registered_models": registeredModelsView(registeredModels, active),
@@ -533,6 +584,7 @@ func (h *handler) saveAutonomyPatch(w http.ResponseWriter, r *http.Request) bool
 		Policy     *config.AutonomyPolicy      `json:"policy"`
 		Tempo      config.Tempo                `json:"tempo"`
 		ModelPools map[string]config.ModelPool `json:"model_pools"`
+		Outreach   *config.OutreachConfig      `json:"outreach"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, errors.New("invalid JSON body"))
@@ -584,6 +636,13 @@ func (h *handler) saveAutonomyPatch(w http.ResponseWriter, r *http.Request) bool
 	}
 	if req.ModelPools != nil {
 		updated.ModelPools = req.ModelPools
+	}
+	if req.Outreach != nil {
+		if err := req.Outreach.Validate(); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return false
+		}
+		updated.Outreach = *req.Outreach
 	}
 	explicitTempo := req.Tempo != "" || req.Policy != nil || req.Enabled != nil
 	if explicitTempo && len(registeredModels) <= 1 && updated.EffectiveTempo() != config.TempoOff {
@@ -1560,25 +1619,27 @@ func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 		ctx := r.Context()
 		id := strings.TrimSpace(r.PathValue("id"))
 		loop := proactive.NewLoopStore(h.db)
-		card, cardErr := loop.GetCard(ctx, id)
-		if cardErr != nil {
-			if errors.Is(cardErr, sql.ErrNoRows) {
-				writeErr(w, http.StatusNotFound, errors.New("proactive card not found"))
+		specRoot, workRoot := h.speculativeAndWorkRoots()
+		appliedPath, appliedFiles, err := loop.ResolveDraft(ctx, id, status, specRoot, workRoot)
+		if err != nil {
+			if errors.Is(err, proactive.ErrDraftUnavailable) {
+				writeErr(w, http.StatusConflict, err)
 				return
 			}
-			writeErr(w, http.StatusInternalServerError, cardErr)
-			return
-		}
-		if err := loop.ResolveCard(ctx, id, status); err != nil {
-			if errors.Is(err, proactive.ErrCardNotFound) {
+			if errors.Is(err, proactive.ErrCardNotFound) || errors.Is(err, sql.ErrNoRows) {
 				writeErr(w, http.StatusNotFound, err)
 				return
 			}
 			if errors.Is(err, proactive.ErrCardAlreadyResolved) {
+				current, lookupErr := loop.GetCard(ctx, id)
+				if lookupErr != nil || current.Status != status {
+					writeErr(w, http.StatusConflict, err)
+					return
+				}
 				writeJSON(w, map[string]any{
 					"ok":               true,
 					"card_id":          id,
-					"status":           card.Status,
+					"status":           current.Status,
 					"already_resolved": true,
 				})
 				return
@@ -1595,27 +1656,6 @@ func (h *handler) assistantResolveCard(status string) http.HandlerFunc {
 			propID := strings.TrimPrefix(id, "col-")
 			col := memory.NewCollider(h.db, memory.NewUnresolvedStore(h.memoryRoot()), nil, memory.ColliderOptions{})
 			_ = col.UpdateProposalStatus(ctx, propID, status)
-		}
-
-		appliedPath := ""
-		var appliedFiles []string
-		if status == "accepted" && cardErr == nil && strings.TrimSpace(card.ArtifactPath) != "" {
-			specRoot, workRoot := h.speculativeAndWorkRoots()
-			if workRoot != "" && isConfinedUnder(card.ArtifactPath, specRoot) {
-				slug := filepath.Base(filepath.Clean(card.ArtifactPath))
-				if slug != "" && slug != "." && slug != ".." {
-					destDir := filepath.Join(workRoot, "deliverables", slug)
-					files, cerr := copyRegularFilesFlat(card.ArtifactPath, destDir)
-					if cerr != nil {
-						writeErr(w, http.StatusInternalServerError, fmt.Errorf("apply draft deliverables: %w", cerr))
-						return
-					}
-					if len(files) > 0 {
-						appliedPath = destDir
-						appliedFiles = files
-					}
-				}
-			}
 		}
 
 		writeJSON(w, map[string]any{
@@ -1847,36 +1887,6 @@ func evalSymlinksDeepestAncestor(absPath string) (string, error) {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
-}
-
-func copyRegularFilesFlat(srcDir, dstDir string) ([]string, error) {
-	ents, err := os.ReadDir(srcDir)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return nil, err
-	}
-	var copied []string
-	for _, ent := range ents {
-		if ent.IsDir() {
-			continue
-		}
-		info, ierr := ent.Info()
-		if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		raw, rerr := os.ReadFile(filepath.Join(srcDir, ent.Name()))
-		if rerr != nil {
-			continue
-		}
-		dstPath := filepath.Join(dstDir, ent.Name())
-		if err := os.WriteFile(dstPath, raw, 0o644); err != nil {
-			return copied, err
-		}
-		copied = append(copied, ent.Name())
-	}
-	return copied, nil
 }
 
 // assistantDecisionOutcome serves POST /api/assistant/decision/outcome —
