@@ -906,7 +906,7 @@ func (r *InnerMindRunner) pickCandidate(
 	dayKey := localNow.Format("2006-01-02")
 	if outreach.MorningEnabled() && hour >= 8 && hour < 10 {
 		key := "proactive:briefing:" + dayKey
-		if !seen[key] {
+		if !seen[key] && r.digestEligible(ctx, sit, key, now) {
 			if summary := r.buildBriefingSummary(ctx, sit, now, false); summary != "" {
 				return &outreachCandidate{
 					idempotencyKey:   key,
@@ -926,7 +926,7 @@ func (r *InnerMindRunner) pickCandidate(
 	// Priority 3.8: Quiet evening review (19:00–22:00, once per day, only with real items).
 	if outreach.EveningEnabled() && hour >= 19 && hour < 22 {
 		key := "proactive:evening:" + dayKey
-		if !seen[key] {
+		if !seen[key] && r.digestEligible(ctx, sit, key, now) {
 			if summary := r.buildBriefingSummary(ctx, sit, now, true); summary != "" {
 				return &outreachCandidate{
 					idempotencyKey:   key,
@@ -946,7 +946,7 @@ func (r *InnerMindRunner) pickCandidate(
 	// Priority 3.9: Gentle idle check-in (>= 48h since last user message, 72h cooldown, grounded in open items).
 	if outreach.IdleCheckInEnabled() && !lastUserAt.IsZero() && now.Sub(lastUserAt) >= 48*time.Hour && !r.recentCheckInSent(sess, now, 72*time.Hour) {
 		key := "proactive:checkin:" + dayKey
-		if !seen[key] {
+		if !seen[key] && r.digestEligible(ctx, sit, key, now) {
 			if summary := r.buildBriefingSummary(ctx, sit, now, false); summary != "" {
 				return &outreachCandidate{
 					idempotencyKey:   key,
@@ -1087,6 +1087,43 @@ func (r *InnerMindRunner) eligibleForBundleDelivery(ctx context.Context, db deli
 	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM employee_cache WHERE id=? AND trust IN ('','mesh') AND lower(status)='offline' AND last_seen>0 AND last_seen<=?)
  AND NOT EXISTS(SELECT 1 FROM employee_cache WHERE id<? AND trust IN ('','mesh') AND lower(status)='online' AND last_seen>?)`, owner, now.Add(-ownerFailoverWindow).Unix(), local, now.Add(-ownerFailoverWindow).Unix()).Scan(&eligible)
 	return err == nil && eligible
+}
+
+// digestEligible applies the same multi-device arbitration the calendar
+// bundles get. A daily digest summarizes partner-shared content, so a node
+// must never speak one for content another device still owns, and never after
+// another device already delivered a proactive turn today. Unknown owner
+// presence and query failures stay silent, exactly like bundle failover.
+func (r *InnerMindRunner) digestEligible(ctx context.Context, sit Situation, key string, now time.Time) bool {
+	if r == nil || r.db == nil {
+		return false
+	}
+	var existing string
+	if err := r.db.QueryRowContext(ctx, "SELECT delivered_by FROM delivery_ledger WHERE bundle_id=?", key).Scan(&existing); !errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	local := strings.TrimSpace(r.cfg.NodeID)
+	actor := local
+	if actor == "" {
+		actor = "local"
+	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	var peerSpoke bool
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM delivery_ledger WHERE delivered_at>=? AND delivered_by!='' AND delivered_by!=?)`,
+		dayStart, actor).Scan(&peerSpoke); err != nil || peerSpoke {
+		return false
+	}
+	for _, ev := range sit.Upcoming {
+		owner := strings.TrimSpace(ev.OwnerPeerID)
+		if owner == "" || owner == local {
+			continue
+		}
+		if !r.eligibleForBundleDelivery(ctx, r.db, ev, key, now) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *InnerMindRunner) collectExternalSignals(ctx context.Context, now time.Time) []ExternalSignal {
