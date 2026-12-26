@@ -233,6 +233,13 @@ func (s *LoopStore) GetCard(ctx context.Context, cardID string) (ProactiveCard, 
 // bounded implicit feedback into proactive_policy (asymmetric red line: never
 // raises ActionClass Grant).
 func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) error {
+	return s.resolveWithDelivery(ctx, cardID, status, nil)
+}
+
+// resolveWithDelivery commits the decision only after publishing a staged
+// result. The callback must only perform a short local rename, never call
+// back into SQLite or run network I/O while the write lock is held.
+func (s *LoopStore) resolveWithDelivery(ctx context.Context, cardID, status string, publish func() error) error {
 	cardID = strings.TrimSpace(cardID)
 	if status != "accepted" && status != "dismissed" {
 		status = "dismissed"
@@ -248,12 +255,25 @@ func (s *LoopStore) ResolveCard(ctx context.Context, cardID, status string) erro
 	if currentStatus != "pending" {
 		return ErrCardAlreadyResolved
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = ?, updated_at = ? WHERE card_id = ? AND status = 'pending'`, status, now, cardID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE proactive_cards SET status = ?, updated_at = ? WHERE card_id = ? AND status = 'pending'`, status, now, cardID)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return ErrCardAlreadyResolved
+	}
+	if status == "accepted" && publish != nil {
+		if err := publish(); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	if status == "accepted" && kind == "emergent_discovery" && strings.TrimSpace(whyJSON) != "" {
 		s.materializeProposedIntent(ctx, whyJSON)
@@ -397,11 +417,17 @@ func (s *LoopStore) GCExpired(ctx context.Context) (int, error) {
 	_ = rows.Close()
 
 	paused, perr := s.IsGlobalPaused(ctx)
+	count := 0
 	for _, it := range expired {
-		if _, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = 'expired', updated_at = ? WHERE card_id = ?`, now, it.id); err != nil {
+		res, err := s.db.ExecContext(ctx, `UPDATE proactive_cards SET status = 'expired', updated_at = ? WHERE card_id = ? AND status = 'pending' AND expires_at > 0 AND expires_at <= ?`, now, it.id, now)
+		if err != nil {
 			slog.Default().Warn("proactive: expire card", "card_id", it.id, "err", err)
 			continue
 		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			continue
+		}
+		count++
 		// Ignored-until-expiry carries a very gentle negative decay so noisy
 		// triggers slowly quiet down without treating silence as hard rejection.
 		// Never mutate policy weights while proactive actions are paused.
@@ -415,7 +441,7 @@ func (s *LoopStore) GCExpired(ctx context.Context) (int, error) {
 			}
 		}
 	}
-	return len(expired), nil
+	return count, nil
 }
 
 // SetGlobalPaused toggles the one-click "Pause all proactive actions" switch.

@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -410,5 +411,80 @@ func TestReplicaOutboxOfflineFlushIdempotent(t *testing.T) {
 	}
 	if res.LocalHeadSeq != 2 || res.Lag != 0 {
 		t.Fatalf("expected replica converged to seq 2, got seq=%d lag=%d", res.LocalHeadSeq, res.Lag)
+	}
+}
+
+func TestReplicationPaginatesSameTimestampDeletionsAndIntents(t *testing.T) {
+	ctx := context.Background()
+	primaryDB := testdb.Open(t)
+	replicaDB := testdb.Open(t)
+	pVault := filepath.Join(t.TempDir(), "vp")
+	rVault := filepath.Join(t.TempDir(), "vr")
+	const sameTS = int64(1700000500)
+
+	// Seed 205 deletion receipts and 205 intents sharing the exact same timestamp.
+	for i := 0; i < 205; i++ {
+		rid := fmt.Sprintf("rcpt-%03d", i)
+		evID := fmt.Sprintf("ev-del-%03d", i)
+		if _, err := primaryDB.ExecContext(ctx,
+			`INSERT INTO memory_deletion_receipts(receipt_id, event_id, deleted_facts, deleted_episodes, deleted_vectors, rebuilt_periods, deleted_vault_files, created_at)
+			 VALUES(?, ?, 0, 0, 0, '[]', '[]', ?)`, rid, evID, sameTS); err != nil {
+			t.Fatal(err)
+		}
+		iid := fmt.Sprintf("int-%03d", i)
+		if _, err := primaryDB.ExecContext(ctx,
+			`INSERT INTO intents(intent_id, kind, origin, horizon, title, north_star_md, done_criteria, owner, current_phase, key_bottleneck, opportunity_patterns, domain_safety, salience, stagnation_days, next_review_at, status, linked_goal_id, created_at, updated_at)
+			 VALUES(?, 'concern', 'user', 'month', 'Track goal', '', '', 'user', '', '', '[]', 'safe', 0.5, 0, 0, 'active', '', ?, ?)`, iid, sameTS, sameTS); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pRep := NewReplicator(primaryDB, pVault, nil)
+	rRep := NewReplicator(replicaDB, rVault, nil)
+	lease := SyncLeaseInfo{OwnerNode: "primary", Epoch: 1}
+
+	vaultCur, afterFact, afterEp, afterDel, afterTKind, afterTID := "", "", "", "", "", ""
+	var stateCur *SyncStateCursors
+	converged := false
+	for page := 0; page < 5; page++ {
+		req, err := rRep.BuildPullRequest(ctx, "http:p", SyncLeaseInfo{OwnerNode: "replica"}, vaultCur)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AfterFactID = afterFact
+		req.AfterEpisodeID = afterEp
+		req.AfterDeletionID = afterDel
+		req.AfterTombstoneKind = afterTKind
+		req.AfterTombstoneID = afterTID
+		req.StateCursors = stateCur
+
+		bundle, err := pRep.ServePull(ctx, lease, req, false)
+		if err != nil {
+			t.Fatalf("ServePull page %d: %v", page, err)
+		}
+		res, err := rRep.ApplyPush(ctx, "http:p", "primary", "http", SyncLeaseInfo{OwnerNode: "replica"}, bundle)
+		if err != nil {
+			t.Fatalf("ApplyPush page %d: %v", page, err)
+		}
+		if !res.HasMore {
+			converged = true
+			break
+		}
+		vaultCur = res.NextVaultCursor
+		afterFact = res.NextFactID
+		afterEp = res.NextEpisodeID
+		afterDel = res.NextDeletionID
+		afterTKind = res.NextTombstoneKind
+		afterTID = res.NextTombstoneID
+		stateCur = res.NextStateCursors
+	}
+	if !converged {
+		t.Fatal("same-timestamp deletion/intent pagination failed to converge")
+	}
+	var gotDel, gotInt int
+	_ = replicaDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_deletion_receipts`).Scan(&gotDel)
+	_ = replicaDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM intents`).Scan(&gotInt)
+	if gotDel != 205 || gotInt != 205 {
+		t.Fatalf("expected 205 receipts and 205 intents on replica, got %d and %d", gotDel, gotInt)
 	}
 }

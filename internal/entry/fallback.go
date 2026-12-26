@@ -47,6 +47,7 @@ const (
 	ErrKindRateLimited = "rate_limited" // 429 after retries
 	ErrKindUnavailable = "unavailable"  // 5xx after retries
 	ErrKindUnreachable = "unreachable"  // transport failure after retries
+	ErrKindTruncated   = "truncated"    // the answer was cut off mid-stream
 	ErrKindGeneric     = "generic"      // anything else
 )
 
@@ -114,6 +115,16 @@ func WrapAPIError(err error, locs ...i18n.Locale) error {
 		}
 	}
 
+	// A stream that stopped before its completion marker, or that failed after
+	// the caller had already been shown text. Both mean the same thing to the
+	// user — the answer was cut off — so they share one kind, and neither is
+	// dressed as "cannot reach the model service": the endpoint answered.
+	var tr *truncatedStreamError
+	var ie *interruptedStreamError
+	if errors.As(err, &tr) || errors.As(err, &ie) {
+		return &ClassifyError{UserMsg: i18n.T(loc, "entry.err.truncated"), Err: err, Kind: ErrKindTruncated}
+	}
+
 	// A retryable failure that survived its retries: the provider was
 	// rate-limiting or down the whole time.
 	var re *retryableError
@@ -154,6 +165,11 @@ func APIErrorKind(err error) (kind string, status int) {
 		return ErrKindCanceled, 0
 	case errors.Is(err, context.DeadlineExceeded):
 		return ErrKindTimeout, 0
+	}
+	var tr *truncatedStreamError
+	var ie *interruptedStreamError
+	if errors.As(err, &tr) || errors.As(err, &ie) {
+		return ErrKindTruncated, 0
 	}
 	var se *statusError
 	if errors.As(err, &se) {
@@ -213,7 +229,15 @@ func IsModelCallError(err error) bool {
 		return true
 	}
 	var te *transientError
-	return errors.As(err, &te)
+	if errors.As(err, &te) {
+		return true
+	}
+	var tr *truncatedStreamError
+	if errors.As(err, &tr) {
+		return true
+	}
+	var ie *interruptedStreamError
+	return errors.As(err, &ie)
 }
 
 // EnsureAPIError applies WrapAPIError only to genuine model-call failures that
@@ -388,6 +412,17 @@ func IsFatalModelError(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	// A stream that died after the caller had already been shown text is not a
+	// verdict on the provider: a relay dropping a long SSE response says
+	// nothing about the model behind it. Failing over here opened the circuit
+	// breaker for up to five minutes and re-ran the whole round through a
+	// fallback with the same delta sink, streaming a second answer into the
+	// bubble the first attempt had half-filled. The turn reports the cut-off
+	// instead.
+	var ie *interruptedStreamError
+	if errors.As(err, &ie) {
 		return false
 	}
 	if errors.Is(err, ErrNoKey) || errors.Is(err, context.DeadlineExceeded) {

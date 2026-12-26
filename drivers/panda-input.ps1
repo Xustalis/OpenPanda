@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # panda-input.ps1 — Windows entry point for the panda-input driver.
 #
 # Usage:
@@ -108,8 +108,9 @@ function Parse-Click([string]$s) {
         $btn = $parts[2].ToLowerInvariant()
     }
     $times = 1
+    if ($parts.Count -gt 4) { Fail 2 "bad click spec '$spec'" }
     if ($parts.Count -ge 4) {
-        if (-not [int]::TryParse($parts[3], [ref]$times) -or $times -lt 0) { Fail 2 "bad times '$($parts[3])'" }
+        if (-not [int]::TryParse($parts[3], [ref]$times) -or $times -lt 1) { Fail 2 "bad times '$($parts[3])'" }
     }
     if (@('left', 'middle', 'right') -notcontains $btn) { Fail 2 "bad button '$btn'" }
     return [pscustomobject]@{ X = $x; Y = $y; Button = $btn; Times = $times }
@@ -119,6 +120,9 @@ function Parse-Click([string]$s) {
 # (a canonical name: Return, Escape, space, Delete, Insert, Page_Up, Page_Down,
 # Up/Down/Left/Right, Tab, Home, End, BackSpace, F1..F12, or a literal char).
 function Normalize-KeySpec([string]$spec) {
+    if ($spec -eq ' ') {
+        return [pscustomobject]@{ Mods = @(); Key = 'space' }
+    }
     $s = ($spec -replace '\s', '').ToLowerInvariant()
     $mods = New-Object System.Collections.Generic.List[string]
     while ($true) {
@@ -132,11 +136,17 @@ function Normalize-KeySpec([string]$spec) {
         'return'    { 'Return' }
         'enter'     { 'Return' }
         'esc'       { 'Escape' }
+        'escape'    { 'Escape' }
         'space'     { 'space' }
         'del'       { 'Delete' }
+        'delete'    { 'Delete' }
         'ins'       { 'Insert' }
+        'insert'    { 'Insert' }
         'pgup'      { 'Page_Up' }
+        'pageup'    { 'Page_Up' }
         'pgdn'      { 'Page_Down' }
+        'pagedown'  { 'Page_Down' }
+        'pagedn'    { 'Page_Down' }
         'up'        { 'Up' }
         'down'      { 'Down' }
         'left'      { 'Left' }
@@ -189,7 +199,7 @@ function Get-SendKeysString($nk) {
         'BackSpace' { $sk += '{BS}' }
         default {
             if ($nk.Key -match '^F([1-9]|1[0-2])$') { $sk += '{' + $nk.Key + '}' }
-            else { $sk += $nk.Key }
+            else { $sk += Escape-SendKeys $nk.Key }
         }
     }
     return $sk

@@ -21,6 +21,17 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/entry"
 )
 
+func TestHarnessDiagnosisIsNotRepositoryReview(t *testing.T) {
+	for _, s := range []string{"我的 DeepSeek harness 无法启动，你检查一下这个是什么问题", "Why won't DeepSeek Harness start?"} {
+		if q, d := repositoryRequest(s, nil, true); q || d {
+			t.Errorf("misrouted %q", s)
+		}
+	}
+	if q, d := repositoryRequest("深入分析仓库中 DeepSeek harness 的启动问题", nil, true); !q || !d {
+		t.Fatal("lost source guard")
+	}
+}
+
 func TestRepositoryInvestigationRoutingIsNarrow(t *testing.T) {
 	for _, prompt := range []string{
 		"看一下这个项目，深入分析一下，探索一下代码库",
@@ -461,7 +472,12 @@ func TestQueuedReceiptCannotBecomeCompletedAnswer(t *testing.T) {
 									delta = map[string]any{"type": "input_json_delta", "partial_json": string(input)}
 								}
 								emit(map[string]any{"type": "content_block_delta", "index": i, "delta": delta})
+								emit(map[string]any{"type": "content_block_stop", "index": i})
 							}
+							// A real Anthropic stream ends with message_stop; without it
+							// the client now (correctly) reads the body as a stream that
+							// was cut short.
+							emit(map[string]any{"type": "message_stop"})
 							return
 						}
 						_ = json.NewEncoder(w).Encode(response)

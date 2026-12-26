@@ -18,15 +18,32 @@ import sys
 BACKEND = os.environ.get("OPENPANDA_TTS_BACKEND", "piper")
 
 
+def _force_utf8():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main():
+    _force_utf8()
     raw = sys.stdin.read()
     try:
         req = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
         _emit(False, "invalid request JSON", 2)
         return
+    if not isinstance(req, dict):
+        _emit(False, "request JSON must be an object", 2)
+        return
+    raw_text = req.get("text", "")
+    if not isinstance(raw_text, str):
+        _emit(False, "text must be a string", 2)
+        return
 
-    text = req.get("text", "").strip()
+    text = raw_text.strip()
     if not text:
         _emit(False, "no text to speak", 2)
         return
@@ -62,12 +79,14 @@ def _speak_piper(text):
     if not model:
         raise RuntimeError("OPENPANDA_PIPER_MODEL not set")
     voice = PiperVoice.load(model)
+    synth = getattr(voice, "synthesize_stream_raw", None) or voice.synthesize
     chunks = []
-    for chunk in voice.synthesize_stream_raw(text):
+    for chunk in synth(text):
         chunks.append(getattr(chunk, "audio_int16_bytes", chunk))
     audio = np.frombuffer(b"".join(chunks), dtype=np.int16)
-    sd.play(audio, voice.config.sample_rate)
-    sd.wait()
+    if audio.size:
+        sd.play(audio, voice.config.sample_rate)
+        sd.wait()
 
 
 def _emit(ok, result, exit_code):

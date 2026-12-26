@@ -223,6 +223,45 @@ print(json.dumps({"type":"final", "text":"dsh selected"}))
 ''', env={"OPENPANDA_AGENT_MODELS": '["selected-model"]'})
         self.assertTrue(payload["ok"], payload)
 
+    def test_selected_model_tolerates_empty_and_invalid_json(self):
+        adapters_dir = str(ADAPTERS)
+        added = adapters_dir not in sys.path
+        if added:
+            sys.path.insert(0, adapters_dir)
+        import _harness
+        orig = os.environ.get("OPENPANDA_AGENT_MODELS")
+        orig_inj = os.environ.get("OPENPANDA_INJECTED_MODEL")
+        try:
+            os.environ.pop("OPENPANDA_INJECTED_MODEL", None)
+            for bad in ("", "not-json", "null", '{"a":1}', '["  ", 123, "ok-model"]'):
+                os.environ["OPENPANDA_AGENT_MODELS"] = bad
+                want = "ok-model" if "ok-model" in bad else ""
+                self.assertEqual(_harness.selected_model(), want, f"bad={bad!r}")
+        finally:
+            if added:
+                sys.path.remove(adapters_dir)
+            if orig is None:
+                os.environ.pop("OPENPANDA_AGENT_MODELS", None)
+            else:
+                os.environ["OPENPANDA_AGENT_MODELS"] = orig
+            if orig_inj is not None:
+                os.environ["OPENPANDA_INJECTED_MODEL"] = orig_inj
+
+    def test_deepseek_missing_binary_exits_127(self):
+        env = os.environ.copy()
+        with tempfile.TemporaryDirectory(prefix="empty-bin-") as empty_bin:
+            env["PATH"] = empty_bin
+            proc = subprocess.run(
+                [sys.executable, str(ADAPTERS / "deepseek_harness.py")],
+                input=json.dumps({"prompt": "hi", "timeout": 10}),
+                text=True, capture_output=True, env=env, timeout=10,
+            )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertTrue(lines, proc.stderr)
+        payload = json.loads(lines[-1])
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["exit_code"], 127)
+
     def test_zcode_native_model_uses_private_selection_config(self):
         payload, _, _ = run_adapter("zcode.py", "zcode", r'''
 import json, os
@@ -2255,6 +2294,18 @@ for event in (
                 payload, _, _ = run_adapter("deepseek_harness.py", "dsh", script)
                 self.assertFalse(payload["ok"], payload)
                 self.assertIn(diagnosis, payload["result"])
+
+    def test_dsh_no_adapter_before_first_turn(self):
+        for work in (None, {"type": "tool_call", "tool": "write"}, {"type": "text", "text": "partial"}):
+            events = [{"type": "session", "sessionId": "minted"}, {"type": "status", "phase": "start"}]
+            if work:
+                events.append(work)
+            events.append({"type": "final", "text": ""})
+            script = "import sys\n" + "".join("print(%r)\n" % json.dumps(e) for e in events)
+            script += 'sys.exit(\'dsh: NO_ADAPTER: no adapter registered for provider "minimax-cn"\')'
+            payload, _, _ = run_adapter("deepseek_harness.py", "dsh", script)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(bool(payload.get("provider_startup_failure")), work is None, payload)
 
     def test_dsh_legacy_flag_rejection(self):
         payload, _, _ = run_adapter("deepseek_harness.py", "dsh", r'''

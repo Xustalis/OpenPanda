@@ -221,16 +221,25 @@ var CriticalPathPrefixes = []string{
 }
 
 // PatchTouchedPaths extracts the file paths a unified diff touches. It reads
-// `diff --git a/… b/…`, `--- a/…`, `+++ b/…`, and `rename from`/`rename to`
-// headers so deletions, pure renames, and quoted paths cannot evade checks.
+// `diff --git …`, `--- …`, `+++ …`, `rename from`/`rename to`, and
+// `copy from`/`copy to` headers so deletions, pure renames/copies, custom -p1
+// prefixes, and quoted paths cannot evade checks. Symlink mode lines (120000)
+// emit a fail-closed sentinel so symlink hunks are always treated as critical.
 func PatchTouchedPaths(patch []byte) []string {
 	seen := make(map[string]bool)
 	var out []string
-	add := func(p string) {
-		p = filepath.ToSlash(p)
+	addRaw := func(p string, stripP1 bool) {
+		p = strings.ReplaceAll(p, `\`, `/`)
+		if p == "" || p == "/dev/null" {
+			return
+		}
+		if stripP1 {
+			p = strings.TrimPrefix(p, "./")
+			if _, after, ok := strings.Cut(p, "/"); ok {
+				p = after
+			}
+		}
 		p = strings.TrimPrefix(p, "./")
-		p = strings.TrimPrefix(p, "a/")
-		p = strings.TrimPrefix(p, "b/")
 		if p == "" || p == "/dev/null" {
 			return
 		}
@@ -253,20 +262,35 @@ func PatchTouchedPaths(patch []byte) []string {
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			for _, tok := range scanGitArgs(strings.TrimPrefix(line, "diff --git ")) {
-				add(tok)
+				addRaw(tok, true)
 			}
 		case strings.HasPrefix(line, "--- "):
-			if tok, _ := scanGitArg(strings.TrimPrefix(line, "--- "), 0); tok != "" {
-				add(tok)
+			rest := strings.TrimPrefix(line, "--- ")
+			if tok, _ := scanGitArg(rest, 0); tok != "" {
+				addRaw(tok, true)
 			}
 		case strings.HasPrefix(line, "+++ "):
-			if tok, _ := scanGitArg(strings.TrimPrefix(line, "+++ "), 0); tok != "" {
-				add(tok)
+			rest := strings.TrimPrefix(line, "+++ ")
+			if tok, _ := scanGitArg(rest, 0); tok != "" {
+				addRaw(tok, true)
 			}
 		case strings.HasPrefix(line, "rename from "):
-			add(scanRename(strings.TrimPrefix(line, "rename from ")))
+			addRaw(scanRename(strings.TrimPrefix(line, "rename from ")), false)
 		case strings.HasPrefix(line, "rename to "):
-			add(scanRename(strings.TrimPrefix(line, "rename to ")))
+			addRaw(scanRename(strings.TrimPrefix(line, "rename to ")), false)
+		case strings.HasPrefix(line, "copy from "):
+			addRaw(scanRename(strings.TrimPrefix(line, "copy from ")), false)
+		case strings.HasPrefix(line, "copy to "):
+			addRaw(scanRename(strings.TrimPrefix(line, "copy to ")), false)
+		case strings.HasPrefix(line, "new file mode 120000"),
+			strings.HasPrefix(line, "new mode 120000"),
+			strings.HasPrefix(line, "old mode 120000"),
+			strings.HasPrefix(line, "deleted file mode 120000"):
+			const symSentinel = "internal/self/.symlink-change"
+			if !seen[symSentinel] {
+				seen[symSentinel] = true
+				out = append(out, symSentinel)
+			}
 		}
 	}
 	return out
@@ -277,7 +301,7 @@ func PatchTouchedPaths(patch []byte) []string {
 func scanGitArgs(s string) []string {
 	var out []string
 	for i := 0; i < len(s); {
-		for i < len(s) && s[i] == ' ' {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 			i++
 		}
 		if i >= len(s) {
@@ -293,15 +317,15 @@ func scanGitArgs(s string) []string {
 }
 
 // scanGitArg reads one argument starting at i: a bare word up to the next
-// space, or a quoted string with git's C-style escapes (\", \\, \n, \t and
-// octal \NNN for non-UTF-8 bytes).
+// space or tab, or a quoted string with git's C-style escapes (\", \\, \n, \t
+// and octal \NNN for non-UTF-8 bytes).
 func scanGitArg(s string, i int) (string, int) {
 	if i >= len(s) {
 		return "", i
 	}
 	if s[i] != '"' {
 		j := i
-		for j < len(s) && s[j] != ' ' {
+		for j < len(s) && s[j] != ' ' && s[j] != '\t' {
 			j++
 		}
 		return s[i:j], j
@@ -344,11 +368,18 @@ func scanGitArg(s string, i int) (string, int) {
 	return b.String(), j
 }
 
-// IsCriticalPath reports whether p sits under a critical prefix.
+// IsCriticalPath reports whether p sits under a critical prefix. Matching is
+// case-insensitive so macOS/Windows casing variants cannot bypass the gate,
+// and traversal or absolute paths fail closed.
 func IsCriticalPath(p string) bool {
-	p = strings.TrimPrefix(filepath.ToSlash(p), "./")
+	p = path.Clean(strings.TrimPrefix(strings.ReplaceAll(p, `\`, `/`), "./"))
+	if p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") {
+		return true
+	}
+	low := strings.ToLower(p)
 	for _, prefix := range CriticalPathPrefixes {
-		if strings.HasPrefix(p, prefix) || p == strings.TrimSuffix(prefix, "/") {
+		lp := strings.ToLower(prefix)
+		if strings.HasPrefix(low, lp) || low == strings.TrimSuffix(lp, "/") {
 			return true
 		}
 	}

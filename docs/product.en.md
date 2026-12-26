@@ -31,6 +31,10 @@ The v0.1.x line is define → execute → verify. v0.2.0 adds four groups of cap
 
 The designs are [`design/v0.2.0/memory-and-autonomy-redesign.md`](design/v0.2.0/memory-and-autonomy-redesign.md) and [`design/v0.2.0/living-partner-and-peer-society.md`](design/v0.2.0/living-partner-and-peer-society.md); their implementation plans are in `plans/` beside them. The local implementation and gate are complete, while release signing and the Windows installer still require release-environment verification.
 
+### v0.2.1 experience & collaboration polish (2026-12-26)
+
+Building on the v0.2.0 cognitive and autonomy kernel, v0.2.1 polishes first-run onboarding and daily collaboration: the **living-agent co-creation onboarding studio** perceives the local environment and installed agents via `GET /api/onboarding/context`, streams tool-calling dialogue to update a live blueprint separating confirmed from inferred fields (approval, sandbox, autonomy tempo and live theme switching), and closes with a cancellable 5-second auto-enter countdown; **Tasks & Collaboration** is redesigned into a collapsible multi-column Agent Readiness card grid with metric cards and a unified control bar; **autonomous work, Exploration and TSync** gain direct sidebar entry points, excerpt-vs-hypothesis separation, daily background pool visibility and a DTN equal-cost tie-break fix.
+
 ## A task to judge the experience by
 
 From a laptop, ask Panda to run a project's tests and bring back the failing cases and raw output without changing the source. Try it locally first, then name a paired build machine that has the required tools and an agent. Check the actual executor, output and verification in the original conversation. If the job cannot recover after an interruption, it should be clear what ran, what evidence is missing and who needs to act next.

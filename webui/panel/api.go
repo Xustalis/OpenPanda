@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/askengine"
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/entry"
 	"github.com/Xustalis/OpenPanda/internal/hwinfo"
@@ -262,9 +263,14 @@ func (h *handler) listNodes(w http.ResponseWriter, r *http.Request) {
 	// from them (Track 3). Find the self row first so the join below works
 	// regardless of query order.
 	localID := ""
-	if h.cfg != nil {
-		localID = localNodeID(h.cfg)
-	}
+	hasCfg := false
+	var nodeKind, nodeIdent string
+	h.readCfg(func(c *config.Config) {
+		hasCfg = true
+		localID = localNodeID(c)
+		nodeKind = c.Node.Kind
+		nodeIdent = c.Node.EffectiveIdentity()
+	})
 	var selfRTT map[string]int64
 	var selfKind map[string]string
 	for _, n := range nodes {
@@ -284,8 +290,10 @@ func (h *handler) listNodes(w http.ResponseWriter, r *http.Request) {
 			// own device as unknown in the meantime).
 			row.OS = runtime.GOOS
 			row.FormFactor = hwinfo.FormFactor()
-			held, err := nodeidentity.Held(h.cfg.Node.Kind, h.cfg.Node.EffectiveIdentity())
-			row.Running = err == nil && held && n.Status == "online"
+			if hasCfg {
+				held, err := nodeidentity.Held(nodeKind, nodeIdent)
+				row.Running = err == nil && held && n.Status == "online"
+			}
 		} else {
 			row.RTTMs = selfRTT[n.ID]
 			row.Transport = selfKind[n.ID]

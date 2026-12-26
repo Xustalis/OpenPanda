@@ -17,27 +17,6 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/agents"
 )
 
-// slowCLI writes a shell script that appends to the counter, sleeps, then
-// prints its banner. It models CLIs whose --version is slow (Python venv cold
-// start, an update check — issue #213 measured ~15s for a working hermes).
-func slowCLI(t *testing.T, banner string, sleepSeconds int) (script, counter string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture")
-	}
-	dir := t.TempDir()
-	script = filepath.Join(dir, "slowcli")
-	counter = filepath.Join(dir, "spawns")
-	body := "#!/bin/sh\n" +
-		"echo run >> '" + counter + "'\n" +
-		"sleep " + strconv.Itoa(sleepSeconds) + "\n" +
-		"echo '" + banner + "'\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	return script, counter
-}
-
 // fakeCLI writes a shell script that appends a line to a counter file and
 // prints a version banner, so a test can tell how many times it was spawned.
 // Windows is skipped: exec cannot run a .cmd fixture without a shell, and the
@@ -145,13 +124,57 @@ func TestProbeVersionCachesFailure(t *testing.T) {
 		t.Fatal("cached failure lost its error")
 	}
 	if version != "boom" {
-		// stderr carries it for CLIs that print the banner there and exit
-		// non-zero; the fixture prints on stdout before failing.
 		t.Fatalf("version = %q, want the banner even when the exit code is bad", version)
 	}
 	if got := spawnCount(t, counter); got != 1 {
 		t.Fatalf("spawns = %d, want 1 (a failure is cached too)", got)
 	}
+}
+
+func TestInstallAgentRequiresExplicitConfirmation(t *testing.T) {
+	h := New(Deps{Store: newTestStore(t), StaticDir: t.TempDir(), Token: testToken})
+	code, _ := doJSON(t, h, authedReq(http.MethodPost, "/api/agents/codex/install", nil))
+	if code != http.StatusBadRequest {
+		t.Fatalf("install without confirmation status = %d, want %d", code, http.StatusBadRequest)
+	}
+}
+
+func TestTurnBackupsRequireExistingAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		primary, requested []string
+		allowed            bool
+	}{
+		{[]string{"codex"}, []string{"opencode"}, true},
+		{[]string{"codex"}, []string{"codex"}, false},
+		{[]string{"codex"}, []string{"removed"}, false},
+		{nil, []string{"opencode"}, false},
+	} {
+		got, err := turnBackups(tc.primary, []string{"codex", "opencode"}, tc.requested)
+		if (err == nil) != tc.allowed || (tc.allowed && len(got) != 1) {
+			t.Errorf("%+v: %v %v", tc, got, err)
+		}
+	}
+}
+
+// slowCLI writes a shell script that appends to the counter, sleeps, then
+// prints its banner. It models CLIs whose --version is slow (Python venv cold
+// start, an update check — issue #213 measured ~15s for a working hermes).
+func slowCLI(t *testing.T, banner string, sleepSeconds int) (script, counter string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture")
+	}
+	dir := t.TempDir()
+	script = filepath.Join(dir, "slowcli")
+	counter = filepath.Join(dir, "spawns")
+	body := "#!/bin/sh\n" +
+		"echo run >> '" + counter + "'\n" +
+		"sleep " + strconv.Itoa(sleepSeconds) + "\n" +
+		"echo '" + banner + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	return script, counter
 }
 
 // TestProbeVersionSlowCLISucceeds pins the issue #213 contract: a CLI that
@@ -190,8 +213,6 @@ func TestProbeVersionTimeoutVerdict(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture")
 	}
-	// A budget short enough to keep the test fast against a fixture that
-	// would answer only after 30s.
 	const budget = 300 * time.Millisecond
 
 	script, _ := slowCLI(t, "late banner", 30)
@@ -229,18 +250,13 @@ func TestProbeVersionTimeoutVerdict(t *testing.T) {
 
 // TestProbeVersionBannerBeforeDeadlineWins pins the boundary: a CLI whose
 // banner reached stdout before the budget expired was killed only after
-// answering, so its answer counts — the roster caches the banner and the
-// error stays ours (a raw "signal: killed" must not surface to the user as
-// the agent's verdict).
+// answering, so its answer counts — the roster caches the banner and the error
+// stays ours (a raw "signal: killed" must not surface to the user as the
+// agent's verdict).
 func TestProbeVersionBannerBeforeDeadlineWins(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture")
 	}
-	// The budget must absorb race-detector slowdowns: under -race a process
-	// spawn plus a pipe round-trip can take far longer than the 300ms a plain
-	// run needs, and the banner must be on the wire before the deadline for
-	// this test to exercise its contract at all. 2s is still far under the
-	// 20s production ceiling.
 	// Prints the banner immediately, then lingers: killed at the deadline with
 	// the answer already delivered.
 	dir := t.TempDir()
@@ -293,10 +309,8 @@ func TestProbeVersionStderrBannerBeforeDeadlineWins(t *testing.T) {
 	}
 }
 
-// One click on Test must cost one probe. testAgent used to resolve the agent
-// through probeAgent — which runs its own version probe — and then force a
-// second one, so a CLI that times out made a single click wait twice the
-// budget.
+// One click on Test must cost one probe: the connectivity check resolves the
+// binary and forces exactly one fresh --version run.
 func TestTestAgentProbesOnce(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture")
@@ -338,9 +352,9 @@ func TestTestAgentProbesOnce(t *testing.T) {
 	}
 }
 
-// agentBase is the roster's budget-exhausted path: install state without
+// locateAgent is the roster's budget-exhausted path: install state without
 // spawning the CLI.
-func TestAgentBaseDoesNotProbe(t *testing.T) {
+func TestLocateAgentDoesNotProbe(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture")
 	}
@@ -357,12 +371,12 @@ func TestAgentBaseDoesNotProbe(t *testing.T) {
 	if !ok {
 		t.Fatal("codex missing from the registry")
 	}
-	base := agentBase(k)
+	base := locateAgent(k)
 	if !base.Installed || base.Path != script {
-		t.Fatalf("agentBase = %+v, want the resolved fixture path", base)
+		t.Fatalf("locateAgent = %+v, want the resolved fixture path", base)
 	}
 	if base.Version != "" {
-		t.Fatalf("agentBase version = %q, want empty", base.Version)
+		t.Fatalf("locateAgent version = %q, want empty", base.Version)
 	}
 	if got := spawnCount(t, counter); got != 0 {
 		t.Fatalf("spawns = %d, want 0 — install state must not run the CLI", got)

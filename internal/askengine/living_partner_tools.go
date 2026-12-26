@@ -271,9 +271,31 @@ func (e *Engine) runScheduleDecomposeTool(ctx context.Context, args map[string]a
 		if rerr != nil {
 			return "", rerr
 		}
-		imgBytes, ierr := os.ReadFile(resolved)
+		const maxScheduleImageBytes = 10 << 20
+		f, oerr := os.Open(resolved)
+		if oerr != nil {
+			return "", oerr
+		}
+		fi, serr := f.Stat()
+		if serr != nil {
+			_ = f.Close()
+			return "", serr
+		}
+		if fi.IsDir() {
+			_ = f.Close()
+			return "", errors.New("image path is a directory")
+		}
+		if fi.Size() > maxScheduleImageBytes {
+			_ = f.Close()
+			return "", fmt.Errorf("image exceeds maximum size (%d bytes)", maxScheduleImageBytes)
+		}
+		imgBytes, ierr := io.ReadAll(io.LimitReader(f, maxScheduleImageBytes+1))
+		_ = f.Close()
 		if ierr != nil {
 			return "", ierr
+		}
+		if len(imgBytes) > maxScheduleImageBytes {
+			return "", fmt.Errorf("image exceeds maximum size (%d bytes)", maxScheduleImageBytes)
 		}
 		rec, recErr := e.scheduleImageRecognizer()
 		if recErr != nil {

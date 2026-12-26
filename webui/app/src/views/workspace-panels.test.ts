@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { buildWorkspaceEdges, crossesRect, workspaceLinkLine } from './workspace-links.ts'
+import { buildDispatchFlows, buildWorkspaceEdges, crossesRect, workspaceLinkLine } from './workspace-links.ts'
 
 interface TestDevice {
   id: string
@@ -139,4 +139,28 @@ test('a corner hit slides along the edge so the dot clears the card radius', () 
   const near = (got: number, want: number) => Math.abs(got - want) < 1e-6
   assert.ok(near(line.x1, 202) && near(line.y1, 94), `start ${line.x1},${line.y1}`)
   assert.ok(near(line.x2, 258) && near(line.y2, 166), `end ${line.x2},${line.y2}`)
+})
+
+test('buildDispatchFlows aggregates active cross-device tasks only', () => {
+  const flows = buildDispatchFlows([
+    {
+      id: 'mac@1',
+      name: 'MacBook',
+      local: true,
+      work: [
+        { state: 'running', origin_local: true, owner: 'mac@1' },
+      ],
+    },
+    {
+      id: 'linux@2',
+      name: 'Linux',
+      local: false,
+      work: [
+        { state: 'running', origin_local: true, owner: 'linux@2' },
+        { state: 'review', origin_node: 'mac@1', owner: 'linux@2' },
+        { state: 'done', origin_local: true, owner: 'linux@2' },
+      ],
+    },
+  ])
+  assert.deepEqual(flows, [{ from: 'mac@1', to: 'linux@2', count: 2 }])
 })

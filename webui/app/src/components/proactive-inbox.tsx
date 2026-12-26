@@ -13,24 +13,18 @@ import { useAssistantChange, useLocaleRerender } from '../hooks'
 import { t } from '../i18n'
 import { navigate, type InboxTab } from '../nav'
 import { CommitmentLedgerView } from '../views/commitments.tsx'
+import { Exploration } from './exploration'
 import { Icon } from './icons'
 import { toast, toastError } from './toast'
 import { openNotifications } from './notifications'
 import { silenceReasonText } from './proactive-reasons'
 import { createInboxActions, groupCards, inboxSilenceReasons, parseWhy, type InboxCard } from './proactive-inbox'
 
-/** 静默收件箱 — the fallback channel for cards the assistant produced while
- *  nobody was looking (a draft in the isolated area, or a queued task).
- *
- *  High-priority outreach lives in the partner conversation, the bell and the
- *  desktop notification; this page is the place low-priority cards wait and
- *  the place that answers "why is it quiet?" with the same gates the sweep
- *  applies. Each card can be previewed, edited, accepted or dismissed, and
- *  expands to why it exists. */
+/** Work and exploration share the same user-controlled autonomy policy. */
 export function ProactiveInbox(props: { tab?: InboxTab }) {
   useLocaleRerender()
-  const activeTab: InboxTab =
-    props.tab === 'commitments' ? 'commitments' : props.tab === 'proposals' ? 'proposals' : 'cards'
+  const activeTab = props.tab ?? 'cards'
+  const [delivered, setDelivered] = useState('')
   const actions = useMemo(() => createInboxActions(api), [])
   const [cards, setCards] = useState<InboxCard[]>([])
   const [loading, setLoading] = useState(true)
@@ -54,6 +48,7 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
   const [newIntentTitle, setNewIntentTitle] = useState('')
   const [intentBusy, setIntentBusy] = useState(false)
   const [proposalBusy, setProposalBusy] = useState('')
+  const previewRef = useRef<HTMLDivElement>(null)
   const captureRef = useRef<HTMLInputElement>(null)
   const aliveRef = useRef(true)
   const reqSeq = useRef(0)
@@ -75,6 +70,7 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
       setSubplans(pulse.subplans ?? [])
     } catch (err) {
       if (aliveRef.current && seq === reqSeq.current) {
+        setDiag(null)
         setLoadError(err instanceof Error ? err.message : String(err))
         toastError(err)
       }
@@ -86,7 +82,10 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
   useEffect(() => {
     aliveRef.current = true
     void load()
+    const refresh = () => { if (!document.hidden) void load() }
+    document.addEventListener('visibilitychange', refresh)
     return () => {
+      document.removeEventListener('visibilitychange', refresh)
       aliveRef.current = false
     }
   }, [])
@@ -122,15 +121,25 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
     }
   }
 
+  useEffect(() => {
+    if (preview?.cardId) previewRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [preview?.cardId])
+
   const blocking = inboxSilenceReasons(diag)
 
   return (
     <section class="memory-page inbox-page">
       <header class="memory-head">
-        <Icon name="bell" size={16} class="memory-head-icon" />
+        <Icon name="target" size={16} class="memory-head-icon" />
         <h1 class="memory-head-title">{t('inbox.title')}</h1>
         <p class="memory-head-meta">{t('inbox.subtitle')}</p>
         <div class="memory-head-tools">
+          <button type="button" class="btn small ghost" onClick={() => void load()} title={t('common.refresh')} aria-label={t('common.refresh')}>
+            <Icon name="refresh" size={14} />
+          </button>
+          <button type="button" class="btn small" onClick={() => navigate({ view: 'autonomy' })}>
+            {t('inbox.quickAutonomy')}
+          </button>
           <button type="button" class="btn small ghost inbox-back-btn" onClick={() => navigate({ view: 'sessions', id: null })}>
             <Icon name="arrow-left" size={14} />
             {t('inbox.backToChat')}
@@ -150,6 +159,18 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
         >
           <Icon name="sparkles" size={14} />
           {t('inbox.tabCards')}
+        </button>
+        <button
+          id="inbox-tab-exploration"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'exploration'}
+          aria-controls="inbox-panel"
+          class={`seg${activeTab === 'exploration' ? ' on' : ''}`}
+          onClick={() => navigate({ view: 'inbox', tab: 'exploration' }, true)}
+        >
+          <Icon name="orbit" size={14} />
+          {t('inbox.explore')}
         </button>
         <button
           id="inbox-tab-commitments"
@@ -182,15 +203,11 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
         class="inbox-panel"
         key={activeTab}
         role="tabpanel"
-        aria-labelledby={
-          activeTab === 'commitments'
-            ? 'inbox-tab-commitments'
-            : activeTab === 'proposals'
-              ? 'inbox-tab-proposals'
-              : 'inbox-tab-cards'
-        }
+        aria-labelledby={`inbox-tab-${activeTab}`}
       >
-      {activeTab === 'commitments' ? (
+      {activeTab === 'exploration' ? (
+        loading ? <p class="dim">{t('common.loading')}</p> : <Exploration diag={diag} />
+      ) : activeTab === 'commitments' ? (
         <CommitmentLedgerView />
       ) : activeTab === 'proposals' ? (
         <div class="memory-overview">
@@ -357,69 +374,23 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
         </div>
       ) : (
       <div class="memory-overview">
+        {diag && !loading && !loadError && (
+          <div class="work-pulse">
+            <button type="button" onClick={() => document.getElementById('inbox-pending')?.scrollIntoView({ block: 'start' })}>
+              <strong>{groups.pending.length}</strong>{t('inbox.awaiting')}
+            </button>
+            <button type="button" onClick={() => openNotifications('reminder')}>
+              <strong>{diag.diagnostics.material.calendar_upcoming}</strong>{t('inbox.upcoming')}
+            </button>
+            <button type="button" onClick={() => navigate({ view: 'inbox', tab: 'commitments' }, true)}>
+              <strong>{diag.diagnostics.material.commitments_due}</strong>{t('inbox.due')}
+            </button>
+          </div>
+        )}
+        {delivered && <p class="work-delivery" role="status">{t('inbox.delivered')} <code>{delivered}</code></p>}
         <div class="card memory-card">
           <div class="memory-card-head">
-            <span class="memory-card-name">{t('inbox.statusTitle')}</span>
-            <div class="memory-card-tools">
-              <label class="inbox-pause-toggle">
-                <input
-                  type="checkbox"
-                  checked={paused}
-                  disabled={pauseBusy}
-                  onChange={(e) => {
-                    const next = (e.target as HTMLInputElement).checked
-                    setPauseBusy(true)
-                    void run(() => actions.setPaused(next), () => setPaused(next)).finally(() => {
-                      if (aliveRef.current) setPauseBusy(false)
-                    })
-                  }}
-                />{' '}
-                {paused ? t('inbox.paused') : t('inbox.pause')}
-              </label>
-            </div>
-          </div>
-          <div class="inbox-status-body">
-          {diag ? (
-            <>
-              <p class={`inbox-status${paused ? ' paused' : diag.diagnostics.can_speak ? ' ready' : ''}`}>
-                <span class="inbox-status-dot" aria-hidden="true" />
-                {diag.diagnostics.can_speak ? t('inbox.statusReady') : t('inbox.statusSilent')}
-              </p>
-              {blocking.length > 0 && (
-                <ul class="inbox-reasons">
-                  {blocking.map((reason, i) => (
-                    <li key={`${reason.code}-${i}`}>{silenceReasonText(reason)}</li>
-                  ))}
-                </ul>
-              )}
-              <div class="inbox-quick">
-                <button type="button" class="btn small" onClick={() => openNotifications('reminder')}>
-                  {t('inbox.quickCalendar')}
-                </button>
-                <button
-                  type="button"
-                  class="btn small"
-                  onClick={() => {
-                    captureRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-                    captureRef.current?.focus()
-                  }}
-                >
-                  {t('inbox.quickCapture')}
-                </button>
-                <button type="button" class="btn small" onClick={() => navigate({ view: 'autonomy' })}>
-                  {t('inbox.quickAutonomy')}
-                </button>
-              </div>
-            </>
-          ) : (
-            <p class="dim">{t('inbox.statusUnknown')}</p>
-          )}
-          </div>
-        </div>
-
-        <div class="card memory-card">
-          <div class="memory-card-head">
-            <span class="memory-card-name">{t('inbox.pending', { n: groups.pending.length })}</span>
+            <span class="memory-card-name" id="inbox-pending">{t('inbox.pending', { n: groups.pending.length })}</span>
           </div>
           {loading ? (
             <p class="dim memory-empty">{t('common.loading')}</p>
@@ -443,7 +414,7 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
                 const whyFacts = why === card.card_id ? parseWhy(card.why_json) : []
                 const busy = actionBusy === card.card_id
                 return (
-                <li key={card.card_id} class="memory-entry">
+                <li key={card.card_id} class="memory-entry work-item">
                   <div class="memory-entry-main">
                     <span class="memory-entry-text">{card.title}</span>
                     {card.summary && <p class="inbox-card-summary dim">{card.summary}</p>}
@@ -460,6 +431,36 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
                     <button type="button" class="btn small" onClick={() => setWhy(why === card.card_id ? null : card.card_id)}>
                       {t('inbox.why')}
                     </button>
+                    <button
+                      type="button"
+                      class="btn small primary"
+                      disabled={busy || actionBusy !== ''}
+                      onClick={() => {
+                        setActionBusy(card.card_id)
+                        void run(async () => setDelivered(await actions.accept(card.card_id)), () => {
+                          setPreview((cur) => (cur?.cardId === card.card_id ? null : cur))
+                          toast(t('inbox.saved'), 'success')
+                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
+                      }}
+                    >
+                      {t('inbox.accept')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small ghost"
+                      disabled={busy || actionBusy !== ''}
+                      onClick={() => {
+                        setActionBusy(card.card_id)
+                        void run(() => actions.dismiss(card.card_id), () => {
+                          setPreview((cur) => (cur?.cardId === card.card_id ? null : cur))
+                          toast(t('inbox.saved'), 'success')
+                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
+                      }}
+                    >
+                      {t('inbox.dismiss')}
+                    </button>
+                  </span>
+                  {why === card.card_id && <div class="work-extra">
                     <button
                       type="button"
                       class="btn small ghost"
@@ -516,35 +517,7 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
                     >
                       {t('inbox.rateNotValuable')}
                     </button>
-                    <button
-                      type="button"
-                      class="btn small primary"
-                      disabled={busy || actionBusy !== ''}
-                      onClick={() => {
-                        setActionBusy(card.card_id)
-                        void run(() => actions.accept(card.card_id), () => {
-                          setPreview((cur) => (cur?.cardId === card.card_id ? null : cur))
-                          toast(t('inbox.saved'), 'success')
-                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
-                      }}
-                    >
-                      {t('inbox.accept')}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn small ghost"
-                      disabled={busy || actionBusy !== ''}
-                      onClick={() => {
-                        setActionBusy(card.card_id)
-                        void run(() => actions.dismiss(card.card_id), () => {
-                          setPreview((cur) => (cur?.cardId === card.card_id ? null : cur))
-                          toast(t('inbox.saved'), 'success')
-                        }).finally(() => { if (aliveRef.current) setActionBusy('') })
-                      }}
-                    >
-                      {t('inbox.dismiss')}
-                    </button>
-                  </span>
+                  </div>}
                   {why === card.card_id && (
                     <dl class="inbox-why">
                       {whyFacts.length === 0 ? (
@@ -565,8 +538,68 @@ export function ProactiveInbox(props: { tab?: InboxTab }) {
           )}
         </div>
 
+        <div class="card memory-card">
+          <div class="memory-card-head">
+            <span class="memory-card-name">{t('inbox.statusTitle')}</span>
+            <div class="memory-card-tools">
+              <label class="inbox-pause-toggle">
+                <input
+                  type="checkbox"
+                  checked={paused}
+                  disabled={pauseBusy}
+                  onChange={(e) => {
+                    const next = (e.target as HTMLInputElement).checked
+                    setPauseBusy(true)
+                    void run(() => actions.setPaused(next), () => setPaused(next)).finally(() => {
+                      if (aliveRef.current) setPauseBusy(false)
+                    })
+                  }}
+                />{' '}
+                {paused ? t('inbox.paused') : t('inbox.pause')}
+              </label>
+            </div>
+          </div>
+          <div class="inbox-status-body">
+          {diag ? (
+            <>
+              <p class={`inbox-status${paused ? ' paused' : diag.diagnostics.can_speak ? ' ready' : ''}`}>
+                <span class="inbox-status-dot" aria-hidden="true" />
+                {paused ? t('inbox.paused') : diag.diagnostics.can_speak ? t('inbox.statusReady') : t('inbox.statusSilent')}
+              </p>
+              {blocking.length > 0 && (
+                <details>
+                  <summary>{t('inbox.why')}</summary>
+                  <ul class="inbox-reasons">
+                  {blocking.map((reason, i) => (
+                    <li key={`${reason.code}-${i}`}>{silenceReasonText(reason)}</li>
+                  ))}
+                  </ul>
+                </details>
+              )}
+              <div class="inbox-quick">
+                <button type="button" class="btn small" onClick={() => openNotifications('reminder')}>
+                  {t('inbox.quickCalendar')}
+                </button>
+                <button
+                  type="button"
+                  class="btn small"
+                  onClick={() => {
+                    captureRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+                    captureRef.current?.focus()
+                  }}
+                >
+                  {t('inbox.quickCapture')}
+                </button>
+              </div>
+            </>
+          ) : (
+            <p class="dim">{t('inbox.statusUnknown')}</p>
+          )}
+          </div>
+        </div>
+
         {preview && (
-          <div class="card memory-card">
+          <div ref={previewRef} class="card memory-card">
             <div class="memory-card-head">
               <span class="memory-card-name mono">{preview.name}</span>
               <div class="memory-card-tools">

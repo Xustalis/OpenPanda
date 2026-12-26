@@ -267,9 +267,11 @@ func (h *handler) sendTaskMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		grade := core.MsgGradeStatus
 		nodeID := ""
-		if h.cfg != nil {
-			nodeID = core.RuntimeNodeID(h.cfg.Node.Name, h.cfg.Node.Kind, h.cfg.Node.EffectiveIdentity())
-		}
+		locale := ""
+		h.readCfg(func(c *config.Config) {
+			nodeID = core.RuntimeNodeID(c.Node.Name, c.Node.Kind, c.Node.EffectiveIdentity())
+			locale = c.UI.Locale
+		})
 		if _, err := h.store.PostUserNote(r.Context(), id, req.Text, req.Attachments, grade, nodeID); err != nil {
 			writeTaskMessageErr(w, err)
 			return
@@ -283,7 +285,7 @@ func (h *handler) sendTaskMessage(w http.ResponseWriter, r *http.Request) {
 		if nodeID != "" && h.store != nil {
 			if t, terr := h.store.Get(r.Context(), id); terr == nil &&
 				t.State == core.StateQueued && !h.store.StoreRowHeartbeating(r.Context(), nodeID) {
-				warning = i18n.T(i18n.Parse(h.cfg.UI.Locale), "cli.queue.noConsumer")
+				warning = i18n.T(i18n.Parse(locale), "cli.queue.noConsumer")
 			}
 		}
 	}

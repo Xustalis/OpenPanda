@@ -213,13 +213,25 @@ func deviceRequestIsLoopback(remote string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+type brainMeshAuthCtxKey struct{}
+
+func isBrainMeshAuthed(ctx context.Context) bool {
+	v, _ := ctx.Value(brainMeshAuthCtxKey{}).(bool)
+	return v
+}
+
 // deviceSessionGate refuses a non-loopback API request that carries no live
-// device session token. Loopback behaviour is untouched, and the pairing
-// claim endpoint stays open so a device can obtain its first token.
+// device session token. Loopback behaviour is untouched, the pairing claim
+// endpoint stays open so a device can obtain its first token, and verified
+// cross-subnet brain sync HMAC requests are allowed on /api/assistant/brain*.
 func (h *handler) deviceSessionGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		if !strings.HasPrefix(path, "/api/") || path == "/api/healthz" || path == devicePairClaimPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isBrainMeshAuthed(r.Context()) && isBrainSyncRoute(path) {
 			next.ServeHTTP(w, r)
 			return
 		}

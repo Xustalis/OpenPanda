@@ -8,6 +8,7 @@ import {
   type AutonomyCapabilities,
   type AutonomyInterpretResponse,
   type AutonomyPolicy,
+  type OutreachConfig,
   type ProactiveDiagnosticsResponse,
   type ProactiveSilenceReason,
 } from '../api/client'
@@ -90,6 +91,7 @@ export function AutonomySettingsView() {
   const [relationships, setRelationships] = useState<AssistantProtectedRelationship[]>([])
   const [relInput, setRelInput] = useState('')
   const [relBusy, setRelBusy] = useState(false)
+  const [outreachBusy, setOutreachBusy] = useState(false)
   const aliveRef = useRef(true)
   const suppressBlurSaveRef = useRef(false)
 
@@ -420,6 +422,33 @@ export function AutonomySettingsView() {
       toastError(err)
     } finally {
       setPushBusy(false)
+    }
+  }
+
+  async function saveOutreach(patch: Partial<OutreachConfig>) {
+    if (!meta || outreachBusy) return
+    const current: OutreachConfig = meta.outreach ?? {
+      im_enabled: false,
+      im_min_urgency: 'gentle',
+      im_platforms: [],
+      morning_briefing: true,
+      evening_review: true,
+      idle_check_in: true,
+      quiet_start_hour: 23,
+      quiet_end_hour: 7,
+    }
+    const next: OutreachConfig = { ...current, ...patch }
+    setOutreachBusy(true)
+    try {
+      const res = await api.assistantSaveAutonomy({ outreach: next })
+      if (!aliveRef.current) return
+      setMeta(res)
+      toast(t('autonomy.saved'), 'success')
+      void loadDiagnostics()
+    } catch (err) {
+      if (aliveRef.current) toastError(err)
+    } finally {
+      if (aliveRef.current) setOutreachBusy(false)
     }
   }
 
@@ -1031,6 +1060,188 @@ export function AutonomySettingsView() {
             </form>
           </div>
         </div>
+
+        {/* 5d. Proactive outreach preferences & multi-source status */}
+        {meta?.outreach && (() => {
+          const out = meta.outreach!
+          const src = meta.sources
+          const pairedPlatforms = src?.im_platforms ?? []
+          return (
+            <div class="card memory-card autonomy-grants-card">
+              <div class="memory-card-head">
+                <span class="memory-card-name">{t('autonomy.outreach.title')}</span>
+                <span class="autonomy-count-pill">{t(out.im_enabled ? 'autonomy.outreach.imOn' : 'autonomy.outreach.imOff')}</span>
+              </div>
+              <div class="autonomy-grants-body">
+                <p class="dim autonomy-grants-desc">{t('autonomy.outreach.desc')}</p>
+                <div class="outreach-grid">
+                  <label class="outreach-toggle">
+                    <input
+                      type="checkbox"
+                      checked={out.morning_briefing}
+                      disabled={outreachBusy}
+                      onChange={(e) => void saveOutreach({ morning_briefing: (e.currentTarget as HTMLInputElement).checked })}
+                    />
+                    <span>
+                      <strong>{t('autonomy.outreach.morning')}</strong>
+                      <small>{t('autonomy.outreach.morningHint')}</small>
+                    </span>
+                  </label>
+                  <label class="outreach-toggle">
+                    <input
+                      type="checkbox"
+                      checked={out.evening_review}
+                      disabled={outreachBusy}
+                      onChange={(e) => void saveOutreach({ evening_review: (e.currentTarget as HTMLInputElement).checked })}
+                    />
+                    <span>
+                      <strong>{t('autonomy.outreach.evening')}</strong>
+                      <small>{t('autonomy.outreach.eveningHint')}</small>
+                    </span>
+                  </label>
+                  <label class="outreach-toggle">
+                    <input
+                      type="checkbox"
+                      checked={out.idle_check_in}
+                      disabled={outreachBusy}
+                      onChange={(e) => void saveOutreach({ idle_check_in: (e.currentTarget as HTMLInputElement).checked })}
+                    />
+                    <span>
+                      <strong>{t('autonomy.outreach.checkin')}</strong>
+                      <small>{t('autonomy.outreach.checkinHint')}</small>
+                    </span>
+                  </label>
+                  <label class="outreach-toggle">
+                    <input
+                      type="checkbox"
+                      checked={out.im_enabled}
+                      disabled={outreachBusy}
+                      onChange={(e) => void saveOutreach({ im_enabled: (e.currentTarget as HTMLInputElement).checked })}
+                    />
+                    <span>
+                      <strong>{t('autonomy.outreach.imEnable')}</strong>
+                      <small>{t('autonomy.outreach.imHint')}</small>
+                    </span>
+                  </label>
+                </div>
+
+                {out.im_enabled && (
+                  <div class="outreach-row">
+                    <span class="dim">{t('autonomy.outreach.imLevel')}</span>
+                    <div class="outreach-seg">
+                      {(['urgent', 'gentle', 'all'] as const).map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          disabled={outreachBusy}
+                          class={`btn small${out.im_min_urgency === lvl ? ' primary' : ''}`}
+                          onClick={() => void saveOutreach({ im_min_urgency: lvl })}
+                        >
+                          {t(`autonomy.outreach.level.${lvl}`)}
+                        </button>
+                      ))}
+                    </div>
+                    {pairedPlatforms.length > 0 && (
+                      <div class="outreach-platforms">
+                        {pairedPlatforms.map((plat) => {
+                          const selected = out.im_platforms.length === 0 || out.im_platforms.includes(plat)
+                          return (
+                            <button
+                              key={plat}
+                              type="button"
+                              disabled={outreachBusy}
+                              class={`btn small${selected ? ' primary' : ''}`}
+                              onClick={() => {
+                                const base = out.im_platforms.length === 0 ? [...pairedPlatforms] : [...out.im_platforms]
+                                const next = base.includes(plat) ? base.filter((p) => p !== plat) : [...base, plat]
+                                void saveOutreach({ im_platforms: next })
+                              }}
+                            >
+                              {plat}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div class="outreach-row">
+                  <span class="dim">{t('autonomy.outreach.quietHours')}</span>
+                  <div class="outreach-hours">
+                    <select
+                      class="input"
+                      aria-label={t('autonomy.outreach.quietStart')}
+                      value={out.quiet_start_hour}
+                      disabled={outreachBusy}
+                      onChange={(e) => void saveOutreach({ quiet_start_hour: Number((e.currentTarget as HTMLSelectElement).value) })}
+                    >
+                      {Array.from({ length: 24 }, (_, h) => (
+                        <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>
+                      ))}
+                    </select>
+                    <span class="dim">–</span>
+                    <select
+                      class="input"
+                      aria-label={t('autonomy.outreach.quietEnd')}
+                      value={out.quiet_end_hour}
+                      disabled={outreachBusy}
+                      onChange={(e) => void saveOutreach({ quiet_end_hour: Number((e.currentTarget as HTMLSelectElement).value) })}
+                    >
+                      {Array.from({ length: 24 }, (_, h) => (
+                        <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )
+        })()}
+
+        {meta?.sources && (
+          <div class="card memory-card autonomy-grants-card">
+            <div class="memory-card-head">
+              <span class="memory-card-name">{t('autonomy.sources.title')}</span>
+              <button type="button" class="btn small ghost" onClick={() => navigate({ view: 'settings', tab: 'system' })}>
+                {t('autonomy.sources.privacyLink')}
+              </button>
+            </div>
+            <div class="autonomy-grants-body">
+              <p class="dim autonomy-grants-desc">{t('autonomy.sources.desc')}</p>
+              <div class="outreach-sources-grid">
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.imap')}</span>
+                  <strong>{meta.sources.imap_count}</strong>
+                </div>
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.calendar')}</span>
+                  <strong>{meta.sources.calendar_dir ? t('autonomy.sources.on') : '0'}</strong>
+                </div>
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.web')}</span>
+                  <strong>{meta.sources.watch_url_count}</strong>
+                </div>
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.rss')}</span>
+                  <strong>{meta.sources.rss_count}</strong>
+                </div>
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.vault')}</span>
+                  <strong>{meta.sources.vault_count}</strong>
+                </div>
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.dirs')}</span>
+                  <strong>{meta.sources.watch_dir_count}</strong>
+                </div>
+                <div class="outreach-src-item">
+                  <span>{t('autonomy.sources.im')}</span>
+                  <strong>{meta.sources.im_bindings}</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 6. Quiet collapsed developer schedule details (read-only transparency) */}
         <details class="card memory-card autonomy-advanced">

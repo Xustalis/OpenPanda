@@ -879,29 +879,30 @@ def _main_session(req, model, max_turns):
     # cannot start is what pushed earlier runs onto the one-shot fallback,
     # where the line was refused outright.
     try:
-        cmd, shed = _shed_to_fit(lambda level: _session_argv(req, model, max_turns, level))
+        def _build_session_cmd(level):
+            c = _session_argv(req, model, max_turns, level)
+            if req.resume:
+                c += ["--resume", req.resume]
+            if _use_model_arg(model):
+                c += ["--model", model]
+            return c
+        cmd, shed = _shed_to_fit(_build_session_cmd)
     except ProviderFailure as e:
         harness.emit(False, str(e), 1, session_dead=True)
         return
     _note_shed(shed)
-    if req.resume:
-        # A task resuming on a fresh process (crash/restart with a persisted
-        # session id) continues that conversation instead of starting cold.
-        cmd += ["--resume", req.resume]
-    if _use_model_arg(model):
-        cmd += ["--model", model]
 
     try:
         proc, err_chunks = harness.spawn(cmd, cwd=req.cwd)
     except harness.UnsafeShimCommand as ex:
-        harness.emit(False, str(ex), 126)
+        harness.emit(False, str(ex), 126, session_dead=True)
         return
     except FileNotFoundError:
-        harness.emit(False, "claude binary not found", 127)
+        harness.emit(False, "claude binary not found", 127, session_dead=True)
         return
     except (PermissionError, ValueError, OSError) as ex:
         diag, code = harness.spawn_error(ex, "claude", cmd)
-        harness.emit(False, diag, code)
+        harness.emit(False, diag, code, session_dead=True)
         return
     deadline = harness.TurnDeadline(proc)
     session_id = ""
@@ -948,11 +949,21 @@ def _main_session(req, model, max_turns):
         finally:
             deadline.cancel()
         if final is None:
-            dead = proc.poll() is not None
+            if proc.poll() is None:
+                harness.kill_tree(proc)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            harness._LIVE_PROCS.discard(proc)
             diag = "".join(err_chunks).strip()
+            if deadline.expired:
+                return {"ok": False,
+                        "result": diag or "claude session timed out",
+                        "exit_code": 124, "_dead": True}
             return {"ok": False,
                     "result": diag or "claude session ended without a result",
-                    "exit_code": proc.returncode or 1, "_dead": dead}
+                    "exit_code": proc.returncode or 1, "_dead": True}
         return _result_out(final, 0)
 
     # Turn 0 is the request's own prompt; further turns arrive as lines.

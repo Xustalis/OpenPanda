@@ -73,11 +73,30 @@
 .plan-graph { position: relative; }
 .plan-graph > svg { position: absolute; inset: 0; pointer-events: none; }
 .plan-graph path { fill: none; stroke: var(--border); stroke-width: 2; }
-.plan-graph-node { position: absolute; width: 232px; height: 108px; padding: 10px; display: flex; flex-direction: column; gap: 6px; text-align: left; background: var(--bg-card, var(--bg)); border: 1px solid var(--border); border-radius: var(--radius-md); }
-.plan-graph-node:hover, .plan-graph-node:focus-visible { border-color: var(--accent); }
+.plan-edge.is-done { stroke: var(--viz-good); stroke-width: 2.25; }
+.plan-edge.is-active { stroke: var(--viz-active); stroke-width: 2.4; stroke-dasharray: 7 5; }
+.plan-edge.is-review { stroke: var(--viz-warn); stroke-width: 2.25; stroke-dasharray: 5 4; }
+.plan-edge-g.is-dim { opacity: 0.16; transition: opacity var(--dur-fast) var(--ease); }
+.plan-edge-g.is-lit path { stroke-width: 2.8; }
+.plan-edge-packet { fill: #fff; stroke: var(--viz-active); stroke-width: 2; filter: drop-shadow(0 0 6px var(--viz-active-glow)); }
+.plan-artifact-pill rect { fill: var(--bg-raised); stroke: var(--viz-good); stroke-width: 1.25; }
+.plan-artifact-pill text { fill: var(--viz-good); font-size: 9px; }
+@media (prefers-reduced-motion: no-preference) {
+  .plan-edge.is-active,
+  .plan-edge.is-review { animation: viz-flow-dash 1.2s linear infinite; }
+  .plan-graph-node.state-running,
+  .plan-graph-node.state-dispatched { box-shadow: 0 0 0 1px var(--viz-active-soft), 0 0 14px -4px var(--viz-active-glow); }
+  .plan-graph-node.state-review { box-shadow: 0 0 0 1px var(--viz-warn-soft), 0 0 14px -4px var(--viz-warn-glow); }
+}
+.plan-graph-node { position: absolute; width: 232px; height: 108px; padding: 10px; display: flex; flex-direction: column; gap: 6px; text-align: left; background: var(--bg-card, var(--bg)); border: 1px solid var(--border); border-radius: var(--radius-md); transition: opacity var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease); }
+.plan-graph-node:hover, .plan-graph-node:focus-visible { border-color: var(--viz-active); }
+.plan-graph-node.is-dim { opacity: 0.28; }
+.plan-graph-node.is-lit { border-color: var(--viz-active); }
 .plan-graph-node > strong, .plan-graph-node > .mono { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plan-graph-status { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); }
-.plan-graph-node.state-running, .plan-graph-node.state-dispatched { border-color: var(--accent); }
+.plan-graph-node.state-running, .plan-graph-node.state-dispatched { border-color: var(--viz-active); }
+.plan-graph-node.state-review { border-color: var(--viz-warn); }
+.plan-graph-node.state-done { border-color: color-mix(in srgb, var(--viz-good) 52%, var(--border)); }
 /* Each stage is a node on a vertical pipeline rail: a status-colored dot on
    a hairline connector — the DAG reads top-to-bottom at a glance. */
 .plan-stage {

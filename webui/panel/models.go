@@ -586,10 +586,12 @@ func (h *handler) borrowFrom(req addModelRequest, base string) (config.ModelConf
 		}
 		return config.ModelConfig{}, false, nil
 	}
-	if base != "" && !sameEndpointHost(base, src.BaseURL) {
+	srcBase := effectiveEndpointBase(src.Provider, src.BaseURL)
+	reqBase := effectiveEndpointBase(req.Provider, base)
+	if (reqBase != "" || srcBase != "") && !sameEndpointHost(reqBase, srcBase) {
 		return config.ModelConfig{}, false, fmt.Errorf(
 			"reuse_from %q belongs to %s; a key cannot be reused on %s",
-			req.ReuseFrom, endpointHost(src.BaseURL), endpointHost(base))
+			req.ReuseFrom, endpointHost(srcBase), endpointHost(reqBase))
 	}
 	return src, true, nil
 }
@@ -799,10 +801,18 @@ func (h *handler) addModel(w http.ResponseWriter, r *http.Request) {
 	// Anything the request states explicitly still overrides — this only
 	// fills what the client could not have sent.
 	var copied *config.ModelConfig
+	copySameHost := false
 	if src := strings.TrimSpace(req.CopyFrom); src != "" {
 		from, ok := h.modelByRef(src, req.CopyFromKey)
 		if !ok {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no model named %q to copy", src))
+			return
+		}
+		fromBase := effectiveEndpointBase(from.Provider, from.BaseURL)
+		reqBase := effectiveEndpointBase(req.Provider, req.BaseURL)
+		copySameHost = sameEndpointHost(reqBase, fromBase)
+		if strings.TrimSpace(req.APIKey) == "" && !noAuth && !copySameHost {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("copy_from %q belongs to %s; a key cannot be copied to %s", src, endpointHost(fromBase), endpointHost(reqBase)))
 			return
 		}
 		copied = &from
@@ -822,19 +832,21 @@ func (h *handler) addModel(w http.ResponseWriter, r *http.Request) {
 		if req.Params == nil {
 			req.Params = from.Params
 		}
-		if req.Headers == nil {
-			req.Headers = from.Headers
-		}
-		if req.AllowPlaintext == nil && from.AllowPlaintext {
-			waiver := true
-			req.AllowPlaintext = &waiver
-		}
-		// A duplicate shares the source's endpoint and key, so it lands on the
-		// same connection card — it must not arrive nameless and leave the
-		// group with a name on some rows and not others.
-		if req.ConnName == nil && from.ConnName != "" {
-			name := from.ConnName
-			req.ConnName = &name
+		if copySameHost {
+			if req.Headers == nil {
+				req.Headers = from.Headers
+			}
+			if req.AllowPlaintext == nil && from.AllowPlaintext {
+				waiver := true
+				req.AllowPlaintext = &waiver
+			}
+			// A duplicate shares the source's endpoint and key, so it lands on the
+			// same connection card — it must not arrive nameless and leave the
+			// group with a name on some rows and not others.
+			if req.ConnName == nil && from.ConnName != "" {
+				name := from.ConnName
+				req.ConnName = &name
+			}
 		}
 	}
 
@@ -846,8 +858,9 @@ func (h *handler) addModel(w http.ResponseWriter, r *http.Request) {
 	// The OAuth binding and any reference credential have no request field:
 	// without them a copied subscription- or key_ref-backed entry would
 	// silently become a keyless one. adoptCredential only fills what the
-	// request left empty, so a typed key still wins.
-	if copied != nil && !noAuth {
+	// request left empty, so a typed key still wins. Only carry across when
+	// the target shares the source's endpoint host.
+	if copied != nil && copySameHost && !noAuth {
 		adoptCredential(&mc, *copied)
 	}
 	alias := strings.TrimSpace(req.Alias)
@@ -1544,6 +1557,11 @@ func (h *handler) resolveModelRefErr(req modelRefRequest) (config.ModelConfig, e
 	if strings.TrimSpace(req.APIKey) == "" {
 		if src := strings.TrimSpace(req.CopyFrom); src != "" {
 			if from, ok := h.modelByRef(src, req.CopyFromKey); ok {
+				fromBase := effectiveEndpointBase(from.Provider, from.BaseURL)
+				reqBase := effectiveEndpointBase(firstNonEmpty(req.Provider, req.Alias), req.BaseURL)
+				if (reqBase != "" || fromBase != "") && !sameEndpointHost(reqBase, fromBase) {
+					return config.ModelConfig{}, fmt.Errorf("copy_from %q belongs to %s; a key cannot be copied to %s", src, endpointHost(fromBase), endpointHost(reqBase))
+				}
 				req.APIKey = from.APIKey
 				if !req.AllowPlaintext {
 					req.AllowPlaintext = from.AllowPlaintext

@@ -482,17 +482,25 @@ func validateBrainPeerURL(raw string) error {
 	return nil
 }
 
+var defaultBrainPeerTransport = &http.Transport{
+	Proxy:                 security.ProxyForRequest,
+	DialContext:           security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   8,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
 func brainPeerHTTPClient(base *http.Client) *http.Client {
 	var cl http.Client
 	if base != nil {
 		cl = *base
 	} else {
 		cl = http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				Proxy:       security.ProxyForRequest,
-				DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
-			},
+			Timeout:   15 * time.Second,
+			Transport: defaultBrainPeerTransport,
 		}
 	}
 	prevRedirect := cl.CheckRedirect
@@ -599,6 +607,10 @@ func (m *BrainLeaseManager) SyncFromHTTPPeer(ctx context.Context, cfg BrainLease
 	vaultCursor := ""
 	afterFactID := ""
 	afterEpisodeID := ""
+	afterDeletionID := ""
+	afterTombstoneKind := ""
+	afterTombstoneID := ""
+	var stateCursors *memory.SyncStateCursors
 	finalLease := remoteLease
 
 	for page := 0; page < maxPages; page++ {
@@ -610,6 +622,10 @@ func (m *BrainLeaseManager) SyncFromHTTPPeer(ctx context.Context, cfg BrainLease
 		pullReqBody.RequesterNode = node
 		pullReqBody.AfterFactID = afterFactID
 		pullReqBody.AfterEpisodeID = afterEpisodeID
+		pullReqBody.AfterDeletionID = afterDeletionID
+		pullReqBody.AfterTombstoneKind = afterTombstoneKind
+		pullReqBody.AfterTombstoneID = afterTombstoneID
+		pullReqBody.StateCursors = stateCursors
 
 		rawBody, merr := json.Marshal(pullReqBody)
 		if merr != nil {
@@ -682,6 +698,10 @@ func (m *BrainLeaseManager) SyncFromHTTPPeer(ctx context.Context, cfg BrainLease
 		vaultCursor = applied.NextVaultCursor
 		afterFactID = applied.NextFactID
 		afterEpisodeID = applied.NextEpisodeID
+		afterDeletionID = applied.NextDeletionID
+		afterTombstoneKind = applied.NextTombstoneKind
+		afterTombstoneID = applied.NextTombstoneID
+		stateCursors = applied.NextStateCursors
 	}
 
 	merged, _, _ := m.SyncFromPeer(ctx, finalLease)

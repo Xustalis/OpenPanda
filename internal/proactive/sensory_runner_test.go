@@ -15,9 +15,39 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/intent"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 	"github.com/Xustalis/OpenPanda/internal/work"
 )
+
+func TestAggregateSensorySignalsCombinesCrossSourceEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	got := aggregateSensorySignals([]intake.SensorySignal{
+		{ID: "cal-1", Source: "calendar_ics", URL: "https://example.org/project/1", Title: "Project deadline", Snippet: "Calendar says Friday", Hash: "a", ObservedAt: now},
+		{ID: "mail-1", Source: "imap_readonly", URL: "https://example.org/project/1", Title: " project   deadline ", Snippet: "Mail says deliver by Friday", Hash: "b", Tainted: true, ObservedAt: now.Add(time.Minute)},
+		{ID: "file-1", Source: "workspace_watch", Title: "different topic", Snippet: "separate evidence", Hash: "c"},
+	})
+	if len(got) != 2 {
+		t.Fatalf("aggregated signals = %d, want 2", len(got))
+	}
+	if !strings.Contains(got[0].Snippet, "[source=calendar_ics]") || !strings.Contains(got[0].Snippet, "[source=imap_readonly]") {
+		t.Fatalf("cross-source evidence was not retained: %+v", got[0])
+	}
+	if !got[0].Tainted {
+		t.Fatal("aggregate must retain the taint of every source")
+	}
+}
+
+func TestSeparateUnrelatedSensorySignals(t *testing.T) {
+	got := aggregateSensorySignals([]intake.SensorySignal{
+		{ID: "1", Title: "Weekly report", Source: "mail", Snippet: "A"},
+		{ID: "2", Title: "Weekly report", Source: "mail", Snippet: "B"},
+		{ID: "3", Title: "Weekly report", Source: "calendar", URL: "https://example.org/project/2"},
+	})
+	if len(got) != 3 {
+		t.Fatalf("unrelated reports were merged: %+v", got)
+	}
+}
 
 type stubSensoryCompleter struct{ calls int }
 
@@ -433,5 +463,53 @@ func TestSensoryRunnerCrossProcessLeaseAndPrimaryGate(t *testing.T) {
 func TestTempoGateIsOffFailsClosedOnNil(t *testing.T) {
 	if !tempoGateIsOff(nil) {
 		t.Fatal("tempoGateIsOff(nil) must fail closed (return true)")
+	}
+}
+
+func TestMergedDraftRechecksEverySource(t *testing.T) {
+	ctx := t.Context()
+	db := testdb.Open(t)
+	r := NewSensoryRunner(db, SensoryRunnerConfig{})
+	loop := NewLoopStore(db)
+	policy := security.NewEgressPolicy(db, nil)
+	signals := []intake.SensorySignal{
+		{Source: "calendar_ics", Title: "Team report", URL: "https://example.org/report", Snippet: "meeting"},
+		{Source: "imap_readonly", Title: "Team report", URL: "https://example.org/report", Snippet: "private mail"},
+	}
+	merged := r.aggregateAllowed(ctx, signals)
+	if len(merged) != 1 || !signalAllowed(ctx, loop, merged[0]) {
+		t.Fatal("expected an allowed combined signal")
+	}
+	if err := policy.SetTier(ctx, "imap_readonly", security.TierLocalOnly); err != nil {
+		t.Fatal(err)
+	}
+	if signalAllowed(ctx, loop, merged[0]) {
+		t.Fatal("changed source policy still allowed a merged draft")
+	}
+	separate := r.aggregateAllowed(ctx, signals)
+	if len(separate) != 2 || strings.Contains(separate[0].Snippet, "private mail") {
+		t.Fatal("local mail leaked into calendar evidence")
+	}
+}
+
+func TestMissingSignalHashAndRestart(t *testing.T) {
+	ctx, db := t.Context(), testdb.Open(t)
+	if _, err := intent.NewStore(db).Create(ctx, intent.Intent{
+		Kind: intent.KindCampaign, Horizon: "quarter", Title: "Orbit review", OpportunityPatterns: []string{"orbit"}, Status: intent.StatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sig := intake.SensorySignal{ID: "one", Source: "workspace_watch", Title: "orbit update", Snippet: "orbit review"}
+	cfg := SensoryRunnerConfig{SpeculativeRoot: t.TempDir(), ExtraSource: func(_ context.Context, now time.Time) []intake.SensorySignal {
+		sig.ObservedAt = now
+		return []intake.SensorySignal{sig}
+	}}
+	for i, want := range []int{1, 0, 1} {
+		if i == 2 {
+			sig.DueAt = time.Now().Add(time.Hour).Unix()
+		}
+		if n, err := NewSensoryRunner(db, cfg).RunOnce(ctx); err != nil || n != want {
+			t.Fatalf("sweep %d: created=%d want=%d err=%v", i, n, want, err)
+		}
 	}
 }

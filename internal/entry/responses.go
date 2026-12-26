@@ -729,6 +729,10 @@ func (c *Client) readResponsesStream(ctx context.Context, body io.ReadCloser, on
 	acc := &responsesAccumulator{calls: map[string]*responsesCall{}}
 	var raw strings.Builder
 	sawData := false
+	// sawEnd records the envelope that proves the provider finished writing:
+	// response.completed / response.incomplete / response.failed, or a bare
+	// [DONE] from a relay that rewrites the stream.
+	sawEnd := false
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), sseMaxEventBytes)
 	for scanner.Scan() {
@@ -745,7 +749,11 @@ func (c *Client) readResponsesStream(ctx context.Context, body io.ReadCloser, on
 		}
 		sawData = true
 		data := strings.TrimSpace(after)
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawEnd = true
 			continue
 		}
 		var ev responsesStreamEvent
@@ -758,7 +766,11 @@ func (c *Client) readResponsesStream(ctx context.Context, body io.ReadCloser, on
 		// The Responses dialect reports usage on the completion envelope, so
 		// this is the earliest point a mid-stream reader can see the total.
 		if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
+			sawEnd = true
 			em.emit(acc.usage(c), false)
+		}
+		if ev.Type == "response.failed" {
+			sawEnd = true
 		}
 	}
 	if err := streamEnded(ctx, scanner.Err()); err != nil {
@@ -784,6 +796,11 @@ func (c *Client) readResponsesStream(ctx context.Context, body io.ReadCloser, on
 		// "the model said nothing" and pay for a whole replay to find out.
 		return Response{}, fmt.Errorf("entry: unexpected response body: %.200s",
 			strings.TrimSpace(raw.String()))
+	}
+	if !sawEnd {
+		// The SSE body ended without a terminal envelope: the response was cut
+		// short, and the partial text must not be filed as the whole answer.
+		return Response{}, errStreamTruncated("responses")
 	}
 	if key := acc.unnamedCall(); key != "" && (acc.fallback == nil || len(acc.fallback.ToolUses) == 0) {
 		return Response{}, fmt.Errorf("entry: stream: function call %q carried arguments but no name "+

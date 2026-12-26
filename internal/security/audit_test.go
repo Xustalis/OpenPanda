@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -256,5 +257,55 @@ func TestAuditSignatureStrippingRejected(t *testing.T) {
 	}
 	if err := a.VerifyChain(ctx); err == nil {
 		t.Fatal("a stripped tail signature passed verification")
+	}
+}
+
+func TestAuditV2DelimiterCollisionAndMigrationCompatibility(t *testing.T) {
+	h1 := hashAudit("", 100, "u", "w", "a|b", "c", "d")
+	h2 := hashAudit("", 100, "u", "w", "a", "b|c", "d")
+	if h1 == h2 {
+		t.Fatal("v2 audit hash collided across pipe delimiter boundary")
+	}
+	if !strings.HasPrefix(h1, auditHashV2Prefix) {
+		t.Fatalf("expected v2 prefix on new hash, got %q", h1)
+	}
+
+	// Legacy v1 prefix -> v2 suffix verifies cleanly.
+	db := openAuditTestDB(t)
+	pub, priv, err := bus.GenerateNodeKey()
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	a := NewAudit(db)
+	a.SetSigner(pub, priv)
+	ctx := context.Background()
+	hV1 := hashAuditV1("", 10, "node-a", "op", "t1", "ok", "legacy")
+	sigV1 := hex.EncodeToString(ed25519.Sign(priv, []byte(hV1)))
+	if _, err := db.Exec(`INSERT INTO audit_log (ts, who, what, target, result, detail, prev_hash, sig, sig_pub) VALUES (?,?,?,?,?,?,?,?,?)`,
+		10, "node-a", "op", "t1", "ok", "legacy", "", sigV1, hex.EncodeToString(pub)); err != nil {
+		t.Fatalf("insert v1 row: %v", err)
+	}
+	if err := a.Record(ctx, Entry{Who: "node-a", What: "op", Target: "a|ok", Result: "denied", Detail: "x"}); err != nil {
+		t.Fatalf("record v2 row after v1: %v", err)
+	}
+	if err := a.VerifyChain(ctx); err != nil {
+		t.Fatalf("v1->v2 chain failed verification: %v", err)
+	}
+
+	// Downgrade: v1 prev_hash after v2 row must be rejected.
+	rows, err := a.Entries(ctx)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("entries: %d %v", len(rows), err)
+	}
+	last := rows[1]
+	badPrev := hashAuditV1(last.PrevHash, last.TS, last.Who, last.What, last.Target, last.Result, last.Detail)
+	badH := hashAuditV1(badPrev, 20, "node-a", "op", "t3", "ok", "down")
+	badSig := hex.EncodeToString(ed25519.Sign(priv, []byte(badH)))
+	if _, err := db.Exec(`INSERT INTO audit_log (ts, who, what, target, result, detail, prev_hash, sig, sig_pub) VALUES (?,?,?,?,?,?,?,?,?)`,
+		20, "node-a", "op", "t3", "ok", "down", badPrev, badSig, hex.EncodeToString(pub)); err != nil {
+		t.Fatalf("insert downgrade row: %v", err)
+	}
+	if err := a.VerifyChain(ctx); err == nil {
+		t.Fatal("v2->v1 downgrade row passed VerifyChain")
 	}
 }

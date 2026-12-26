@@ -285,6 +285,9 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// still arrive; they belong on its status line, not on the main
 		// turn's — the two streams run at once when a turn is in flight.
 		if m.side != nil && m.side.stream != nil && msg.stream == m.side.stream {
+			if msg.progress.Kind == askengine.ProgressUsage {
+				return m, waitForActivity(msg.stream)
+			}
 			// A tool call is the channel working, not a routing note: name the
 			// tool and its subject so the status line says what is being
 			// checked instead of only that something is.

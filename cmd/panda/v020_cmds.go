@@ -482,6 +482,7 @@ func sensoryRunnerConfigFor(cfg *config.Config, resolve func() memory.PromptComp
 		embEndpoint, embModel = poolEP, poolMod
 	}
 	return proactive.SensoryRunnerConfig{
+		Locale:             cfg.UI.Locale,
 		WatchDirs:          watchDirs,
 		WatchURLs:          watchURLs,
 		RSSFeeds:           rssFeeds,

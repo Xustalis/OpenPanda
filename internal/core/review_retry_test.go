@@ -5,12 +5,19 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Xustalis/OpenPanda/internal/commander"
+	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/ledger"
 )
 
 func parkedExecutionFailure(t *testing.T, c *Core, reason string, authorized bool) Task {
@@ -214,5 +221,54 @@ func TestReviewFailureDoesNotReuseEarlierAttempt(t *testing.T) {
 	info, err := c.store.ReviewFailure(ctx, task.TaskID)
 	if err != nil || info.RetryAvailable {
 		t.Fatalf("old failure enabled retry on a newer attempt: %+v %v", info, err)
+	}
+}
+
+func TestMissingHarnessParksAndResumesOriginalTaskOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a temporary POSIX PATH")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("requires Python 3")
+	}
+	if err := os.Symlink(python, filepath.Join(dir, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	c := NewCore(openTestDB(t), "install-resume", ledger.Card{Device: "install-resume", ResourceClass: "Standard", Agents: map[string]ledger.Agent{"codex": {Adapter: "codex.py", Capabilities: []string{"coding"}, Tier: 1}}}, 5, testLogger(), config.ModelConfig{})
+	c.SetSharedSecret(testSharedSecret)
+	c.SetWorkDir(t.TempDir())
+	task, _, err := c.Submit(ctx, TaskInput{Title: "render", Intent: "render the requested scene", Requires: []string{"coding"}, ContextType: "command"})
+	if err != nil || task.State != StateReview {
+		t.Fatalf("state=%s err=%v", task.State, err)
+	}
+	info, err := c.store.ReviewFailure(ctx, task.TaskID)
+	if err != nil || info.InstallAgent != "codex" || info.InstallAttempt != task.AttemptID || !info.RetryAvailable {
+		t.Fatalf("review=%+v err=%v", info, err)
+	}
+	for _, bad := range []context.Context{WithInstallResume(ctx, "stale", "codex"), WithInstallResume(ctx, task.AttemptID, "other")} {
+		if _, _, err := c.RetryReviewed(bad, task.TaskID); !errors.Is(err, ErrConflict) {
+			t.Fatalf("stale installation allowed: %v", err)
+		}
+	}
+	c.router.SetAgentProber(func(string, ledger.Agent) bool { return true })
+	calls := 0
+	c.router.SetAdapterRunner(func(_ context.Context, adapter, prompt, cwd string) commander.AgentResult {
+		calls++
+		if adapter != "codex.py" || !strings.Contains(prompt, "render the requested scene") {
+			t.Error("lost original request")
+		}
+		return commander.AgentResult{OK: true, Result: "rendered"}
+	})
+	grant := WithInstallResume(ctx, task.AttemptID, "codex")
+	done, _, err := c.RetryReviewed(grant, task.TaskID)
+	if err != nil || done.TaskID != task.TaskID || done.AttemptID == task.AttemptID || done.State != StateDone {
+		t.Fatalf("retry state=%s err=%v", done.State, err)
+	}
+	if _, _, err := c.RetryReviewed(grant, task.TaskID); !errors.Is(err, ErrConflict) || calls != 1 {
+		t.Fatalf("repeat: calls=%d err=%v", calls, err)
 	}
 }

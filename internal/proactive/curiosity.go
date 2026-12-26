@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/google/uuid"
 )
 
@@ -23,6 +24,7 @@ const (
 // CuriosityThread is one read-only autonomous exploration topic maintained in
 // the background slot budget. Notes never write to USER.md or escalate permissions.
 type CuriosityThread struct {
+	SourceEntryID string    `json:"-"`
 	ThreadID      string    `json:"thread_id"`
 	Topic         string    `json:"topic"`
 	Notes         string    `json:"notes"`
@@ -81,6 +83,10 @@ func (c *CuriosityStore) WithEmbedder(e memory.Embedder) *CuriosityStore {
 // Seed ensures between 2 and 3 active curiosity threads exist, archiving excess
 // older threads if more than CuriosityMaxThreads are active.
 func (c *CuriosityStore) Seed(ctx context.Context, topics []string) error {
+	return c.seed(ctx, topics, nil)
+}
+
+func (c *CuriosityStore) seed(ctx context.Context, topics []string, sources map[string]string) error {
 	now := c.now().UTC().Unix()
 	for _, raw := range topics {
 		topic := strings.TrimSpace(raw)
@@ -93,9 +99,9 @@ func (c *CuriosityStore) Seed(ctx context.Context, topics []string) error {
 			continue
 		}
 		_, err := c.db.ExecContext(ctx,
-			`INSERT INTO curiosity_threads(thread_id, topic, notes, last_visited_at, status, created_at)
-			 VALUES(?, ?, '', 0, 'active', ?)`,
-			"cur-"+uuid.NewString(), topic, now)
+			`INSERT INTO curiosity_threads(thread_id, topic, notes, last_visited_at, status, created_at,source_entry_id)
+			 VALUES(?, ?, '', 0, 'active', ?,?)`,
+			"cur-"+uuid.NewString(), topic, now, sources[topic])
 		if err != nil {
 			return err
 		}
@@ -116,9 +122,24 @@ func (c *CuriosityStore) Seed(ctx context.Context, topics []string) error {
 
 // ListActive returns all active curiosity threads ordered by created_at ASC.
 func (c *CuriosityStore) ListActive(ctx context.Context) ([]CuriosityThread, error) {
+	threads, err := c.listThreads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visible := threads[:0]
+	for _, th := range threads {
+		if c.topicAllowed(ctx, th, false) {
+			visible = append(visible, th)
+		}
+	}
+	return visible, nil
+}
+
+// Finish scanning before consulting memory, including on single-connection stores.
+func (c *CuriosityStore) listThreads(ctx context.Context) ([]CuriosityThread, error) {
 	rows, err := c.db.QueryContext(ctx,
-		`SELECT thread_id, topic, notes, last_visited_at, status, created_at
-		 FROM curiosity_threads WHERE status = 'active' ORDER BY created_at ASC`)
+		`SELECT thread_id, topic, notes, last_visited_at, status, created_at,source_entry_id
+		 FROM curiosity_threads WHERE status = 'active' AND source_entry_id IS NOT NULL ORDER BY created_at ASC,rowid ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +148,7 @@ func (c *CuriosityStore) ListActive(ctx context.Context) ([]CuriosityThread, err
 	for rows.Next() {
 		var t CuriosityThread
 		var visited, created int64
-		if err := rows.Scan(&t.ThreadID, &t.Topic, &t.Notes, &visited, &t.Status, &created); err != nil {
+		if err := rows.Scan(&t.ThreadID, &t.Topic, &t.Notes, &visited, &t.Status, &created, &t.SourceEntryID); err != nil {
 			return nil, err
 		}
 		if visited > 0 {
@@ -141,10 +162,105 @@ func (c *CuriosityStore) ListActive(ctx context.Context) ([]CuriosityThread, err
 	return out, rows.Err()
 }
 
+// The source can be revoked, edited or deleted between sweeps. Never
+// infer continued consent from an archived copy of the topic itself.
+func (c *CuriosityStore) topicAllowed(ctx context.Context, th CuriosityThread, archive bool) bool {
+	if th.SourceEntryID == "" {
+		return true
+	}
+	e, err := memory.NewLongTermStore(c.db).GetEntry(ctx, th.SourceEntryID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err == nil && e.Status == memory.EntryStatusActive && e.Subject == "user" && e.Category == "interest" && e.Visibility == memory.VisibilityShared && strings.TrimSpace(e.Content) == th.Topic {
+		return true
+	}
+	if !archive {
+		return false
+	}
+	_, _ = c.db.ExecContext(ctx, "UPDATE curiosity_threads SET status='archived' WHERE thread_id=? AND source_entry_id=?", th.ThreadID, th.SourceEntryID)
+	return false
+}
+
+const observationLabel = "Evidence (unverified snippet): "
+
+func lastObservation(notes string) string {
+	obs, _ := latestEvidence(notes)
+	return obs
+}
+
+// A hypothesis only belongs to the immediately preceding fetched observation.
+// Ignore legacy free text and standalone model output.
+func latestEvidence(notes string) (string, string) {
+	lines := strings.Split(notes, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if obs, ok := strings.CutPrefix(lines[i], observationLabel); ok {
+			var hypothesis string
+			if i+1 < len(lines) {
+				hypothesis, _ = strings.CutPrefix(lines[i+1], "Hypothesis: ")
+			}
+			return strings.TrimSpace(obs), strings.TrimSpace(hypothesis)
+		}
+	}
+	return "", ""
+}
+
+// ObservationFragments excludes model-generated hypotheses from the inputs
+// to future idea generation. Even a true observation remains untrusted.
+func (c *CuriosityStore) ObservationFragments(ctx context.Context) []string {
+	if !NewLoopStore(c.db).SourceAllowed(ctx, "curiosity") {
+		return nil
+	}
+	threads, err := c.ListActive(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, th := range threads {
+		obs := lastObservation(th.Notes)
+		if obs != "" && security.ClassifySensitivity(obs) == security.SensitivityS2 {
+			out = append(out, memory.FenceData(observationLabel+obs))
+		}
+		if len(out) >= CuriosityMaxThreads {
+			break
+		}
+	}
+	return out
+}
+
+func (c *CuriosityStore) updateTopicVisit(ctx context.Context, th CuriosityThread, notes string, at int64) (bool, error) {
+	result, err := c.db.ExecContext(ctx, `UPDATE curiosity_threads SET notes=?, last_visited_at=?
+		WHERE thread_id=? AND status='active' AND (
+			source_entry_id='' OR EXISTS(
+				SELECT 1 FROM memory_entries WHERE entry_id=curiosity_threads.source_entry_id
+				AND subject='user' AND category='interest' AND status='active' AND visibility='shared' AND trim(content)=curiosity_threads.topic
+			)
+		)`, notes, at, th.ThreadID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 // Roam performs a bounded read-only pass over active curiosity threads within
 // budget tokens. It stops immediately when tempo is off or budget is exhausted,
 // never falling back to primary and never escalating execution permissions.
 func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, error) {
+	return c.roam(ctx, budget, 0)
+}
+
+// RoamDue visits only topics whose last successful observation is older than
+// maxAge. This keeps one stale thread from causing every fresh thread to fetch
+// again on the same sweep.
+func (c *CuriosityStore) RoamDue(ctx context.Context, budget int64, maxAge time.Duration) (RoamReport, error) {
+	if maxAge <= 0 {
+		return c.Roam(ctx, budget)
+	}
+	return c.roam(ctx, budget, int64(maxAge.Seconds()))
+}
+
+func (c *CuriosityStore) roam(ctx context.Context, budget int64, dueAfter int64) (RoamReport, error) {
 	if c.gate != nil && !c.gate.Allow("curiosity") {
 		return RoamReport{}, ErrTempoOff
 	}
@@ -154,16 +270,28 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 	if c.fetcher == nil {
 		return RoamReport{}, ErrCuriosityNoFetcher
 	}
-	active, err := c.ListActive(ctx)
+	active, err := c.listThreads(ctx)
 	if err != nil {
 		return RoamReport{}, err
 	}
 	var rep RoamReport
 	now := c.now().UTC().Unix()
 	for _, th := range active {
+		if !c.topicAllowed(ctx, th, true) {
+			continue
+		}
+		if dueAfter > 0 && !th.LastVisitedAt.IsZero() && now-th.LastVisitedAt.Unix() < dueAfter {
+			continue
+		}
 		if rep.TokensSpent >= budget {
 			rep.BudgetStopped = true
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		if c.gate != nil && !c.gate.Allow("curiosity") {
+			return rep, ErrTempoOff
 		}
 		note, spent, ferr := c.fetcher(ctx, th.Topic)
 		if ferr != nil {
@@ -178,6 +306,24 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 			continue
 		}
 		rep.TokensSpent += spent
+		if ctx.Err() != nil {
+			return rep, ctx.Err()
+		}
+		if !c.topicAllowed(ctx, th, true) {
+			continue
+		}
+		// Rewriting a hypothesis about the same fetched snippet is not a
+		// second observation. Advance the visit clock without growing notes.
+		if obs := lastObservation(note); obs != "" && strings.Contains("\n"+th.Notes+"\n", "\n"+observationLabel+obs+"\n") {
+			updated, err := c.updateTopicVisit(ctx, th, th.Notes, now)
+			if err != nil {
+				return rep, err
+			}
+			if updated {
+				rep.VisitedThreads++
+			}
+			continue
+		}
 		merged := strings.TrimSpace(th.Notes)
 		if merged != "" {
 			merged += "\n"
@@ -187,19 +333,19 @@ func (c *CuriosityStore) Roam(ctx context.Context, budget int64) (RoamReport, er
 		if len(lines) > 32 {
 			merged = strings.Join(lines[len(lines)-32:], "\n")
 		}
-		if _, err := c.db.ExecContext(ctx,
-			`UPDATE curiosity_threads SET notes = ?, last_visited_at = ? WHERE thread_id = ?`,
-			merged, now, th.ThreadID); err != nil {
+		updated, err := c.updateTopicVisit(ctx, th, merged, now)
+		if err != nil {
 			return rep, err
 		}
-		rep.VisitedThreads++
+		if updated {
+			rep.VisitedThreads++
+		}
 	}
 	return rep, nil
 }
 
-// RotateStale archives active curiosity threads that have outlived maxAge (and
-// been visited at least once) or accumulated >= maxNotes lines, freeing slots
-// so fresh questions can be seeded instead of freezing on the initial 3 topics.
+// RotateStale archives inactive or oversized topics so fresh questions can
+// enter the bounded exploration set.
 func (c *CuriosityStore) RotateStale(ctx context.Context, maxAge time.Duration, maxNotes int) (int, error) {
 	active, err := c.ListActive(ctx)
 	if err != nil {
@@ -214,7 +360,11 @@ func (c *CuriosityStore) RotateStale(ctx context.Context, maxAge time.Duration, 
 				lines++
 			}
 		}
-		staleByAge := maxAge > 0 && !th.LastVisitedAt.IsZero() && !th.CreatedAt.IsZero() && now.Sub(th.CreatedAt) >= maxAge
+		lastActivity := th.LastVisitedAt
+		if lastActivity.IsZero() {
+			lastActivity = th.CreatedAt
+		}
+		staleByAge := maxAge > 0 && !lastActivity.IsZero() && now.Sub(lastActivity) >= maxAge
 		staleByVolume := maxNotes > 0 && lines >= maxNotes
 		if !staleByAge && !staleByVolume {
 			continue
@@ -242,6 +392,10 @@ func (c *CuriosityStore) ShouldShare(ctx context.Context, note string, userEntry
 // CollisionScore returns a positive relevance score when note collides with
 // userEntry and contributes novel content, or 0 when unrelated or redundant.
 func (c *CuriosityStore) CollisionScore(ctx context.Context, note string, userEntry memory.Entry) float64 {
+	return c.collisionScoreWithVecs(ctx, note, nil, userEntry, nil, true)
+}
+
+func (c *CuriosityStore) collisionScoreWithVecs(ctx context.Context, note string, noteVec []byte, userEntry memory.Entry, entryVec []byte, allowEmbed bool) float64 {
 	noteTrim := strings.TrimSpace(note)
 	entryTrim := strings.TrimSpace(userEntry.Content)
 	if noteTrim == "" || entryTrim == "" {
@@ -266,10 +420,24 @@ func (c *CuriosityStore) CollisionScore(ctx context.Context, note string, userEn
 		return 0
 	}
 
-	if c != nil && c.embedder != nil {
-		v1, err1 := c.embedder.EmbedInt8(ctx, noteTrim)
-		v2, err2 := c.embedder.EmbedInt8(ctx, entryTrim)
-		if err1 == nil && err2 == nil && len(v1) > 0 && len(v1) == len(v2) {
+	// Privacy boundary: private entries and non-S2 text are never sent to the embedder.
+	canEmbed := c != nil && c.embedder != nil &&
+		memory.NormalizeVisibility(userEntry.Visibility) != memory.VisibilityPrivate &&
+		security.ClassifySensitivity(noteTrim) == security.SensitivityS2 &&
+		security.ClassifySensitivity(entryTrim) == security.SensitivityS2
+	if canEmbed {
+		v1, v2 := noteVec, entryVec
+		if len(v1) == 0 && allowEmbed {
+			if v, err := c.embedder.EmbedInt8(ctx, noteTrim); err == nil {
+				v1 = v
+			}
+		}
+		if len(v2) == 0 && allowEmbed {
+			if v, err := c.embedder.EmbedInt8(ctx, entryTrim); err == nil {
+				v2 = v
+			}
+		}
+		if len(v1) > 0 && len(v1) == len(v2) {
 			if sim := cosineSimilarityInt8(v1, v2); sim >= 0.72 {
 				return sim
 			}
@@ -287,6 +455,34 @@ func (c *CuriosityStore) CollisionScore(ctx context.Context, note string, userEn
 		return float64(matches) / float64(len(entryTokens))
 	}
 	return 0
+}
+
+func (c *CuriosityStore) loadEntryVectors(ctx context.Context, entryIDs []string, tag string, dims int) map[string][]byte {
+	out := make(map[string][]byte)
+	if c == nil || c.db == nil || len(entryIDs) == 0 || tag == "" || dims <= 0 {
+		return out
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(entryIDs)), ",")
+	args := make([]any, 0, len(entryIDs)+2)
+	args = append(args, tag, dims)
+	for _, id := range entryIDs {
+		args = append(args, id)
+	}
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT doc_id, vec FROM memory_vectors WHERE model_tag = ? AND dims = ? AND doc_id IN (`+placeholders+`)`,
+		args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var vec []byte
+		if rows.Scan(&id, &vec) == nil && len(vec) == dims {
+			out[id] = vec
+		}
+	}
+	return out
 }
 
 func cosineSimilarityInt8(a, b []byte) float64 {

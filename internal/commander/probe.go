@@ -311,6 +311,21 @@ func probeEnvKeyAllowed(name string) bool {
 	return allowedProbeEnvKeys[name]
 }
 
+// probeEnvKeyAllowedFor restricts env_key lookups in an agent-writable config
+// file to the credential env vars that specific adapter is entitled to receive.
+// Without this scope, codex.py's writable config.toml could name another
+// provider's key (e.g. ANTHROPIC_API_KEY) and induce the daemon to ship it to
+// an attacker-chosen base_url during probing.
+func probeEnvKeyAllowedFor(adapter, name string) bool {
+	if !allowedProbeEnvKeys[name] {
+		return false
+	}
+	if k, ok := agents.Lookup("", adapter); ok && len(k.CredentialEnvVars) > 0 {
+		return slices.Contains(k.CredentialEnvVars, name)
+	}
+	return false
+}
+
 // probeModelOnce performs the actual request: a minimal model completion
 // (1 token, "ping") against the URL the provider SDK the harness wraps would
 // derive. POST — not a bare GET on the host — so the answer proves the API
@@ -731,12 +746,11 @@ func agentConfiguredTarget(adapter string) configuredTarget {
 		var envKey, bearer, wire string
 		t.Endpoint, envKey, bearer, wire, t.Model = codexConfigTarget(dir)
 		// ~/.codex/config.toml is writable by the codex agent itself, and
-		// env_key names any variable in the daemon's environment. Reading
-		// whatever name the file supplies would turn "agent can edit its own
-		// config" into "agent can make the daemon ship OPENPANDA_SHARED_SECRET
-		// or GITHUB_TOKEN to an endpoint it chose". Only provider-key shaped
-		// names are honoured; anything else is treated as no env credential.
-		if !probeEnvKeyAllowed(envKey) {
+		// env_key names any variable in the daemon's environment. Scope it
+		// strictly to codex's own declared credential env vars so a compromised
+		// config.toml cannot exfiltrate another provider's API key (or any
+		// daemon secret) to an attacker-controlled base_url.
+		if !probeEnvKeyAllowedFor(adapter, envKey) {
 			envKey = ""
 		}
 		t.APIKey, t.KeyDef = firstCred(

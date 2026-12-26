@@ -346,6 +346,9 @@ func (c *Core) pinRefHint(ref string) string {
 func (c *Core) routePinned(ctx context.Context, ref string, chain []string,
 	requires []string, resReq ledger.ResourceProfile, specJSON ...string) scheduler.Decision {
 	res := c.resolvePin(ctx, ref)
+	if !res.self && len(specJSON) > 0 {
+		res.node = handoffCandidate(res.node, routingTaskSpec(specJSON[0]).AllowAgents)
+	}
 	switch {
 	case res.self:
 		// Local execution is a terminal sink, not a hop: a chain that already

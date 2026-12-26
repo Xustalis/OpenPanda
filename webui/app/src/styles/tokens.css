@@ -89,6 +89,22 @@
   --semantic-danger: #b43c30;
   --semantic-danger-soft: rgba(180, 60, 48, 0.1);
   --semantic-danger-border: rgba(180, 60, 48, 0.34);
+
+  /* — Execution visualization accents. Used exclusively by live orchestration
+     flows, route comparison bars, safety shields, and memory recall pills. */
+  --viz-active: #0284c7;
+  --viz-active-soft: rgba(2, 132, 199, 0.12);
+  --viz-active-glow: rgba(2, 132, 199, 0.32);
+  --viz-good: #0c7a55;
+  --viz-good-soft: rgba(12, 122, 85, 0.11);
+  --viz-good-glow: rgba(12, 122, 85, 0.28);
+  --viz-warn: #b45309;
+  --viz-warn-soft: rgba(180, 83, 9, 0.12);
+  --viz-warn-glow: rgba(180, 83, 9, 0.32);
+  --viz-intel: #6d28d9;
+  --viz-intel-soft: rgba(109, 40, 217, 0.11);
+  --viz-intel-glow: rgba(109, 40, 217, 0.28);
+  --viz-track: rgba(24, 24, 27, 0.08);
   /* Solid destructive surface: here the fill carries the warning, so the
      label sits in white ink instead of the muted tone outlines use. */
   --danger-solid: #b43c30;
@@ -283,6 +299,19 @@
   --semantic-danger: #ff7b72;
   --semantic-danger-soft: rgba(255, 123, 114, 0.12);
   --semantic-danger-border: rgba(255, 123, 114, 0.34);
+  --viz-active: #38bdf8;
+  --viz-active-soft: rgba(56, 189, 248, 0.15);
+  --viz-active-glow: rgba(56, 189, 248, 0.42);
+  --viz-good: #3ddc97;
+  --viz-good-soft: rgba(61, 220, 151, 0.14);
+  --viz-good-glow: rgba(61, 220, 151, 0.36);
+  --viz-warn: #f59e0b;
+  --viz-warn-soft: rgba(245, 158, 11, 0.16);
+  --viz-warn-glow: rgba(245, 158, 11, 0.38);
+  --viz-intel: #a78bfa;
+  --viz-intel-soft: rgba(167, 139, 250, 0.15);
+  --viz-intel-glow: rgba(167, 139, 250, 0.38);
+  --viz-track: rgba(255, 255, 255, 0.11);
   /* Darker than `--semantic-danger` on purpose: a salmon fill would leave
      white label ink unreadable at 13px. */
   --danger-solid: #c9403a;
@@ -371,6 +400,19 @@
     --semantic-danger: #ff7b72;
     --semantic-danger-soft: rgba(255, 123, 114, 0.12);
     --semantic-danger-border: rgba(255, 123, 114, 0.34);
+    --viz-active: #38bdf8;
+    --viz-active-soft: rgba(56, 189, 248, 0.15);
+    --viz-active-glow: rgba(56, 189, 248, 0.42);
+    --viz-good: #3ddc97;
+    --viz-good-soft: rgba(61, 220, 151, 0.14);
+    --viz-good-glow: rgba(61, 220, 151, 0.36);
+    --viz-warn: #f59e0b;
+    --viz-warn-soft: rgba(245, 158, 11, 0.16);
+    --viz-warn-glow: rgba(245, 158, 11, 0.38);
+    --viz-intel: #a78bfa;
+    --viz-intel-soft: rgba(167, 139, 250, 0.15);
+    --viz-intel-glow: rgba(167, 139, 250, 0.38);
+    --viz-track: rgba(255, 255, 255, 0.11);
     --danger-solid: #c9403a;
     --danger-solid-hover: #d94943;
     --danger-ink: #ffffff;

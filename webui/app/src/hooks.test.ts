@@ -16,6 +16,7 @@ import {
   BUS_GRACE_MS,
   busSubscribeChange,
   busSubscribeTrace,
+  restartEventBus,
 } from './hooks.ts'
 import { clearToken, setToken, type ChangeEvent, type TraceEvent } from './api/client.ts'
 
@@ -231,4 +232,19 @@ test('change and trace frames fan out to the right listener sets', async (t) => 
   assert.equal(traces[0]!.task_id, 't_1')
   assert.equal(traces[0]!.type, 'route_decision')
   assert.deepEqual(traces[0]!.data, { x: 1 })
+})
+
+test('restartEventBus re-dials stopped bus for mounted listeners', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { mock, subscribeChange } = setup(t)
+
+  subscribeChange(() => {})
+  await flush()
+  assert.equal(mock.calls.length, 1)
+  assert.equal(__busState().open, true)
+
+  restartEventBus()
+  await flush()
+  assert.equal(mock.calls.length, 2)
+  assert.equal(__busState().open, true)
 })

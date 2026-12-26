@@ -10,9 +10,9 @@ package version
 // Version is the semantic version of this build, and the default for a build
 // that does not go through release packaging.
 //
-// It tracks the source release target, currently v0.2.0. A local build
+// It tracks the source release target, currently v0.2.1. A local build
 // carrying this version does not establish that the tag has been published.
-var Version = "0.2.0"
+var Version = "0.2.1"
 
 // Codename is the release line's thematic name — "Cynosure": the classical
 // name for the North Star, and for the person or centre others steer by.
@@ -30,7 +30,7 @@ var Codename = "Cynosure"
 // Version and Codename when a release is cut, and left empty for ad-hoc
 // builds that never had a release day. The console's profile page prints it
 // as "发布于 …" and falls back to omitting the line when it is empty.
-var ReleaseDate = "2026-12-25"
+var ReleaseDate = "2026-12-26"
 
 // Build provenance classes — which channel produced a binary. They ride the
 // wire as hello/heartbeat `prov`. The unset default normalizes to
@@ -87,7 +87,7 @@ func ProvenanceClass() string {
 // with no opt-out refuses downloads outright.
 var ReleasePubKey = "a84a556bd45ee7743437d7b9b0c4f6e0df34c496f639b5a045d5de484f128560"
 
-// Display returns the human-facing release identity — "v0.2.0
+// Display returns the human-facing release identity — "v0.2.1
 // Cynosure" —
 // for anywhere the build introduces itself to a user. Version alone stays
 // the semver used for comparisons, archive names, and wire fields.

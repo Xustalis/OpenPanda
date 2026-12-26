@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/skills"
 )
 
@@ -149,12 +152,17 @@ type hubSkillJSON struct {
 	Provenance  *skills.Provenance `json:"provenance,omitempty"`
 }
 
+func (h *handler) skillsHubURL() string {
+	hubURL := ""
+	h.readCfg(func(c *config.Config) {
+		hubURL = c.Skills.HubURL
+	})
+	return hubURL
+}
+
 // listHubSkills serves GET /api/skills/hub?q=... — browse and search available Skills Hub packages.
 func (h *handler) listHubSkills(w http.ResponseWriter, r *http.Request) {
-	hubURL := ""
-	if h.cfg != nil {
-		hubURL = h.cfg.Skills.HubURL
-	}
+	hubURL := h.skillsHubURL()
 	q := r.URL.Query().Get("q")
 	idx, err := skills.FetchHubIndex(r.Context(), hubURL)
 	if err != nil {
@@ -224,10 +232,7 @@ func (h *handler) installHubSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("name must not be empty"))
 		return
 	}
-	hubURL := ""
-	if h.cfg != nil {
-		hubURL = h.cfg.Skills.HubURL
-	}
+	hubURL := h.skillsHubURL()
 	opts := skills.ImportOptions{
 		Scope:   skills.Scope(req.Scope),
 		Project: req.Project,
@@ -249,10 +254,7 @@ func (h *handler) installRecommendedSkills(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusServiceUnavailable, errors.New("skill store not configured"))
 		return
 	}
-	hubURL := ""
-	if h.cfg != nil {
-		hubURL = h.cfg.Skills.HubURL
-	}
+	hubURL := h.skillsHubURL()
 	opts := skills.ImportOptions{
 		Status: skills.StatusActive,
 	}
@@ -316,7 +318,37 @@ func (h *handler) importSkill(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"name": sk.Name, "count": 1, "status": "imported"})
 		return
 	}
-	imported, err := h.skillStore.ImportSource(r.Context(), req.Source, opts)
+	source := strings.TrimSpace(req.Source)
+	if req.Content == "" && !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
+		if !callerIsLocal(r) {
+			writeErr(w, http.StatusForbidden, errors.New("local path skill import is only allowed from this machine"))
+			return
+		}
+		absPath, err := h.resolveFsPath(source)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, errors.New("invalid path"))
+			return
+		}
+		realPath, err := filepath.EvalSymlinks(absPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				if !h.allowedReadRoot(absPath) {
+					writeErr(w, http.StatusForbidden, errors.New("path is outside the workspace and memory roots"))
+					return
+				}
+				writeErr(w, http.StatusNotFound, errors.New("no such file or directory"))
+				return
+			}
+			writeErr(w, http.StatusForbidden, errors.New("path is outside the workspace and memory roots"))
+			return
+		}
+		if !h.allowedReadRoot(realPath) {
+			writeErr(w, http.StatusForbidden, errors.New("path is outside the workspace and memory roots"))
+			return
+		}
+		source = realPath
+	}
+	imported, err := h.skillStore.ImportSource(r.Context(), source, opts)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -349,10 +381,7 @@ func (h *handler) discoverSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("query must not be empty"))
 		return
 	}
-	hubURL := ""
-	if h.cfg != nil {
-		hubURL = h.cfg.Skills.HubURL
-	}
+	hubURL := h.skillsHubURL()
 	// The discover button is the user's own click — that click is the approval,
 	// so the skill lands active like every other user-initiated install here.
 	sk, isNew, err := h.skillStore.DiscoverAndInstall(r.Context(), hubURL, query, skills.ImportOptions{Status: skills.StatusActive})

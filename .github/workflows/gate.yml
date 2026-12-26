@@ -88,6 +88,8 @@ jobs:
       # action must therefore be pinned to a commit SHA.
       - name: Action pin check
         run: sh scripts/check-actions-pinned.sh
+      - name: Marketing site check
+        run: make site-check
 
   # Reachable-vulnerability scan. Separate from `lint` because it needs the
   # vulnerability database over the network and its own module download, which

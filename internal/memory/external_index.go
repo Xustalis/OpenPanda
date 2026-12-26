@@ -48,6 +48,10 @@ func (s *LongTermStore) IndexExternal(ctx context.Context, docID, kind, scope, t
 	if security.ClassifySensitivity(text) == security.SensitivityS0 {
 		return security.ErrS0Blocked
 	}
+	var extVec precomputedVec
+	if security.ClassifySensitivity(text) == security.SensitivityS2 {
+		extVec = s.precomputeEmbed(ctx, text)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -61,14 +65,12 @@ func (s *LongTermStore) IndexExternal(ctx context.Context, docID, kind, scope, t
 		docID, kind, scope, PreTokenizeFTS(text)); err != nil {
 		return err
 	}
-	if s.embedder != nil && security.ClassifySensitivity(text) == security.SensitivityS2 {
-		if vec, verr := s.embedder.EmbedInt8(ctx, text); verr == nil && len(vec) > 0 {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
-				 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
-				docID, s.embedder.ModelTag(), len(vec), vec, s.now().Unix()); err != nil {
-				return err
-			}
+	if len(extVec.vec) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO memory_vectors(doc_id, model_tag, dims, vec, updated_at) VALUES(?, ?, ?, ?, ?)
+			 ON CONFLICT(doc_id) DO UPDATE SET model_tag=excluded.model_tag, dims=excluded.dims, vec=excluded.vec, updated_at=excluded.updated_at`,
+			docID, extVec.tag, len(extVec.vec), extVec.vec, s.now().Unix()); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
