@@ -40,6 +40,9 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
+### 问题修复
+- **模型回答在流中途被截断时，不再被当成完整回复落库。** 四种方言现在都要求服务商给出完成标记（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini 的 `finishReason`）；缺少标记就按「截断」报错，而不是把写了一半的文本当作整条回答返回。已经在流式输出之后才断开的情况，会直接提示回答被截断，而不再当作服务商不可用——不再触发熔断冷却，也不再通过备用模型把第二份完整回答流进同一个气泡。
+
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
 活体 Agent 协同初始化、任务与协作界面重构、自主工作与探索体验完善，以及调度器稳定性修复。

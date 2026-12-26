@@ -46,6 +46,9 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Fixed
+- **A model answer cut off mid-stream is no longer filed as a complete reply.** Every dialect now requires the provider's completion marker (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, a Gemini `finishReason`); a body that ends without one is reported as truncated instead of returning the half-written text as the assistant's whole answer. A drop that arrives after text was already streamed surfaces as a cut-off turn instead of being treated as a dead provider — no circuit-breaker cooldown, and no second full answer streamed into the same bubble through a fallback.
+
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
 Conversational onboarding, redesigned collaboration workflows, autonomous work visibility, and scheduler stability.

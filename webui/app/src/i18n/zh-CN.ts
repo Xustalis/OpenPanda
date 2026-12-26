@@ -871,6 +871,7 @@ const zhCN: Messages = {
   'err.hints.rate_limited': '- 稍等片刻再试——调用已带退避自动重试\n- 在服务商控制台检查账户的速率档位与剩余额度\n- 期间可切换到负载较低的模型（设置 → 模型）\n- 若服务商经常突发限流，可调大 model.max_retries',
   'err.hints.unavailable': '- 服务商可能正在故障——查看其状态页并稍后重试\n- 期间可切换到备用模型（设置 → 模型）\n- 若是自建中转，请查看该服务的日志',
   'err.hints.unreachable': '- 检查网络连接、VPN 与代理设置\n- 确认本机可连通 model.base_url\n- 企业代理环境下，请在启动 panda 前设置 HTTPS_PROXY',
+  'err.hints.truncated': '- 流在服务商发出完成标记前就结束了——可能是中转或代理提前关闭了连接\n- 重新发送同样的问题即可；已流式输出的内容不会被重复回放\n- 若反复出现，请检查 panda 与服务商之间的代理或中转',
   'err.hints.timeout': '- 检查到服务商的网络链路（延迟、丢包）\n- 重试一次——瞬时抖动可能已恢复\n- 若持续超时，更换模型或在配置中调大调用超时',
   'err.hints.generic': '- 原样重试一次——瞬时故障可能已恢复\n- `panda logs` 查看守护进程记录的失败详情\n- `panda doctor` 运行自检（配置、连通性、存储）',
 
