@@ -1149,7 +1149,7 @@ func (c *Core) DispatchChild(ctx context.Context, child Task, in TaskInput) erro
 		}
 	default:
 		decision = scheduler.RouteP(c.nodeID, child.Chain,
-			c.eligibleForSend(ctx, needsForInput(in), c.onlineEmployees(ctx)),
+			c.eligibleExecutors(ctx, needsForInput(in), in.SpecJSON),
 			c.localMatch(in.SpecJSON), in.Requires, resourceRequirement(in.ResourceJSON),
 			in.PreferredNode, in.Project)
 	}
@@ -1929,10 +1929,7 @@ func (c *Core) delegateChild(ctx context.Context, parent Task, dr delegateReques
 		in.Intent += "\n\n" + note
 	}
 	if in.Title == "" {
-		in.Title = dr.Intent
-		if len(in.Title) > 60 {
-			in.Title = in.Title[:60]
-		}
+		in.Title = clipRunes(dr.Intent, 60)
 	}
 	child, err := c.SpawnChildTask(ctx, parent.TaskID, in)
 	if err != nil {

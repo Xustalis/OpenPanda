@@ -30,3 +30,25 @@ func TestWebServiceUnitPathMatchesTheInstallerName(t *testing.T) {
 		t.Fatalf("darwin unit path %q is not under LaunchAgents", p)
 	}
 }
+
+func TestNodeServiceUnitPathMatchesInstallerScript(t *testing.T) {
+	p := nodeServiceUnitPath()
+	if p == "" {
+		t.Fatal("no node unit path")
+	}
+	base := filepath.Base(p)
+	want := NodeServiceUnitName
+	if runtime.GOOS == "darwin" {
+		want = NodeServiceLabel + ".plist"
+	}
+	if base != want {
+		t.Fatalf("node unit path %q has base %q, want %q", p, base, want)
+	}
+	if runtime.GOOS == "darwin" {
+		if !strings.Contains(p, filepath.Join("Library", "LaunchAgents")) {
+			t.Fatalf("darwin node unit path %q is not under LaunchAgents", p)
+		}
+	} else if !strings.Contains(p, filepath.Join(".config", "systemd", "user")) {
+		t.Fatalf("unix node unit path %q is not under .config/systemd/user", p)
+	}
+}

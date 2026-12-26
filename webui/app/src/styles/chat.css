@@ -7291,3 +7291,13 @@
 @media (max-width: 640px) {
   .persona-ask { margin-inline-start: 0; }
 }
+
+.composer-backup-consent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}

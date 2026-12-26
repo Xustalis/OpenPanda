@@ -275,6 +275,10 @@ func (c *Core) peerPubKey(nodeID string) (ed25519.PublicKey, bool) {
 // none of them may inherit the human's earlier check. The change is logged
 // loudly: it is exactly the signal a silent overwrite would hide.
 func (c *Core) recordPeerPubKey(ctx context.Context, nodeID, pubKeyHex, xPubHex string) {
+	c.recordPeerPubKeyChecked(ctx, nodeID, pubKeyHex, xPubHex, true)
+}
+
+func (c *Core) recordPeerPubKeyChecked(ctx context.Context, nodeID, pubKeyHex, xPubHex string, trustXPub bool) {
 	if pubKeyHex == "" || ledger.SessionRowID(nodeID) {
 		// An ephemeral-suffix id is a client session, not a fleet member:
 		// recording a row per session is exactly how ghost nodes pile up.
@@ -283,9 +287,11 @@ func (c *Core) recordPeerPubKey(ctx context.Context, nodeID, pubKeyHex, xPubHex 
 		// anything the session signs.
 		return
 	}
-	// An x_pub that cannot decode is treated as absent: the verified hello
-	// carries it unsigned, so a malformed claim must not stick in the column
-	// transit reads.
+	if !trustXPub {
+		xPubHex = ""
+	}
+	// An x_pub that cannot decode is treated as absent: a malformed claim must
+	// not stick in the column transit reads.
 	if raw, err := hex.DecodeString(xPubHex); err != nil || len(raw) == 0 {
 		xPubHex = ""
 	} else if _, err := bus.LoadX25519Pub(raw); err != nil {
@@ -297,16 +303,32 @@ func (c *Core) recordPeerPubKey(ctx context.Context, nodeID, pubKeyHex, xPubHex 
 		c.logger.Warn("peer key changed — verification reset", "peer", nodeID,
 			"old", existing[:min(16, len(existing))], "new", pubKeyHex[:min(16, len(pubKeyHex))])
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO employee_cache (id, pub_key, x_pub, key_verified, status, last_seen) VALUES (?, ?, ?, 0, 'offline', 0)
-		 ON CONFLICT(id) DO UPDATE SET pub_key = excluded.pub_key,
-		     x_pub = excluded.x_pub,
-		     key_verified = CASE WHEN employee_cache.pub_key != excluded.pub_key THEN 0
-		         ELSE employee_cache.key_verified END,
-		     trust = CASE WHEN employee_cache.pub_key != excluded.pub_key
-		         AND employee_cache.trust = 'mesh' THEN 'guarded'
-		         ELSE employee_cache.trust END`,
-		nodeID, pubKeyHex, xPubHex); err != nil {
+	var err error
+	if trustXPub {
+		_, err = c.db.ExecContext(ctx,
+			`INSERT INTO employee_cache (id, pub_key, x_pub, key_verified, status, last_seen) VALUES (?, ?, ?, 0, 'offline', 0)
+			 ON CONFLICT(id) DO UPDATE SET pub_key = excluded.pub_key,
+			     x_pub = excluded.x_pub,
+			     key_verified = CASE WHEN employee_cache.pub_key != excluded.pub_key THEN 0
+			         ELSE employee_cache.key_verified END,
+			     trust = CASE WHEN employee_cache.pub_key != excluded.pub_key
+			         AND employee_cache.trust = 'mesh' THEN 'guarded'
+			         ELSE employee_cache.trust END`,
+			nodeID, pubKeyHex, xPubHex)
+	} else {
+		_, err = c.db.ExecContext(ctx,
+			`INSERT INTO employee_cache (id, pub_key, x_pub, key_verified, status, last_seen) VALUES (?, ?, '', 0, 'offline', 0)
+			 ON CONFLICT(id) DO UPDATE SET pub_key = excluded.pub_key,
+			     x_pub = CASE WHEN employee_cache.pub_key != excluded.pub_key THEN ''
+			         ELSE employee_cache.x_pub END,
+			     key_verified = CASE WHEN employee_cache.pub_key != excluded.pub_key THEN 0
+			         ELSE employee_cache.key_verified END,
+			     trust = CASE WHEN employee_cache.pub_key != excluded.pub_key
+			         AND employee_cache.trust = 'mesh' THEN 'guarded'
+			         ELSE employee_cache.trust END`,
+			nodeID, pubKeyHex)
+	}
+	if err != nil {
 		c.logger.Warn("record peer pubkey", "peer", nodeID, "err", err)
 		return
 	}

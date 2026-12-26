@@ -1666,7 +1666,9 @@ func (e *Engine) runAssistantManageTool(ctx context.Context, args map[string]any
 		}
 		loop := proactive.NewLoopStore(e.db)
 		card, cardErr := loop.GetCard(ctx, cardID)
-		if err := loop.ResolveCard(ctx, cardID, status); err != nil {
+		specRoot, workRoot := e.speculativeAndWorkDirs()
+		appliedPath, _, err := loop.ResolveDraft(ctx, cardID, status, specRoot, workRoot)
+		if err != nil {
 			return "", err
 		}
 		// Only mutate decision weights when real deliberation telemetry
@@ -1722,10 +1724,6 @@ func (e *Engine) runAssistantManageTool(ctx context.Context, args map[string]any
 					}
 				}
 			}
-		}
-		appliedPath := ""
-		if status == "accepted" && cardErr == nil && strings.TrimSpace(card.ArtifactPath) != "" {
-			appliedPath = e.applyConfinedDraftFiles(card.ArtifactPath)
 		}
 		b, _ := json.Marshal(map[string]any{"ok": true, "card_id": cardID, "status": status, "applied_path": appliedPath})
 		return string(b), nil
@@ -1935,52 +1933,6 @@ func (e *Engine) readConfinedDraftFiles(artifactPath string) []map[string]any {
 		})
 	}
 	return out
-}
-
-func (e *Engine) applyConfinedDraftFiles(artifactPath string) string {
-	specRoot, workRoot := e.speculativeAndWorkDirs()
-	if workRoot == "" || !isPathUnderRoot(artifactPath, specRoot) {
-		return ""
-	}
-	slug := filepath.Base(filepath.Clean(artifactPath))
-	if slug == "" || slug == "." || slug == ".." {
-		return ""
-	}
-	ents, err := os.ReadDir(artifactPath)
-	if err != nil {
-		return ""
-	}
-	destDir := filepath.Join(workRoot, "deliverables", slug)
-	if !isPathUnderRoot(destDir, workRoot) {
-		return ""
-	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return ""
-	}
-	if !isPathUnderRoot(destDir, workRoot) {
-		return ""
-	}
-	copied := 0
-	for _, ent := range ents {
-		if ent.IsDir() {
-			continue
-		}
-		info, err := ent.Info()
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(artifactPath, ent.Name()))
-		if err != nil {
-			continue
-		}
-		if os.WriteFile(filepath.Join(destDir, ent.Name()), raw, 0o644) == nil {
-			copied++
-		}
-	}
-	if copied == 0 {
-		return ""
-	}
-	return destDir
 }
 
 func sanitizeDeliverableSlug(s string) string {
@@ -2537,17 +2489,25 @@ func openAIChatCompletionsURL(base string) string {
 	return u.String()
 }
 
+var defaultMultimodalTransport = &http.Transport{
+	Proxy:                 security.ProxyForRequest,
+	DialContext:           security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   8,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
 func guardedMultimodalHTTPClient(base *http.Client, allowPlaintext bool) *http.Client {
 	var cl http.Client
 	if base != nil {
 		cl = *base
 	} else {
 		cl = http.Client{
-			Timeout: 25 * time.Second,
-			Transport: &http.Transport{
-				Proxy:       security.ProxyForRequest,
-				DialContext: security.GuardedDialContext(&net.Dialer{Timeout: 10 * time.Second}),
-			},
+			Timeout:   25 * time.Second,
+			Transport: defaultMultimodalTransport,
 		}
 	}
 	prevRedirect := cl.CheckRedirect

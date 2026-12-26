@@ -8,6 +8,8 @@ Self-hosted · peer-to-peer · no vendor relay · ~40 MB RSS · macOS / Linux / 
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
+[Website](https://xustalis.github.io/OpenPanda/) · [Documentation](docs/README.md)
+
 [![Release](https://img.shields.io/github/v/release/Xustalis/OpenPanda?label=release&color=blue)](https://github.com/Xustalis/OpenPanda/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/Go-%E2%89%A51.26-00ADD8)
@@ -185,6 +187,7 @@ Newest first. Full release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 | Version | Theme |
 |---|---|
+| **v0.2.1** — "Cynosure" | Living-agent co-creation onboarding (env perception, SSE reasoning & tool-calling blueprint, live theme switch), redesigned Tasks & Collaboration UI, exploration & draft-delivery refinements, DTN tie-break fix. |
 | **v0.2.0** — "Cynosure" | Curated memory tiers with origin gate, autonomous work schedule (`tempo: light` default) & quiet inbox, Living Partner presence, Peer Circle & peer groups, unified console UI (schema 105). |
 | **v0.1.7** — "Constellation" | Durable goals resume across rounds; plans require confirmation before execution; TaskSync adds device authorization and signed delivery (schema 77). |
 | **v0.1.6** — "Constellation" | Honest completion and recovery integrity, stage acceptance contracts, critical-path scheduling, Claude Code relay discovery, hard device pins, unified console surface, Go 1.26.11 floor. |

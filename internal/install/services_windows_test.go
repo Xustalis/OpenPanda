@@ -60,6 +60,7 @@ func TestStopServicesCommandsAndWrapperAreIsolated(t *testing.T) {
 	services, operations := fakeWindowsServices(t)
 	services.stopServices()
 	want := [][]string{
+		{"schtasks.exe", "/End", "/TN", NodeTaskName},
 		{"schtasks.exe", "/Delete", "/TN", NodeTaskName, "/F"},
 		{"reg.exe", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", NodeTaskName, "/f"},
 		{"schtasks.exe", "/End", "/TN", WebServiceTaskName},
@@ -84,7 +85,7 @@ func TestStopServicesContinuesAfterIndividualFailures(t *testing.T) {
 		return errors.New("wrapper absent")
 	}
 	services.stopServices()
-	if calls != 4 || removed != services.webWrapperPath {
+	if calls != 5 || removed != services.webWrapperPath {
 		t.Fatalf("best-effort stop skipped work: commands=%d wrapper=%q", calls, removed)
 	}
 }
@@ -110,7 +111,7 @@ func TestWindowsServiceControlIsLocalToEachCall(t *testing.T) {
 		return nil
 	}
 	first.stopServices()
-	if !reflect.DeepEqual(targets, []string{"fixture-node", "fixture-node", "fixture-web", "fixture-web"}) {
+	if !reflect.DeepEqual(targets, []string{"fixture-node", "fixture-node", "fixture-node", "fixture-web", "fixture-web"}) {
 		t.Fatal(targets)
 	}
 	if second.nodeTask != NodeTaskName || second.webTask != WebServiceTaskName || second.webWrapperPath == first.webWrapperPath {

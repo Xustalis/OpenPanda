@@ -51,7 +51,14 @@ cleanup_remote() {
 }
 trap cleanup_remote EXIT
 scp -q "$HERE/bin/$BIN" "$TARGET:$REMOTE_TMP/panda.new"
-scp -q "$HERE/scripts/openpanda.service" "$TARGET:$REMOTE_TMP/openpanda.service"
+sed \
+  -e "s|^User=openpanda$|User=${USER_}|" \
+  -e "s|^Group=openpanda$|Group=${USER_}|" \
+  -e "s|^EnvironmentFile=/opt/openpanda/openpanda.env$|EnvironmentFile=-${REMOTE_DIR}/openpanda.env|" \
+  -e "s|/opt/openpanda|${REMOTE_DIR}|g" \
+  "$HERE/scripts/openpanda.service" > "$HERE/bin/.openpanda-pi.service"
+scp -q "$HERE/bin/.openpanda-pi.service" "$TARGET:$REMOTE_TMP/openpanda.service"
+rm -f "$HERE/bin/.openpanda-pi.service"
 
 ssh "$TARGET" "
   set -e
@@ -64,7 +71,7 @@ ssh "$TARGET" "
   install -m 755 '$REMOTE_TMP/panda.new' \"\$HOME/.local/bin/panda\"
   sudo -n install -m 644 '$REMOTE_TMP/openpanda.service' /etc/systemd/system/openpanda.service
   sudo -n systemctl daemon-reload
-  sudo -n systemctl enable --now openpanda
+  sudo -n systemctl enable openpanda
   sudo -n systemctl restart openpanda
   sudo -n systemctl enable ssh 2>/dev/null || true
 "
@@ -73,7 +80,7 @@ echo "==> 健康检查"
 sleep 3
 ssh "$TARGET" "
   systemctl is-active openpanda
-  /home/${USER_}/.local/bin/panda --version
+  /home/${USER_}/.local/bin/panda version
   ss -ltn | grep -q ':7836' && echo 'listen :7836 OK' || echo 'listen :7836 MISSING'
   journalctl -u openpanda -n 3 --no-pager -o cat
 "

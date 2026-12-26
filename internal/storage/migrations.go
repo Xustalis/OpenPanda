@@ -140,6 +140,7 @@ var migrations = []Migration{
 	{Version: 103, Name: "proactive_adoption_events", Apply: migrateV103},
 	{Version: 104, Name: "commitment_state_tracking", Apply: migrateV104},
 	{Version: 105, Name: "intelligence_upgrade", Apply: migrateV105},
+	{Version: 106, Name: "curiosity_topic_consent", Apply: migrateV106},
 }
 
 // migrateV100 adds missing hot-path indexes for living-partner, peer-note,
@@ -1815,5 +1816,19 @@ func migrateV68(tx MigrationExec) error {
  AFTER UPDATE OF state, attempt_id, owner_node ON tasks
  WHEN NEW.state != 'running' OR NEW.attempt_id != OLD.attempt_id OR NEW.owner_node != OLD.owner_node
  BEGIN UPDATE tasks SET children_wait_attempt='' WHERE task_id=NEW.task_id; END`)
+	return err
+}
+
+// NULL means unknown provenance (pre-v106). Preserve old notebooks, but
+// never send their topics to an external source without a current grant.
+// New public topics use the empty string, personal ones name a memory entry.
+func migrateV106(tx MigrationExec) error {
+	if ok, err := tableExistsTx(tx, "curiosity_threads"); err != nil || !ok {
+		return err
+	}
+	if err := addColumnIfMissingTx(tx, "curiosity_threads", "source_entry_id", "TEXT"); err != nil {
+		return err
+	}
+	_, err := tx.Exec("UPDATE curiosity_threads SET status='archived' WHERE source_entry_id IS NULL AND status='active'")
 	return err
 }

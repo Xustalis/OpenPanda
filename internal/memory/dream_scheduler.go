@@ -86,7 +86,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case now := <-t.C:
-			if _, err := s.tick(now); err != nil && s.OnError != nil {
+			if _, err := s.tickCtx(ctx, now); err != nil && s.OnError != nil {
 				s.OnError(err)
 			}
 		}
@@ -99,6 +99,13 @@ func (s *Scheduler) Run(ctx context.Context) error {
 // housekeeping that should not depend on the node being idle or a dream being
 // due. It reports whether a dream sweep ran.
 func (s *Scheduler) tick(now time.Time) (bool, error) {
+	return s.tickCtx(context.Background(), now)
+}
+
+func (s *Scheduler) tickCtx(ctx context.Context, now time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	// Serialize both stamps and pending receipts across daemon processes.
 	release, err := lockRoot(s.consolidator.StateDir())
 	if err != nil {
@@ -133,7 +140,10 @@ func (s *Scheduler) tick(now time.Time) (bool, error) {
 	if s.tempoAllow != nil && !s.tempoAllow("dream") {
 		return false, nil
 	}
-	report, err := s.consolidator.Sweep(context.Background())
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	report, err := s.consolidator.Sweep(ctx)
 	if err != nil {
 		return false, err
 	}

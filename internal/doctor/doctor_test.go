@@ -349,3 +349,34 @@ func TestAdapterScriptCountIgnoresNonScripts(t *testing.T) {
 		t.Fatalf("file path counted %d scripts, want 0", n)
 	}
 }
+
+func TestRunResolvesModelKeyFromKeyEnv(t *testing.T) {
+	isolatedDoctorEnv(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	const envName = "OPENPANDA_DOCTOR_TEST_KEY"
+	yaml := "node:\n  name: key-env-test\nmodel:\n  provider: custom\n  key_env: " + envName + "\n"
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	modelKeyCheck := func() Check {
+		t.Helper()
+		for _, c := range Run(cfgPath) {
+			if strings.HasPrefix(c.Key, "doctor.modelkey.") {
+				return c
+			}
+		}
+		t.Fatal("missing doctor.modelkey check")
+		return Check{}
+	}
+
+	t.Setenv(envName, "")
+	if c := modelKeyCheck(); c.Key != "doctor.modelkey.no" || c.OK {
+		t.Fatalf("unset key_env: got %+v, want failing doctor.modelkey.no", c)
+	}
+
+	t.Setenv(envName, "sk-test-env-key")
+	if c := modelKeyCheck(); c.Key != "doctor.modelkey.ok" || !c.OK {
+		t.Fatalf("set key_env: got %+v, want passing doctor.modelkey.ok", c)
+	}
+}

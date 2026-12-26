@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Xustalis/OpenPanda/internal/config"
+	"github.com/Xustalis/OpenPanda/internal/core"
 )
 
 // newDeviceMux builds the console routes behind the device-session gate, so
@@ -241,6 +244,48 @@ func TestDevicePairShortCodeIssuance(t *testing.T) {
 
 	if _, _, err := h.issueDeviceSession(ctx, "x", "192.168.1.83:5000", "ua", time.Hour); err != nil {
 		t.Fatalf("issue after claim: %v", err)
+	}
+}
+
+func TestBrainSyncMeshAuthBypassesDeviceGateOnlyOnVerifiedRoute(t *testing.T) {
+	db := newTestDB(t)
+	cfg := config.Default()
+	cfg.Network.SharedSecret = "mesh-secret-xyz"
+	srv := New(Deps{
+		DB:                db,
+		Cfg:               cfg,
+		Token:             "panel-tok",
+		RequireDeviceAuth: true,
+	})
+
+	// 1. Valid X-Panda-Mesh-Auth on /api/assistant/brain from non-loopback passes device gate.
+	req := httptest.NewRequest(http.MethodGet, "/api/assistant/brain", nil)
+	req.RemoteAddr = "192.168.1.99:5555"
+	core.SignBrainHTTPRequest(req, nil, "mesh-secret-xyz", time.Now())
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code == http.StatusUnauthorized {
+		t.Fatalf("valid brain mesh HMAC from non-loopback got 401: %s", rr.Body.String())
+	}
+
+	// 2. Bearer-only without device token from non-loopback still fails with 401 device gate.
+	req2 := httptest.NewRequest(http.MethodGet, "/api/assistant/brain", nil)
+	req2.RemoteAddr = "192.168.1.99:5555"
+	req2.Header.Set("Authorization", "Bearer panel-tok")
+	rr2 := httptest.NewRecorder()
+	srv.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusUnauthorized || rr2.Header().Get("X-OpenPanda-Device-Auth") != "required" {
+		t.Fatalf("bearer-only non-loopback brain request got %d header=%q, want 401 required", rr2.Code, rr2.Header().Get("X-OpenPanda-Device-Auth"))
+	}
+
+	// 3. Invalid HMAC gets 401.
+	req3 := httptest.NewRequest(http.MethodGet, "/api/assistant/brain", nil)
+	req3.RemoteAddr = "192.168.1.99:5555"
+	req3.Header.Set(core.BrainAuthHeader, "bogus")
+	rr3 := httptest.NewRecorder()
+	srv.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid brain HMAC got %d, want 401", rr3.Code)
 	}
 }
 

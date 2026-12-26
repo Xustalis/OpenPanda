@@ -75,6 +75,9 @@
     <button class="lang-toggle" type="button" data-lang-toggle aria-label="切换语言" data-i18n-aria="lang.switch" title="中文 / English">
       <span class="lang-zh" lang="zh-CN">中文</span><span class="lang-sep" aria-hidden="true">/</span><span class="lang-en" lang="en">EN</span>
     </button>
+    <button class="menu-toggle" id="menu-toggle" type="button" aria-label="打开菜单" data-i18n-aria="nav.menu" aria-expanded="false" aria-controls="mobile-menu">
+      <span></span><span></span>
+    </button>
     <a class="nav-gh" href="https://github.com/Xustalis/OpenPanda" target="_blank" rel="noopener">
       <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
       <span>GitHub</span>
@@ -82,13 +85,33 @@
     </a>
   </div>
 </nav>
+<div class="mobile-menu" id="mobile-menu" role="dialog" aria-modal="true" aria-label="导航" data-i18n-aria="menu.aria" hidden>
+  <div class="mobile-menu-inner">
+    <p class="mono-label" data-i18n="menu.label">INDEX</p>
+    <a href="index.html"><b>01</b><span data-i18n="nav.overview">概览</span></a>
+    <a href="features.html"><b>02</b><span data-i18n="nav.features">能力</span></a>
+    <a href="docs.html"><b>03</b><span data-i18n="nav.docs">文档</span></a>
+    <a href="download.html"><b>04</b><span data-i18n="nav.download">下载</span></a>
+    <a href="changelog.html" aria-current="page"><b>05</b><span data-i18n="nav.changelog">更新日志</span></a>
+    <a href="status.html"><b>06</b><span data-i18n="nav.status">项目现状</span></a>
+    <a href="security.html"><b>07</b><span data-i18n="hub.sc.t">安全与信任</span></a>
+    <a href="community.html"><b>08</b><span data-i18n="hub.cm.t">社区与贡献</span></a>
+    <a href="faq.html"><b>09</b><span data-i18n="nav.faq">常见问题</span></a>
+    <div class="mobile-menu-foot">
+      <a href="https://github.com/Xustalis/OpenPanda" target="_blank" rel="noopener">GitHub</a>
+      <button class="lang-toggle" type="button" data-lang-toggle aria-label="切换语言" data-i18n-aria="lang.switch" title="中文 / English">
+        <span class="lang-zh" lang="zh-CN">中文</span><span class="lang-sep" aria-hidden="true">/</span><span class="lang-en" lang="en">EN</span>
+      </button>
+    </div>
+  </div>
+</div>
 <main id="main" tabindex="-1">
   <header class="pg-hero">
     <div class="wrap">
       <p class="mono-label pg-kicker">RELEASE NOTES</p>
       <h1 class="pg-title" data-i18n="cl.h1">发布记录</h1>
-      <p class="pg-lede" data-i18n="cl.lede">v0.1.x 打磨任务从派发、恢复到交付的全过程，v0.2.0 引入分层记忆、混合检索、节奏门控的自主工作与桌面分发。下方按版本记录实际交付的改动，完整日志有五种语言。</p>
-      <p class="pg-meta">9 RELEASES · 0.1.0 → 0.2.0</p>
+      <p class="pg-lede" data-i18n="cl.lede">v0.1.x 打磨任务从派发、恢复到交付的全过程，v0.2.x 引入分层记忆、混合检索、节奏门控的自主工作、活人感初始化与桌面分发。下方按版本记录实际交付的改动，完整日志有五种语言。</p>
+      <p class="pg-meta">10 RELEASES · 0.1.0 → 0.2.1</p>
     </div>
   </header>
   <div class="wrap pg-layout">
@@ -97,6 +120,7 @@
         <nav aria-label="本页目录" data-i18n-aria="pg.toc.aria">
         <a href="#promise" data-i18n="cl.promise.t">版本兼容承诺</a>
         <a href="#unreleased" data-i18n="cl.unreleased.nav">开发中</a>
+        <a href="#v021" data-i18n="cl.v021.t">v0.2.1</a>
         <a href="#v020" data-i18n="cl.v020.t">v0.2.0</a>
         <a href="#v017" data-i18n="cl.v017.t">v0.1.7</a>
         <a href="#v016" data-i18n="cl.v016.t">v0.1.6</a>
@@ -114,7 +138,7 @@
         </nav>
         <div class="pg-toc-foot">
           <span class="mono-label">STABLE</span>
-          <b>v0.2.0</b>
+          <b>v0.2.1</b>
           <a href="download.html" data-i18n="pg.toc.dl">下载 →</a>
         </div>
       </aside>
@@ -126,11 +150,23 @@
 
       <section class="pg-section" id="unreleased">
         <h2 data-i18n="cl.unreleased.t">开发中（尚未发版）</h2>
-        <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.0 之后尚未发版的工作将记录在仓库 CHANGELOG.md 的 [Unreleased] 段；当前该段为空，本页在下一版发布时同步。</p>
+        <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.1 之后的改动记录在仓库 CHANGELOG.md 的 [Unreleased] 段。</p>
       </section>
 
-      <article class="pg-release pg-release-current" id="v020">
-        <div class="pg-release-head"><span class="pg-release-ver">v0.2.0</span><span>2026-12-25</span><b>CYNOSURE</b><em data-i18n="cl.current">当前稳定版</em></div>
+      <article class="pg-release pg-release-current" id="v021">
+        <div class="pg-release-head"><span class="pg-release-ver">v0.2.1</span><span>2026-12-26</span><b>CYNOSURE</b><em data-i18n="cl.current">当前稳定版</em></div>
+        <ul>
+          <li data-i18n="cl.v021.a">活体 Agent 协同初始化工作台：新增舒缓开场动画与分步框架，基于 GET /api/onboarding/context 与 SSE POST /api/onboarding/interview/stream（StreamTurnsWithTools）感知本机系统、架构、活跃模型与已安装的 Agent CLI，实时流式输出思考链与回复，并通过工具调用构建右侧配置蓝图（区分「已确认」与带理由的「AI 推荐」、实时主题切换、动态快捷回复、无暗提示输入及可取消的 5 秒自动进入卡片；不支持工具调用的中转自动回退 JSON 模式）。</li>
+          <li data-i18n="cl.v021.b">初始化策略持久化：/api/onboarding 新增 sandbox_mode（off / standard / strict）与 autonomy_tempo（off / light / balanced，单模型节点自动收敛为 light）读写。</li>
+          <li data-i18n="cl.v021.c">任务与协作界面重设计：Agent 就绪面板改为可折叠多列卡片网格（官方图标、状态徽章、内联检测结果、「检测」按钮与底部可选安装栏）；概览条升级为等宽指标卡片；标签页与「新建任务」合并至统一控制栏并优化空态引导。</li>
+          <li data-i18n="cl.v021.d">自主工作、探索与协作体验：侧边栏可打开草稿、近期日程与承诺，聊天与收件箱在本地保存成功后才记录采纳；探索页区分未核实摘录与推测并展示后台池每日用量（迁移 V106 curiosity_topic_consent）；TSync 已完成/取消任务不再触发截止提醒，纯日期截止覆盖本地当天结束，接管助手保留原任务目标。</li>
+          <li data-i18n="cl.v021.e">调度器修复：ContactNextHop 最早到达扫描补充按最小节点 ID 的并列裁决，消除 DTN 保管权在等代价中继间来回摆动的问题（500 次重复测试验证）。</li>
+        </ul>
+        <a href="download.html" data-i18n="cl.more">下载这一版 →</a>
+      </article>
+
+      <article class="pg-release" id="v020">
+        <div class="pg-release-head"><span class="pg-release-ver">v0.2.0</span><span>2026-12-25</span><b>CYNOSURE</b></div>
         <ul>
           <li data-i18n="cl.v020.a">活态伙伴（Living Partner）：每个节点有名字与一句话简介；置顶伙伴对话以静默陪伴模式打开，不暴露更早轮次，主动到达的消息携带来源与日历动作；桌面通知同时覆盖 panda daemon 与 panda web。</li>
           <li data-i18n="cl.v020.b">因果日历包：文本与截图日程会转为绑定同一 bundle 的事件、提醒与准备任务；改期与取消为原子操作，带冲突检测并可在 24 小时内撤销。</li>
@@ -285,7 +321,7 @@
       </section>
 
       <div class="pg-cta">
-        <a class="pg-cta-main" href="download.html" data-i18n="pg.cta.dl">下载 v0.2.0 →</a>
+        <a class="pg-cta-main" href="download.html" data-i18n="pg.cta.dl">下载 v0.2.1 →</a>
         <a href="status.html" data-i18n="pg.cta.st">看当前边界 →</a>
       </div>
     </div>
@@ -299,7 +335,7 @@
         <span>Open<b>Panda</b></span>
       </a>
       <p class="footer-tag" data-i18n="foot.tag">Local-first, forever.</p>
-      <p class="footer-version"><b>v0.2.0 Cynosure</b> <span data-i18n="foot.channel">· 稳定版</span></p>
+      <p class="footer-version"><b>v0.2.1 Cynosure</b> <span data-i18n="foot.channel">· 稳定版</span></p>
     </div>
     <div class="footer-col">
       <h4 data-i18n="foot.product">产品</h4>
@@ -336,7 +372,7 @@
     <span class="status-pill"><i aria-hidden="true"></i><span data-i18n="foot.green">main 分支全绿才允许合并</span></span>
     <span class="status-sep" aria-hidden="true">·</span>
     <span data-i18n="foot.checks">10 项必过检查 · 6 个发布目标 · 每周安全扫描</span>
-    <a class="status-link" href="download.html" data-i18n="foot.latest">v0.2.0 稳定版 <span aria-hidden="true">→</span></a>
+    <a class="status-link" href="download.html" data-i18n="foot.latest">v0.2.1 稳定版 <span aria-hidden="true">→</span></a>
   </div>
   <div class="wrap footer-bottom">
     <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布；闭源嵌入与托管修改可另行授权。</p>

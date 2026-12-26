@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { t } from '../i18n'
+import { Icon } from './icons'
 import { onModalLayerChange } from './modal-layer'
 
 // Global toast — the one place every view reports outcome feedback through
@@ -9,7 +10,7 @@ import { onModalLayerChange } from './modal-layer'
 // through here instead of each view improvising its own inline error
 // paragraph, so feedback looks and behaves the same everywhere.
 
-export type ToastKind = 'error' | 'success' | 'info'
+export type ToastKind = 'error' | 'success' | 'info' | 'memory'
 
 interface ToastItem {
   id: number
@@ -89,7 +90,9 @@ export function ToastHost({ placement = 'bottom-right' }: { placement?: 'bottom-
 
   useEffect(() => {
     push = (item) => {
-      setItems((cur) => [...cur, item])
+      setItems((cur) => item.kind === 'memory'
+        ? [...cur.filter(t => t.kind !== 'memory'), item]
+        : [...cur, item])
       raise()
       if (item.kind !== 'error') {
         setTimeout(() => dismiss(item.id), 3500)
@@ -118,6 +121,7 @@ export function ToastHost({ placement = 'bottom-right' }: { placement?: 'bottom-
             onAnimationEnd={e => {
               if (e.animationName === 'toast-out') setItems(cur => cur.filter(i => i.id !== item.id))
             }}>
+            {item.kind === 'memory' && <Icon name="lightbulb" size={19} class="memory-bulb" />}
             <span class="toast-msg">{item.message}</span>
             {item.kind === 'error' && (
               <button

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1322,7 +1323,8 @@ type sessionAskRequest struct {
 	// (absent) means "use the roster stored on the session"; an explicit
 	// empty list means "no restriction" — the same distinction PATCH makes,
 	// so a pick made a moment before sending does not need a second request.
-	Agents []string `json:"agents"`
+	Agents         []string `json:"agents"`
+	FallbackAgents []string `json:"fallback_agents"`
 	// PermissionMode overrides the session's stored permission policy for
 	// this turn only. Absent means "use the thread's policy" — the console
 	// normally PATCHes the session when the user flips the switch, so a
@@ -1486,6 +1488,12 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+	}
+
+	backups, err := turnBackups(team, sess.Team, req.FallbackAgents)
+	if err != nil || (len(backups) > 0 && req.ResumeQueued) {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid fallback roster for this turn"))
+		return
 	}
 
 	// The conversation's permission policy: an explicit per-turn value wins
@@ -2096,6 +2104,7 @@ func (h *handler) sessionAsk(w http.ResponseWriter, r *http.Request) {
 		SessionID:      approvalSession,
 		Node:           req.Node,
 		Agents:         team,
+		FallbackAgents: backups,
 		PermissionMode: permission,
 		Side:           side,
 		SideTurns:      sideReplay,
@@ -2672,4 +2681,25 @@ func (h *handler) trimSessionUploads(dir string, justPublished []uploadedFile) {
 			total -= f.size
 		}
 	}
+}
+
+// Additional staff must already be authorized in this conversation. A stale
+// client can never restore a removed employee by listing it as a backup.
+func turnBackups(primary, authorized, requested []string) ([]string, error) {
+	if len(requested) == 0 {
+		return nil, nil
+	}
+	names, err := cleanTeam(requested)
+	if err != nil {
+		return nil, err
+	}
+	if len(primary) == 0 || len(names)+len(primary) > sessions.MaxTeam {
+		return nil, errors.New("invalid backup team size")
+	}
+	for _, name := range names {
+		if !slices.Contains(authorized, name) || slices.Contains(primary, name) {
+			return nil, errors.New("invalid backup employee")
+		}
+	}
+	return names, nil
 }

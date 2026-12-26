@@ -21,6 +21,17 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/entry"
 )
 
+func TestHarnessDiagnosisIsNotRepositoryReview(t *testing.T) {
+	for _, s := range []string{"我的 DeepSeek harness 无法启动，你检查一下这个是什么问题", "Why won't DeepSeek Harness start?"} {
+		if q, d := repositoryRequest(s, nil, true); q || d {
+			t.Errorf("misrouted %q", s)
+		}
+	}
+	if q, d := repositoryRequest("深入分析仓库中 DeepSeek harness 的启动问题", nil, true); !q || !d {
+		t.Fatal("lost source guard")
+	}
+}
+
 func TestRepositoryInvestigationRoutingIsNarrow(t *testing.T) {
 	for _, prompt := range []string{
 		"看一下这个项目，深入分析一下，探索一下代码库",

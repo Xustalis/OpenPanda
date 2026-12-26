@@ -27,11 +27,11 @@ func TestTaskDispatchCaptureTakeClears(t *testing.T) {
 	first := &Result{Kind: "task", TaskID: "task-1"}
 	second := &Result{Kind: "task", TaskID: "task-2"}
 	var capture taskDispatchCapture
-	capture.add(first)
-	capture.add(second)
+	capture.add(first, "first")
+	capture.add(second, "second")
 
 	got := capture.takeAll()
-	if len(got) != 2 || got[0] != first || got[1] != second {
+	if len(got) != 2 || got[0].result != first || got[1].result != second || got[0].key != "first" || got[1].key != "second" {
 		t.Fatalf("takeAll = %+v, want both captured results in order", got)
 	}
 	if got := capture.takeAll(); len(got) != 0 {

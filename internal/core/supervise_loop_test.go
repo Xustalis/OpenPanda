@@ -1011,9 +1011,9 @@ func TestSuperviseStagnationFailoverToAlternate(t *testing.T) {
 	c.router.SetAgentProber(func(string, ledger.Agent) bool { return true })
 	c.SetSharedSecret(testSharedSecret)
 
-	// Supervisor: calls 1 and 2 return continue (since opencode didn't follow instructions), call 3 returns done.
+	// Supervisor: calls 1 to 3 return continue (since opencode didn't follow instructions), call 4 returns done.
 	c.SetSupervisor(newFakeSupervisor(t, func(call int) string {
-		if call <= 2 {
+		if call <= 3 {
 			return `{"status":"continue","reason":"missing file content","followup":"read the file"}`
 		}
 		return `{"status":"done","reason":"all complete"}`
@@ -1048,15 +1048,15 @@ func TestSuperviseStagnationFailoverToAlternate(t *testing.T) {
 	ranMu.Lock()
 	defer ranMu.Unlock()
 	// Round 0: opencode.py ran.
-	// Round 1: opencode.py ran with identical output -> stagnation detected -> failover to claude_code.py!
-	// Round 2: claude_code.py ran -> supervisor judged done!
-	if len(ranAdapters) < 3 {
-		t.Fatalf("expected at least 3 agent invocations (opencode x2, claude_code x1), got: %v", ranAdapters)
+	// Two corrections without progress trigger transfer.
+	// Round 3: claude_code.py ran -> supervisor judged done!
+	if len(ranAdapters) < 4 {
+		t.Fatalf("expected at least 4 agent invocations (opencode x3, claude_code x1), got: %v", ranAdapters)
 	}
 	if ranAdapters[0] != "opencode.py" || ranAdapters[1] != "opencode.py" {
 		t.Fatalf("expected initial runs by opencode.py, got: %v", ranAdapters)
 	}
-	if ranAdapters[2] != "claude_code.py" {
+	if ranAdapters[2] != "opencode.py" || ranAdapters[3] != "claude_code.py" {
 		t.Fatalf("expected failover to claude_code.py, got: %v", ranAdapters)
 	}
 	if !result.OK {

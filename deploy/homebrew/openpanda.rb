@@ -13,7 +13,7 @@ class Openpanda < Formula
   desc "Personal adaptive node-based distributed assistant (agent-of-agents)"
   homepage "https://github.com/Xustalis/OpenPanda"
   license "AGPL-3.0-or-later"
-  version "0.1.7"
+  version "0.2.0"
 
   depends_on "python@3.12"
 
@@ -47,9 +47,10 @@ class Openpanda < Formula
     # Same for the voice sidecars: `panda voice` resolves
     # <prefix>/extensions/voice beside the real binary.
     (prefix/"extensions/voice").install Dir[root/"extensions/voice/*"]
+    (prefix/"drivers").install Dir[root/"drivers/*"]
     prefix.install root/"config.example.yaml"
     prefix.install Dir[root/"capabilities.example-*.yaml"]
-    pkgshare.install root/"LICENSE", root/"NOTICE", root/"COMMERCIAL.md", root/"THIRD_PARTY_NOTICES.md"
+    pkgshare.install root/"LICENSE", root/"LICENSING.md", root/"NOTICE", root/"COMMERCIAL.md", root/"THIRD_PARTY_NOTICES.md"
   end
 
   test do

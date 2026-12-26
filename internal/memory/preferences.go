@@ -229,6 +229,19 @@ func (p *PreferenceEngine) ResolveConflict(ctx context.Context, conflictID strin
 	if c.Status != "pending_confirm" {
 		return errors.New("memory/preferences: conflict already resolved")
 	}
+	var proposedFact LongTermFact
+	var prefVec precomputedVec
+	if acceptProposed {
+		proposedFact = LongTermFact{
+			Scope:             c.Scope,
+			AttrKey:           c.AttrKey,
+			Content:           c.ProposedContent,
+			Confidence:        0.92,
+			ProvenanceTier:    "user_confirmed_conflict",
+			ShareableToAgents: c.Scope == "user",
+		}
+		prefVec = p.store.precomputeFactVec(ctx, proposedFact)
+	}
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -245,14 +258,7 @@ func (p *PreferenceEngine) ResolveConflict(ctx context.Context, conflictID strin
 		if current != c.ExistingFactID {
 			return errors.New("memory/preferences: stale conflict")
 		}
-		if _, err := p.savePreferenceTx(ctx, tx, LongTermFact{
-			Scope:             c.Scope,
-			AttrKey:           c.AttrKey,
-			Content:           c.ProposedContent,
-			Confidence:        0.92,
-			ProvenanceTier:    "user_confirmed_conflict",
-			ShareableToAgents: c.Scope == "user",
-		}); err != nil {
+		if _, err := p.savePreferenceTx(ctx, tx, proposedFact, prefVec); err != nil {
 			return err
 		}
 	}
@@ -267,12 +273,16 @@ func (p *PreferenceEngine) ResolveConflict(ctx context.Context, conflictID strin
 }
 
 func (p *PreferenceEngine) savePreference(ctx context.Context, f LongTermFact) (LongTermFact, error) {
+	if security.ClassifySensitivity(f.Content) == security.SensitivityS0 {
+		return LongTermFact{}, security.ErrS0Blocked
+	}
+	prefVec := p.store.precomputeFactVec(ctx, f)
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return LongTermFact{}, err
 	}
 	defer tx.Rollback()
-	fact, err := p.savePreferenceTx(ctx, tx, f)
+	fact, err := p.savePreferenceTx(ctx, tx, f, prefVec)
 	if err != nil {
 		return LongTermFact{}, err
 	}
@@ -280,7 +290,7 @@ func (p *PreferenceEngine) savePreference(ctx context.Context, f LongTermFact) (
 }
 
 // Keep the curated brief and the conflict history in the same transaction.
-func (p *PreferenceEngine) savePreferenceTx(ctx context.Context, tx *sql.Tx, f LongTermFact) (LongTermFact, error) {
+func (p *PreferenceEngine) savePreferenceTx(ctx context.Context, tx *sql.Tx, f LongTermFact, prefVec precomputedVec) (LongTermFact, error) {
 	var protected bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_entries WHERE subject=? AND attr_key=? AND status='active' AND (visibility='private' OR category!='preference'))`, f.Scope, f.AttrKey).Scan(&protected); err != nil {
 		return LongTermFact{}, err
@@ -288,7 +298,7 @@ func (p *PreferenceEngine) savePreferenceTx(ctx context.Context, tx *sql.Tx, f L
 	if protected {
 		return LongTermFact{}, errors.New("memory/preferences: protected entry already exists")
 	}
-	fact, err := p.store.upsertFactTx(ctx, tx, f)
+	fact, err := p.store.upsertFactTx(ctx, tx, f, prefVec)
 	if err != nil {
 		return LongTermFact{}, err
 	}
@@ -296,7 +306,7 @@ func (p *PreferenceEngine) savePreferenceTx(ctx context.Context, tx *sql.Tx, f L
 	if f.ProvenanceTier == "induced_preference" {
 		origin = OriginAgent
 	}
-	_, err = p.store.upsertEntryTx(ctx, tx, Entry{Subject: f.Scope, AttrKey: f.AttrKey, Category: "preference", Content: f.Content, Confidence: f.Confidence, OriginClass: string(origin), Shareable: f.ShareableToAgents, SourceIDs: []string{fact.FactID}})
+	_, err = p.store.upsertEntryTx(ctx, tx, Entry{Subject: f.Scope, AttrKey: f.AttrKey, Category: "preference", Content: f.Content, Confidence: f.Confidence, OriginClass: string(origin), Shareable: f.ShareableToAgents, SourceIDs: []string{fact.FactID}}, prefVec, precomputedVec{})
 	return fact, err
 }
 

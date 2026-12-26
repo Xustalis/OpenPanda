@@ -7,25 +7,21 @@ import { locale, t } from '../i18n'
 import { orbitPhaseFromTraces, useTraceForTask } from '../hooks'
 import { AgentTag } from './agent-tag'
 import { Icon } from './icons'
+import { RouteComparison } from './route-comparison.tsx'
 import { latestActivity } from './task-activity'
+import { contextPercent } from './mission-overview'
 
 // —---------------------------------------------------------------------------
-// TaskTrace — the task detail page's execution strip.
+// TaskTrace — the task detail page's 5-stage closed-loop execution strip.
 //
-// The detail page used to carry the full 大总管 card: three stacked steps, each
-// with its own grey plate, a full-width progress bar and an action rail. On a
-// one-shot task that is ~300px of chrome for two facts ("classified as task",
-// "routed to this machine") that were already implied by the task existing.
-//
-// This is the same trace read as one line: [step] ─ [step] ─ [step], with the
-// facts that actually vary (node, agent, rounds) attached to their step, and
-// everything else — candidates, plan goal, supervisor note — one click down.
-// Steps that never happened are not drawn at all: a direct dispatch has no
-// classification and no routing decision, so it shows "dispatch → execute"
-// instead of two rows that say "skipped".
+// Translates internal orchestration traces into five plain-language stages:
+//   Understand → Pick device → Work → Independent Check / Needs OK → Deliver
+// Active connectors glow and flow; Tier-2 pauses surface as an amber safety
+// shield; the expanded panel renders RouteComparison bars, check round pills,
+// the safety shield callout, and the assistant focus window gauge.
 // ---------------------------------------------------------------------------
 
-type StepState = 'done' | 'active' | 'failed' | 'idle'
+type StepState = 'done' | 'active' | 'check' | 'warn' | 'failed' | 'idle'
 
 interface Step {
   key: string
@@ -35,8 +31,23 @@ interface Step {
    *  rather than as grey text, so the one identity on the strip reads first. */
   agent?: string
   state: StepState
+  /** Optional glyph override for shield/check emphasis. */
+  icon?: 'shield' | 'check' | 'x' | 'sparkles'
   /** Tooltip when the fact is clipped. */
   hint?: string
+}
+
+interface CheckRoundView {
+  round: number
+  budget?: number
+  status: 'passed' | 'continue' | 'review' | 'failed' | 'running'
+  note?: string
+}
+
+interface ShieldOpView {
+  op: string
+  target?: string
+  risk: string
 }
 
 /** Everything the strip and its detail panel read off one task. Split out of
@@ -54,6 +65,11 @@ export interface TraceModel {
   route: RouteData | null
   exec: ExecData | null
   supervision: SupervisionData | null
+  checkRounds: CheckRoundView[]
+  shieldOps: ShieldOpView[]
+  ctxPct: number | null
+  ctxCompacted: boolean
+  verification: string
   classifyEv: TraceEvent | null
   routeEv: TraceEvent | null
   execEv: TraceEvent | null
@@ -73,6 +89,7 @@ export function useTaskTrace(task: Task): TraceModel {
   const classifyEv = useMemo(() => firstEvent(traces, 'classify_result'), [traces])
   const routeEv = useMemo(() => firstEvent(traces, 'route_decision'), [traces])
   const execEv = useMemo(() => lastEvent(traces, 'exec_agent_start'), [traces])
+  const judgeEv = useMemo(() => lastEvent(traces, 'judge_start'), [traces])
   const classify = (classifyEv?.data ?? null) as ClassifyData | null
   const route = (routeEv?.data ?? null) as RouteData | null
   const exec = useMemo(() => {
@@ -88,79 +105,187 @@ export function useTaskTrace(task: Task): TraceModel {
     [traces],
   )
 
+  const checkRounds = useMemo<CheckRoundView[]>(() => {
+    const rows: CheckRoundView[] = []
+    for (const ev of traces) {
+      if (ev?.type === 'supervision_round') {
+        const d = (ev.data ?? {}) as SupervisionData
+        const v = (d.verdict_status ?? d.verdict ?? '').toLowerCase()
+        const status: CheckRoundView['status'] =
+          v === 'done' || v === 'passed' || v === 'ok'
+            ? 'passed'
+            : v === 'review'
+              ? 'review'
+              : v === 'failed' || v === 'fail'
+                ? 'failed'
+                : 'continue'
+        rows.push({
+          round: typeof d.round === 'number' && d.round > 0 ? d.round : rows.length + 1,
+          budget: d.budget,
+          status,
+          note: d.judge_summary,
+        })
+      }
+    }
+    if (judgeEv && (rows.length === 0 || (judgeEv.id ?? 0) > (lastEvent(traces, 'supervision_round')?.id ?? 0))) {
+      const jd = (judgeEv.data ?? {}) as { round?: number; budget?: number }
+      rows.push({
+        round: typeof jd.round === 'number' && jd.round > 0 ? jd.round : rows.length + 1,
+        budget: jd.budget,
+        status: 'running',
+      })
+    }
+    return rows
+  }, [traces, judgeEv])
+
+  const shieldOps = useMemo<ShieldOpView[]>(() => {
+    const ops: ShieldOpView[] = []
+    for (const ev of traces) {
+      if (ev?.type !== 'tier2_triggered') continue
+      const d = (ev.data ?? {}) as { operations?: Array<{ op?: string; target?: string; risk?: string }>; op?: string; target?: string; risk?: string }
+      if (Array.isArray(d.operations) && d.operations.length > 0) {
+        for (const item of d.operations) {
+          if (item?.op) ops.push({ op: item.op, target: item.target, risk: item.risk || 'high' })
+        }
+      } else if (d.op) {
+        ops.push({ op: d.op, target: d.target, risk: d.risk || 'high' })
+      }
+    }
+    return ops
+  }, [traces])
+
+  const ctxPct = useMemo(() => contextPercent(task), [task])
+  const ctxCompacted = useMemo(
+    () => traces.some((e) => e?.type === 'context_overflow' && (e.data as { action?: string } | undefined)?.action === 'compact_retry'),
+    [traces],
+  )
+
   const state = task.state
   const running = state === 'running' || state === 'dispatched' || state === 'waiting_context'
   const queued = state === 'queued' || state === 'submitted'
   const failed = state === 'failed' || state === 'cancelled' || state === 'expired'
-  const settled = state === 'done' || state === 'review'
+  const inReview = state === 'review'
+  const done = state === 'done'
+  const settled = done || inReview
+  const checkingNow =
+    running &&
+    Boolean(judgeEv) &&
+    (judgeEv?.id ?? 0) >= (lastEvent(traces, 'supervision_round')?.id ?? 0)
 
   const live = useMemo(() => (running ? latestActivity(traces, task) : ''), [running, traces, task])
-
-  // The step name follows the run: "执行中" over a finished task was the same
-  // lie the orbit used to tell.
-  const execLabel = settled || failed ? t('orbit.step.execEnded') : t('orbit.step.exec')
-
-  // "任务" as the classification fact said nothing: every row on this page is
-  // already a task, so the strip printed the word twice — once in the page and
-  // once as the classifier's verdict. Other kinds (answer, tool, plan) still
-  // carry their fact because they actually distinguish the run.
+  const execLabel = settled || failed ? t('orbit.step.execEnded') : t('viz.step.work')
   const classifyText = useMemo(() => (classify ? classifyFact(classify) : undefined), [classify])
+  const verification = task.verification || ''
 
   const steps = useMemo<Step[]>(() => {
     const out: Step[] = []
-    if (classify) {
-      out.push({
-        key: 'classify',
-        label: t('orbit.step.classify'),
-        fact: classifyText,
-        state: 'done',
-        hint: classify?.plan_goal ?? classify?.note ?? classify?.label,
-      })
-    }
-    if (route) {
-      out.push({
-        key: 'route',
-        label: t('orbit.step.route'),
-        fact: routedName(route),
-        state: 'done',
-      })
-    }
-    if (!classify && !route) {
-      // Direct dispatch: no classifier ran and no candidate was scored. Say
-      // where it went rather than drawing two "skipped" rows.
-      out.push({
-        key: 'dispatch',
-        label: t('detail.trace.dispatch'),
-        fact: exec?.node_name || t('orbit.route.localAttr'),
-        state: 'done',
-      })
-    }
+    // 1. Understand
+    out.push({
+      key: 'understand',
+      label: t('viz.step.understand'),
+      fact: classifyText,
+      state: 'done',
+      icon: 'check',
+      hint: classify?.plan_goal ?? classify?.note ?? classify?.label,
+    })
+    // 2. Pick device
+    out.push({
+      key: 'route',
+      label: t('viz.step.pickDevice'),
+      fact: route ? routedName(route) : exec?.node_name || t('viz.step.directLocal'),
+      state: 'done',
+      icon: 'check',
+    })
+    // 3. Work
+    const workState: StepState = failed && checkRounds.length === 0
+      ? 'failed'
+      : done || inReview || checkingNow
+        ? 'done'
+        : running
+          ? 'active'
+          : 'idle'
     out.push({
       key: 'exec',
       label: execLabel,
       fact: exec?.agent || (queued ? t('detail.trace.waiting') : undefined),
       agent: exec?.agent,
-      state: failed ? 'failed' : settled ? 'done' : running ? 'active' : 'idle',
+      state: workState,
+      icon: workState === 'done' ? 'check' : workState === 'failed' ? 'x' : undefined,
+    })
+    // 4. Independent check / Needs your OK
+    const hasShield = shieldOps.length > 0 || inReview
+    const checkState: StepState = inReview
+      ? 'warn'
+      : checkingNow
+        ? 'check'
+        : done
+          ? 'done'
+          : failed && checkRounds.length > 0
+            ? 'failed'
+            : 'idle'
+    out.push({
+      key: 'check',
+      label: inReview ? t('viz.step.needsYou') : t('viz.step.check'),
+      state: checkState,
+      icon: hasShield ? 'shield' : checkState === 'done' ? 'check' : checkState === 'failed' ? 'x' : checkState === 'check' ? 'sparkles' : undefined,
+      fact: checkRounds.length > 0 && !inReview
+        ? t('viz.check.round', { n: checkRounds[checkRounds.length - 1]!.round })
+        : undefined,
+    })
+    // 5. Deliver
+    const deliverState: StepState = done ? 'done' : failed ? 'failed' : 'idle'
+    const deliverFact = done
+      ? verification === 'verified'
+        ? t('viz.step.verified')
+        : verification === 'unverified'
+          ? t('viz.step.unverified')
+          : undefined
+      : undefined
+    out.push({
+      key: 'deliver',
+      label: t('viz.step.deliver'),
+      fact: deliverFact,
+      state: deliverState,
+      icon: done ? (verification === 'verified' ? 'shield' : 'check') : failed ? 'x' : undefined,
     })
     return out
-  }, [classify, classifyText, route, exec, settled, failed, running, queued, execLabel])
+  }, [
+    classify,
+    classifyText,
+    route,
+    exec,
+    done,
+    inReview,
+    failed,
+    running,
+    queued,
+    checkingNow,
+    checkRounds,
+    shieldOps.length,
+    execLabel,
+    verification,
+  ])
 
   const round =
     supervision?.round !== undefined && supervision?.budget !== undefined
-      ? t('orbit.exec.round', { round: String(supervision.round), budget: String(supervision.budget) })
+      ? t('viz.check.roundOf', { n: String(supervision.round), budget: String(supervision.budget) })
       : ''
 
   const progress = useMemo(
-    () => (settled ? 100 : running ? progressOf(traces, task.state, supervision) : 0),
-    [settled, running, traces, task.state, supervision],
+    () => (done ? 100 : inReview ? 76 : checkingNow ? 86 : running ? progressOf(traces, task.state, supervision) : 0),
+    [done, inReview, checkingNow, running, traces, task.state, supervision],
   )
 
   const hasDetail = Boolean(
-    route?.candidates?.length ||
+    route ||
       classify?.plan_goal ||
       classify?.note ||
       supervision?.judge_summary ||
-      supervision?.verdict_status,
+      supervision?.verdict_status ||
+      checkRounds.length > 0 ||
+      shieldOps.length > 0 ||
+      ctxPct !== null ||
+      ctxCompacted,
   )
 
   return {
@@ -174,6 +299,11 @@ export function useTaskTrace(task: Task): TraceModel {
     route,
     exec,
     supervision,
+    checkRounds,
+    shieldOps,
+    ctxPct,
+    ctxCompacted,
+    verification,
     classifyEv,
     routeEv,
     execEv,
@@ -204,28 +334,41 @@ export function TraceStrip({
         {label && <span class="tt-label">{label}</span>}
 
         <ol class="tt-steps">
-          {steps.map((s, i) => (
-            <li key={s.key} class={`tt-step is-${s.state}`}>
-              {i > 0 && <span class="tt-link" aria-hidden="true" />}
-              <span class="tt-dot" aria-hidden="true">
-                {s.state === 'done' ? (
-                  <Icon name="check" size={8} />
-                ) : s.state === 'failed' ? (
-                  <Icon name="x" size={8} />
-                ) : null}
-              </span>
-              <span class="tt-name">{s.label}</span>
-              {s.agent ? (
-                <AgentTag name={s.agent} />
-              ) : (
-                s.fact && (
-                  <span class="tt-fact" title={s.hint ?? s.fact}>
-                    {s.fact}
-                  </span>
-                )
-              )}
-            </li>
-          ))}
+          {steps.map((s, i) => {
+            const prev = i > 0 ? steps[i - 1] : undefined
+            const linkClass =
+              prev?.state === 'done' && s.state === 'done'
+                ? 'is-done'
+                : s.state === 'warn'
+                  ? 'is-warn'
+                  : s.state === 'active' || s.state === 'check'
+                    ? 'is-flowing'
+                    : ''
+            return (
+              <li key={s.key} class={`tt-step is-${s.state}`}>
+                {i > 0 && <span class={`tt-link${linkClass ? ` ${linkClass}` : ''}`} aria-hidden="true" />}
+                <span class="tt-dot" aria-hidden="true">
+                  {s.icon ? (
+                    <Icon name={s.icon} size={8} />
+                  ) : s.state === 'done' ? (
+                    <Icon name="check" size={8} />
+                  ) : s.state === 'failed' ? (
+                    <Icon name="x" size={8} />
+                  ) : null}
+                </span>
+                <span class="tt-name">{s.label}</span>
+                {s.agent ? (
+                  <AgentTag name={s.agent} />
+                ) : (
+                  s.fact && (
+                    <span class="tt-fact" title={s.hint ?? s.fact}>
+                      {s.fact}
+                    </span>
+                  )
+                )}
+              </li>
+            )
+          })}
         </ol>
 
         <span class="tt-tail">
@@ -259,15 +402,23 @@ export function TraceStrip({
 
 /** The cells behind the strip — one per step, every fact the trace carries. */
 export function TraceDetail({ model }: { model: TraceModel }) {
-  const { classify, route, exec, supervision, classifyEv, routeEv, execEv, execLabel } = model
+  const {
+    classify,
+    route,
+    exec,
+    checkRounds,
+    shieldOps,
+    ctxPct,
+    ctxCompacted,
+    classifyEv,
+    routeEv,
+    execEv,
+    execLabel,
+  } = model
   const classifyText = classify ? classifyFact(classify) : undefined
   return (
     <div class="tt-detail">
-      {/* One cell per step, and every fact the trace actually carries: the
-          panel is where a reader comes to ask "which machine, which model,
-          with what permission" — a cell that answered with one word left
-          them opening the raw log instead. */}
-      <TraceCell label={t('orbit.step.classify')} at={classifyEv?.ts}>
+      <TraceCell label={t('viz.step.understand')} at={classifyEv?.ts}>
         {classify ? (
           <>
             {classifyText && <span class="tt-lead">{classifyText}</span>}
@@ -281,31 +432,17 @@ export function TraceDetail({ model }: { model: TraceModel }) {
               !stagesOf(classify) && <span class="dim">—</span>}
           </>
         ) : (
-          <span class="dim">{t('detail.trace.dispatch')}</span>
+          <span class="dim">{t('viz.step.directLocal')}</span>
         )}
       </TraceCell>
 
-      {/* No route decision means no routing happened — the task went straight
-          to an agent. The cell used to be drawn anyway, headed "route" over
-          the word "dispatch", which read as a step that ran and decided
-          nothing. */}
       {route && (
-        <TraceCell label={t('orbit.step.route')} at={routeEv?.ts}>
-          {route.candidates?.length ? (
-            route.candidates.map((c) => {
-              const chosen = routedId(route) === c.node_id
-              const score = c.score_breakdown?.total ?? c.total_score
-              return (
-                <span key={c.node_id} class={chosen ? 'tt-cand is-chosen' : 'tt-cand'}>
-                  <span>{c.node_name ?? c.node_id}</span>
-                  {typeof score === 'number' && <span class="dim">{score.toFixed(2)}★</span>}
-                </span>
-              )
-            })
-          ) : (
-            <span class="dim">{routedName(route) ?? t('orbit.route.declined')}</span>
-          )}
-          <KV k={t('detail.trace.decision')} v={route.action} />
+        <TraceCell label={t('viz.step.pickDevice')} at={routeEv?.ts}>
+          <RouteComparison
+            candidates={route.candidates}
+            chosenId={routedId(route)}
+            action={route.action}
+          />
         </TraceCell>
       )}
 
@@ -317,18 +454,88 @@ export function TraceDetail({ model }: { model: TraceModel }) {
         <KV k={t('detail.trace.tier')} v={tierOf(exec)} />
         <KV k={t('detail.trace.access')} v={accessOf(exec)} />
         <KV k={t('detail.workdir')} v={exec?.workdir} mono />
-        <KV k={t('events.tag.promptBytes')} v={exec?.prompt_bytes === undefined ? '' : String(exec.prompt_bytes) + ' B'} mono />
-        <KV k={t('events.tag.loadedSkills')} v={exec?.loaded_skills?.map((s) => s.name).join(', ')} />
-        {/* The round is on the strip's own top line (`.tt-tail`), beside the
-            live status — repeating it down here put the same "轮次 1/5" twice
-            in one card, one under the other. */}
-        {supervision?.verdict_status && (
-          <span class="dim">
-            {t('detail.result.verdict', { verdict: supervision.verdict_status })}
+
+        {ctxPct !== null && (
+          <div class={`vc-ctx${ctxPct >= 80 ? ' is-high' : ''}`}>
+            <div class="vc-ctx-head">
+              <span>{t('viz.check.ctxTitle')}</span>
+              <span class="mono">{ctxPct}%</span>
+            </div>
+            <div
+              class="vc-ctx-track"
+              role="progressbar"
+              aria-valuenow={ctxPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div class="vc-ctx-fill" style={{ width: `${ctxPct}%` }} />
+            </div>
+          </div>
+        )}
+        {ctxCompacted && (
+          <span class="vc-compact-badge">
+            <Icon name="sparkles" size={10} />
+            {t('viz.check.ctxCompacted')}
           </span>
         )}
-        {supervision?.judge_summary && (
-          <span class="dim tt-judge">{supervision.judge_summary}</span>
+
+        {shieldOps.length > 0 && (
+          <div class="vc-shield" role="region" aria-label={t('viz.shield.title')}>
+            <div class="vc-shield-head">
+              <Icon name="shield" size={13} />
+              <span>{t('viz.shield.title')}</span>
+            </div>
+            <p class="vc-shield-hint">{t('viz.shield.hint')}</p>
+            <ul class="vc-shield-ops">
+              {shieldOps.map((item, idx) => {
+                const riskKey =
+                  item.risk === 'high'
+                    ? 'viz.shield.riskHigh'
+                    : item.risk === 'low'
+                      ? 'viz.shield.riskLow'
+                      : 'viz.shield.riskMedium'
+                return (
+                  <li key={`${item.op}-${idx}`} class="vc-shield-op">
+                    <span class={`vc-risk${item.risk === 'high' ? ' is-high' : ''}`}>{t(riskKey)}</span>
+                    <span class="mono">{item.target ? `${item.op}: ${item.target}` : item.op}</span>
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
+
+        {checkRounds.length > 0 && (
+          <div class="vc-rounds">
+            <span class="vc-rounds-title">{t('viz.check.title')}</span>
+            <div class="vc-round-list">
+              {checkRounds.map((r, idx) => (
+                <div key={`${r.round}-${idx}`} class={`vc-round-pill is-${r.status}`}>
+                  <div class="vc-round-head">
+                    <span>
+                      {r.budget
+                        ? t('viz.check.roundOf', { n: r.round, budget: r.budget })
+                        : t('viz.check.round', { n: r.round })}
+                    </span>
+                    <span>
+                      {t(
+                        r.status === 'running'
+                          ? 'viz.check.running'
+                          : r.status === 'passed'
+                            ? 'viz.check.passed'
+                            : r.status === 'review'
+                              ? 'viz.check.review'
+                              : r.status === 'failed'
+                                ? 'viz.check.failed'
+                                : 'viz.check.continue',
+                      )}
+                    </span>
+                  </div>
+                  {r.note && <span class="vc-round-note">{r.note}</span>}
+                </div>
+              ))}
+            </div>
+          </div>
         )}
       </TraceCell>
     </div>
@@ -506,6 +713,7 @@ interface ExecData {
 interface SupervisionData {
   round?: number
   budget?: number
+  verdict?: string
   verdict_status?: string
   judge_summary?: string
 }

@@ -33,6 +33,7 @@
 @import './views/system-metrics.css';
 @import './views/composer-attachments.css';
 @import './views/onboarding-wizard.css';
+@import './views/setup-flow.css';
 @import './views/task-activity.css';
 @import './views/task-artifacts.css';
 @import './views/team.css';

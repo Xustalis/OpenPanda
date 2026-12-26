@@ -920,7 +920,7 @@ func (m tuiModel) liveRegion() string {
 		}
 	}
 	if m.liveTask != nil {
-		parts = append(parts, m.liveTask.renderLive(m.th, m.loc, m.sp.View(), time.Now()))
+		parts = append(parts, m.liveTask.renderLiveWithContext(m.th, m.loc, m.sp.View(), time.Now(), m.animTick, m.sidebar.tasks, m.textWidth()))
 	}
 	return strings.Join(parts, "\n")
 }

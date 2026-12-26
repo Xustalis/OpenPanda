@@ -654,3 +654,17 @@ func (c *Core) annotateReputation(ctx context.Context, nodes []ledger.Node) {
 		}
 	}
 }
+
+// Apply the same authorization filter before scoring a peer for the initial
+// dispatch, a plan stage, a reroute, or a provider handoff.
+func (c *Core) eligibleExecutors(ctx context.Context, needs trust.Needs, specJSON string) []ledger.Node {
+	nodes := c.eligibleForSend(ctx, needs, c.onlineEmployees(ctx))
+	if roster := routingTaskSpec(specJSON).AllowAgents; len(roster) > 0 {
+		for i := range nodes {
+			if !scheduler.IsSelfRow(nodes[i].ID, c.nodeID) {
+				nodes[i] = handoffCandidate(nodes[i], roster)
+			}
+		}
+	}
+	return nodes
+}

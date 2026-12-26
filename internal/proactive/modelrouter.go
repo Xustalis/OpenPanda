@@ -26,6 +26,10 @@ var ErrSlotUnavailable = errors.New("proactive: autonomy slot is not available")
 // hit its daily token cap and must sleep rather than fall back to primary.
 var ErrPoolBudgetExhausted = errors.New("proactive: model pool daily budget exhausted")
 
+// MaxBackgroundDailyTokens is the hard ceiling for autonomous exploration in
+// the independent background lane. A configured pool may choose a lower cap.
+const MaxBackgroundDailyTokens int64 = 20_000
+
 // ModelRouter is the single way autonomous work calls a model. A purpose is
 // resolved to its slot, the slot to a model, and every call is gated by the
 // global pause, the slot's hours and its budget, then debited and recorded in
@@ -76,6 +80,24 @@ func NewModelRouter(db *sql.DB, cfg config.AutonomyConfig, models map[string]fun
 			slots.SetDailyLimit(poolBucket(slotName), pool.DailyLimitTokens)
 		}
 	}
+	// Exploration receives at most one fifth of the configured autonomous
+	// organize/work budget, with an absolute 20k ceiling. Foreground has its own
+	// uncapped priority lane and is never included in this calculation.
+	dailyAutonomy := shared.limits[BucketOrganize] + shared.limits[BucketWork]
+	backgroundLimit := dailyAutonomy / 5
+	if backgroundLimit > MaxBackgroundDailyTokens {
+		backgroundLimit = MaxBackgroundDailyTokens
+	}
+	if p, ok := cfg.ModelPools["background"]; ok && p.DailyLimitTokens > 0 && p.DailyLimitTokens < backgroundLimit {
+		backgroundLimit = p.DailyLimitTokens
+	}
+	for _, slot := range cfg.Slots {
+		if config.SlotForPurpose(slot.Purpose) == "background" && slot.Pool != nil &&
+			slot.Pool.DailyLimitTokens > 0 && slot.Pool.DailyLimitTokens < backgroundLimit {
+			backgroundLimit = slot.Pool.DailyLimitTokens
+		}
+	}
+	slots.SetDailyLimit(poolBucket("background"), backgroundLimit)
 	return &ModelRouter{
 		cfg: cfg, models: models, fallback: fallback, now: now,
 		budgets: shared, slotBudgets: slots, loop: NewLoopStore(db), ledger: security.NewEgressLedger(db),
@@ -247,6 +269,9 @@ func (r *ModelRouter) resolveFromPoolOrModel(slotName string, slot config.Autono
 	if pool != nil {
 		if len(pool.Members) > 0 {
 			available := r.availableModelNames()
+			if slotName == "background" {
+				available = slices.DeleteFunc(slices.Clone(available), func(name string) bool { return strings.EqualFold(strings.TrimSpace(name), "primary") })
+			}
 			var reqCaps []string
 			if slotName == "multimodal" {
 				reqCaps = []string{"vision"}
@@ -281,7 +306,7 @@ func (r *ModelRouter) resolveFromPoolOrModel(slotName string, slot config.Autono
 			return nil
 		}
 	}
-	return r.resolveModel(slot)
+	return r.resolveModel(slotName, slot)
 }
 
 // quotaWeightsForPool computes relative weights inversely proportional to today's
@@ -381,8 +406,15 @@ func egressSourceKind(ctx context.Context) string {
 	return "autonomous"
 }
 
-func (r *ModelRouter) resolveModel(slot config.AutonomySlot) memory.PromptCompleter {
+func (r *ModelRouter) resolveModel(slotName string, slot config.AutonomySlot) memory.PromptCompleter {
 	name := strings.TrimSpace(slot.Model)
+	// Background purposes use the independent exploration pool. An empty model
+	// used to silently select the primary completer, which made this cheap
+	// autonomous lane capable of consuming foreground capacity and credentials.
+	// Require an explicit non-primary model for every background purpose.
+	if slotName == "background" && (name == "" || strings.EqualFold(name, "primary") || r.models[name] == nil) {
+		return nil
+	}
 	if name != "" && name != "primary" {
 		if factory, ok := r.models[name]; ok && factory != nil {
 			return factory()
@@ -398,7 +430,16 @@ func (r *ModelRouter) canSpend(ctx context.Context, slotName string, slot config
 	if slotName == "primary" && strings.TrimSpace(slot.Purpose) == "" {
 		return nil
 	}
-	if pool != nil && pool.DailyLimitTokens > 0 {
+	if slotName == "background" {
+		// BudgetManager uses zero for unlimited. A rounded-down daily
+		// share of zero must instead disable this lane entirely.
+		if r.slotBudgets.limits[poolBucket("background")] <= 0 {
+			return ErrPoolBudgetExhausted
+		}
+		if err := r.slotBudgets.CanSpend(ctx, poolBucket("background"), tokens); err != nil {
+			return fmt.Errorf("%w: background: %v", ErrPoolBudgetExhausted, err)
+		}
+	} else if pool != nil && pool.DailyLimitTokens > 0 {
 		if err := r.slotBudgets.CanSpend(ctx, poolBucket(slotName), tokens); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrPoolBudgetExhausted, slotName, err)
 		}
@@ -445,7 +486,9 @@ func (r *ModelRouter) Complete(ctx context.Context, purpose string, sys, user st
 		if slot.DailyLimitTokens > 0 {
 			charges = append(charges, charge{r.slotBudgets, slotBucket(slot)})
 		}
-		if pool != nil && pool.DailyLimitTokens > 0 {
+		if slotName == "background" {
+			charges = append(charges, charge{r.slotBudgets, poolBucket("background")})
+		} else if pool != nil && pool.DailyLimitTokens > 0 {
 			charges = append(charges, charge{r.slotBudgets, poolBucket(slotName)})
 		}
 	}

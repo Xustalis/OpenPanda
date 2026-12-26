@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -208,5 +209,55 @@ func TestParseClarifyLine(t *testing.T) {
 				t.Fatalf("parseClarifyLine(%q) selected = %v, want %v", tc.line, got.Selected, tc.selected)
 			}
 		}
+	}
+}
+
+func TestTUIClarifyParkedMultiSelectAndEmptyOptionsNoPanic(t *testing.T) {
+	m := newTestTUI(t)
+	spec := entry.ClarifySpec{
+		Questions: []entry.ClarifyQuestion{
+			{ID: "q1", Question: "Pick many", MultiSelect: true, Options: []entry.ClarifyOption{{Label: "A"}, {Label: "B"}}},
+		},
+	}
+	next, _ := m.commit(&askengine.Result{Kind: "task", TaskID: "t-1", Question: "Pick many", QuestionSpec: &spec})
+	nm := next.(tuiModel)
+	nm = step(nm, keyRune('1'))
+	nm = step(nm, keyRune(' '))
+	if !nm.pendingQuestion.picked["A"] {
+		// toggled on by '1' then off by ' ', so should be false without panic.
+		if nm.pendingQuestion.picked == nil {
+			t.Fatal("picked map stayed nil")
+		}
+	}
+	// Empty options Enter/Space must not panic.
+	emptySpec := entry.ClarifySpec{
+		Questions: []entry.ClarifyQuestion{{ID: "q0", Question: "Empty"}},
+	}
+	nm.pendingQuestion = newClarifyPrompt(emptySpec, nil)
+	nm.mode = modeClarifying
+	nm = step(nm, tea.KeyMsg{Type: tea.KeyEnter})
+	nm = step(nm, keyRune(' '))
+}
+
+func TestTUIResumedErrorClearsPendingAndSideUsageIgnored(t *testing.T) {
+	m := newTestTUI(t)
+	s, _, _ := newAskStream()
+	m.stream = s
+	m.mode = modeAsking
+	m.pending = &askengine.Result{TaskID: "t-p"}
+	m.pendingWorkDir = "/tmp/w"
+	next, _ := m.onResumed(resumedMsg{stream: s, err: errors.New("boom")})
+	nm := next.(tuiModel)
+	if nm.pending != nil || nm.pendingWorkDir != "" || nm.mode != modeIdle {
+		t.Fatalf("resumed error left stale state: pending=%v dir=%q mode=%v", nm.pending, nm.pendingWorkDir, nm.mode)
+	}
+
+	// Side-channel ProgressUsage must not clear m.side.status.
+	ss, _, _ := newAskStream()
+	nm.side = &sideState{stream: ss, status: "running tool"}
+	next, _ = nm.Update(progressMsg{stream: ss, progress: askengine.Progress{Kind: askengine.ProgressUsage}})
+	nm = next.(tuiModel)
+	if nm.side.status != "running tool" {
+		t.Fatalf("ProgressUsage clobbered side status: %q", nm.side.status)
 	}
 }

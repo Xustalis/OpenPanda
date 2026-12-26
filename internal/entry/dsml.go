@@ -60,7 +60,7 @@ func StripDSMLToolCalls(text string) string {
 	// invoke (or a different pipe variant) still strips everything markup-side.
 	end := -1
 	for _, m := range dsmlCloseMarkers {
-		for _, tag := range []string{m + "tool_calls>", m + "invoke>", m + "parameter>"} {
+		for _, tag := range []string{m + "tool_calls>", m + "calls>", m + "invoke>", m + "parameter>"} {
 			if i := strings.LastIndex(text, tag); i >= 0 && i+len(tag) > end {
 				end = i + len(tag)
 			}
@@ -197,7 +197,7 @@ func dsmlParamValue(attrs, raw string) any {
 	var parsed any
 	if err := json.Unmarshal([]byte(v), &parsed); err == nil {
 		switch parsed.(type) {
-		case float64, bool:
+		case float64, bool, []any, map[string]any:
 			return parsed
 		}
 	}

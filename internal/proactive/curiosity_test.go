@@ -12,8 +12,45 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/intake"
 	"github.com/Xustalis/OpenPanda/internal/memory"
+	"github.com/Xustalis/OpenPanda/internal/security"
 	"github.com/Xustalis/OpenPanda/internal/testdb"
 )
+
+func TestForegroundPreemptsCuriosity(t *testing.T) {
+	parent := context.Background()
+	ctx, release, started := BeginCuriosity(parent)
+	if !started {
+		t.Fatal("first curiosity run should acquire the shared slot")
+	}
+	defer release()
+	if _, _, second := BeginCuriosity(parent); second {
+		t.Fatal("concurrent curiosity run should be rejected")
+	}
+	finish := BeginForeground()
+	defer finish()
+	other := BeginForeground()
+	defer other()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("foreground preemption did not cancel active curiosity context")
+	}
+	if _, _, restarted := BeginCuriosity(parent); restarted {
+		t.Fatal("cancelled curiosity should retain slot until its run releases")
+	}
+	release()
+	finish()
+	if _, stop, ok := BeginCuriosity(parent); ok {
+		stop()
+		t.Fatal("second foreground request is still active")
+	}
+	other()
+	if _, nextRelease, restarted := BeginCuriosity(parent); !restarted {
+		t.Fatal("curiosity slot did not reopen after cancelled run exited")
+	} else {
+		nextRelease()
+	}
+}
 
 func TestCuriosityKeepsTwoToThreeThreads(t *testing.T) {
 	db := testdb.Open(t)
@@ -90,6 +127,30 @@ func TestCuriosityRefusesToInventNotes(t *testing.T) {
 		if strings.TrimSpace(th.Notes) != "" {
 			t.Fatalf("thread %q got invented notes: %q", th.Topic, th.Notes)
 		}
+	}
+}
+
+func TestSeedTopicsFromMemoryExcludesPrivateEntries(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	store := memory.NewLongTermStore(db)
+	for _, entry := range []memory.Entry{
+		{Subject: "user", AttrKey: "internal-topic", Category: "interest", Content: "confidential project", Visibility: memory.VisibilityPersonalCircle, Status: memory.EntryStatusActive},
+		{Subject: "user", Category: "interest", AttrKey: "private-topic", Content: "private topic: medical treatment details", Visibility: memory.VisibilityPrivate, Status: memory.EntryStatusActive},
+		{Subject: "user", AttrKey: "public-topic", Category: "interest", Content: "public interest in distributed systems", Visibility: memory.VisibilityShared, Status: memory.EntryStatusActive},
+	} {
+		if _, err := store.UpsertEntry(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := NewInnerMindRunner(db, InnerMindRunnerConfig{})
+	topics := r.seedTopicsFromMemory(ctx, nil, map[string]string{})
+	joined := strings.Join(topics, "\n")
+	if strings.Contains(joined, "confidential project") || strings.Contains(joined, "medical treatment") {
+		t.Fatalf("private memory seeded curiosity topics: %v", topics)
+	}
+	if !strings.Contains(joined, "distributed systems") {
+		t.Fatalf("public user interest was not available for topic seeding: %v", topics)
 	}
 }
 
@@ -179,5 +240,159 @@ func TestCuriosityRejectsEchoAndGenericStopwordsAndRotatesStale(t *testing.T) {
 	active, _ := cs.ListActive(ctx)
 	if len(active) != 0 {
 		t.Fatalf("expected 0 active threads after rotation, got %d", len(active))
+	}
+}
+
+type countingEmbedder struct {
+	calls int
+	seen  []string
+}
+
+func (e *countingEmbedder) EmbedInt8(_ context.Context, text string) ([]byte, error) {
+	e.calls++
+	e.seen = append(e.seen, text)
+	return []byte{10, 20, 30, 40}, nil
+}
+
+func (e *countingEmbedder) ModelTag() string { return "test-embed-v1" }
+
+func TestCuriosityEmbedderPrivacyAndBatching(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	emb := &countingEmbedder{}
+	cs := NewCuriosityStore(db).WithEmbedder(emb)
+
+	// S1 PII must never reach the embedder even when an embedder is configured.
+	s1Entry := memory.Entry{Content: "contact me at secret@example.com about sqlite wal sync", Visibility: memory.VisibilityPersonalCircle}
+	_ = cs.CollisionScore(ctx, "article on sqlite wal sync improvements", s1Entry)
+	if emb.calls != 0 {
+		t.Fatalf("S1 PII entry triggered %d embedder calls (%v), want 0", emb.calls, emb.seen)
+	}
+
+	// Private entry must never reach the embedder either.
+	privEntry := memory.Entry{Content: "investigating sqlite wal lock contention", Visibility: memory.VisibilityPrivate}
+	_ = cs.CollisionScore(ctx, "article on sqlite wal lock fixes", privEntry)
+	if emb.calls != 0 {
+		t.Fatalf("private entry triggered %d embedder calls, want 0", emb.calls)
+	}
+
+	// InnerMindRunner.pickCuriosityCollision must embed each thread note at most once
+	// and never call EmbedInt8 per (thread x entry) pair.
+	if err := cs.Seed(ctx, []string{"alpha topic", "beta topic"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.ExecContext(ctx, `UPDATE curiosity_threads SET notes = 'Evidence (unverified snippet): fresh note about distributed consensus' WHERE topic = 'alpha topic'`)
+	_, _ = db.ExecContext(ctx, `UPDATE curiosity_threads SET notes = 'Evidence (unverified snippet): fresh note about memory consolidation' WHERE topic = 'beta topic'`)
+	store := memory.NewLongTermStore(db)
+	for i := 0; i < 5; i++ {
+		if _, err := store.UpsertEntry(ctx, memory.Entry{
+			Subject: "user", Category: "interest", Visibility: memory.VisibilityShared, AttrKey: "k" + strings.Repeat("a", i+1), Content: "user entry about distributed systems", Status: memory.EntryStatusActive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := NewInnerMindRunner(db, InnerMindRunnerConfig{Embedder: emb})
+	_ = runner.pickCuriosityCollision(ctx, map[string]bool{})
+	if emb.calls != 2 {
+		t.Fatalf("expected O(T)=2 embed calls for 2 threads x 5 entries, got %d", emb.calls)
+	}
+}
+
+func TestCuriosityRevokedInterestAndRepeatedHypotheses(t *testing.T) {
+	ctx := t.Context()
+	db := testdb.Open(t)
+	m := memory.NewLongTermStore(db)
+	e, err := m.UpsertEntry(ctx, memory.Entry{Subject: "user", Category: "interest", AttrKey: "birds", Content: "migrating birds", Visibility: memory.VisibilityShared, Status: memory.EntryStatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	cs := NewCuriosityStore(db).WithReadOnlyFetcher(func(context.Context, string) (string, int64, error) {
+		calls++
+		return observationLabel + "migrating birds and magnetic fields\nHypothesis: " + strings.Repeat("?", calls), 10, nil
+	})
+	if err := cs.seed(ctx, []string{e.Content}, map[string]string{e.Content: e.EntryID}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := cs.Roam(ctx, 200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	th, err := cs.ListActive(ctx)
+	if err != nil || len(th) != 1 || strings.Count(th[0].Notes, "Hypothesis:") != 1 || lastObservation(th[0].Notes) != "migrating birds and magnetic fields" {
+		t.Fatalf("unexpected notes: %+v, %v", th, err)
+	}
+	if err := m.SetVisibility(ctx, e.EntryID, memory.VisibilityPrivate); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := cs.updateTopicVisit(ctx, th[0], "stale", time.Now().Unix()); err != nil || updated {
+		t.Fatalf("stale write after revocation: updated=%v, err=%v", updated, err)
+	}
+	if got, err := cs.ListActive(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("revoked interest visible before next sweep: %+v, %v", got, err)
+	}
+	if _, err := cs.Roam(ctx, 200); err != nil {
+		t.Fatal(err)
+	}
+	th, err = cs.ListActive(ctx)
+	if err != nil || len(th) != 0 || calls != 2 {
+		t.Fatalf("revoked interest still active: %v calls=%d err=%v", th, calls, err)
+	}
+}
+
+func TestRoamDueAndExplorationSnapshot(t *testing.T) {
+	ctx, db := t.Context(), testdb.Open(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	cs := NewCuriosityStore(db)
+	cs.now = func() time.Time { return now }
+	var calls []string
+	cs.WithReadOnlyFetcher(func(_ context.Context, topic string) (string, int64, error) {
+		calls = append(calls, topic)
+		return observationLabel + "Field report on " + topic + "\nHypothesis: Needs more evidence", 0, nil
+	})
+	if err := cs.Seed(ctx, []string{"migration"}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := cs.Roam(ctx, 100); err != nil || rep.VisitedThreads != 1 {
+		t.Fatalf("initial observation: %+v %v", rep, err)
+	}
+	now = now.Add(time.Hour)
+	if err := cs.Seed(ctx, []string{"urban heat"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := cs.RoamDue(ctx, 100, 4*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(3 * time.Hour)
+	if _, err := cs.RoamDue(ctx, 100, 4*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, ","); got != "migration,urban heat,migration" {
+		t.Fatal(got)
+	}
+	cfg := config.AutonomyConfig{Tempo: config.TempoBalanced}
+	r := NewInnerMindRunner(db, InnerMindRunnerConfig{ResolveAutonomy: func() config.AutonomyConfig { return cfg }})
+	r.now = cs.now
+	if err := NewBudgetManager(db).WithNow(cs.now).Consume(ctx, poolBucket("background"), 321); err != nil {
+		t.Fatal(err)
+	}
+	snap := r.explorationSnapshot(ctx, NewTempoGate(cfg), false)
+	if snap == nil || !snap.Allowed || len(snap.Topics) != 2 || snap.Topics[0].Hypothesis != "Needs more evidence" || snap.Topics[0].Observation != "Field report on migration" || snap.Background == nil || snap.Background.Used != 321 || snap.Background.Limit > 20000 {
+		t.Fatalf("bad snapshot %+v", snap)
+	}
+	if fragments := cs.ObservationFragments(ctx); len(fragments) != 2 || strings.Contains(strings.Join(fragments, ""), "Needs more evidence") {
+		t.Fatalf("hypothesis reused: %v", fragments)
+	}
+	if err := security.NewEgressPolicy(db, nil).SetPause(ctx, security.ScopeSource, "curiosity", true, "private"); err != nil {
+		t.Fatal(err)
+	}
+	if len(cs.ObservationFragments(ctx)) != 0 {
+		t.Fatal("paused topic in collider")
+	}
+	if snap := r.explorationSnapshot(ctx, NewTempoGate(cfg), false); snap.Allowed || !snap.SourcePaused || len(snap.Topics) != 0 {
+		t.Fatalf("paused snapshot %+v", snap)
 	}
 }

@@ -36,19 +36,20 @@ type ProactiveMaterial struct {
 // ProactiveDiagnostics answers "why hasn't Panda talked to me?" with the same
 // gates RunOnce applies, without side effects.
 type ProactiveDiagnostics struct {
-	Paused            bool              `json:"paused"`
-	Tempo             string            `json:"tempo"`
-	CanSpeak          bool              `json:"can_speak"`
-	Reasons           []SilenceReason   `json:"reasons"`
-	Material          ProactiveMaterial `json:"material"`
-	RelationshipStage string            `json:"relationship_stage"`
-	RelationshipTurns int               `json:"relationship_turns"`
-	Rhythm            RhythmState       `json:"rhythm"`
-	QuietStartHour    int               `json:"quiet_start_hour"`
-	QuietEndHour      int               `json:"quiet_end_hour"`
-	LastProactiveAt   int64             `json:"last_proactive_at,omitempty"`
-	HasCuriosityTopic bool              `json:"has_curiosity_topic"`
-	CuriosityAllowed  bool              `json:"curiosity_allowed"`
+	Exploration       *ExplorationSnapshot `json:"exploration,omitempty"`
+	Paused            bool                 `json:"paused"`
+	Tempo             string               `json:"tempo"`
+	CanSpeak          bool                 `json:"can_speak"`
+	Reasons           []SilenceReason      `json:"reasons"`
+	Material          ProactiveMaterial    `json:"material"`
+	RelationshipStage string               `json:"relationship_stage"`
+	RelationshipTurns int                  `json:"relationship_turns"`
+	Rhythm            RhythmState          `json:"rhythm"`
+	QuietStartHour    int                  `json:"quiet_start_hour"`
+	QuietEndHour      int                  `json:"quiet_end_hour"`
+	LastProactiveAt   int64                `json:"last_proactive_at,omitempty"`
+	HasCuriosityTopic bool                 `json:"has_curiosity_topic"`
+	CuriosityAllowed  bool                 `json:"curiosity_allowed"`
 }
 
 // dailyContactBudget resolves the daily outreach cap from the runner config,
@@ -220,14 +221,22 @@ func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 		out.Material.PendingCards = len(r.listAnnounceableCards(ctx, seen, now))
 	}
 
-	if threads, terr := NewCuriosityStore(r.db).ListActive(ctx); terr == nil && len(threads) > 0 {
-		out.HasCuriosityTopic = true
+	out.Exploration = r.explorationSnapshot(ctx, gate, out.Paused)
+	if out.Exploration != nil {
+		out.HasCuriosityTopic = len(out.Exploration.Topics) > 0
 	}
 	out.CuriosityAllowed = gate.Allow("curiosity") &&
 		innerlife.StageAllows(rel, innerlife.InitiativeCuriosityShare) &&
 		loop.KindAllowed(ctx, "curiosity") &&
 		r.sourceAllowed(ctx, "curiosity")
-	out.Material.CuriosityReady = out.CuriosityAllowed && out.HasCuriosityTopic
+	if out.CuriosityAllowed && out.Exploration != nil {
+		for _, th := range out.Exploration.Topics {
+			if th.Observation != "" {
+				out.Material.CuriosityReady = true
+				break
+			}
+		}
+	}
 
 	cand := r.pickCandidate(ctx, gate, rel, sit, notes, seen, sess, now)
 	if cand != nil && cand.sourceKind != "" && !r.sourceAllowed(ctx, cand.sourceKind) {
@@ -254,6 +263,65 @@ func (r *InnerMindRunner) Diagnose(ctx context.Context) ProactiveDiagnostics {
 			out.CanSpeak = false
 			break
 		}
+	}
+	return out
+}
+
+// ExplorationSnapshot separates permission to explore from permission to
+// contact the user. A configured schedule is not proof a worker is running.
+type ExplorationSnapshot struct {
+	Allowed      bool               `json:"allowed"`
+	SourcePaused bool               `json:"source_paused"`
+	Topics       []ExplorationTopic `json:"topics"`
+	Background   *ExplorationBudget `json:"background,omitempty"`
+}
+
+type ExplorationBudget struct {
+	Used  int64 `json:"used"`
+	Limit int64 `json:"limit"`
+}
+
+type ExplorationTopic struct {
+	Topic       string `json:"topic"`
+	Interest    bool   `json:"interest"`
+	Visited     int64  `json:"visited,omitempty"`
+	Observation string `json:"observation,omitempty"`
+	Hypothesis  string `json:"hypothesis,omitempty"`
+}
+
+func (r *InnerMindRunner) explorationSnapshot(ctx context.Context, gate *TempoGate, paused bool) *ExplorationSnapshot {
+	out := &ExplorationSnapshot{Topics: []ExplorationTopic{}, SourcePaused: !r.sourceAllowed(ctx, "curiosity")}
+	out.Allowed = !paused && !out.SourcePaused && gate.Allow("curiosity") && NewLoopStore(r.db).KindAllowed(ctx, "curiosity")
+	router := NewModelRouter(r.db, r.currentAutonomy(), nil, nil, r.now)
+	if st, err := router.slotBudgets.Status(ctx, poolBucket("background")); err == nil {
+		out.Background = &ExplorationBudget{Used: st.UsedTodayTokens, Limit: st.DailyLimitTokens}
+	}
+	if out.SourcePaused {
+		return out
+	}
+	threads, err := NewCuriosityStore(r.db).ListActive(ctx)
+	if err != nil {
+		return nil
+	}
+	for _, th := range threads {
+		if len(out.Topics) >= CuriosityMaxThreads {
+			break
+		}
+		if security.ClassifySensitivity(th.Topic) != security.SensitivityS2 {
+			continue
+		}
+		t := ExplorationTopic{Topic: th.Topic, Interest: th.SourceEntryID != ""}
+		if !th.LastVisitedAt.IsZero() {
+			t.Visited = th.LastVisitedAt.Unix()
+		}
+		obs, hypothesis := latestEvidence(th.Notes)
+		if obs != "" && security.ClassifySensitivity(obs) == security.SensitivityS2 {
+			t.Observation = truncateUTF8(obs, 640)
+			if security.ClassifySensitivity(hypothesis) == security.SensitivityS2 {
+				t.Hypothesis = truncateUTF8(hypothesis, 280)
+			}
+		}
+		out.Topics = append(out.Topics, t)
 	}
 	return out
 }

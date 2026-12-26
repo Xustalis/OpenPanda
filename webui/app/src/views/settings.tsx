@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { confirmDialog } from '../components/confirm'
 import type { ComponentChildren } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
@@ -1039,6 +1040,21 @@ function AgentsSection({ ctrl }: { ctrl: ExecutionController }) {
     }
   }
 
+  async function install(a: AgentInfo) {
+    const name = a.display_name || a.name
+    if (testing || !(await confirmDialog({ title: t('team.installTitle', { name }), message: t('team.installConfirm', { name }), confirmLabel: t('team.install'), danger: false }))) return
+    setTesting(a.name)
+    try {
+      const result = await api.installAgent(a.name)
+      if (!result.installed) throw new Error(result.error || t('team.installFailed'))
+      await refresh()
+      setResults(old => ({ ...old, [a.name]: result }))
+      toast(result.ready ? t('team.ready', { name }) : t('team.needsAuth', { name, detail: result.readiness || result.error || t('team.installed') }))
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('team.installFailed'), 'error')
+    } finally { setTesting('') }
+  }
+
   async function test(name: string) {
     if (testing) return
     setTesting(name)
@@ -1132,7 +1148,7 @@ function AgentsSection({ ctrl }: { ctrl: ExecutionController }) {
               ? 'testing'
               : !r
                 ? 'idle'
-                : r.ok
+                : r.ok && r.ready !== false
                   ? 'ok'
                   : 'bad'
           const label =
@@ -1153,7 +1169,7 @@ function AgentsSection({ ctrl }: { ctrl: ExecutionController }) {
                 ? r.version
                 : ''
               : state === 'bad'
-                ? (r?.error ?? '')
+                ? (r?.error || r?.readiness || '')
                 : ''
           return (
             <li key={a.name} class={`agent-row ${state}`}>
@@ -1197,6 +1213,10 @@ function AgentsSection({ ctrl }: { ctrl: ExecutionController }) {
                   >
                     <Icon name="activity" />
                     {t('settings.agentTest')}
+                  </button>
+                ) : a.install_hint?.startsWith('npm install -g ') ? (
+                  <button class="btn small agent-test" type="button" disabled={!!testing} onClick={() => void install(a)}>
+                    {testing === a.name ? t('common.loading') : t('team.install')}
                   </button>
                 ) : (
                   a.install_url && (

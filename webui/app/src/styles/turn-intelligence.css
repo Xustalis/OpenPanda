@@ -221,8 +221,8 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
-  margin-top: 10px;
-  max-width: 560px;
+  margin-top: 4px;
+  max-width: 500px;
 }
 
 .qp-pulse-chip {
@@ -257,14 +257,6 @@ button.qp-pulse-chip:hover {
 .qp-pulse-chip.is-mood {
   cursor: default;
   background: var(--bg-chrome);
-}
-
-.qp-quick-bar {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
 }
 
 .qp-weekly-notice {

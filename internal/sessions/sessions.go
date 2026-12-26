@@ -104,6 +104,12 @@ type Turn struct {
 	// SourceName carries peer attribution (e.g. "阿墨") when a proactive turn
 	// relays a note or observation heard from another Panda in the peer circle.
 	SourceName string `json:"source_name,omitempty"`
+	// Urgency, Category, SuggestedReplies and SnoozedUntil enrich proactive
+	// partner turns without requiring a schema migration (stored in session JSON).
+	Urgency          string   `json:"urgency,omitempty"`           // "quiet" | "gentle" | "urgent"
+	Category         string   `json:"category,omitempty"`          // "calendar" | "commitment" | "mail" | "draft" | "briefing" | "review" | "checkin" | "curiosity" | "peer_note" | "test"
+	SuggestedReplies []string `json:"suggested_replies,omitempty"` // contextual reply options
+	SnoozedUntil     int64    `json:"snoozed_until,omitempty"`     // unix seconds while gently snoozed
 	// Code carries the machine reason of an "error"-kind turn (e.g.
 	// "model_config"), so a reloaded transcript can still offer the matching
 	// fix-it affordance the live stream's error event carried.
@@ -715,6 +721,28 @@ func (s *Store) MarkRead(_ context.Context, id, turnID string) error {
 
 func isInitiative(t Turn) bool {
 	return t.Role == "assistant" && (strings.HasPrefix(t.IdempotencyKey, "proactive:") || t.IdempotencyKey == "partner:icebreaker")
+}
+
+// SnoozeProactiveTurn postpones a single proactive turn until unix timestamp
+// `until` (or clears the snooze when until <= 0) without changing unread counts.
+func (s *Store) SnoozeProactiveTurn(id, turnKey string, until int64) (*Session, error) {
+	key := strings.TrimSpace(turnKey)
+	if key == "" {
+		return nil, errors.New("sessions: turn_key is required")
+	}
+	return s.Update(id, func(sess *Session) error {
+		for i := range sess.Turns {
+			if sess.Turns[i].IdempotencyKey == key && isInitiative(sess.Turns[i]) {
+				if until <= 0 {
+					sess.Turns[i].SnoozedUntil = 0
+				} else {
+					sess.Turns[i].SnoozedUntil = until
+				}
+				return nil
+			}
+		}
+		return errors.New("sessions: proactive turn not found")
+	})
 }
 
 // MarkKeysRead advances through the last matching initiative. Repeated or
