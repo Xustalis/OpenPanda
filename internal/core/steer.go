@@ -25,6 +25,7 @@ package core
 // Both modes refuse terminal tasks.
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -155,6 +156,9 @@ func (s *TaskStore) PostUserNote(ctx context.Context, taskID, text string, attac
 		t, err := s.scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE task_id=?`, taskID))
 		if err != nil {
 			return err
+		}
+		if expected, ok := ctx.Value(handoffAttemptKey{}).(string); ok && (expected == "" || t.AttemptID != expected || t.State != StateRunning) {
+			return ErrConflict
 		}
 		if terminalState(t.State) {
 			return fmt.Errorf("task %s is %s — messages reach running or queued work only", taskID, t.State)
@@ -463,16 +467,18 @@ func (c *Core) takeRoundSteer(ctx context.Context, taskID string, seen msgSeen) 
 // that window must still find the note, especially a plan adjustment, whose
 // pending test is consumed_at==0.
 func (c *Core) peekRoundSteer(ctx context.Context, taskID string, seen msgSeen) *steerNote {
-	if notes := c.refreshRoundSteers(ctx, taskID, seen, nil); len(notes) > 0 {
+	if notes := c.refreshRoundSteers(ctx, taskID, seen, nil, false); len(notes) > 0 {
 		return notes[0]
 	}
 	return nil
 }
 
 // refreshRoundSteers keeps the still-current directives from aborted attempts
-// and prepends the next unseen directive. An edit or deletion can invalidate
+// and reads one board snapshot. Only execution takes the whole batch.
+// A single-note peek must not advance the cursor past the returned note.
+// An edit or deletion can invalidate
 // a snapshot while it is waiting for the adapter's delivery receipt.
-func (c *Core) refreshRoundSteers(ctx context.Context, taskID string, seen msgSeen, pending []*steerNote) []*steerNote {
+func (c *Core) refreshRoundSteers(ctx context.Context, taskID string, seen msgSeen, pending []*steerNote, batch bool) []*steerNote {
 	if c == nil || c.store == nil {
 		return pending
 	}
@@ -498,14 +504,27 @@ func (c *Core) refreshRoundSteers(ctx context.Context, taskID string, seen msgSe
 			}
 		}
 	}
+	var fresh []*steerNote
 	for _, m := range msgs {
 		if pendingRoundSteer(m, taskID, seen) {
 			next := newSteerNote(m)
 			seen[next.slot] = next.msg.SenderSeq
-			return slices.Insert(pending, 0, next)
+			fresh = append(fresh, next)
+			if !batch {
+				break
+			}
 		}
 	}
-	return pending
+	// Same-second user:10 sorts before user:9 on the board. Use numeric
+	// sequence order for simultaneous directives and keep corrections first.
+	notes := append(fresh, pending...)
+	slices.SortStableFunc(notes, func(a, b *steerNote) int {
+		if a.msg.SentAt != b.msg.SentAt {
+			return cmp.Compare(b.msg.SentAt, a.msg.SentAt)
+		}
+		return cmp.Compare(b.msg.SenderSeq, a.msg.SenderSeq)
+	})
+	return notes
 }
 
 func newSteerNote(m TaskMessage) *steerNote {

@@ -743,3 +743,46 @@ func TestGatewayPanicRecoveryOutboundRedactionAndApprovalDedup(t *testing.T) {
 		t.Fatalf("expected panicked driver marked disconnected: %+v", gw.Statuses())
 	}
 }
+
+func TestGatewayBroadcastProactiveDedupAndPlatformFilter(t *testing.T) {
+	db := testdb.Open(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	for _, plat := range []string{PlatformFeishu, PlatformTelegram} {
+		code, err := store.CreatePairingCode(ctx, plat, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ConsumePairingCode(ctx, code.Code, plat, "u1", "chat-"+plat, "Owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := NewGateway(store, nil, nil)
+	feishu := &fakeDriver{name: PlatformFeishu}
+	tg := &fakeDriver{name: PlatformTelegram}
+	gw.Register(feishu)
+	gw.Register(tg)
+
+	notice := ProactiveNotice{
+		Key:         "briefing:2026-12-26",
+		Body:        "早安，记得带上 key=sk-1234567890abcdefghijklmnop",
+		Category:    "briefing",
+		Urgency:     "gentle",
+		PartnerName: "Panda",
+	}
+	sent := gw.BroadcastProactive(ctx, notice, []string{PlatformFeishu})
+	if sent != 1 || len(feishu.cards) != 1 || len(tg.cards) != 0 {
+		t.Fatalf("platform filter failed: sent=%d feishu=%d tg=%d", sent, len(feishu.cards), len(tg.cards))
+	}
+	if strings.Contains(feishu.cards[0].BodyMD, "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("proactive broadcast leaked secret: %+v", feishu.cards[0])
+	}
+	// Duplicate key must not resend on the same platform.
+	if dup := gw.BroadcastProactive(ctx, notice, []string{PlatformFeishu}); dup != 0 {
+		t.Fatalf("duplicate proactive broadcast sent %d times, want 0", dup)
+	}
+	// All-platform broadcast delivers to telegram only (feishu already claimed).
+	if rest := gw.BroadcastProactive(ctx, notice, nil); rest != 1 || len(tg.cards) != 1 {
+		t.Fatalf("remaining platform broadcast failed: rest=%d tg=%d", rest, len(tg.cards))
+	}
+}

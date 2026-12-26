@@ -333,6 +333,56 @@ func TestUnpackRefusesWriteThroughExistingSymlink(t *testing.T) {
 	}
 }
 
+func TestUnpackBlocksSymlinkChainsAndSkipBypass(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	// 1. Symlink chain escape: a/b/up -> ../.. then a/b/up/escape -> ../outside
+	dst := filepath.Join(t.TempDir(), "dst1")
+	raw := buildTarGz(t,
+		hostileEntry{hdr: tar.Header{Name: "a/b/up", Linkname: "../..", Typeflag: tar.TypeSymlink}},
+		hostileEntry{hdr: tar.Header{Name: "a/b/up/escape", Linkname: "../outside", Typeflag: tar.TypeSymlink}},
+	)
+	if _, err := Unpack(bytes.NewReader(raw), dst); err == nil {
+		t.Fatal("unpack allowed symlink-chain escape")
+	}
+
+	// 2. Lexical Clean trap: a/l1 -> .. then a/l2 -> l1/..
+	dst2 := filepath.Join(t.TempDir(), "dst2")
+	raw2 := buildTarGz(t,
+		hostileEntry{hdr: tar.Header{Name: "a/l1", Linkname: "..", Typeflag: tar.TypeSymlink}},
+		hostileEntry{hdr: tar.Header{Name: "a/l2", Linkname: "l1/..", Typeflag: tar.TypeSymlink}},
+	)
+	if _, err := Unpack(bytes.NewReader(raw2), dst2); err == nil {
+		t.Fatal("unpack allowed l1/.. symlink escape")
+	}
+
+	// 3. ExtractExcept skip-list bypass via alias -> .git and case variant .GIT/hooks/pre-commit
+	dst3 := filepath.Join(t.TempDir(), "dst3")
+	if err := os.MkdirAll(filepath.Join(dst3, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw3 := buildTarGz(t,
+		hostileEntry{hdr: tar.Header{Name: "alias", Linkname: ".git", Typeflag: tar.TypeSymlink}},
+		hostileEntry{hdr: tar.Header{Name: "alias/hooks/pre-commit", Typeflag: tar.TypeReg}, body: "#!/bin/sh\n"},
+		hostileEntry{hdr: tar.Header{Name: ".GIT/hooks/post-commit", Typeflag: tar.TypeReg}, body: "#!/bin/sh\n"},
+		hostileEntry{hdr: tar.Header{Name: "ok.txt", Typeflag: tar.TypeReg}, body: "safe"},
+	)
+	mf, err := unpack(bytes.NewReader(raw3), dst3, 0, 0, map[string]bool{".git": true})
+	if err != nil {
+		t.Fatalf("unpack with skip failed: %v", err)
+	}
+	if mf.Skipped < 2 {
+		t.Fatalf("expected skipped entries for alias/.GIT bypass, got %d (%v)", mf.Skipped, mf.SkippedPaths)
+	}
+	if _, err := os.Lstat(filepath.Join(dst3, ".git", "hooks", "pre-commit")); err == nil {
+		t.Fatal("symlink alias bypassed .git skip list")
+	}
+	if _, err := os.Lstat(filepath.Join(dst3, ".GIT", "hooks", "post-commit")); err == nil {
+		t.Fatal("case variant .GIT bypassed skip list")
+	}
+}
+
 // TestUnpackCapsDirectoryEntries pins the count contract: maxEntries bounds
 // every tar member, not only the regular files the manifest lists — an
 // archive of nothing but directories compresses to almost nothing, so a

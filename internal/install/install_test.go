@@ -807,3 +807,77 @@ func TestBackupZipPrivateAndAbortsOnHole(t *testing.T) {
 		t.Fatalf("uninstall deleted data after a partial backup: %v", err)
 	}
 }
+
+func TestScanGuardrailsProtectsAncestorAndRoot(t *testing.T) {
+	home := t.TempDir()
+	setUserHome(t, home)
+	root := t.TempDir()
+	projects := filepath.Join(root, "projects")
+	if err := os.MkdirAll(projects, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// ContextPath is an ancestor of ProjectsPath: within(asset, target) must flip Delete to false.
+	targets := Scan(PlanInput{
+		Storage: &StoragePaths{
+			ContextPath:  root,
+			ProjectsPath: projects,
+		},
+	})
+	for _, tg := range targets {
+		if tg.Path == filepath.Clean(root) && tg.Delete {
+			t.Fatalf("guardrail failed to protect ancestor dir %s containing asset %s", root, projects)
+		}
+	}
+
+	for _, p := range []string{"", ".", string(filepath.Separator)} {
+		if !isRootPath(p) {
+			t.Fatalf("isRootPath(%q) = false, want true", p)
+		}
+	}
+	if runtime.GOOS == "windows" && !isRootPath(`C:\`) {
+		t.Fatal(`isRootPath("C:\\") = false, want true`)
+	}
+	if isRootPath(root) {
+		t.Fatalf("isRootPath(%q) = true, want false", root)
+	}
+	rootTarget := []Target{{Path: string(filepath.Separator), Kind: KindData, Delete: true}}
+	applyGuardrails(rootTarget, home)
+	if rootTarget[0].Delete {
+		t.Fatal("applyGuardrails left filesystem root marked for deletion")
+	}
+}
+
+func TestDistributionEntriesIncludesNoticesAndFlatLayout(t *testing.T) {
+	prefix := t.TempDir()
+	for _, name := range []string{
+		"NOTICE",
+		"THIRD_PARTY_NOTICES.md",
+		"COMMERCIAL.md",
+		"capabilities.example-windows.yaml",
+	} {
+		if err := os.WriteFile(filepath.Join(prefix, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(prefix, "adapters"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, e := range distributionEntries(prefix) {
+		got[filepath.Base(e)] = true
+	}
+	for _, want := range []string{
+		"adapters",
+		"NOTICE",
+		"THIRD_PARTY_NOTICES.md",
+		"COMMERCIAL.md",
+		"capabilities.example-windows.yaml",
+	} {
+		if !got[want] {
+			t.Fatalf("distributionEntries missing %q: %v", want, got)
+		}
+	}
+	if got["bin"] {
+		t.Fatalf("flat prefix without bin/ must not include bin: %v", got)
+	}
+}

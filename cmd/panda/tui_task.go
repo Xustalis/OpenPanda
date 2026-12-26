@@ -18,8 +18,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"github.com/Xustalis/OpenPanda/internal/askengine"
 	"github.com/Xustalis/OpenPanda/internal/cliui"
+	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 )
 
@@ -166,12 +169,86 @@ func (tp *taskProgress) pipeline() taskPipeline {
 	return p
 }
 
-// renderLive draws the card while the task runs: the header, every completed
-// stage with its duration, the current stage carrying the spinner, and a footer
-// with the total clock and the interrupt hint. It owns the only animation on
-// screen while a task is in flight — the global status line stands down so the
-// user is not watching two spinners disagree.
+// renderLive preserves the default signature used by unit tests and delegates
+// to renderLiveWithContext with static defaults.
 func (tp *taskProgress) renderLive(t theme, loc i18n.Locale, spin string, now time.Time) string {
+	return tp.renderLiveWithContext(t, loc, spin, now, 0, nil, 0)
+}
+
+func (tp *taskProgress) progressPct() int {
+	pipe := tp.pipeline()
+	switch {
+	case pipe.judge:
+		return 85
+	case pipe.exec:
+		// Advance smoothly inside execution as tool operations accumulate.
+		bonus := tp.curTools * 4
+		if bonus > 25 {
+			bonus = 25
+		}
+		return 50 + bonus
+	case pipe.route:
+		return 30
+	default:
+		return 12
+	}
+}
+
+func renderBlockBar(t theme, pct, cells int, color lipgloss.TerminalColor) string {
+	if cells < 4 {
+		cells = 4
+	}
+	filled := (pct * cells) / 100
+	if filled > cells {
+		filled = cells
+	}
+	if filled < 0 {
+		filled = 0
+	}
+	onGlyph := t.glyph("▓", "#")
+	offGlyph := t.glyph("░", "-")
+	on := strings.Repeat(onGlyph, filled)
+	off := strings.Repeat(offGlyph, cells-filled)
+	if t.color && on != "" {
+		on = lipgloss.NewStyle().Foreground(color).Render(on)
+	}
+	return on + t.muted.Render(off)
+}
+
+func formatPeerSummary(t theme, loc i18n.Locale, peers []core.Task) string {
+	if len(peers) < 2 {
+		return ""
+	}
+	running, review := 0, 0
+	for _, p := range peers {
+		switch p.State {
+		case core.StateRunning, core.StateDispatched:
+			running++
+		case core.StateReview, core.StateWaitingCtx:
+			review++
+		}
+	}
+	if running < 2 && review == 0 {
+		return ""
+	}
+	var parts []string
+	if running > 0 {
+		parts = append(parts, t.accent.Render(i18n.Tf(loc, "tui.viz.peersRunning", "n", strconv.Itoa(running))))
+	}
+	if review > 0 {
+		parts = append(parts, t.warn.Render(i18n.Tf(loc, "tui.viz.peersReview", "n", strconv.Itoa(review))))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return i18n.T(loc, "tui.viz.peersPrefix") + ": " + strings.Join(parts, " · ")
+}
+
+// renderLiveWithContext draws the card while the task runs: a breathing
+// pipeline, compact block progress bar, optional swarm-style peer summary,
+// current stage carrying the spinner, and a rounded breathing border frame on
+// terminals wide enough to hold it cleanly.
+func (tp *taskProgress) renderLiveWithContext(t theme, loc i18n.Locale, spin string, now time.Time, animTick int, peers []core.Task, width int) string {
 	if tp == nil {
 		return ""
 	}
@@ -179,39 +256,55 @@ func (tp *taskProgress) renderLive(t theme, loc i18n.Locale, spin string, now ti
 	tick := t.glyph("✓", "v")
 	pipe := tp.pipeline()
 
+	activeStyle := t.accent
+	activeColor := t.breathingColor(animTick)
+	if t.color {
+		if pipe.judge {
+			activeColor = lipgloss.Color("#38BDF8")
+		}
+		activeStyle = lipgloss.NewStyle().Foreground(activeColor).Bold(true)
+	}
+
 	var s1, s2, s3, s4 string
 	circle := t.glyph("○", "-")
 	dot := t.glyph("●", "*")
-	pipeArrow := t.glyph(" ══▶ ", " ==> ")
+	arrowPlain := t.glyph(" ══▶ ", " ==> ")
+	arrowLive := arrowPlain
+	if t.color {
+		arrowLive = lipgloss.NewStyle().Foreground(activeColor).Render(arrowPlain)
+	}
 
 	l1 := " " + i18n.T(loc, "tui.pipeline.triage")
 	l2 := " " + i18n.T(loc, "tui.pipeline.route")
 	l3 := " " + i18n.T(loc, "tui.pipeline.exec")
 	l4 := " " + i18n.T(loc, "tui.pipeline.judge")
 
+	var flow string
 	if pipe.judge {
 		s1 = t.success.Render(tick + l1)
 		s2 = t.success.Render(tick + l2)
 		s3 = t.success.Render(tick + l3)
-		s4 = t.accent.Render(dot + l4)
+		s4 = activeStyle.Render(dot + l4)
+		flow = s1 + arrowPlain + s2 + arrowPlain + s3 + arrowLive + s4
 	} else if pipe.exec {
 		s1 = t.success.Render(tick + l1)
 		s2 = t.success.Render(tick + l2)
-		s3 = t.accent.Render(dot + l3)
+		s3 = activeStyle.Render(dot + l3)
 		s4 = t.muted.Render(circle + l4)
+		flow = s1 + arrowPlain + s2 + arrowLive + s3 + arrowPlain + s4
 	} else if pipe.route {
 		s1 = t.success.Render(tick + l1)
-		s2 = t.accent.Render(dot + l2)
+		s2 = activeStyle.Render(dot + l2)
 		s3 = t.muted.Render(circle + l3)
 		s4 = t.muted.Render(circle + l4)
+		flow = s1 + arrowLive + s2 + arrowPlain + s3 + arrowPlain + s4
 	} else {
-		s1 = t.accent.Render(dot + l1)
+		s1 = activeStyle.Render(dot + l1)
 		s2 = t.muted.Render(circle + l2)
 		s3 = t.muted.Render(circle + l3)
 		s4 = t.muted.Render(circle + l4)
+		flow = s1 + arrowPlain + s2 + arrowPlain + s3 + arrowPlain + s4
 	}
-
-	flow := s1 + pipeArrow + s2 + pipeArrow + s3 + pipeArrow + s4
 
 	total := now.Sub(tp.started)
 	var sb strings.Builder
@@ -222,6 +315,17 @@ func (tp *taskProgress) renderLive(t theme, loc i18n.Locale, spin string, now ti
 		sb.WriteString(" " + t.glyph("·", "-") + " " + tp.title)
 	}
 	sb.WriteString("\n  " + flow)
+
+	pct := tp.progressPct()
+	barCells := 14
+	if width > 0 && width < 64 {
+		barCells = 8
+	}
+	progLine := fmt.Sprintf("  %s %s", renderBlockBar(t, pct, barCells, activeColor), t.muted.Render(fmt.Sprintf("%d%%", pct)))
+	if peerLine := formatPeerSummary(t, loc, peers); peerLine != "" {
+		progLine += "  " + t.muted.Render("·") + "  " + peerLine
+	}
+	sb.WriteString("\n" + progLine)
 
 	for i, st := range tp.stages {
 		last := i == len(tp.stages)-1
@@ -280,5 +384,20 @@ func (tp *taskProgress) renderLive(t theme, loc i18n.Locale, spin string, now ti
 	}
 	footer += " · " + i18n.T(loc, "cli.status.interrupt")
 	sb.WriteString("\n" + t.muted.Render(fmt.Sprintf("  (%s)", footer)))
-	return sb.String()
+
+	out := sb.String()
+	// Wrap in a compact rounded breathing border only on terminals wide enough
+	// to preserve clean alignment without unexpected wrapping.
+	if width >= 56 {
+		border := lipgloss.RoundedBorder()
+		if !t.unicode {
+			border = asciiBorder()
+		}
+		box := lipgloss.NewStyle().Border(border).Padding(0, 1).MaxWidth(width)
+		if t.color {
+			box = box.BorderForeground(activeColor)
+		}
+		return box.Render(out)
+	}
+	return out
 }

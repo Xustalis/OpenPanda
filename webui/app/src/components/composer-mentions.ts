@@ -105,7 +105,7 @@ export interface AgentMentionSpan {
   terminated: boolean
 }
 
-const MENTION_BOUNDARY_AFTER = /^[\s.,;:!?)]/
+const MENTION_BOUNDARY_AFTER = /^[\s.,;:!?)，。、；：！？）]/
 
 /** Locate every `@<agent>` mention in `text` whose identifier matches
  *  `knownAgents` (excluding email-like `a@codex` and path-like `@codex/foo`). */
@@ -115,15 +115,15 @@ export function findAgentMentionSpans(
 ): AgentMentionSpan[] {
   if (knownAgents.length === 0 || !text.includes('@')) return []
   const knownMap = new Map<string, string>()
-  for (const name of knownAgents) knownMap.set(name, name)
+  for (const name of knownAgents) knownMap.set(name.toLowerCase(), name)
 
   const spans: AgentMentionSpan[] = []
-  const re = /(^|\s)@([^\s@/\\.,;:!?)]+)/g
+  const re = /(^|[\s，。、；：！？（])@([^\s@/\\.,;:!?)，。、；：！？）]+)/g
   let match: RegExpExecArray | null
   while ((match = re.exec(text)) !== null) {
     const prefix = match[1] ?? ''
     const raw = match[2] ?? ''
-    const canonical = knownMap.get(raw)
+    const canonical = knownMap.get(raw.toLowerCase())
     if (!canonical) continue
     const start = match.index + prefix.length
     const end = start + 1 + raw.length
@@ -274,4 +274,13 @@ export function clampEnabledIndex(
   if (!items[clamped]?.disabled) return clamped
   const firstEnabled = items.findIndex((item) => !item.disabled)
   return firstEnabled >= 0 ? firstEnabled : clamped
+}
+
+/** A mention narrows this turn, without permanently removing the other
+ * members of the thread. Only an explicit, one-turn choice adds backups. */
+export function turnRoster(team: readonly string[], text: string, known: readonly string[]) {
+  const named = extractAgentMentions(text, [...known, ...team])
+  const primary = named.length ? named : [...team]
+  const backups = team.filter(name => !primary.includes(name))
+  return { primary, backups }
 }

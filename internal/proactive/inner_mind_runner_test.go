@@ -424,6 +424,9 @@ func TestInnerMindRunnerCuriositySharesOnlyOnCollisionAndFamiliarStage(t *testin
 		Sessions: store,
 		CuriosityFetcher: func(_ context.Context, topic string) (string, int64, error) {
 			roamCalls++
+			if strings.Contains(topic, "SQLite") {
+				t.Error("project entered independent curiosity topic")
+			}
 			return "发现 modernc SQLite WAL 在 busy_timeout 下的并发锁优化笔记（" + topic + "）", 300, nil
 		},
 		DisableQuietHours: true,
@@ -438,7 +441,21 @@ func TestInnerMindRunnerCuriositySharesOnlyOnCollisionAndFamiliarStage(t *testin
 	if roamCalls == 0 {
 		t.Fatalf("expected curiosity fetcher to run in abundant tempo")
 	}
+	threads, err := NewCuriosityStore(db).ListActive(ctx)
+	hasEvidenceLabel := false
+	for _, thread := range threads {
+		hasEvidenceLabel = hasEvidenceLabel || strings.Contains(thread.Notes, "Evidence (unverified snippet):")
+	}
+	if err != nil || !hasEvidenceLabel {
+		t.Fatalf("curiosity evidence provenance missing from notes: threads=%+v err=%v", threads, err)
+	}
 
+	if cand := runner.pickCuriosityCollision(ctx, map[string]bool{}); cand != nil {
+		t.Fatal("project alone triggered curiosity sharing")
+	}
+	if _, err := lt.UpsertEntry(ctx, memory.Entry{Subject: "user", Category: "interest", AttrKey: "sqlite_interest", Content: "SQLite WAL 并发", Visibility: memory.VisibilityShared, Status: memory.EntryStatusActive}); err != nil {
+		t.Fatal(err)
+	}
 	// 2) Advance relationship stage to familiar (6 curated self milestones -> score 48 >= 45) -> collision spark is now shared once!
 	for i := 0; i < 6; i++ {
 		_, _ = lt.UpsertEntry(ctx, memory.Entry{
@@ -718,5 +735,63 @@ func TestInnerMindRunnerCommitmentSweepSkippedWhenNotPrimary(t *testing.T) {
 	var n int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM commitment_ledger`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("non-primary wrote commitments = %d err=%v", n, err)
+	}
+}
+
+func TestInnerMindRunnerMorningBriefingAndEveningReview(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	store := sessions.NewStore(t.TempDir())
+	// Seed a pending card so morning briefing and evening review have real material.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO proactive_cards(card_id, kind, title, summary, status, created_at, updated_at, expires_at)
+		 VALUES('c-brief', 'draft', '周报初稿', '已整理本周提交', 'pending', unixepoch(), unixepoch(), unixepoch()+86400)`,
+	); err != nil {
+		t.Fatalf("seed card: %v", err)
+	}
+	loc := time.FixedZone("CST", 8*3600)
+	morning := time.Date(2026, 12, 26, 9, 0, 0, 0, loc)
+	runner := NewInnerMindRunner(db, InnerMindRunnerConfig{
+		Sessions:          store,
+		Locale:            "zh-CN",
+		DisableQuietHours: true,
+	}).WithTempoGate(NewTempoGate(config.AutonomyConfig{Tempo: config.TempoLight}))
+	runner.now = func() time.Time { return morning }
+
+	sess, _ := store.EnsurePrimaryPartner("Panda")
+	// Mark card already announced so Priority 3.7 morning briefing triggers cleanly.
+	_, _ = store.AppendProactiveTurn(sess.ID, sessions.Turn{
+		Role:           "assistant",
+		Text:           "already announced",
+		IdempotencyKey: "proactive:card:c-brief",
+		TS:             morning.Add(-24 * time.Hour).Unix(),
+	})
+
+	spoke, err := runner.RunOnce(ctx)
+	if err != nil || !spoke {
+		t.Fatalf("morning RunOnce = (%v, %v), want (true, nil)", spoke, err)
+	}
+	got, _ := store.Get(sess.ID)
+	last := got.Turns[len(got.Turns)-1]
+	if last.Category != "briefing" || last.Urgency != "gentle" || len(last.SuggestedReplies) == 0 {
+		t.Fatalf("unexpected morning briefing turn: %+v", last)
+	}
+	if !strings.HasPrefix(last.IdempotencyKey, "proactive:briefing:") {
+		t.Fatalf("unexpected key: %q", last.IdempotencyKey)
+	}
+
+	// Same evening should fire a quiet review turn.
+	evening := time.Date(2026, 12, 26, 20, 0, 0, 0, loc)
+	runner.now = func() time.Time { return evening }
+	// Record a user turn so unanswered streak allows a second outreach.
+	_, _ = store.AppendTurn(sess.ID, sessions.Turn{Role: "user", Text: "收到", TS: morning.Add(time.Hour).Unix()})
+	spoke, err = runner.RunOnce(ctx)
+	if err != nil || !spoke {
+		t.Fatalf("evening RunOnce = (%v, %v), want (true, nil)", spoke, err)
+	}
+	got, _ = store.Get(sess.ID)
+	last = got.Turns[len(got.Turns)-1]
+	if last.Category != "review" || last.Urgency != "quiet" {
+		t.Fatalf("unexpected evening review turn: %+v", last)
 	}
 }

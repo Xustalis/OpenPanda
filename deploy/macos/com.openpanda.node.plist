@@ -28,7 +28,8 @@
   the working directory and next to the resolved config. To pin a specific
   config, add an EnvironmentVariables dict with OPENPANDA_CONFIG_PATH.
 
-  Logs: /tmp/openpanda-daemon.out.log (JSON) and /tmp/openpanda-daemon.err.log.
+  Logs: /Users/you/Library/Logs/openpanda-daemon.out.log (JSON) and
+  /Users/you/Library/Logs/openpanda-daemon.err.log.
 -->
 <plist version="1.0">
 <dict>
@@ -53,8 +54,8 @@
         <key>ProcessType</key>
         <string>Background</string>
         <key>StandardOutPath</key>
-        <string>/tmp/openpanda-daemon.out.log</string>
+        <string>/Users/you/Library/Logs/openpanda-daemon.out.log</string>
         <key>StandardErrorPath</key>
-        <string>/tmp/openpanda-daemon.err.log</string>
+        <string>/Users/you/Library/Logs/openpanda-daemon.err.log</string>
 </dict>
 </plist>

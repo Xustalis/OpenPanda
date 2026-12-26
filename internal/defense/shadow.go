@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -27,6 +28,7 @@ import (
 // this is left to die with the task rather than paying the copy, because a
 // scope of that size is almost never what an agent edited.
 const (
+	shadowDir      = ".panda-shadow"
 	shadowMaxFiles = 2000
 	shadowMaxBytes = 64 << 20 // 64 MiB
 )
@@ -75,6 +77,48 @@ func inScope(rel string, roots []string) bool {
 	return false
 }
 
+func canonicalWorkRoot(workDir string) (string, error) {
+	root, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		root = r
+	}
+	return root, nil
+}
+
+// rejectSymlinkPath walks every existing component of rel beneath workRoot
+// with os.Lstat, refusing symlinks (dangling or live) and any resolved ancestor
+// escaping workRoot.
+func rejectSymlinkPath(workRoot, rel string) error {
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if clean == "." || clean == "" {
+		return nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return fmt.Errorf("defense: refusing path %q outside workDir", rel)
+	}
+	cur := workRoot
+	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("defense: refusing symlink %q in shadow operation", rel)
+		}
+	}
+	return nil
+}
+
 // SaveShadow copies every scoped regular file under workDir into
 // ShadowRoot(workDir, taskID). Anything outside roots is ignored — the
 // shadow exists to preserve what arbitration was fighting over, not to
@@ -85,13 +129,23 @@ func SaveShadow(workDir, taskID string, roots []string) error {
 	if !validShadowTaskID(taskID) {
 		return errors.New("defense: unsafe task id for shadow")
 	}
-	dst := ShadowRoot(workDir, taskID)
+	workRoot, err := canonicalWorkRoot(workDir)
+	if err != nil {
+		return err
+	}
+	if err := rejectSymlinkPath(workRoot, shadowDir); err != nil {
+		return err
+	}
+	if err := rejectSymlinkPath(workRoot, filepath.Join(shadowDir, taskID)); err != nil {
+		return err
+	}
+	dst := ShadowRoot(workRoot, taskID)
 	_ = os.RemoveAll(dst) // a stale shadow from an older preemption dies first
 	if len(roots) == 0 {
 		return nil
 	}
 	var files, bytes int64
-	err := filepath.WalkDir(workDir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(workRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -104,7 +158,7 @@ func SaveShadow(workDir, taskID string, roots []string) error {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		rel, err := filepath.Rel(workDir, p)
+		rel, err := filepath.Rel(workRoot, p)
 		if err != nil {
 			return err
 		}
@@ -145,13 +199,23 @@ func MergeShadow(workDir, taskID string) (restored, conflicts []string, err erro
 	if !validShadowTaskID(taskID) {
 		return nil, nil, errors.New("defense: unsafe task id for shadow merge")
 	}
-	src := ShadowRoot(workDir, taskID)
+	workRoot, err := canonicalWorkRoot(workDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := rejectSymlinkPath(workRoot, shadowDir); err != nil {
+		return nil, nil, err
+	}
+	if err := rejectSymlinkPath(workRoot, filepath.Join(shadowDir, taskID)); err != nil {
+		return nil, nil, err
+	}
+	src := ShadowRoot(workRoot, taskID)
 	defer func() {
 		if err == nil && len(conflicts) == 0 {
 			_ = os.RemoveAll(src)
 		}
 	}()
-	info, err := os.Stat(src)
+	info, err := os.Lstat(src)
 	if err != nil || !info.IsDir() {
 		return nil, nil, nil
 	}
@@ -167,7 +231,10 @@ func MergeShadow(workDir, taskID string) (restored, conflicts []string, err erro
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		live := filepath.Join(workDir, filepath.FromSlash(rel))
+		if err := rejectSymlinkPath(workRoot, rel); err != nil {
+			return err
+		}
+		live := filepath.Join(workRoot, filepath.FromSlash(rel))
 		same, cerr := sameFile(p, live)
 		if cerr != nil && !os.IsNotExist(cerr) {
 			return cerr
@@ -177,7 +244,8 @@ func MergeShadow(workDir, taskID string) (restored, conflicts []string, err erro
 			// The winner left this path alone (or wrote identical bytes):
 			// nothing to bring back.
 		case os.IsNotExist(cerr):
-			// Absent now — the preempted work returns.
+			// Absent now — the preempted work returns. O_EXCL guarantees the
+			// unsandboxed daemon never follows a symlink planted at live.
 			if err := os.MkdirAll(filepath.Dir(live), 0o755); err != nil {
 				return err
 			}
@@ -185,7 +253,7 @@ func MergeShadow(workDir, taskID string) (restored, conflicts []string, err erro
 			if err != nil {
 				return err
 			}
-			if err := copyFile(p, live, fi.Mode().Perm()); err != nil {
+			if err := copyFileExclusive(p, live, fi.Mode().Perm()); err != nil {
 				return err
 			}
 			restored = append(restored, rel)
@@ -229,12 +297,20 @@ func hashFile(p string) (string, error) {
 }
 
 func copyFile(src, dst string, perm os.FileMode) error {
+	return copyFileWithFlags(src, dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+}
+
+func copyFileExclusive(src, dst string, perm os.FileMode) error {
+	return copyFileWithFlags(src, dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+}
+
+func copyFileWithFlags(src, dst string, flags int, perm os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	out, err := os.OpenFile(dst, flags, perm)
 	if err != nil {
 		return err
 	}

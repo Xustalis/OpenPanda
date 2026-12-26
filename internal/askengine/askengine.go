@@ -2230,7 +2230,8 @@ type AskScope struct {
 	// the task, so it constrains plans, sub-agents and remote hops alike
 	// rather than being a hint the model may ignore. Empty means no
 	// restriction — the scheduler routes by capability, as before.
-	Agents []string
+	Agents         []string
+	FallbackAgents []string
 
 	// PermissionMode is the conversation's permission policy (defense.Mode*:
 	// auto, manual, edits, plan, bypass). It rides every tool gate and is
@@ -2404,6 +2405,11 @@ func discoveryEssentialTool(name string) bool {
 
 // AskTurnsScoped is the session-aware ask with request-scoped project/workspace.
 func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, prompt string, scope AskScope, authorize bool, cb StreamCallbacks) (res *Result, err error) {
+	// Release model and network capacity held by background curiosity before
+	// starting any foreground turn. The cancellation is process-wide because
+	// proactive workers and ask engines share the same model/provider resources.
+	releaseForeground := proactive.BeginForeground()
+	defer releaseForeground()
 	background := scope.confirmedImplementation || scope.goalRound
 	if scope.ReplyTo != "" && (background || scope.Side || scope.Mode != "" || scope.SessionID == "" || e.db == nil) {
 		return nil, conversation.ErrConflict
@@ -2464,8 +2470,9 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 			}
 			scope.RoundID = roundID
 			leaseCtx, leaseCancel := context.WithCancel(ctx)
-			defer leaseCancel()
+			leaseExited := make(chan struct{})
 			go func() {
+				defer close(leaseExited)
 				tick := time.NewTicker(10 * time.Second)
 				defer tick.Stop()
 				for {
@@ -2477,12 +2484,18 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 					}
 				}
 			}()
+			// Register CloseAskRound before lease wait so LIFO stops the
+			// lease-renewal goroutine before sealing the round.
 			defer func() {
 				status := "closed"
 				if ctx.Err() != nil {
 					status = "stopped"
 				}
 				_ = e.TaskStore().CloseAskRound(context.WithoutCancel(ctx), roundID, status)
+			}()
+			defer func() {
+				leaseCancel()
+				<-leaseExited
 			}()
 		}
 		if !background && (state.Planning || scope.Mode == "plan") {
@@ -2581,6 +2594,10 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	repositoryQuestion, deepRepositoryAsk := repositoryRequest(prompt, append(append([]entry.Turn(nil), history...), scope.SideTurns...), workspaceReadable(workDir))
 	if deepRepositoryAsk && repositoryInvestigationReadOnly(prompt) {
 		scope.PermissionMode = defense.ModePlan
+	}
+	if name := diagnosisAgent(prompt); name != "" && scope.PersonalMemory && !scope.Side && scope.Node == "" {
+		cb.progress(Progress{Kind: ProgressTool, Name: "harness_diagnose", Detail: name})
+		return &Result{Kind: "answer", Answer: e.diagnoseAgent(ctx, name, e.Locale())}, nil
 	}
 	client, fallbackUsed := e.healthyClient()
 	initialModelName := ""
@@ -2995,6 +3012,13 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 	// has: a refusal teaches the model to retry, and retrying the whole batch
 	// must not run the tasks that already went out a second time.
 	dispatchedThisAsk := make(map[string]string)
+	oneGoal := sharedTeamGoal(prompt, scope.Agents)
+	goalKey := func(key string) string {
+		if oneGoal {
+			return "shared-team-goal"
+		}
+		return key
+	}
 	// clarifyRounds bounds the pre-execution question loop: one round is the
 	// contract (ask once, then act on the answers). A model that asks again
 	// gets its question handed back as a NeedsClarification Result instead of
@@ -3125,6 +3149,9 @@ func (e *Engine) AskTurnsScoped(ctx context.Context, history []entry.Turn, promp
 		// cannot finish the small piece of work the user asked for.
 		reg = reg.Copy()
 		e.registerGoalTools(reg, scope)
+		if scope.PersonalMemory && !scope.Side {
+			e.registerDiagnosis(reg, effectiveLocale)
+		}
 		e.registerTeamSearch(reg, scope, scopeProj)
 		if scope.Mode == "plan" {
 			e.registerProposalTool(reg, scope)
@@ -3307,6 +3334,20 @@ rounds:
 				e.logWarn("askengine: task intent without a task spec, converging without a dispatch", "round", round)
 				break rounds
 			}
+			if err := entry.ValidateTaskSpec(out.Task); err != nil {
+				return nil, fmt.Errorf("askengine: invalid task directive: %w", err)
+			}
+			key := goalKey(taskSpecDispatchKey(out.Task))
+			if id, dispatched := dispatchedThisAsk[key]; dispatched {
+				// task_submit already created this exact work in an earlier round.
+				// Feed that receipt back through the normal convergence path instead
+				// of submitting the same task through the JSON directive as well.
+				turns = append(turns,
+					entry.Turn{Role: "assistant", Content: taskDispatchNote(out.Task, effectiveLocale)},
+					entry.Turn{Role: "user", Content: alreadyDispatchedNote(id, effectiveLocale)},
+				)
+				continue
+			}
 			if budget.exhausted() {
 				// Refuse before submitTask: the budget limits actual task
 				// execution, not merely how many outcomes are replayed. The
@@ -3369,6 +3410,9 @@ rounds:
 				return budgetAdvisory(res), nil
 			}
 			if res.NeedsApproval {
+				if res.TaskID != "" {
+					dispatchedThisAsk[key] = res.TaskID
+				}
 				// The inline gate parks the ask; the front-end prompts on its
 				// own event loop and resumes via ResumeApprovedReport.
 				return res, nil
@@ -3382,6 +3426,9 @@ rounds:
 				return budgetAdvisory(res), nil
 			}
 			budget.spend()
+			if res.TaskID != "" {
+				dispatchedThisAsk[key] = res.TaskID
+			}
 			lastTask = res
 			// The sub-agent round: the task is one step of this conversation,
 			// not its end. Replay the dispatch as the model's own words, feed
@@ -3400,6 +3447,9 @@ rounds:
 			if out.Plan == nil {
 				e.logWarn("askengine: plan intent without a plan spec, converging without a plan", "round", round)
 				break rounds
+			}
+			if err := entry.ValidatePlanSpec(out.Plan); err != nil {
+				return nil, fmt.Errorf("askengine: invalid plan directive: %w", err)
 			}
 			if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, out.Plan.Goal, planTaintTarget(out.Plan), prompt); blockMsg != "" {
 				return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
@@ -3505,7 +3555,7 @@ rounds:
 					// would re-run the tasks that already went out, so the same
 					// dispatch is answered with the id it already has instead of
 					// being executed twice.
-					key := dispatchKey(call.Arguments)
+					key := goalKey(dispatchKey(call.Arguments))
 					if id, done := dispatchedThisAsk[key]; done {
 						results[i] = alreadyDispatchedNote(id, effectiveLocale)
 						finishToolActivity(cb, currentActivity, results[i], nil)
@@ -3586,14 +3636,18 @@ rounds:
 				}
 				results[i] = result
 				toolDigest = append(toolDigest, call.Tool+": "+boundToolResult(result, toolDigestCap))
-				for _, d := range taskCapture.takeAll() {
+				for _, captured := range taskCapture.takeAll() {
+					d := captured.result
 					dispatched = append(dispatched, d)
+					if d.TaskID != "" {
+						dispatchedThisAsk[goalKey(captured.key)] = d.TaskID
+						dispatchedThisAsk[goalKey(dispatchKey(call.Arguments))] = d.TaskID
+					}
 					if !d.NeedsApproval && d.TaskID != "" {
 						budget.spend()
 						// A task refused in an earlier round and dispatched
 						// now is no longer missing.
 						budget.settled(d.TaskTitle)
-						dispatchedThisAsk[dispatchKey(call.Arguments)] = d.TaskID
 					}
 				}
 			}
@@ -3773,6 +3827,12 @@ rounds:
 		e.recordModelSuccess(client.Key())
 	}
 	if final.Kind == entry.KindTask && final.Task != nil {
+		if err := entry.ValidateTaskSpec(final.Task); err != nil {
+			return nil, fmt.Errorf("askengine: invalid task directive: %w", err)
+		}
+		if id, dispatched := dispatchedThisAsk[goalKey(taskSpecDispatchKey(final.Task))]; dispatched {
+			return budgetAdvisory(&Result{Kind: "task", TaskID: id, TaskTitle: final.Task.Title, Answer: alreadyDispatchedNote(id, effectiveLocale)}), nil
+		}
 		if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, final.Task.Title, final.Task.Spec.Target, prompt); blockMsg != "" {
 			return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
 		}
@@ -3821,6 +3881,9 @@ rounds:
 		return budgetAdvisory(res), nil
 	}
 	if final.Kind == entry.KindPlan && final.Plan != nil {
+		if err := entry.ValidatePlanSpec(final.Plan); err != nil {
+			return nil, fmt.Errorf("askengine: invalid plan directive: %w", err)
+		}
 		if blockMsg := e.guardTaskSubmission(ctx, reg, sessionTainted, final.Plan.Goal, planTaintTarget(final.Plan), prompt); blockMsg != "" {
 			return budgetAdvisory(&Result{Kind: "answer", Answer: blockMsg}), nil
 		}
@@ -4121,7 +4184,7 @@ func (e *Engine) startClassifiedPlan(ctx context.Context, spec *entry.PlanSpec, 
 			permission = defense.ModePlan
 		}
 		detail.Kind, detail.PermissionMode = kind, permission
-		detail.AllowAgents = append([]string(nil), scope.Agents...)
+		scope.applyStaffing(&detail, &p.Stages[i].Requires, p.Goal)
 		detail.StageReports = true
 		// User checks describe the delivered result, not intermediate steps.
 		terminal := true
@@ -4227,9 +4290,7 @@ func (e *Engine) submitTask(ctx context.Context, spec *entry.TaskSpec, prompt st
 	// so the restriction is enforced wherever the work actually runs. An
 	// explicit roster always wins over the model's own requirements — the
 	// user said which hands may touch this conversation.
-	if len(scope.Agents) > 0 {
-		spec.Spec.AllowAgents = append([]string(nil), scope.Agents...)
-	}
+	scope.applyStaffing(&spec.Spec, &spec.Requires.Abilities, prompt)
 	// Both JSON directives and task_submit converge here. Preserve a typed
 	// delivery contract; the lexical guard remains only a compatibility
 	// fallback for older entry models that omit task_kind.
@@ -5207,5 +5268,39 @@ func (e *Engine) Close() {
 	if e.identityLock != nil {
 		_ = e.identityLock.Release()
 		e.identityLock = nil
+	}
+}
+
+// Staffing comes only from the trusted ask surface. Backups are not part of
+// the classifier roster or the fan-out budget. Explicit tests of one harness
+// must still fail if that harness cannot run.
+func (scope AskScope) applyStaffing(detail *entry.TaskSpecDetail, abilities *[]string, prompt string) {
+	detail.AllowAgents = append([]string(nil), scope.Agents...)
+	detail.FallbackAgents = nil
+	if len(scope.Agents) == 0 {
+		return
+	}
+	s := strings.ToLower(prompt)
+	if hasAnyPhrase(s, "测试我选", "测试所有", "test the agents", "test all agents", "测试每个", "测试一下这个员工", "check each agent") {
+		return
+	}
+	if len(scope.FallbackAgents) > 0 {
+		detail.FallbackAgents = append([]string(nil), scope.FallbackAgents...)
+		detail.AllowAgents = append(detail.AllowAgents, scope.FallbackAgents...)
+	}
+	if len(*abilities) != 1 || !strings.HasPrefix((*abilities)[0], "agent:") {
+		return
+	}
+	if !sharedTeamGoal(prompt, scope.Agents) && len(detail.FallbackAgents) == 0 {
+		return
+	}
+	if !hasAnyPhrase(s, "html", "代码", "编程", "写一个程序", "coding", "implement", "webpage", "动画", "animation", "アニメーション", "animación", "网页") {
+		return
+	}
+	for _, name := range scope.Agents {
+		if (*abilities)[0] == "agent:"+name {
+			*abilities = []string{"coding"}
+			return
+		}
 	}
 }

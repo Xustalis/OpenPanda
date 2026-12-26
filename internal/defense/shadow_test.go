@@ -127,3 +127,44 @@ func TestSaveShadowNoScopeIsNoop(t *testing.T) {
 		t.Fatal("scope-less task parked a shadow anyway")
 	}
 }
+
+func TestMergeShadowRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "escape.txt")
+	write(t, dir, "sub/file.txt", "saved")
+	if err := SaveShadow(dir, "t1", []string{"sub"}); err != nil {
+		t.Fatalf("SaveShadow: %v", err)
+	}
+	// Replace live file with dangling symlink pointing outside workDir.
+	if err := os.Remove(filepath.Join(dir, "sub", "file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "sub", "file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := MergeShadow(dir, "t1"); err == nil {
+		t.Fatal("MergeShadow followed dangling symlink at live path")
+	}
+	if _, err := os.Lstat(target); err == nil {
+		t.Fatal("MergeShadow wrote outside workDir via dangling symlink")
+	}
+	// Replace parent dir with symlink pointing outside workDir.
+	if err := os.RemoveAll(filepath.Join(dir, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := MergeShadow(dir, "t1"); err == nil {
+		t.Fatal("MergeShadow followed symlinked parent dir")
+	}
+	// Symlinked .panda-shadow directory must be rejected too.
+	dir2 := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir2, shadowDir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := MergeShadow(dir2, "t1"); err == nil {
+		t.Fatal("MergeShadow accepted symlinked .panda-shadow")
+	}
+}

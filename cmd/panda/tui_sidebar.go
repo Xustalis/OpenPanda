@@ -160,6 +160,8 @@ func (m tuiModel) sidebarLines(height, width int) []string {
 
 	if len(m.sidebar.tasks) == 0 {
 		rows = append(rows, m.th.muted.Render(" "+i18n.T(m.loc, "tui.sidebar.empty")))
+	} else if len(rows) < height-2 {
+		rows = append(rows, clipRendered(m.sidebarSummaryLine(inner), width))
 	}
 	for i, t := range m.sidebar.tasks {
 		if len(rows) >= height-1 {
@@ -241,6 +243,43 @@ func sidebarAge(t core.Task) string {
 		return fmt.Sprintf("%dh", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+// sidebarSummaryLine draws a compact progress bar and status counts right
+// under the sidebar header divider when the thread has tasks.
+func (m tuiModel) sidebarSummaryLine(inner int) string {
+	total := len(m.sidebar.tasks)
+	run, rev, done := 0, 0, 0
+	for _, t := range m.sidebar.tasks {
+		switch t.State {
+		case core.StateRunning, core.StateDispatched:
+			run++
+		case core.StateReview, core.StateWaitingCtx:
+			rev++
+		case core.StateDone:
+			done++
+		}
+	}
+	pct := 0
+	if total > 0 {
+		pct = (done * 100) / total
+	}
+	bar := renderBlockBar(m.th, pct, 6, brandGreen)
+	var parts []string
+	if run > 0 {
+		parts = append(parts, m.th.accent.Render(i18n.Tf(m.loc, "tui.sidebar.summaryRun", "n", fmt.Sprint(run))))
+	}
+	if rev > 0 {
+		parts = append(parts, m.th.warn.Render(i18n.Tf(m.loc, "tui.sidebar.summaryReview", "n", fmt.Sprint(rev))))
+	}
+	if done > 0 {
+		parts = append(parts, m.th.success.Render(i18n.Tf(m.loc, "tui.sidebar.summaryDone", "n", fmt.Sprint(done))))
+	}
+	if len(parts) == 0 {
+		return " " + bar + " " + m.th.muted.Render(fmt.Sprintf("%d%%", pct))
+	}
+	line := " " + bar + " " + strings.Join(parts, " ")
+	return clipRendered(line, max(8, inner))
 }
 
 // sidebarInflight counts the rows that are moving.

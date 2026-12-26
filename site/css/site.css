@@ -517,12 +517,6 @@ html[data-lang='en'] .hero-en {
   transition: color .2s;
 }
 .hero-index > a:hover { color: var(--paper); }
-.hero-index > a b {
-  font: 500 8.5px var(--mono);
-  color: rgba(250, 249, 245, .55);
-  letter-spacing: .06em;
-}
-.hero-index > a:hover b { color: var(--jade-bright); }
 .hero-meta {
   display: flex;
   flex-direction: column;
@@ -2919,7 +2913,7 @@ body.palette-open { overflow: hidden; }
 .subpage main { padding-top: 72px; }
 .subpage .site-nav.solid { background: rgba(250, 249, 245, .9); }
 .subpage .site-nav .brand-mark { color: var(--jade); }
-.subpage .menu-toggle { display: none !important; }
+.mobile-menu-inner > a[aria-current="page"] { color: var(--jade); }
 
 .pg-hero {
   padding: 92px 0 72px;

@@ -151,8 +151,9 @@ func TestResolveModelRefBorrowsKeyForTheSameEndpoint(t *testing.T) {
 	}
 }
 
-// A copy that names its source gets the source's key even when the endpoint
-// spelling differs — the caller said "this one", so the lookup is by alias.
+// A copy that names its source gets the source's key only when the target
+// shares the source's host:port — otherwise a caller could redirect a saved
+// credential at another endpoint.
 func TestResolveModelRefCopyFromSuppliesTheKey(t *testing.T) {
 	cfg := config.Default()
 	cfg.Models = []config.ModelConfig{{
@@ -161,16 +162,27 @@ func TestResolveModelRefCopyFromSuppliesTheKey(t *testing.T) {
 	}}
 	panel := &handler{cfg: cfg, cfgMu: &sync.RWMutex{}}
 
+	// Same host:port (different path) inherits the key.
 	got, err := panel.resolveModelRefErr(modelRefRequest{
 		Provider: "custom", APIType: config.APITypeOpenAI,
-		BaseURL: "http://127.0.0.1:3999/v1", Model: "other-model",
+		BaseURL: "http://127.0.0.1:3065/v2", Model: "other-model",
 		CopyFrom: "relay",
 	})
 	if err != nil {
-		t.Fatalf("resolve copy: %v", err)
+		t.Fatalf("resolve same-host copy: %v", err)
 	}
 	if got.APIKey != "sk-relay" {
 		t.Fatalf("key = %q, want the source's key", got.APIKey)
+	}
+
+	// Different port or host must be refused without leaking the credential.
+	for _, bad := range []string{"http://127.0.0.1:3999/v1", "https://elsewhere.example/v1"} {
+		if other, err := panel.resolveModelRefErr(modelRefRequest{
+			Provider: "custom", APIType: config.APITypeOpenAI,
+			BaseURL: bad, Model: "other-model", CopyFrom: "relay",
+		}); err == nil || other.APIKey != "" {
+			t.Fatalf("cross-host copy to %s must fail cleanly, got key=%q err=%v", bad, other.APIKey, err)
+		}
 	}
 }
 

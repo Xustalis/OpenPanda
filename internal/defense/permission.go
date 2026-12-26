@@ -148,9 +148,11 @@ func TierFromCommand(command string, args ...string) int {
 		if (command == "powershell" || command == "pwsh") && hasEncodedCodeFlag(args) {
 			return TierIrreversible
 		}
-		if code := codeArg(flags, args); code != "" {
-			if codeEscalates(code) {
-				return TierIrreversible
+		if codes := codeArgs(flags, args); len(codes) > 0 {
+			for _, code := range codes {
+				if codeEscalates(code) {
+					return TierIrreversible
+				}
 			}
 		} else if pos := firstPositionalFor(command, args); pos != "" {
 			// No code flag, but a positional argument. For awk and friends that
@@ -914,21 +916,29 @@ func init() {
 // not a mutation at all, and gating it made an agent ask permission to do version
 // control.
 func gitArgsIrreversible(args []string) bool {
+	if gitConfigExecIrreversible(args) {
+		return true
+	}
 	pos := gitPositionals(args)
 	if len(pos) == 0 {
 		return false
 	}
 	sub := pos[0]
-	force := hasAnyArg("-f", "--force")(args)
+	force := hasShortFlag(args, "f") || hasAnyArg("--force")(args)
 	switch sub {
 	case "push":
-		// A force push (including --force-with-lease / +refspec) overwrites
-		// history other machines hold.
-		if hasShortFlag(args, "f") || hasAnyArg("--force", "--force-with-lease", "--force-if-includes")(args) {
+		// A force push (including --force-with-lease[=...] / +refspec) or
+		// remote ref deletion overwrites history other machines hold.
+		if force || hasAnyArg("--force-with-lease", "--force-if-includes", "--delete", "--mirror", "--prune")(args) || hasShortFlag(args, "d") {
 			return true
 		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "--force-with-lease=") || strings.HasPrefix(a, "--force-if-includes=") {
+				return true
+			}
+		}
 		for _, p := range pos[1:] {
-			if strings.HasPrefix(p, "+") {
+			if strings.HasPrefix(p, "+") || strings.HasPrefix(p, ":") {
 				return true
 			}
 		}
@@ -940,13 +950,22 @@ func gitArgsIrreversible(args []string) bool {
 		// -f/-x (including any short-flag cluster like -df, -fdx, -xdf)
 		// removes untracked files, which by definition are in no commit.
 		return hasShortFlag(args, "f") || hasShortFlag(args, "x") || hasAnyArg("--force")(args)
-	case "checkout", "restore":
-		// Path forms ("git checkout -- .", "git restore src/") throw away
-		// uncommitted edits. Switching branches does not, and is the common case.
+	case "checkout":
+		// Path forms ("git checkout -- .") throw away uncommitted edits.
+		// Switching branches does not, and is the common case.
 		return force || hasAnyArg("--", ".")(args)
+	case "restore":
+		// `git restore <path>` discards working-tree changes unless it only
+		// touches the index (--staged without --worktree).
+		if force || hasAnyArg("--", ".")(args) {
+			return true
+		}
+		staged := hasShortFlag(args, "S") || hasAnyArg("--staged")(args)
+		worktree := hasShortFlag(args, "W") || hasAnyArg("--worktree")(args)
+		return len(pos) > 1 && (!staged || worktree)
 	case "branch":
-		// -D deletes an unmerged branch: its commits become unreachable.
-		return hasAnyArg("-D")(args)
+		// -D or -d/-f deletes a branch; unmerged deletes lose commits.
+		return hasShortFlag(args, "D") || (force && (hasShortFlag(args, "d") || hasAnyArg("--delete")(args)))
 	case "stash":
 		return len(pos) > 1 && (pos[1] == "drop" || pos[1] == "clear")
 	case "filter-branch":
@@ -955,10 +974,10 @@ func gitArgsIrreversible(args []string) bool {
 	case "update-ref":
 		// -d deletes a ref outright — a branch deleted this way leaves no
 		// reflog entry on the branch itself.
-		return hasAnyArg("-d", "--delete")(args)
+		return hasShortFlag(args, "d") || hasAnyArg("--delete")(args)
 	case "tag":
 		// -d removes the tag object; an annotated/signed tag's bytes are gone.
-		return hasAnyArg("-d", "--delete")(args)
+		return hasShortFlag(args, "d") || hasAnyArg("--delete")(args)
 	case "reflog":
 		// expire prunes the recovery net that makes every other operation
 		// above recoverable — that is precisely what makes it irreversible.
@@ -980,21 +999,95 @@ func gitArgsIrreversible(args []string) bool {
 	return false
 }
 
-// gitPositionals returns git's positional arguments with its global
-// value-taking flags (-C, -c, --git-dir, …) and their values removed. The
-// previous logic derived the inner verb from args[1:], which read a -C value
-// as the subcommand and let `git -C /x stash drop` slip through.
-func gitPositionals(args []string) []string {
-	valueFlags := map[string]bool{"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--exec-path": true, "-P": true, "--paginate": false}
-	var out []string
+// gitConfigExecIrreversible inspects git -c / --config-env overrides before
+// the subcommand for keys that execute arbitrary commands (alias.*, sshCommand,
+// fsmonitor, hooksPath, pager, editor, diff.external, credential.helper).
+func gitConfigExecIrreversible(args []string) bool {
+	execKeys := map[string]bool{
+		"core.sshcommand":   true,
+		"core.fsmonitor":    true,
+		"core.hookspath":    true,
+		"core.pager":        true,
+		"core.editor":       true,
+		"diff.external":     true,
+		"credential.helper": true,
+	}
+	check := func(kv string) bool {
+		k, v, hasEq := strings.Cut(kv, "=")
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if strings.HasPrefix(lk, "alias.") && strings.HasPrefix(strings.TrimSpace(v), "!") {
+			return true
+		}
+		if execKeys[lk] {
+			return true
+		}
+		if hasEq && codeEscalates(v) {
+			return true
+		}
+		return false
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "" || a == "--" {
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "-c":
+			if i+1 < len(args) {
+				if check(args[i+1]) {
+					return true
+				}
+				i++
+			}
+		case strings.HasPrefix(a, "-c") && len(a) > 2:
+			if check(a[2:]) {
+				return true
+			}
+		case a == "--config-env":
+			if i+1 < len(args) {
+				if check(args[i+1]) {
+					return true
+				}
+				i++
+			}
+		case strings.HasPrefix(a, "--config-env="):
+			if check(strings.TrimPrefix(a, "--config-env=")) {
+				return true
+			}
+		case a == "-C" || a == "--git-dir" || a == "--work-tree" || a == "--namespace":
+			if i+1 < len(args) {
+				i++
+			}
+		case len(a) > 0 && a[0] != '-':
+			return false
+		}
+	}
+	return false
+}
+
+// gitPositionals returns git's positional arguments with its global
+// value-taking flags (-C, -c, --git-dir, --work-tree, --namespace,
+// --config-env) and their values removed. Global flags are only consumed
+// before the subcommand; after `--`, all remaining arguments are positionals.
+func gitPositionals(args []string) []string {
+	valueFlags := map[string]bool{
+		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+		"--namespace": true, "--config-env": true,
+	}
+	var out []string
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "" {
 			continue
 		}
-		if a[0] == '-' {
-			if valueFlags[a] && i+1 < len(args) {
-				i++ // skip the flag's value
+		if !afterDash && a == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && a[0] == '-' {
+			if len(out) == 0 && valueFlags[a] && i+1 < len(args) {
+				i++ // skip the global flag's value
 			}
 			continue
 		}
@@ -1704,7 +1797,10 @@ var interpreterValueFlags = map[string][]string{
 // of command-specific option flags (e.g. awk's -v and -F).
 func firstPositionalFor(command string, args []string) string {
 	extra := interpreterValueFlags[command]
-	gitFlags := map[string]bool{"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--exec-path": true}
+	gitFlags := map[string]bool{
+		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+		"--namespace": true, "--config-env": true,
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "" {
@@ -1728,26 +1824,61 @@ func firstPositional(args []string) string {
 	return firstPositionalFor("", args)
 }
 
-// unwrapEnvSplitString handles `env -S "cmd args..."`: the flag's value is a
-// command line, so it is split on whitespace and unwrapped past leading env
-// flags and KEY=VALUE assignments to return the real command.
+// unwrapEnvSplitString handles `env -S "cmd args..."`, attached `-S"..."`,
+// clustered `-iS "..."`, and `--split-string=...`: the flag's value is split
+// with quote awareness, trailing argv is preserved, and leading env flags /
+// KEY=VALUE assignments are unwrapped to return the real command.
 func unwrapEnvSplitString(args []string) (string, []string, bool) {
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return "", nil, false
+		}
+		if a == "-u" || a == "--unset" || a == "-C" || a == "--chdir" {
+			i++
+			continue
+		}
+		if strings.Contains(a, "=") && !strings.HasPrefix(a, "-") {
+			continue
+		}
+		if a == "" || a[0] != '-' {
+			return "", nil, false
+		}
 		var v string
+		nextIdx := i + 1
 		switch {
 		case a == "-S" || a == "--split-string":
 			if i+1 >= len(args) {
 				return "", nil, false
 			}
 			v = args[i+1]
+			nextIdx = i + 2
 		case strings.HasPrefix(a, "--split-string="):
 			v = strings.TrimPrefix(a, "--split-string=")
+		case len(a) > 2 && a[1] != '-' && strings.ContainsRune(a[1:], 'S'):
+			idx := strings.IndexByte(a[1:], 'S')
+			tail := a[1+idx+1:]
+			if tail != "" {
+				v = tail
+			} else {
+				if i+1 >= len(args) {
+					return "", nil, false
+				}
+				v = args[i+1]
+				nextIdx = i + 2
+			}
 		default:
 			continue
 		}
-		fields := strings.Fields(v)
+		fields := splitQuotedArgs(v)
 		if len(fields) == 0 {
 			return "", nil, false
+		}
+		if nextIdx < len(args) {
+			fields = append(fields, args[nextIdx:]...)
+		}
+		if inner, innerArgs, ok := unwrapEnvSplitString(fields); ok {
+			return inner, innerArgs, true
 		}
 		if inner, innerArgs := unwrapPassThrough("env", fields); inner != "" {
 			return inner, innerArgs, true
@@ -1755,6 +1886,56 @@ func unwrapEnvSplitString(args []string) (string, []string, bool) {
 		return fields[0], fields[1:], true
 	}
 	return "", nil, false
+}
+
+// splitQuotedArgs splits a command line (for env -S) respecting single quotes,
+// double quotes, and backslash escapes without breaking on spaces inside quotes.
+func splitQuotedArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inTok := false
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			inTok = true
+			continue
+		}
+		if c == '\\' && i+1 < len(s) {
+			i++
+			cur.WriteByte(s[i])
+			inTok = true
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inTok = true
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // irreversibleCodePatterns are substrings in interpreter code that reach an
@@ -1906,80 +2087,99 @@ func normalizeCommand(command string) string {
 	return strings.ToLower(command)
 }
 
-// codeArg returns the code an interpreter was asked to run, trying each flag
-// the interpreter accepts, or "" when none of them appears. Separated, attached
-// and long-option spellings all resolve (see codeArgFor).
-func codeArg(flags []string, args []string) string {
+// codeArgs returns every code snippet an interpreter was asked to run across
+// all accepted flags and occurrences. Collecting all hits prevents an earlier
+// flag whose value contains the code letter (e.g. `python3 -Xpycache_prefix=…
+// -c "os.remove('x')"`) or a decoy `-e '1'` from masking the destructive one.
+func codeArgs(flags []string, args []string) []string {
+	var out []string
 	for _, flag := range flags {
 		if len(flag) < 2 {
 			continue
 		}
-		if code, ok := codeArgFor(flag, args); ok {
-			return code
-		}
+		out = append(out, codeArgsFor(flag, args)...)
 	}
-	return ""
+	return out
 }
 
-// codeArgFor locates one flag's value, in all three spellings an interpreter
-// accepts: separated ("-c CODE"), attached ("-cCODE", which python and pwsh both
-// take), and long-option ("--eval=CODE"). It reports whether the flag was found
-// at all, so an empty-but-present value is not retried as a different flag.
-//
-// The attached form used to fall through this function entirely: the cluster
-// test below matched "-cimport os; os.remove('x')" as a short-flag group, then
-// read the *next* argument — which does not exist — and returned "". The code
-// was never scanned and the command graded Tier 1. Returning the remainder after
-// the flag letter is what closes that.
-func codeArgFor(flag string, args []string) (string, bool) {
-	long := strings.HasPrefix(flag, "--") || flag[0] == '/' && len(flag) > 2
-	for i, a := range args {
-		if strings.EqualFold(a, flag) {
+// codeArgsFor collects every value supplied to flag across separated
+// ("-c CODE"), attached ("-cCODE"), clustered ("-uc CODE"), and long-option
+// ("--eval=CODE" / "/c:CODE") spellings.
+func codeArgsFor(flag string, args []string) []string {
+	long := strings.HasPrefix(flag, "--") || (flag[0] == '/' && len(flag) > 2)
+	fold := flag[0] == '/' || long || (flag[0] == '-' && len(flag) > 2)
+	eqFlag := func(a string) bool {
+		if fold {
+			return strings.EqualFold(a, flag)
+		}
+		return a == flag
+	}
+	target := rune(flag[1])
+	if fold && target >= 'A' && target <= 'Z' {
+		target += 'a' - 'A'
+	}
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if eqFlag(a) {
 			if i+1 < len(args) {
 				if args[i+1] == "--" && i+2 < len(args) {
-					return args[i+2], true
+					out = append(out, args[i+2])
+					i += 2
+				} else {
+					out = append(out, args[i+1])
+					i++
 				}
-				return args[i+1], true
 			}
-			return "", true
+			continue
 		}
 		if len(a) <= len(flag) {
 			continue
 		}
-		// "--eval=CODE" / "/c:CODE": value after the separator.
-		if strings.EqualFold(a[:len(flag)], flag) && (a[len(flag)] == '=' || a[len(flag)] == ':') {
-			return a[len(flag)+1:], true
-		}
-		if long {
+		if eqFlag(a[:len(flag)]) && (a[len(flag)] == '=' || a[len(flag)] == ':') {
+			out = append(out, a[len(flag)+1:])
 			continue
 		}
-		// Attached short form: "-cCODE", or a short-flag cluster ending in the
-		// code flag ("-uc CODE" → the cluster carries the letter, the value is
-		// the next argument).
+		if long || len(flag) > 2 {
+			continue
+		}
 		if a[0] != flag[0] || a[1] == '-' {
 			continue
 		}
-		if rest, ok := attachedShortValue(a, rune(flag[1])); ok {
+		if rest, ok := attachedShortValue(a, target, fold); ok {
 			if rest != "" {
-				return rest, true
+				out = append(out, rest)
+			} else if i+1 < len(args) {
+				if args[i+1] == "--" && i+2 < len(args) {
+					out = append(out, args[i+2])
+					i += 2
+				} else {
+					out = append(out, args[i+1])
+					i++
+				}
 			}
-			if i+1 < len(args) {
-				return args[i+1], true
-			}
-			return "", true
 		}
 	}
-	return "", false
+	return out
 }
 
 // attachedShortValue splits a short-flag argument at the code flag's letter and
-// returns whatever follows it. "-cCODE" with letter 'c' yields "CODE"; "-uc"
-// yields "" (the value is the next argument); an argument without the letter
-// yields ok=false.
-func attachedShortValue(arg string, letter rune) (string, bool) {
+// returns whatever follows it. It stops scanning at '=', ':', '/', or '\' so
+// paths and option values don't masquerade as short-flag clusters.
+func attachedShortValue(arg string, letter rune, fold bool) (string, bool) {
 	for i, r := range arg[1:] {
-		if r == letter {
-			return arg[1+i+len(string(letter)):], true
+		if r == '=' || r == ':' || r == '/' || r == '\\' {
+			break
+		}
+		cr := r
+		if fold && cr >= 'A' && cr <= 'Z' {
+			cr += 'a' - 'A'
+		}
+		if cr == letter {
+			return arg[1+i+len(string(r)):], true
 		}
 	}
 	return "", false

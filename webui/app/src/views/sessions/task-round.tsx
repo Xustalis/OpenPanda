@@ -10,6 +10,7 @@ import { operationSteps } from '../../components/execution-steps'
 import { ExecutionSteps } from '../../components/execution-steps-view'
 import { useFileOpener } from '../../components/file-link'
 import { Icon } from '../../components/icons'
+import { MissionOverview } from '../../components/mission-overview.tsx'
 import { splitReportHead } from '../../components/report-head'
 import { receiptCopy } from '../../components/task-delivery'
 import { isStalledReview } from '../../components/task-failure'
@@ -235,7 +236,9 @@ export function SessionTaskRound({ round, reportSelection, onReport, onOpenTask,
 }) {
   const stamp = [...round.notes].reverse().find(note => note.ts)?.ts ?? round.receipts[0]?.ts
   const onlyTask = round.jobs.length === 1 ? round.jobs[0]?.task : undefined
+  const showMission = !round.settled || round.jobs.length > 1
   return <section class="session-task-round" data-round={round.operation ?? round.key} data-settled={round.settled}>
+    {showMission && <MissionOverview round={round} onSelectJob={onOpenTask} />}
     {round.settled ? <>
       <div class="session-round-receipts">{round.jobs.map(job => <FinishedReceipt key={job.id} job={job} roundKey={round.key}
         selected={reportSelection?.key === round.key && reportSelection.taskId === job.id} onReport={onReport} onPreview={onPreview} />)}</div>

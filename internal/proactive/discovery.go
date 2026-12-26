@@ -166,9 +166,16 @@ func (r DiscoveryRunner) RunOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if len(candidates) > 1 {
+		weights := make(map[string]float64, len(candidates))
+		for _, d := range candidates {
+			pk := "kind:" + discoveryPolicyKind(d.kind)
+			if _, ok := weights[pk]; !ok {
+				weights[pk] = loop.PolicyWeight(ctx, pk)
+			}
+		}
 		sort.SliceStable(candidates, func(i, j int) bool {
-			return loop.PolicyWeight(ctx, "kind:"+discoveryPolicyKind(candidates[i].kind)) >
-				loop.PolicyWeight(ctx, "kind:"+discoveryPolicyKind(candidates[j].kind))
+			return weights["kind:"+discoveryPolicyKind(candidates[i].kind)] >
+				weights["kind:"+discoveryPolicyKind(candidates[j].kind)]
 		})
 	}
 	var firstErr error

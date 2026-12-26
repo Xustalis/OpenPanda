@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Xustalis/OpenPanda/internal/config"
 	"github.com/Xustalis/OpenPanda/internal/self"
 	"github.com/Xustalis/OpenPanda/internal/updater"
 	versionpkg "github.com/Xustalis/OpenPanda/internal/version"
@@ -55,21 +56,28 @@ func toSelfevoSet(s self.Set) selfevoSetJSON {
 // selfManager builds a read-scoped manager from the panel's config. Works
 // while disabled — status must answer on a node that never opted in.
 func (h *handler) selfManager() *self.Manager {
-	if h.cfg == nil {
+	var stateDir, repo string
+	hasCfg := false
+	h.readCfg(func(c *config.Config) {
+		hasCfg = true
+		stateDir = c.SelfEvolutionDir()
+		repo = c.SelfEvolution.Repo
+	})
+	if !hasCfg {
 		return nil
 	}
-	return self.New(h.cfg.SelfEvolutionDir(), h.cfg.SelfEvolution.Repo, nil)
+	return self.New(stateDir, repo, nil)
 }
 
 // getSelfEvo serves GET /api/selfevo.
 func (h *handler) getSelfEvo(w http.ResponseWriter, r *http.Request) {
 	out := selfevoJSON{StateDir: "", Provenance: versionpkg.ProvenanceClass(), Sets: []selfevoSetJSON{}}
 	mgr := h.selfManager()
-	if h.cfg != nil {
-		out.Enabled = h.cfg.SelfEvolution.Enabled
-		out.Repo = h.cfg.SelfEvolution.Repo
-		out.StateDir = h.cfg.SelfEvolutionDir()
-	}
+	h.readCfg(func(c *config.Config) {
+		out.Enabled = c.SelfEvolution.Enabled
+		out.Repo = c.SelfEvolution.Repo
+		out.StateDir = c.SelfEvolutionDir()
+	})
 	if fb := updater.ReleaseFallbackPath(); fb != "" {
 		if _, err := os.Stat(fb); err == nil {
 			out.Fallback = fb

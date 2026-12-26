@@ -111,7 +111,7 @@ func workspaceReadable(workDir string) bool {
 // to resolve repository follow-ups. The side channel uses the same policy;
 // reference history supplies an object, never an instruction to execute.
 func repositoryRequest(prompt string, history []entry.Turn, workspace bool) (question, deep bool) {
-	if !workspace || literalReplyRequest.MatchString(strings.TrimSpace(prompt)) {
+	if !workspace || literalReplyRequest.MatchString(strings.TrimSpace(prompt)) || diagnosisAgent(prompt) != "" {
 		return false, false
 	}
 	explicit := refersToRepository(prompt) || repositoryCodeReference.MatchString(prompt)

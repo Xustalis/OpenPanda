@@ -232,6 +232,13 @@ export function ChannelsSection() {
           app_secret: fsSecret.trim(),
           domain: fsDomain.trim() || 'feishu',
         },
+        wecom: {
+          enabled: !!cur.config.wecom?.enabled,
+          corp_id: cur.config.wecom?.corp_id || '',
+          agent_id: cur.config.wecom?.agent_id || 0,
+          callback_listen: cur.config.wecom?.callback_listen || '',
+          callback_path: cur.config.wecom?.callback_path || '',
+        },
         qq: { enabled: !!cur.config.qq?.enabled, app_id: cur.config.qq?.app_id || '', sandbox: !!cur.config.qq?.sandbox },
         dingtalk: {
           enabled: !!(dtClientId.trim() && (dtSecret.trim() || cur.config.dingtalk?.has_secret)),

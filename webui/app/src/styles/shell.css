@@ -288,6 +288,11 @@
   gap: 2px;
   margin-bottom: var(--sp-1);
 }
+.nav-more { display: flex; flex-direction: column; gap: 2px; }
+.nav-more > summary { list-style: none; cursor: pointer; }
+.nav-more > summary::-webkit-details-marker { display: none; }
+.nav-more > :not(summary) { margin-left: 12px; }
+.nav-more-items { display: flex; flex-direction: column; gap: 2px; }
 
 .sidebar-footer {
   display: flex;
@@ -353,8 +358,8 @@ a.sidebar-node:hover {
    version's own `margin-left: auto` already pushes it to the right edge, so
    the name only has to be as wide as its text. */
 .sidebar-node .sidebar-node-name {
-  flex: 0 1 auto;
-  min-width: 36px;
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -365,9 +370,9 @@ a.sidebar-node:hover {
    while allowing unexpectedly long dev strings to truncate gracefully. */
 .sidebar-node .ver {
   margin-left: auto;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 60%;
+  max-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -647,6 +652,34 @@ a.sidebar-node:hover {
 .gate-lede {
   color: var(--text-secondary);
   font-size: var(--text-md);
+}
+.gate-command {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+.gate-command-label {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.gate-command-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.gate-command-row code {
+  font: 500 var(--text-md) var(--font-mono);
+  color: var(--text);
+}
+.gate-or {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-tertiary);
 }
 .gate-hint {
   margin: 0;

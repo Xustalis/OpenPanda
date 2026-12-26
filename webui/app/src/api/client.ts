@@ -494,8 +494,12 @@ export type TraceKind =
 
 export interface ScoreBreakdown {
   resource_efficiency: number
+  user_priority?: number
   scheduler_tier: number
   wait_time: number
+  project_residence?: number
+  link_latency?: number
+  reputation?: number
   // heartbeat_age is the wire-contract age in seconds: 0 = brand-new
   // heartbeat, higher = stale. heartbeat_freshness is the internal (0,1]
   // weight used by routing; both are populated so the orbit can show either
@@ -683,6 +687,7 @@ export interface Task {
   review_reason?: string
   /** Explicit re-execution is available; this never accepts failed work. */
   retry_available?: boolean
+  install_agent?: string
   needs_followup?: boolean
   /** Review rows only: approving cannot succeed because the MAX-objective
    *  evidence gate has no assessments to check (the reviewing model answered
@@ -756,6 +761,10 @@ export type AgentTestResult = {
   path?: string
   version?: string
   error?: string
+  installed?: boolean
+  running?: boolean
+  ready?: boolean
+  readiness?: string
 }
 
 export type CreateTaskResult = {
@@ -1311,6 +1320,9 @@ export interface OnboardingState {
   terms_version_current: number
   onboarded: boolean
   approval_mode: 'always' | 'on-request' | 'never'
+  sandbox_mode?: 'off' | 'standard' | 'strict'
+  autonomy_tempo?: 'off' | 'light' | 'balanced' | 'abundant'
+  model_count?: number
   model_configured: boolean
 }
 
@@ -1319,6 +1331,61 @@ export interface OnboardingPatch {
   terms_accepted?: boolean
   onboarded?: boolean
   approval_mode?: 'always' | 'on-request' | 'never'
+  sandbox_mode?: 'off' | 'standard' | 'strict'
+  autonomy_tempo?: 'off' | 'light' | 'balanced'
+}
+
+export interface OnboardingAgentSummary {
+  name: string
+  display_name: string
+}
+
+export interface OnboardingContext {
+  os: string
+  arch: string
+  model_name: string
+  model_count: number
+  installed_agents: OnboardingAgentSummary[]
+  approval_mode: 'always' | 'on-request' | 'never'
+  sandbox_mode: 'off' | 'standard' | 'strict'
+  autonomy_tempo: 'off' | 'light' | 'balanced' | 'abundant'
+}
+
+export type InterviewFocus = 'intro' | 'routine' | 'preference'
+export type InterviewChangeKind =
+  | 'user_name'
+  | 'panda_name'
+  | 'about'
+  | 'preference'
+  | 'routine'
+  | 'interest'
+  | 'approval_mode'
+  | 'sandbox_mode'
+  | 'autonomy_tempo'
+  | 'theme'
+export interface InterviewChange {
+  kind: InterviewChangeKind
+  value: string
+  origin?: 'confirmed' | 'inferred'
+  reason?: string
+}
+export interface InterviewTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+export interface OnboardingInterviewResult {
+  reply: string
+  reasoning?: string
+  changes: InterviewChange[]
+  quick_replies?: string[]
+  done?: boolean
+}
+export interface OnboardingStreamHandlers {
+  onReasoning?(text: string): void
+  onDelta?(text: string): void
+  onPatch?(changes: InterviewChange[]): void
+  onDone?(result: OnboardingInterviewResult): void
+  onError?(message: string): void
 }
 
 /** Native CLI model selections and effective local execution limits. */
@@ -1519,12 +1586,13 @@ export const api = {
   },
   assistantCreateFact(
     content: string,
-    category: AssistantMemoryCategory,
-    opts?: { subject?: string; visibility?: string },
+    category: AssistantMemoryCategory | 'interest',
+    opts?: { subject?: string; visibility?: string; attr_key?: string },
   ): Promise<{ ok: boolean; fact: AssistantMemoryFact }> {
     return request('POST', '/api/assistant/memory/facts', {
       content,
       category,
+      ...(opts?.attr_key ? { attr_key: opts.attr_key } : {}),
       ...(opts?.subject ? { subject: opts.subject } : {}),
       ...(opts?.visibility ? { visibility: opts.visibility } : {}),
     })
@@ -1574,6 +1642,9 @@ export const api = {
   },
   assistantSetPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
     return request('POST', '/api/assistant/proactive/pause', { paused })
+  },
+  assistantSnoozePartnerTurn(session_id: string, turn_key: string, minutes: number): Promise<{ ok: boolean; snoozed_until: number; session: Session }> {
+    return request('POST', '/api/assistant/partner/snooze', { session_id, turn_key, minutes })
   },
   assistantAutonomy(): Promise<AssistantAutonomy> {
     return request('GET', '/api/assistant/autonomy')
@@ -1813,6 +1884,9 @@ export const api = {
    *  modes: queue (board context the agent reads at its next round) or
    *  inject (a steer that leads the next round, aborting the in-flight one
    *  when this console runs the task). */
+  handoffTask(id: string, attempt_id: string, agent = '', device = false): Promise<TaskMessageResult> {
+    return request('POST', '/api/tasks/' + encodeURIComponent(id) + '/handoff', { attempt_id, agent, device })
+  },
   sendTaskMessage(id: string, text: string, inject: boolean, attachments: string[] = []): Promise<TaskMessageResult> {
     return request('POST', `/api/tasks/${encodeURIComponent(id)}/messages`, { text, inject, attachments })
   },
@@ -1887,6 +1961,10 @@ export const api = {
     return request('POST', `/api/agents/${encodeURIComponent(name)}/test`)
   },
 
+  installAgent(name: string): Promise<AgentTestResult> {
+    return request('POST', `/api/agents/${encodeURIComponent(name)}/install`, { confirmed: true }, { timeoutMs: 660_000 })
+  },
+
   /** One task's row. `after` asks for the timeline past that event id: the
    *  row and its rollups (traces, hops, supervision) stay complete, only the
    *  events are incremental — a page following a long run would otherwise
@@ -1926,8 +2004,9 @@ export const api = {
     return request('POST', `/api/tasks/${id}/approve`, scope && scope !== 'once' ? { scope } : undefined)
   },
 
-  async retryTask(id: string): Promise<ApprovalResult> {
-    const operation = await request<ApprovalOperation>('POST', `/api/tasks/${encodeURIComponent(id)}/retry`)
+  async retryTask(id: string, install?: { attempt_id: string; installed_agent: string }): Promise<ApprovalResult> {
+    const query = install ? '?' + new URLSearchParams(install) : ''
+    const operation = await request<ApprovalOperation>('POST', `/api/tasks/${encodeURIComponent(id)}/retry${query}`)
     // A detached operation can refuse before it claims the task (for example,
     // its executor was removed). Surface that error instead of a false success
     // toast while the card remains on the old failure.
@@ -2258,8 +2337,51 @@ export const api = {
     return request('GET', '/api/onboarding')
   },
 
+  onboardingContext(): Promise<OnboardingContext> {
+    return request('GET', '/api/onboarding/context')
+  },
+
   postOnboarding(patch: OnboardingPatch): Promise<OnboardingState> {
     return request('POST', '/api/onboarding', patch)
+  },
+
+  onboardingInterview(turns: InterviewTurn[], collected: InterviewChange[], signal: AbortSignal): Promise<OnboardingInterviewResult> {
+    return request('POST', '/api/onboarding/interview', {
+      turns, collected,
+    }, { signal, timeoutMs: 50_000 })
+  },
+
+  onboardingInterviewStream(
+    turns: InterviewTurn[],
+    collected: InterviewChange[],
+    handlers: OnboardingStreamHandlers,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return openSSE('/api/onboarding/interview/stream', {
+      method: 'POST',
+      body: { turns, collected },
+      signal,
+      idleTimeoutMs: 60_000,
+      onEvent(event, data) {
+        if (!data) return
+        try {
+          const parsed = JSON.parse(data)
+          if (event === 'reasoning' && typeof parsed.text === 'string') {
+            handlers.onReasoning?.(parsed.text)
+          } else if (event === 'delta' && typeof parsed.text === 'string') {
+            handlers.onDelta?.(parsed.text)
+          } else if (event === 'patch' && Array.isArray(parsed.changes)) {
+            handlers.onPatch?.(parsed.changes as InterviewChange[])
+          } else if (event === 'done') {
+            handlers.onDone?.(parsed as OnboardingInterviewResult)
+          } else if (event === 'error' && typeof parsed.error === 'string') {
+            handlers.onError?.(parsed.error)
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      },
+    })
   },
 
   // ---- App policy settings (injection / routing / memory caps / approval) ----
@@ -3600,6 +3722,10 @@ export interface OperationActivity {
 export interface SessionTurn {
   warning?: string
   idempotency_key?: string
+  urgency?: 'quiet' | 'gentle' | 'urgent'
+  category?: string
+  suggested_replies?: string[]
+  snoozed_until?: number
   delivery_status?: 'manual' | 'verified' | 'unverified'
   approval_wait_ms?: number
   activities?: OperationActivity[]
@@ -4017,6 +4143,7 @@ export async function askSessionStream(
    *  retiring the newer proposal. */
   planVersion?: number,
   replyTo?: string,
+  fallbackAgents?: string[],
 ): Promise<void> {
   await openSSE(`/api/sessions/${encodeURIComponent(id)}/ask`, {
     method: 'POST',
@@ -4025,6 +4152,7 @@ export async function askSessionStream(
       authorize,
       node: node || undefined,
       agents,
+      fallback_agents: fallbackAgents,
       permission_mode: permissionMode || undefined,
       resume_queued: resumeQueued || undefined,
       mode,
@@ -4468,6 +4596,28 @@ export interface AssistantGrant {
   created_at: number
 }
 
+export interface OutreachConfig {
+  im_enabled: boolean
+  im_min_urgency: 'urgent' | 'gentle' | 'all' | string
+  im_platforms: string[]
+  morning_briefing: boolean
+  evening_review: boolean
+  idle_check_in: boolean
+  quiet_start_hour: number
+  quiet_end_hour: number
+}
+
+export interface SensorySourcesSummary {
+  imap_count: number
+  calendar_dir: boolean
+  rss_count: number
+  watch_url_count: number
+  vault_count: number
+  watch_dir_count: number
+  im_bindings: number
+  im_platforms: string[]
+}
+
 export interface AssistantAutonomy {
   simple_mode?: boolean
   tempo: AssistantModelPoolsResponse['tempo']
@@ -4484,6 +4634,8 @@ export interface AssistantAutonomy {
   grants_detail?: AssistantGrant[]
   policy?: AutonomyPolicy
   summary?: string[]
+  outreach?: OutreachConfig
+  sources?: SensorySourcesSummary
   recommended_model?: string
   local_model?: string
   registered_models?: RegisteredModelView[]
@@ -4494,6 +4646,7 @@ export interface AssistantAutonomy {
 export interface AssistantAutonomyRequest {
   enabled?: boolean
   policy?: AutonomyPolicy
+  outreach?: Partial<OutreachConfig>
   slots?: Array<{
     pool?: AssistantModelPool
     purpose: string
@@ -4887,7 +5040,15 @@ export interface ProactiveSilenceReason {
   params?: Record<string, unknown>
 }
 
+export interface ExplorationSnapshot {
+  allowed: boolean
+  source_paused: boolean
+  topics: { topic: string; interest: boolean; visited?: number; observation?: string; hypothesis?: string }[]
+  background?: { used: number; limit: number }
+}
+
 export interface ProactiveDiagnostics {
+  exploration?: ExplorationSnapshot
   paused: boolean
   tempo: 'off' | 'light' | 'balanced' | 'abundant'
   can_speak: boolean
