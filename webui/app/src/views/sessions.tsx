@@ -332,6 +332,10 @@ export function SessionsView({
   // render as the epoch bump — it needs a mount-time flag to know the new
   // conversation is intentional rather than a reopen.
   const [sideFresh, setSideFresh] = useState(false)
+  // A /side or /btw question typed in the main composer: the dock's side pane
+  // consumes it once and asks it in the side transcript.
+  const [sideSeed, setSideSeed] = useState<{ text: string; id: number } | null>(null)
+  const sideSeedSeq = useRef(0)
   // Panels mount the first time their tab is picked and stay mounted after
   // that, hidden rather than dropped: a file tree you scrolled, a page you
   // were reading and a half-typed side question are all the reader's place,
@@ -2056,7 +2060,7 @@ export function SessionsView({
         // now; persist it so reopening the thread does not silently widen it.
         if (permission !== 'auto') {
           if (goalTarget) await api.patchSession(s.id, { permission_mode: permission })
-          else api.patchSession(s.id, { permission_mode: permission }).catch(() => {
+          else await api.patchSession(s.id, { permission_mode: permission }).catch(() => {
             /* the ask below still carries the mode for this turn */
           })
         }
@@ -2647,6 +2651,15 @@ export function SessionsView({
     setDockOpen(true)
   }
 
+  // /side and /btw: open the dock's side conversation and, when a question
+  // follows the command, ask it there instead of in the main thread.
+  function openSideChat(arg?: string) {
+    const text = (arg ?? '').trim()
+    setDockTab('side')
+    setDockOpen(true)
+    if (text) setSideSeed({ text, id: ++sideSeedSeq.current })
+  }
+
   // TUI-parity slash commands: the ones that act inside this view (new
   // thread, export, clear) plus short hops to the views backing the REPL's
   // informational verbs (/cost → system, /model → models registry…). Not
@@ -2665,6 +2678,8 @@ export function SessionsView({
       { id: 'cmd:doctor', group: grp, label: '/doctor', hint: t('sessions.cmdDoctor'), run: go('settings:system') },
       { id: 'cmd:model', group: grp, label: '/model', hint: t('sessions.cmdModel'), run: go('settings:models') },
       { id: 'cmd:tasks', group: grp, label: '/tasks', hint: t('sessions.cmdTasks'), run: go('control') },
+      { id: 'cmd:side', group: grp, label: '/side', hint: t('sessions.cmdSide'), run: (arg) => openSideChat(arg) },
+      { id: 'cmd:btw', group: grp, label: '/btw', hint: t('sessions.cmdBtw'), run: (arg) => openSideChat(arg) },
       { id: 'cmd:goal', group: grp, label: '/goal', hint: t('sessions.goal.hint'), run: () => armMode('goal') },
       // While planning is on the pick keeps its old meaning and leaves the
       // mode; otherwise it arms the chip and the send decides what to plan.
@@ -3939,6 +3954,7 @@ export function SessionsView({
               reloadSignal={sideReload}
               historySignal={sideHistory}
               freshStart={sideFresh}
+              seed={sideSeed}
               onInsert={composerInsert}
               onOpenTask={openTaskInPlace}
             />

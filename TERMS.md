@@ -4,13 +4,11 @@
 **[简体中文](TERMS.zh-CN.md) · [日本語](TERMS.ja.md) · [Español](TERMS.es.md) · [Deutsch](TERMS.de.md)**
 **（各语言译本仅供参考；中英文及其他版本如有歧义，以英文版为准。）**
 
-*Effective for all OpenPanda releases distributed on or after 2026-10-11.*
+*Effective for all OpenPanda releases distributed on or after 2026-12-29.*
 
 These Terms of Use and Disclaimer ("Terms") apply to the OpenPanda
 software (the "Software") published by Xustalis (the "Licensor", "we"),
-under either distribution track — the GNU Affero General Public License
-v3.0 or later (`LICENSE`) or a negotiated commercial license
-(`COMMERCIAL.md`).
+under the GNU Affero General Public License v3.0 or later (`LICENSE`).
 
 **Contents:** 1. Acceptance · 2. What the Software does · 3. No warranty
 · 4. Assumption of risk · 5. Third-party services · 6. Limitation of
@@ -42,9 +40,7 @@ and trademark provisions below operate as Additional Terms of the kind
 section 7 of that license expressly permits; to the extent any provision
 of these Terms could nonetheless be read as a further restriction on the
 permissions the AGPL grants, that provision is severed and the AGPL
-controls. If you hold a signed commercial license agreement, its own
-warranty, indemnity, and liability clauses apply; where that agreement
-is silent, these Terms apply as the baseline.
+controls.
 
 ## 2. What the Software does — please read this
 
@@ -239,9 +235,7 @@ personally liable for anything covered by Sections 3 through 7.
 
 The Licensor has no obligation to provide updates, fixes, maintenance,
 or support, or to continue developing or distributing the Software.
-Releases may be added, changed, or withdrawn at any time. Support,
-indemnity in your favor, or SLA commitments exist only under a signed
-commercial agreement.
+Releases may be added, changed, or withdrawn at any time.
 
 ## 15. Changes to these Terms
 

@@ -4,13 +4,12 @@ Sprachen: [English](TERMS.md) (maßgeblich) · [简体中文](TERMS.zh-CN.md) ·
 
 **Diese deutsche Übersetzung dient nur der Lesbarkeit; bei Abweichungen gilt die [englische Fassung](TERMS.md).**
 
-*Gilt für alle OpenPanda-Releases, die am oder nach dem 2026-10-11 verbreitet werden.*
+*Gilt für alle OpenPanda-Releases, die am oder nach dem 2026-12-29 verbreitet werden.*
 
 Diese Nutzungsbedingungen und dieser Haftungsausschluss (die „Bedingungen")
 gelten für die von Xustalis (dem „Lizenzgeber", „wir") veröffentlichte
-OpenPanda-Software (die „Software") auf beiden Vertriebswegen — der GNU
-Affero General Public License v3.0 oder später (`LICENSE`) oder einer
-ausgehandelten kommerziellen Lizenz (`COMMERCIAL.md`).
+OpenPanda-Software (die „Software") unter der GNU Affero General Public License v3.0 oder später
+(`LICENSE`).
 
 **Inhalt:** 1. Annahme · 2. Was die Software tut · 3. Keine Gewährleistung
 · 4. Risikoübernahme · 5. Dienste Dritter · 6. Haftungsbegrenzung ·
@@ -44,10 +43,7 @@ Haftungsbegrenzungs-, Freistellungs- und Markenbestimmungen als zusätzliche
 Bedingungen der Art, die Abschnitt 7 dieser Lizenz ausdrücklich erlaubt;
 soweit eine Bestimmung dieser Bedingungen dennoch als weitere Beschränkung
 der von der AGPL gewährten Erlaubnisse gelesen werden könnte, wird diese
-Bestimmung abgetrennt und die AGPL geht vor. Haben Sie einen unterzeichneten
-kommerziellen Lizenzvertrag, gelten dessen eigene Gewährleistungs-,
-Freistellungs- und Haftungsklauseln; wo dieser Vertrag schweigt, gelten
-diese Bedingungen als Grundlage.
+Bestimmung abgetrennt und die AGPL geht vor.
 
 ## 2. Was die Software tut — bitte lesen
 
@@ -259,8 +255,6 @@ Beitragender persönlich für etwas, das die Abschnitte 3 bis 7 abdecken.
 Der Lizenzgeber ist nicht verpflichtet, Updates, Korrekturen, Wartung oder
 Support zu leisten oder die Software weiterzuentwickeln oder zu vertreiben.
 Releases können jederzeit hinzugefügt, geändert oder zurückgezogen werden.
-Support, Freistellung zu Ihren Gunsten oder SLA-Zusagen bestehen nur unter
-einem unterzeichneten kommerziellen Vertrag.
 
 ## 15. Änderungen dieser Bedingungen
 

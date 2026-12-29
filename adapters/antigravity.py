@@ -105,6 +105,9 @@ def _select_gemini_provider():
         pass
 
 
+BINARIES = ["agy", "antigravity"]
+
+
 def main():
     req = harness.read_request()
     prompt, timeout, cwd = req.prompt, req.timeout, req.cwd
@@ -112,7 +115,7 @@ def main():
     if os.environ.get("OPENPANDA_INJECTED_MODEL") == "1":
         _select_gemini_provider()
 
-    cmd = ["agy", "-p", prompt,
+    cmd = [harness.resolve_binary(BINARIES, default="agy"), "-p", prompt,
            "--output-format", "json",
            "--dangerously-skip-permissions"]
     if model := harness.selected_model(os.environ.get("GEMINI_MODEL", "")):
@@ -131,7 +134,8 @@ def main():
         # (First runs only learn conversation_id from the final envelope.)
         harness.emit_event("session", id=req.resume)
     try:
-        returncode, out, err = harness.run_plain(cmd, cwd=cwd, timeout=timeout)
+        returncode, out, err = harness.run_plain(cmd, cwd=cwd, timeout=timeout,
+                                                 heartbeat_s=30)
     except subprocess.TimeoutExpired:
         harness.emit_event("tool_result", tool_use_id="agy", is_error=True,
                            content="agy timed out")
@@ -169,8 +173,10 @@ def main():
             env = candidate
             break
     if env is None:
-        harness.emit(False, (out.strip() or err.strip() or "agy returned no result"),
-                     returncode or 1)
+        diag = out.strip() or err.strip() or "agy returned no result"
+        harness.emit_event("tool_result", tool_use_id="agy", is_error=True,
+                           content=diag)
+        harness.emit(False, diag, returncode or 1)
         return
 
     status = env.get("status") or ""
@@ -198,7 +204,7 @@ def main():
         response = "agy status " + (status or "?") + ": " + (err.strip() or "(no detail)")
     harness.emit_event("tool_result", tool_use_id="agy", is_error=not ok,
                        content=response)
-    harness.emit(ok, response, returncode,
+    harness.emit(ok, response, 0 if ok else (returncode or 1),
                  tokens=tokens or None, usage=usage,
                  session_id=env.get("conversation_id") or "")
 

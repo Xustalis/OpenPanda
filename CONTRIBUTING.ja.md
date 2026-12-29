@@ -34,7 +34,7 @@ panda repl          # スラッシュコマンド：/tasks /approve /projects /n
 
 ```bash
 make gate           # fmt-check + vet + build + adapter-test + test + race-focused
-make gate-all       # gate + web-gate + 二つの TUI pty 契約チェック
+make gate-all       # gate + web-gate + site-check + インストーラのエンドツーエンド + TUI pty 契約チェック
 cd webui/app && npm run typecheck                # Web コンソール変更時
 ```
 
@@ -84,13 +84,9 @@ feat(web): フルコンソール — キュー/詳細/質問/プロジェクト/
 
 トランスポート認証、Tier モデル、秘匿除去層の脆弱性については**公開 Issue を立てないでください**。再現手順を添えて、リポジトリ設定のセキュリティ連絡先からメンテナに非公開で報告してください。改竄を前提に修正を検証できるよう、監査チェーン（`panda audit verify`）をまさにその用途で用意しています。
 
-## ライセンスと CLA
+## ライセンス
 
-OpenPanda は [AGPL-3.0-or-later](LICENSE) と商用ライセンスのデュアル
-ライセンスです（[COMMERCIAL.ja.md](COMMERCIAL.ja.md) 参照）。貢献を提出
-することで、[Contributor License Agreement](CLA.ja.md) に同意し、
-プロジェクトがあなたの成果を両方のトラックで配布することを許諾
-したことになります。プルリクエストのマージには CLA への同意が
-必要です——ただし軽微な修正（typo、ドキュメント、おおよそ 15 行
-以内）および `adapters/` 配下への貢献は除き、これらはそのまま
-AGPL で受け入れられます（CLA.ja.md §2 参照）。
+OpenPanda は [AGPL-3.0-or-later](LICENSE) の下で公開されています。
+貢献は同じライセンスで受け入れます。プルリクエストを提出した時点で、
+あなたの貢献が AGPL-3.0-or-later の下でライセンスされることに同意
+したものとみなされます。貢献者ライセンス契約への同意は不要です。

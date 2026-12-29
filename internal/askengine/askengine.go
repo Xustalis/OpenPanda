@@ -3417,6 +3417,9 @@ rounds:
 				// own event loop and resumes via ResumeApprovedReport.
 				return res, nil
 			}
+			if res.Denied && res.TaskID == "" {
+				return budgetAdvisory(res), nil
+			}
 			if ctx.Err() != nil {
 				// The wait was released mid-flight (Esc / Ctrl-C): report the
 				// task's last observed state and end the round. The cancelled
@@ -3460,6 +3463,19 @@ rounds:
 			}
 			if e.sched.Load() == nil {
 				e.tryAutoInitScheduler()
+			}
+			if !confirmedPlan && clarifyRounds > 0 {
+				confirmedPlan = true
+			}
+			if !confirmedPlan && cb.OnQuestion != nil && scope.Mode != "plan" {
+				confirmedPlan = true
+				cancelled, qerr := confirmPlanStart(ctx, out.Plan, cb, effectiveLocale)
+				if qerr != nil {
+					return nil, qerr
+				}
+				if cancelled {
+					return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
+				}
 			}
 			cb.progress(Progress{Kind: ProgressPlan, Name: out.Plan.Goal})
 			return e.startClassifiedPlan(ctx, out.Plan, scope, authorize, cb)
@@ -3897,6 +3913,19 @@ rounds:
 		if e.sched.Load() == nil {
 			return &Result{Kind: "answer", Answer: i18n.Tf(effectiveLocale, "ask.loop.noConvergePlan", "n", strconv.Itoa(maxRounds), "goal", final.Plan.Goal)}, nil
 		}
+		if !confirmedPlan && clarifyRounds > 0 {
+			confirmedPlan = true
+		}
+		if !confirmedPlan && cb.OnQuestion != nil && scope.Mode != "plan" {
+			confirmedPlan = true
+			cancelled, qerr := confirmPlanStart(ctx, final.Plan, cb, effectiveLocale)
+			if qerr != nil {
+				return nil, qerr
+			}
+			if cancelled {
+				return budgetAdvisory(&Result{Kind: "answer", Answer: i18n.T(effectiveLocale, "confirm.cancelled")}), nil
+			}
+		}
 		cb.progress(Progress{Kind: ProgressPlan, Name: final.Plan.Goal})
 		return e.startClassifiedPlan(ctx, final.Plan, scope, authorize, cb)
 	}
@@ -4307,6 +4336,11 @@ func (e *Engine) submitTask(ctx context.Context, spec *entry.TaskSpec, prompt st
 	// legacy repository keywords. Other kinds still obey the normal gates.
 	if spec.Spec.Kind == entry.TaskInvestigation || spec.Spec.Kind == entry.TaskCodeQuestion {
 		scope.PermissionMode = defense.ModePlan
+	}
+	if defense.NormalizeMode(scope.PermissionMode) == defense.ModePlan &&
+		(spec.Spec.Kind == entry.TaskEdit || spec.Spec.Kind == entry.TaskOperations || spec.Spec.ActionSpec != nil) {
+		msg := i18n.T(targetLoc, "ask.plan.readOnlyRefusal")
+		return &Result{Kind: "answer", Denied: true, Answer: msg, Stderr: msg}
 	}
 	// The conversation's permission mode rides the spec for the same reason
 	// the roster does: the executor (a peer included) must apply the policy
@@ -5134,12 +5168,31 @@ func confirmTaskPlan(ctx context.Context, task *entry.TaskSpec, scope AskScope, 
 		return scope, true, nil
 	case choice == readOnlyLabel:
 		task.Spec.PermissionMode = defense.ModePlan
+		if task.Spec.Kind == entry.TaskEdit || task.Spec.Kind == entry.TaskOperations {
+			task.Spec.Kind = entry.TaskInvestigation
+		}
 		task.Spec.Constraints = append(task.Spec.Constraints, i18n.T(loc, "confirm.readonlyConstraint"))
 		scope.PermissionMode = defense.ModePlan
 	case choice != "" && choice != execLabel:
 		task.Spec.Constraints = append(task.Spec.Constraints, choice)
 	}
 	return scope, false, nil
+}
+
+// confirmPlanStart runs the pre-dispatch approval card for a multi-stage plan
+// and reports whether the user cancelled it.
+func confirmPlanStart(ctx context.Context, p *entry.PlanSpec, cb StreamCallbacks, loc i18n.Locale) (bool, error) {
+	spec, execLabel, cancelLabel := planStartConfirmSpec(p, loc)
+	cb.progress(Progress{Kind: ProgressClarify, Name: spec.Questions[0].Header})
+	answers, ok := cb.OnQuestion(spec)
+	if !ok {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return true, nil
+	}
+	choice := clarifyChoice(answers, "go")
+	return choice == cancelLabel && choice != execLabel, nil
 }
 
 // guardTaskSubmission applies the same taint & grant checks to KindTask and

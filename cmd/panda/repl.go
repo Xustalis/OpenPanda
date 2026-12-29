@@ -968,6 +968,32 @@ func (r *repl) askContext(text string) ([]entry.Turn, string) {
 	return append(history, r.convoNow()...), workDir
 }
 
+// sideContext is askContext for a side-channel question: it reads the current
+// thread as reference without appending the question to it, so /btw leaves the
+// main conversation unchanged.
+func (r *repl) sideContext() ([]entry.Turn, string) {
+	if eng := r.engine.Load(); eng != nil {
+		eng.Conversations(r.sessionsSt)
+	}
+	workDir := ""
+	sessID := r.sessID()
+	if sessID != "" && r.sessionsSt != nil {
+		if sess, err := r.sessionsSt.Get(sessID); err == nil {
+			var history []entry.Turn
+			sess, history = sessionHistory(context.Background(), r.sessionsSt, sess, r.engine.Load())
+			workDir = sess.Worktree
+			if workDir == "" && r.engine.Load() != nil {
+				workDir = r.engine.Load().WorkPath()
+			}
+			return history, workDir
+		}
+	}
+	if workDir == "" && r.engine.Load() != nil {
+		workDir = r.engine.Load().WorkPath()
+	}
+	return r.convoNow(), workDir
+}
+
 // recordOutcome persists the assistant side of a finished turn: into the active
 // session thread (binding a spawned task to it so the console can follow the
 // run), or into this run's in-memory conversation when no session is bound. A
@@ -1113,7 +1139,11 @@ func (r *repl) ask(text string) { r.askMode(text, "") }
 
 // askMode runs one prompt under a slash-mode directive: "goal", "plan",
 // "spec", or "" for the default classification path.
-func (r *repl) askMode(text, mode string) {
+func (r *repl) askMode(text, mode string) { r.askTurn(text, mode, false) }
+
+// askTurn is askMode with an optional side-channel ask: a side turn keeps its
+// own transcript and never appends to or reads from the main thread's history.
+func (r *repl) askTurn(text, mode string, side bool) {
 	if r.engine.Load() == nil {
 		r.outln(i18n.T(r.loc, "repl.ask.noEngine"))
 		return
@@ -1124,7 +1154,13 @@ func (r *repl) askMode(text, mode string) {
 
 	// Session-aware context (mirrors panel sessionAsk); bare mode replays
 	// the in-memory conversation instead.
-	history, workDir := r.askContext(text)
+	var history []entry.Turn
+	var workDir string
+	if side {
+		history, workDir = r.sideContext()
+	} else {
+		history, workDir = r.askContext(text)
+	}
 
 	// The live status line: a spinner, the verb, elapsed time, and the interrupt
 	// hint, repainted in place. Streamed answer text prints *through* it (Suspend
@@ -1228,6 +1264,7 @@ func (r *repl) askMode(text, mode string) {
 			Agents:         r.teamForAsk(),
 			Node:           nextNode,
 			AmbientProject: true,
+			Side:           side,
 		}, r.authorized(), cb)
 		ch <- outcome{out, err}
 	})
@@ -1255,7 +1292,9 @@ func (r *repl) askMode(text, mode string) {
 			return
 		}
 		r.errf("%s\n", "panda: "+res.err.Error())
-		r.recordErrorTurn(text, res.err)
+		if !side {
+			r.recordErrorTurn(text, res.err)
+		}
 		return
 	}
 	out := res.out
@@ -1280,7 +1319,9 @@ func (r *repl) askMode(text, mode string) {
 	}
 
 	// Bind a spawned task back to the active session and persist the reply.
-	r.recordOutcome(context.Background(), text, out)
+	if !side {
+		r.recordOutcome(context.Background(), text, out)
+	}
 
 	switch out.Kind {
 	case "answer":

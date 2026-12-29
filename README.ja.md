@@ -231,15 +231,12 @@ AGI は巨大なクラウドデータセンターの単一頭脳だけに宿る�
 
 1. [CONTRIBUTING.ja.md](CONTRIBUTING.ja.md)、[SECURITY.ja.md](SECURITY.ja.md)（正本は [SECURITY.md](SECURITY.md)）、[CODE_OF_CONDUCT.ja.md](CODE_OF_CONDUCT.ja.md) をご確認ください。
 2. PR 前にローカルで `make gate` を実行してください。
-3. 些細でない貢献には CLA への同意が必要です（[CLA.ja.md](CLA.ja.md)；ドキュメント修正と `adapters/` は対象外）。
+3. 貢献は [AGPL-3.0-or-later](LICENSE) として受け入れます（CLA への同意は不要です）。
 
 ---
 
 ## 📄 ライセンス
 
-OpenPanda はデュアルライセンスで提供されています：
-
-- **コミュニティ版** — [GNU Affero General Public License v3.0 or later](LICENSE)（`AGPL-3.0-or-later`）
-- **商用ライセンス** — クローズドソースへの組み込みやホステッド提供向け。詳細は [COMMERCIAL.ja.md](COMMERCIAL.ja.md)
+OpenPanda は [GNU Affero General Public License v3.0 or later](LICENSE)（`AGPL-3.0-or-later`）の下で公開されている自由ソフトウェアです。
 
 商標および過去の MIT 版については [LICENSING.md](LICENSING.md) を参照してください。利用には [TERMS.ja.md](TERMS.ja.md)（[English](TERMS.md)）が適用されます。

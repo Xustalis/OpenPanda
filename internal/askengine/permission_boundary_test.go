@@ -17,6 +17,7 @@ import (
 	"github.com/Xustalis/OpenPanda/internal/artifact"
 	"github.com/Xustalis/OpenPanda/internal/defense"
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/objectives"
 )
 
 func TestPlanEntryToolsRequireExplicitReadOnly(t *testing.T) {
@@ -150,4 +151,76 @@ func TestExplicitProjectOutranksAmbientFallback(t *testing.T) {
 	if project != "explicit" || dir != "" {
 		t.Fatalf("explicit scope replaced by ambient: %s %s", project, dir)
 	}
+}
+
+func TestPlanModeRefusesMutatingTaskSubmit(t *testing.T) {
+	e, store, ctx := newStageTestEngine(t)
+	e.queueTasks = true
+	policy := &objectives.Policy{
+		Version:  1,
+		Revision: 1,
+		Dimensions: []objectives.Dimension{{
+			Dimension:   "delivery",
+			Weight:      1,
+			Priority:    "NORMAL",
+			Requirement: "Complete the fixture task",
+			Reason:      "Fixture",
+			Criteria:    []string{"Expected output"},
+		}},
+	}
+	scope := AskScope{WorkDir: t.TempDir(), PermissionMode: defense.ModePlan}
+
+	for _, kind := range []entry.TaskKind{entry.TaskEdit, entry.TaskOperations} {
+		t.Run(string(kind), func(t *testing.T) {
+			spec := &entry.TaskSpec{
+				Title:       "mutate in plan",
+				ContextType: "file",
+				Requires:    entry.Requires{Abilities: []string{"agent:codex"}},
+				Spec: entry.TaskSpecDetail{
+					Kind:       kind,
+					Target:     "write a file",
+					Objectives: policy,
+				},
+			}
+			res := e.submitTask(ctx, spec, "write a file", false, scope, "", StreamCallbacks{}, false)
+			if !res.Denied || res.TaskID != "" || res.Answer == "" || res.Stderr == "" {
+				t.Fatalf("res=%+v, want denied empty TaskID with Answer/Stderr", res)
+			}
+			var count int
+			if err := e.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks").Scan(&count); err != nil {
+				t.Fatalf("count tasks: %v", err)
+			}
+			if count != 0 {
+				t.Fatalf("task count=%d, want 0", count)
+			}
+		})
+	}
+
+	t.Run("investigation_allowed", func(t *testing.T) {
+		spec := &entry.TaskSpec{
+			Title:       "inspect in plan",
+			ContextType: "file",
+			Requires:    entry.Requires{Abilities: []string{"agent:codex"}},
+			Spec: entry.TaskSpecDetail{
+				Kind:       entry.TaskInvestigation,
+				Target:     "inspect repository",
+				Objectives: policy,
+			},
+		}
+		res := e.submitTask(ctx, spec, "inspect repository", false, scope, "", StreamCallbacks{}, false)
+		if res.Denied || res.TaskID == "" {
+			t.Fatalf("res=%+v, want queued investigation task", res)
+		}
+		task, err := store.Get(ctx, res.TaskID)
+		if err != nil {
+			t.Fatalf("get task: %v", err)
+		}
+		var detail entry.TaskSpecDetail
+		if err := json.Unmarshal([]byte(task.SpecJSON), &detail); err != nil {
+			t.Fatalf("unmarshal spec: %v", err)
+		}
+		if detail.PermissionMode != defense.ModePlan {
+			t.Fatalf("permission_mode=%q, want plan", detail.PermissionMode)
+		}
+	})
 }

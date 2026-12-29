@@ -502,6 +502,7 @@ func (e *Engine) dispatchTaskTool(prompt string, scope AskScope, authorize bool,
 	if len(loc) > 0 && loc[0] != "" {
 		targetLoc = loc[0]
 	}
+	confirmed := scope.confirmedImplementation
 	desc := "把任务派发给 agent 执行。当用户要求调度某个 agent 干活时必须调用它（或输出 task JSON），而不是只口头答应。title 填任务标题，target 填要完成的目标，abilities 按 Connected Devices 摘要填能力 ID（如 coding；用户要求特定执行器时才用 agent:<name>）。"
 	props := map[string]any{
 		"title":              map[string]any{"type": "string", "description": "任务标题（必填）"},
@@ -676,6 +677,23 @@ func (e *Engine) dispatchTaskTool(prompt string, scope AskScope, authorize bool,
 					return "", fmt.Errorf("no capability cards loaded, unable to dispatch task")
 				}
 				return "", fmt.Errorf("未加载能力卡片，无法派发任务")
+			}
+			// Show the plan and let the user approve it before anything is
+			// dispatched. A tool-calling model reaches this path without the
+			// JSON directive's confirmation gate; without this card the work
+			// starts the moment the tool call returns.
+			if !confirmed && cb.OnQuestion != nil && scope.Mode != "plan" &&
+				(planConfirmNeeded(spec) || spec.Spec.Kind == "") {
+				var cancelled bool
+				var qerr error
+				scope, cancelled, qerr = confirmTaskPlan(ctx, spec, scope, cb, targetLoc)
+				if qerr != nil {
+					return "", qerr
+				}
+				if cancelled {
+					return i18n.T(targetLoc, "confirm.cancelled"), nil
+				}
+				confirmed = true
 			}
 			cb.progress(Progress{Kind: ProgressTask, Name: spec.Title})
 			// The tool is a dispatch, not the turn's outcome: in queue mode it

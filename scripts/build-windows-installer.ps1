@@ -76,7 +76,7 @@ try {
       Get-ChildItem -Path $dst -Recurse -Force -File | Where-Object { $_.Extension -in '.pyc', '.pyo' } | Remove-Item -Force
     }
   }
-  foreach ($legal in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'COMMERCIAL.md', 'LICENSING.md')) {
+  foreach ($legal in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'LICENSING.md')) {
     Copy-Item -LiteralPath (Join-Path $repo $legal) -Destination (Join-Path $stage $legal)
   }
 

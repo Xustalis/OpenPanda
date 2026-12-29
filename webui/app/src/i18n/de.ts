@@ -2210,6 +2210,8 @@ const de: Messages = {
   'sessions.cmdDoctor': 'Selbstcheck (System)',
   'sessions.cmdModel': 'Modelle wechseln & verwalten (Einstellungen)',
   'sessions.cmdTasks': 'Task-Queue',
+  'sessions.cmdSide': 'Seitengespräch öffnen (optional mit einer Frage)',
+  'sessions.cmdBtw': 'neben diesem Thread fragen, ohne ihn zu verändern',
   'sessions.cmdPlans': 'Plan-Übersicht',
   'sessions.cmdSessions': 'Thread-Leiste ein-/ausblenden',
   'sessions.cmdRead': 'Datei anhängen: /read Pfad oder @Pfad',

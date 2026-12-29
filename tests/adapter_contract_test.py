@@ -1985,6 +1985,73 @@ print(json.dumps({"type":"system","subtype":"api_retry","attempt":3,"error_statu
         events = [json.loads(line) for line in lines if line.startswith("{")]
         self.assertTrue(any(e.get("ev") == "session" and e.get("id") == "sess-partial" for e in events))
 
+    def test_claude_stream_events_emit_throttled_progress_without_duplicates(self):
+        payload, lines, _ = run_adapter(
+            "claude_code.py", "claude", r'''
+import json, sys
+assert "--include-partial-messages" in sys.argv, sys.argv
+print(json.dumps({"type":"system","subtype":"init","session_id":"sess-stream"}))
+print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}))
+for _ in range(5):
+    print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"..."}}}))
+print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_stop","index":0}}))
+print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Write","input":{}}}}))
+print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}}))
+print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}}))
+print(json.dumps({"type":"stream_event","session_id":"sess-stream","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hi"}}}))
+print(json.dumps({"type":"assistant","session_id":"sess-stream","message":{"content":[{"type":"text","text":"hi"}]}}))
+print(json.dumps({"type":"result","is_error":False,"result":"hi","session_id":"sess-stream"}))
+''',
+        )
+        self.assertTrue(payload["ok"], payload)
+        objs = [json.loads(line) for line in lines if line.startswith("{")]
+        progress = [o["note"] for o in objs if o.get("type") == "progress"]
+        text_events = [o for o in objs if o.get("type") == "event" and o.get("ev") == "text"]
+        tool_events = [o for o in objs if o.get("type") == "event" and o.get("ev") == "tool_use"]
+        self.assertEqual(progress, ["Claude: thinking…"], progress)
+        self.assertEqual(len(text_events), 1, text_events)
+        self.assertEqual(len(tool_events), 0, tool_events)
+
+    def test_claude_session_partial_messages_and_flag_fallback(self):
+        payload, lines, _ = run_adapter(
+            "claude_code.py", "claude", r'''
+import json, sys, time
+if "--include-partial-messages" in sys.argv:
+    sys.stderr.write("error: unknown option '--include-partial-messages'\n")
+    sys.stderr.flush()
+    sys.exit(2)
+sys.stdin.readline()
+print(json.dumps({"type":"system","subtype":"init","session_id":"sess-fb"}), flush=True)
+print(json.dumps({"type":"system","subtype":"thinking_tokens","estimated_tokens_delta":120,"session_id":"sess-fb"}), flush=True)
+print(json.dumps({"type":"stream_event","session_id":"sess-fb","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Write","input":{}}}}), flush=True)
+print(json.dumps({"type":"result","is_error":False,"result":"ok-fb","session_id":"sess-fb"}), flush=True)
+''',
+            extra_request={"session": True},
+        )
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["result"], "ok-fb")
+        objs = [json.loads(line) for line in lines if line.startswith("{")]
+        progress = [o["note"] for o in objs if o.get("type") == "progress"]
+        self.assertTrue(any("thinking" in note for note in progress), progress)
+
+    def test_claude_session_passes_include_partial_messages(self):
+        payload, lines, _ = run_adapter(
+            "claude_code.py", "claude", r'''
+import json, sys
+assert "--include-partial-messages" in sys.argv, sys.argv
+sys.stdin.readline()
+print(json.dumps({"type":"system","subtype":"init","session_id":"sess-pm"}), flush=True)
+print(json.dumps({"type":"stream_event","session_id":"sess-pm","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Write","input":{}}}}), flush=True)
+print(json.dumps({"type":"result","is_error":False,"result":"ok-pm","session_id":"sess-pm"}), flush=True)
+''',
+            extra_request={"session": True},
+        )
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["result"], "ok-pm")
+        objs = [json.loads(line) for line in lines if line.startswith("{")]
+        progress = [o["note"] for o in objs if o.get("type") == "progress"]
+        self.assertIn("Claude: preparing Write…", progress)
+
     def test_opencode_provider_failure_reports_session_checkpoint(self):
         """A mid-run provider error rides the result with the minted session —
         the orchestrator's retry can resume the conversation instead of
@@ -2160,10 +2227,10 @@ print("plain opencode answer")
         self.assertIn("no --agent flag", payload["result"])
 
     def test_grok_session_contract(self):
-        # Every run mints its own session and returns it as session_id. grok
-        # types --session-id as a UUID, so the handle it is given must be one:
-        # a name-shaped id fails the run before any work starts.
-        payload, _, _ = run_adapter(
+        # Every run mints its own UUID for grok's -s flag, yet deliberately
+        # does NOT report session_id back because grok 1.0.67 cannot resume
+        # one headless.
+        payload, lines, _ = run_adapter(
             "grok_build.py", "grok", r'''
 import json, sys, uuid
 args = sys.argv[1:]
@@ -2182,12 +2249,12 @@ print(json.dumps({"type": "usage", "usage": {}}), flush=True)
         )
         self.assertTrue(payload["ok"], payload)
         self.assertEqual(payload["result"], "grok answer")
-        first = payload.get("session_id", "")
-        self.assertEqual(str(uuid.UUID(first)), first, payload)
+        self.assertNotIn("session_id", payload)
+        self.assertFalse(any('"ev": "session"' in line for line in lines), lines)
         # A stored handle is NOT resumed: grok 1.0.67 cannot resume headless
         # (-r with --single answers nothing at all, and -s with an existing id
         # is refused as "already in use"), so a round cold-starts with a fresh
-        # UUID and reports that one.
+        # UUID and still emits no session_id.
         prev = "0f5c1d3e-2b44-4a71-9c8e-6d1b2a3f4c55"
         payload, _, _ = run_adapter(
             "grok_build.py", "grok", r'''
@@ -2204,7 +2271,7 @@ print(json.dumps({"type": "usage", "usage": {}}), flush=True)
         )
         self.assertTrue(payload["ok"], payload)
         self.assertEqual(payload["result"], "grok fresh")
-        self.assertNotEqual(payload.get("session_id"), prev)
+        self.assertNotIn("session_id", payload)
         # A build too old for streaming-json falls back to the one-shot plain
         # run, which those builds do exit from — nameless, since -s may be
         # missing there too.

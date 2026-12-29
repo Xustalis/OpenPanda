@@ -173,7 +173,7 @@ def main():
         else:
             result = state["final"].strip()
         refused = (code == 1 and not req.resume and not state.get("active")
-                   and re.search(r"(?m)^dsh: NO_ADAPTER: no adapter registered for provider ", result))
+                   and re.search(r"(?m)^dsh: (?:NO_ADAPTER: no adapter registered for provider |MISSING_CREDENTIAL\b)", result))
         harness.emit(code == 0, result, code, session_id=state["session_id"] or None,
                      extra={"provider_startup_failure": True} if refused else None)
     finally:
