@@ -126,7 +126,7 @@ class ReleaseToolingTests(unittest.TestCase):
             for name in ["package.sh", "verify-release.sh"]:
                 shutil.copy2(REPO / "scripts" / name, root / "scripts" / name)
             (root / "internal/version/version.go").write_text('var Version = "9.8.7"\n')
-            for name in ["adapters/codex.py", "extensions/voice/stt.py", "drivers/panda-notify", "config.example.yaml", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "COMMERCIAL.md", "LICENSING.md"]:
+            for name in ["adapters/codex.py", "extensions/voice/stt.py", "drivers/panda-notify", "config.example.yaml", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "LICENSING.md"]:
                 (root / name).write_text("fixture")
             compiler = root / "tools/go"
             compiler.write_text('#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\n if [ "$1" = -o ]; then shift; printf fixture > "$1"; exit 0; fi\n shift\ndone\nexit 1\n')

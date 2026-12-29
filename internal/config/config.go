@@ -242,8 +242,9 @@ type SkillsConfig struct {
 // Bump it when the terms materially change: v1 predates the AGPL relicensing,
 // so every acceptance recorded by an MIT-era build carries version 0/1 and is
 // re-prompted once. v2 was the AGPL card; v3 adds TERMS.md (full terms of use
-// and disclaimer), which existing users must re-acknowledge once.
-const TermsVersionCurrent = 3
+// and disclaimer); v4 drops the commercial-license track from the Terms
+// (single AGPL licensing), which existing users must re-acknowledge once.
+const TermsVersionCurrent = 4
 
 type UIConfig struct {
 	Locale        string `yaml:"locale"`

@@ -532,14 +532,14 @@
 
 <!-- ═══════════════════════════════ 09 · LICENSING ═══════════════════════════════ -->
 <!-- Every product page answers "what does it cost". For an AGPL project the
-     honest answer is a tier table, not "free" with an asterisk — the paid rows
-     are exactly the uses the licence already forbids. -->
+     honest answer is the licence itself: free to use, and the obligations are
+     the ones the licence already states. -->
 <section class="paper-section licensing" id="license">
   <div class="wrap">
     <div class="section-label reveal"><span>LICENSING</span><span>09 / 11</span></div>
     <div class="section-head">
-      <h2 class="h2 reveal" data-i18n="lic.title">开源，<br>价格也写在明处。</h2>
-      <p class="lede reveal" data-i18n="lic.lede">代码是 AGPL-3.0-or-later。个人用、学习、公司内部工具，都不花钱。只有当你把它关进闭源产品里，才需要谈授权——这一条写在许可证里，不写在销售话术里。</p>
+      <h2 class="h2 reveal" data-i18n="lic.title">开源，<br>协议写在明处。</h2>
+      <p class="lede reveal" data-i18n="lic.lede">代码是 AGPL-3.0-or-later。个人用、学习、公司内部工具，都不花钱。分发修改版，或把修改版通过网络提供给他人使用，就要按许可证公开你修改的那部分源码——这一条写在许可证里，不写在销售话术里。</p>
     </div>
 
     <div class="license-grid">
@@ -557,33 +557,31 @@
       </article>
 
       <article class="lic reveal">
-        <div class="lic-head"><span class="mono-label">COMMERCIAL</span></div>
-        <p class="lic-price lic-price-text"><b data-i18n="lic.c2.price">按需报价</b></p>
-        <p class="lic-desc" data-i18n="lic.c2.desc">把它变成你产品的一部分，而不必开源你的产品。</p>
+        <div class="lic-head"><span class="mono-label">NETWORK</span></div>
+        <p class="lic-price lic-price-text"><b data-i18n="lic.c2.price">修改版对外提供网络服务</b></p>
+        <p class="lic-desc" data-i18n="lic.c2.desc">把修改版通过网络提供给他人使用时，必须把修改后的源码也提供给他们。</p>
         <ul class="lic-list">
-          <li data-i18n="lic.c2.l1">闭源嵌入与分发</li>
-          <li data-i18n="lic.c2.l2">对外托管修改版（SaaS）</li>
-          <li data-i18n="lic.c2.l3">OEM / 硬件预装</li>
-          <li data-i18n="lic.c2.l4">商标与品牌使用许可</li>
+          <li data-i18n="lic.c2.l1">AGPL 第 13 条：远程网络交互</li>
+          <li data-i18n="lic.c2.l2">覆盖 Web 控制台、托管服务与 API</li>
+          <li data-i18n="lic.c2.l3">只要求开放你修改的部分</li>
         </ul>
-        <a class="lic-cta" href="mailto:fing2024@outlook.com?subject=OpenPanda%20%E5%95%86%E4%B8%9A%E6%8E%88%E6%9D%83" data-i18n="lic.c2.cta">说明你的用法 <span aria-hidden="true">→</span></a>
+        <a class="lic-cta" href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener" data-i18n="lic.c2.cta">阅读许可证 <span aria-hidden="true">→</span></a>
       </article>
 
       <article class="lic reveal">
-        <div class="lic-head"><span class="mono-label">ENTERPRISE</span></div>
-        <p class="lic-price lic-price-text"><b data-i18n="lic.c3.price">年度合约</b></p>
-        <p class="lic-desc" data-i18n="lic.c3.desc">授权之外，还要有人对交付负责。</p>
+        <div class="lic-head"><span class="mono-label">SHARE</span></div>
+        <p class="lic-price lic-price-text"><b data-i18n="lic.c3.price">向外分发</b></p>
+        <p class="lic-desc" data-i18n="lic.c3.desc">把源码或编译产物交给别人时，附上许可证并提供对应的源码。</p>
         <ul class="lic-list">
-          <li data-i18n="lic.c3.l1">架构评审与接入方案</li>
-          <li data-i18n="lic.c3.l2">私有适配器 / 执行器开发</li>
-          <li data-i18n="lic.c3.l3">安全评估与合规材料</li>
-          <li data-i18n="lic.c3.l4">响应时限与升级支持</li>
+          <li data-i18n="lic.c3.l1">随附原始许可证文本</li>
+          <li data-i18n="lic.c3.l2">提供对应源码（含你的修改）</li>
+          <li data-i18n="lic.c3.l3">不允许附加更严格的限制</li>
         </ul>
-        <a class="lic-cta" href="mailto:fing2024@outlook.com?subject=OpenPanda%20%E4%BC%81%E4%B8%9A%E6%94%AF%E6%8C%81" data-i18n="lic.c3.cta">约一次通话 <span aria-hidden="true">→</span></a>
+        <a class="lic-cta" href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSING.md" target="_blank" rel="noopener" data-i18n="lic.c3.cta">许可与商标说明 <span aria-hidden="true">→</span></a>
       </article>
     </div>
 
-    <p class="license-note reveal" data-i18n="lic.note">拿不准自己的用法算不算「闭源分发」？<a href="mailto:fing2024@outlook.com?subject=OpenPanda%20%E6%8E%88%E6%9D%83%E5%92%A8%E8%AF%A2">写一句话描述场景</a>，通常当天回复。</p>
+    <p class="license-note reveal" data-i18n="lic.note">拿不准自己的用法算不算「分发或通过网络提供修改版」？读一遍 <a href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener">AGPL 全文</a>，或在 GitHub 上<a href="https://github.com/Xustalis/OpenPanda/issues" target="_blank" rel="noopener">开一个 Issue</a>讨论。</p>
   </div>
 </section>
 
@@ -654,7 +652,7 @@
             <span class="faq-q" data-i18n="faq.q6.q">免费吗？许可证怎么算？</span>
             <span class="faq-icon" aria-hidden="true"></span>
           </summary>
-          <div class="faq-body"><p data-i18n="faq.q6.a">个人、学习、公司内部自用都不花钱。只有把修改版对外分发或托管，<a href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener">AGPL</a> 才要求你同样开源；不愿意开源，才需要买商业授权——可以直接<a href="mailto:fing2024@outlook.com">邮件联系</a>。</p></div>
+          <div class="faq-body"><p data-i18n="faq.q6.a">个人、学习、公司内部自用都不花钱。只有把修改版对外分发，或通过网络提供给他人使用时，<a href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener">AGPL</a> 才要求你开放修改部分的源码。项目没有单独的商业授权，按 AGPL 使用即可。</p></div>
         </details>
 
         <details class="faq reveal">
@@ -714,7 +712,7 @@
         <div class="qs"><span class="qs-num">04</span><code>panda ask "check system status"</code><p data-i18n="s9.s3">一次性：回答、工具调用或派发。</p></div>
       </div>
       <div class="install-foot">
-        <span data-i18n="s9.license"><a href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0-or-later</a> · <a href="https://github.com/Xustalis/OpenPanda/blob/main/COMMERCIAL.zh-CN.md" target="_blank" rel="noopener">商业许可</a> · <a href="https://github.com/Xustalis/OpenPanda/blob/main/TERMS.zh-CN.md" target="_blank" rel="noopener">使用条款</a></span>
+        <span data-i18n="s9.license"><a href="https://github.com/Xustalis/OpenPanda/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0-or-later</a> · <a href="https://github.com/Xustalis/OpenPanda/blob/main/TERMS.zh-CN.md" target="_blank" rel="noopener">使用条款</a></span>
         <a href="https://github.com/Xustalis/OpenPanda" target="_blank" rel="noopener" data-i18n="s9.star">在 GitHub 上查看 / Star ↗</a>
       </div>
       <div class="install-platforms">
@@ -841,7 +839,7 @@
     <a class="status-link" href="download.html" data-i18n="foot.latest">v0.2.1 稳定版 <span aria-hidden="true">→</span></a>
   </div>
   <div class="wrap footer-bottom">
-    <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布；闭源嵌入与托管修改可另行授权。</p>
+    <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布。</p>
     <div class="footer-meta"><span>© 2026 OpenPanda</span><span data-i18n="foot.built">Built for machines you own.</span><a href="index.html#top" aria-label="Back to top" data-i18n-aria="foot.top">↑</a></div>
   </div>
 </footer>

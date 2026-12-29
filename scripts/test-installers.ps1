@@ -75,7 +75,7 @@ try {
     Copy-Item config.example.yaml $Stage -Force
     Get-ChildItem config/capabilities.example-*.yaml -ErrorAction SilentlyContinue |
         ForEach-Object { Copy-Item $_.FullName $Stage -Force }
-    foreach ($legal in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "COMMERCIAL.md", "LICENSING.md")) {
+    foreach ($legal in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "LICENSING.md")) {
         Copy-Item -LiteralPath $legal $Stage -Force
     }
 
@@ -139,7 +139,7 @@ try {
     $voiceCount = @(Get-ChildItem (Join-Path $Prefix "extensions/voice") -ErrorAction SilentlyContinue).Count
     if ($voiceCount -gt 0) { Ok "extensions/voice/ extracted ($voiceCount files)" } else { Bad "extensions/voice/ empty" }
 
-    foreach ($legal in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "COMMERCIAL.md", "LICENSING.md")) {
+    foreach ($legal in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "LICENSING.md")) {
         if (Test-Path (Join-Path $Prefix $legal)) { Ok "$legal extracted" } else { Bad "$legal missing" }
     }
 

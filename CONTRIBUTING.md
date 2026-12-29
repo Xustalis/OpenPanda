@@ -122,13 +122,9 @@ security contact in the repository settings) with reproduction steps. The
 audit chain (`panda audit verify`) is there exactly so fixes can be verified
 against tampering.
 
-## License & CLA
+## License
 
-OpenPanda is dual-licensed under the [AGPL-3.0-or-later](LICENSE) and a
-commercial license (see [COMMERCIAL.md](COMMERCIAL.md)). By contributing
-you agree to the [Contributor License Agreement](CLA.md), which grants
-the project the right to distribute your work under both tracks. CLA
-assent is required before a pull request can be merged — except for
-trivial changes (typos, docs, patches of ~15 lines or fewer) and
-contributions under `adapters/`, which are accepted under the outbound
-AGPL directly (see CLA.md §2).
+OpenPanda is free software under the [AGPL-3.0-or-later](LICENSE).
+Contributions are accepted under the same license: by submitting a pull
+request you agree that your contribution is licensed under
+AGPL-3.0-or-later. No contributor license agreement is required.

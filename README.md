@@ -231,15 +231,12 @@ Full documentation lives under [`docs/`](docs/README.md): [product direction](do
 
 1. Read [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.en.md](SECURITY.en.md) (canonical Chinese: [SECURITY.md](SECURITY.md)), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 2. Run `make gate` locally before opening a PR.
-3. Non-trivial contributions require CLA assent — see [CLA.md](CLA.md) (docs/typos and `adapters/` are exempt).
+3. Contributions are accepted under [AGPL-3.0-or-later](LICENSE); no CLA is required.
 
 ---
 
 ## 📄 License
 
-OpenPanda is dual-licensed:
-
-- **Community** — [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`)
-- **Commercial** — proprietary terms for closed-source embedding or hosted use; see [COMMERCIAL.md](COMMERCIAL.md)
+OpenPanda is free software under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
 
 See [LICENSING.md](LICENSING.md) for trademark notices and prior MIT-licensed releases. Use of OpenPanda is subject to [TERMS.md](TERMS.md) ([中文](TERMS.zh-CN.md) · [日本語](TERMS.ja.md) · [Español](TERMS.es.md) · [Deutsch](TERMS.de.md)).
