@@ -231,15 +231,12 @@ panda pair <对端地址>   # 在设备 B 运行 `panda pair confirm` 核对短�
 
 1. 提交 PR 前请查阅 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)、[SECURITY.md](SECURITY.md) 与 [CODE_OF_CONDUCT.zh-CN.md](CODE_OF_CONDUCT.zh-CN.md)。
 2. 本地运行 `make gate` 确保全部检查通过。
-3. 非琐碎贡献需签署 CLA，详见 [CLA.zh-CN.md](CLA.zh-CN.md)（文档纠错与 `adapters/` 改动豁免）。
+3. 贡献按 [AGPL-3.0-or-later](LICENSE) 接收，无需签署 CLA。
 
 ---
 
 ## 📄 许可证
 
-OpenPanda 采用双许可证模式：
-
-- **社区版** —— [GNU Affero 通用公共许可证 3.0 或更高版本](LICENSE)（`AGPL-3.0-or-later`）
-- **商业版** —— 面向闭源集成或托管服务的专有授权，详见 [COMMERCIAL.zh-CN.md](COMMERCIAL.zh-CN.md)
+OpenPanda 是基于 [GNU Affero 通用公共许可证 3.0 或更高版本](LICENSE)（`AGPL-3.0-or-later`）的自由软件。
 
 商标声明及变更前 MIT 历史版本说明见 [LICENSING.md](LICENSING.md)。使用须遵守 [TERMS.zh-CN.md](TERMS.zh-CN.md)（[English](TERMS.md)）。

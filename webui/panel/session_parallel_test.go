@@ -198,10 +198,15 @@ capacity: { cpu_cores: 4, ram_gb: 8, max_concurrent_tasks: %d }
 		staticDir = "" // embedded production build
 	}
 	h := New(Deps{Store: engine.TaskStore(), Engine: engine, DB: db, Sessions: store, ProjectStore: proj, Artifacts: pool, StaticDir: staticDir, Token: testToken, Cfg: cfg})
+	var confirms atomic.Int64
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, authedReq(method, path, strings.NewReader(body)).WithContext(ctx))
+		var w http.ResponseWriter = rr
+		if method == http.MethodPost && strings.HasSuffix(path, "/ask") {
+			w = &autoClarifyWriter{ResponseRecorder: rr, h: h, sessionID: sess.ID, answered: &confirms}
+		}
+		h.ServeHTTP(w, authedReq(method, path, strings.NewReader(body)).WithContext(ctx))
 		if rr.Code != http.StatusOK {
 			t.Fatalf("%s: status %d: %s", path, rr.Code, rr.Body)
 		}
@@ -217,6 +222,11 @@ capacity: { cpu_cores: 4, ram_gb: 8, max_concurrent_tasks: %d }
 		write(filepath.Join(browserDir, "endpoint.txt"), url)
 	} else {
 		stream := request(http.MethodPost, "/api/sessions/"+sess.ID+"/ask", `{"prompt":"Dispatch two independent fixture jobs to the named native workers."}`)
+		// One approval covers the whole ask: the task_submit tool remembers
+		// the answer across the batch, and a plan card covers its stages.
+		if got := confirms.Load(); got != 1 {
+			t.Fatalf("confirmation cards = %d, want 1", got)
+		}
 		if mode == "dependency" {
 			if !strings.Contains(stream.Body.String(), `"kind":"plan"`) {
 				t.Fatalf("plan receipt required: %s", stream.Body)

@@ -32,10 +32,10 @@ concurrency:
   # Keyed by event as well as ref so a manual re-run cannot cancel the
   # push-triggered run for the same commit: a cancelled Gate is not a green
   # Gate, and the release preflight reads this workflow's conclusion for that
-  # exact commit. Push runs still supersede each other, which is the point of
-  # cancel-in-progress.
+  # exact commit. Only pull-request runs supersede each other: a push run must
+  # keep its conclusion even when another commit lands before it finishes.
   group: gate-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -91,24 +91,10 @@ jobs:
       - name: Marketing site check
         run: make site-check
 
-  # Reachable-vulnerability scan. Separate from `lint` because it needs the
-  # vulnerability database over the network and its own module download, which
-  # would make the fast leg depend on an external service. Its absence was a
-  # real gap: GO-2026-6809 (crypto/x509 intermediate certificate handling) was
-  # reachable from bus.Client.Dial on the previously pinned Go 1.26.9 toolchain,
-  # and nothing in this workflow was asking. `go-version-file: go.mod` picks up
-  # the toolchain with both that fix and GO-2026-6859 from the shared declaration.
-  vuln:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: govulncheck
-        run: make vuln
+  # govulncheck lives in security.yml (weekly + on demand, plus make vuln
+  # locally): the vulnerability database is remote state, so it must not be
+  # able to turn a pull request or main red without a commit. The required
+  # checks never included this leg.
 
   test:
     runs-on: ubuntu-latest
@@ -157,14 +143,17 @@ jobs:
   # macOS is in the matrix because `cmd/panda/term_darwin.go` takes the other
   # branch of the terminal setup (term_unix.go is what Linux exercises), and
   # the two scripts were written for macOS/Linux from the start. Windows has no
-  # pty, so it stays out.
+  # pty, so it stays out. The macOS leg runs on the Intel pool: macOS arm64
+  # hosted runners are capacity-constrained (jobs sat queued past the 15-minute
+  # timeout with "The job was not acquired by Runner of type hosted even after
+  # multiple attempts"), and the 30-minute budget covers a longer queue wait.
   tui-pty-run:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -179,17 +168,17 @@ jobs:
         run: make tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
 
   # The review ruleset requires the bare `tui-pty` context, but a matrix job's
-  # check names carry their axis value ("tui-pty (macos-15)"), so the required
-  # context would sit "Expected" forever and no PR could merge. This summary
-  # carries the required name and passes only when every platform run passed —
-  # a failed (or skipped) matrix leg skips it, which the ruleset counts as not
-  # green.
+  # check names carry their axis value ("tui-pty (macos-15-intel)"), so the
+  # required context would sit "Expected" forever and no PR could merge. This
+  # summary carries the required name and passes only when every platform run
+  # passed — a failed (or skipped) matrix leg skips it, which the ruleset counts
+  # as not green.
   tui-pty:
     needs: tui-pty-run
     runs-on: ubuntu-latest
     steps:
       - name: Both platform contracts passed
-        run: echo "TUI pty contracts passed on ubuntu-latest and macos-15"
+        run: echo "TUI pty contracts passed on ubuntu-latest and macos-15-intel"
 
   race:
     runs-on: ubuntu-latest
@@ -275,13 +264,25 @@ jobs:
   # The daemon is expected to run on Windows and macOS nodes, so the test suite
   # has to pass there too — a Windows-only path breaking is exactly the class of
   # bug a Linux-only gate cannot see.
+  #
+  # The macOS leg runs on the Intel pool (macos-15-intel) while its check name
+  # stays `cross-platform (macos-latest)` so the ruleset's required context is
+  # unchanged: macOS arm64 hosted runners are capacity-constrained and jobs are
+  # cancelled after ~15 minutes without a runner ("The job was not acquired by
+  # Runner of type hosted even after multiple attempts"), repeatedly blocking
+  # otherwise-green pull requests.
   cross-platform:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+        include:
+          - os: macos-latest
+            runner: macos-15-intel
+          - os: windows-latest
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    name: cross-platform (${{ matrix.os }})
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7

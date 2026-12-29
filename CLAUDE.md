@@ -11,12 +11,12 @@ file; each row is self-contained so a retrieved fragment is enough to act on.
 - **Build, test, lint, race, package, `make gate`, `make site-check`** →
   [Build, test, ship](#build-test-ship); commands live in `Makefile` and
   `.github/workflows/gate.yml`.
-- **CI checks, PR merge, `gh pr merge`, release tag, commit author, CLA** →
+- **CI checks, PR merge, `gh pr merge`, release tag, commit author** →
   [Repository gates, PRs and releases](#repository-gates-prs-and-releases);
   `gate.yml`, `installers.yml`, `security.yml`, `release.yml`, `pages.yml`
   in `.github/workflows/`.
-- **AGPL, commercial license, SPDX header, `CLA.md`, `TERMS.md`** →
-  [Licensing](#licensing); `LICENSE`, `CLA.md`, `TERMS.md`.
+- **AGPL, SPDX header, `LICENSING.md`, `TERMS.md`** →
+  [Licensing](#licensing); `LICENSE`, `LICENSING.md`, `TERMS.md`.
 - **Duplicated identifiers, Windows scheduled task, PATH marker, launchd,
   systemd, `TermsVersionCurrent`, `ProgressKind`, `EvUserMsg`,
   `consumed_at`, `EffectiveBaseURL`, `go.mod` toolchain** →
@@ -108,10 +108,10 @@ avoids CGO: even SQLite comes from
 
 ## Licensing
 
-Dual-licensed: **AGPL-3.0-or-later** (see `LICENSE`) for open-source use,
-plus a commercial license for proprietary embedding/hosting. All external
-contributions are governed by `CLA.md` — new PRs require CLA assent
-before merge. Use of the software is additionally governed by
+Free software under **AGPL-3.0-or-later** (see `LICENSE`); trademark
+notices and earlier MIT-licensed releases are recorded in `LICENSING.md`.
+No contributor license agreement is required — contributions are accepted
+under the same AGPL terms. Use of the software is additionally governed by
 `TERMS.md`/`TERMS.zh-CN.md` (warranty disclaimer, liability cap,
 indemnity — wired in via AGPL §7 additional terms). Keep new files
 consistent with the existing
@@ -354,7 +354,7 @@ packages by subsystem.
 
 Read this before merging a PR, pushing `main`, cutting a `v*` tag, or
 choosing a commit author. It records the branch ruleset, which workflow runs
-on which event, the release order and the identity CLA checks.
+on which event, the release order and the commit-author identity.
 
 - `main` is protected by a GitHub ruleset: deletion and force-push are
   disabled, and every change lands through a PR with all required checks
@@ -371,9 +371,8 @@ on which event, the release order and the identity CLA checks.
 - A release is ordered: push `main` → poll the Gate for that exact SHA until
   it succeeds → then push the `v*` tag. Tagging first publishes a build the
   gate never examined.
-- Local and PR commits are authored as `Xustalis <fing2024@outlook.com>`;
-  CLA assent is checked against the commit author. The
-  `OpenPanda <openpanda@localhost>` identity exists only for git calls made
+- Local and PR commits are authored as `Xustalis <fing2024@outlook.com>`.
+  The `OpenPanda <openpanda@localhost>` identity exists only for git calls made
   *inside repository code* on CI runners with no configured identity — never
   use it for a local commit.
 
@@ -537,7 +536,7 @@ site, adapters, localized docs, commits and secrets.
   Adapters honour each CLI's native model preference; the per-agent model
   and concurrency maps are documented in `docs/agent-execution.md`.
 - Top-level docs are localized too — README, CHANGELOG, CONTRIBUTING,
-  CLA, CODE_OF_CONDUCT, COMMERCIAL, TERMS and SECURITY each carry
+  CODE_OF_CONDUCT, TERMS and SECURITY each carry
   per-locale variants (`zh-CN`/`ja`/`es`/`de`); keep them in sync.
 - Commits and PR bodies carry no AI attribution: no `Co-Authored-By` bot
   trailers, no "Generated with" footers, and branch names should name the

@@ -2195,6 +2195,8 @@ const ja: Messages = {
   'sessions.cmdDoctor': 'セルフチェック診断（システム）',
   'sessions.cmdModel': 'モデルの切替と管理（設定）',
   'sessions.cmdTasks': 'タスクキュー',
+  'sessions.cmdSide': 'サイド会話を開く（質問を付けてそのまま送信）',
+  'sessions.cmdBtw': 'メインスレッドに触れずに横で質問',
   'sessions.cmdPlans': 'プラン一覧',
   'sessions.cmdSessions': 'スレッド一覧の開閉',
   'sessions.cmdRead': 'ファイルを添付: /read path または @path',

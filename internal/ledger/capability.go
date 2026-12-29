@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Xustalis/OpenPanda/internal/agents"
 	"github.com/Xustalis/OpenPanda/internal/storage"
 )
 
@@ -1520,11 +1521,84 @@ func (n Node) Abilities() []string {
 // token-by-token, so the routing hot path does not churn the heap per
 // candidate node. (The previous form materialized token slices for the whole
 // card per call — ~40 allocs against a representative card.)
+func normalizeAgentPin(name string) string {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
+	if norm == "claude" {
+		return "claude_code"
+	}
+	return norm
+}
+
+func nodeHasAgent(agentMap map[string]Agent, want string) bool {
+	if _, ok := agentMap[want]; ok {
+		return true
+	}
+	norm := normalizeAgentPin(want)
+	if norm == "" {
+		return false
+	}
+	canonical := norm
+	for _, k := range agents.Registry() {
+		if normalizeAgentPin(k.Name) == norm {
+			canonical = k.Name
+			break
+		}
+		for _, bin := range k.Binaries {
+			if normalizeAgentPin(bin) == norm {
+				canonical = k.Name
+				break
+			}
+		}
+	}
+	for k := range agentMap {
+		kn := normalizeAgentPin(k)
+		if kn == norm || kn == normalizeAgentPin(canonical) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n Node) matchesCapability(req string, reqN int) bool {
+	for _, ab := range n.Native {
+		if idTokensSubset(ab.ID, req, reqN) {
+			return true
+		}
+	}
+	for _, ag := range n.Agents {
+		for _, cap := range ag.Capabilities {
+			if idTokensSubset(cap, req, reqN) {
+				return true
+			}
+		}
+	}
+	for _, ab := range n.Manual {
+		if idTokensSubset(ab.ID, req, reqN) {
+			return true
+		}
+	}
+	for _, act := range n.Actuators {
+		if idTokensSubset(act.ID, req, reqN) {
+			return true
+		}
+		for _, cap := range act.Capabilities {
+			if idTokensSubset(cap, req, reqN) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (n Node) Matches(required []string) bool {
+	sawCap := false
+	matchedCap := false
+	sawPin := false
 	for _, req := range required {
 		if name, ok := strings.CutPrefix(req, "agent:"); ok {
-			if _, exists := n.Agents[name]; exists {
-				return true
+			sawPin = true
+			if !nodeHasAgent(n.Agents, name) {
+				return false
 			}
 			continue
 		}
@@ -1532,35 +1606,15 @@ func (n Node) Matches(required []string) bool {
 		if reqN == 0 {
 			continue
 		}
-		for _, ab := range n.Native {
-			if idTokensSubset(ab.ID, req, reqN) {
-				return true
-			}
-		}
-		for _, ag := range n.Agents {
-			for _, cap := range ag.Capabilities {
-				if idTokensSubset(cap, req, reqN) {
-					return true
-				}
-			}
-		}
-		for _, ab := range n.Manual {
-			if idTokensSubset(ab.ID, req, reqN) {
-				return true
-			}
-		}
-		for _, act := range n.Actuators {
-			if idTokensSubset(act.ID, req, reqN) {
-				return true
-			}
-			for _, cap := range act.Capabilities {
-				if idTokensSubset(cap, req, reqN) {
-					return true
-				}
-			}
+		sawCap = true
+		if !matchedCap && n.matchesCapability(req, reqN) {
+			matchedCap = true
 		}
 	}
-	return false
+	if sawCap {
+		return matchedCap
+	}
+	return sawPin
 }
 
 // Fits reports whether this node's declared hardware satisfies a task's declared

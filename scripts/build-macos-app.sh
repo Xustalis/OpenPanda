@@ -56,7 +56,7 @@ for dir in adapters drivers extensions; do
   ln -s "Resources/$dir" "$APP/Contents/$dir"
 done
 
-for legal in LICENSE NOTICE THIRD_PARTY_NOTICES.md COMMERCIAL.md LICENSING.md; do
+for legal in LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSING.md; do
   cp "$legal" "$APP/Contents/Resources/$legal"
 done
 

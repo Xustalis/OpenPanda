@@ -228,32 +228,7 @@ def _command(session_id, prompt, model):
     return cmd
 
 
-def main():
-    req = harness.read_request()
-    prompt, timeout, cwd = req
-    session_id = req.resume or str(uuid.uuid4())
-
-    if os.environ.get("OPENPANDA_INJECTED_MODEL") != "1":
-        cmd = _command(session_id, prompt,
-                       harness.selected_model(os.environ.get("OPENCLAW_MODEL", "")))
-        harness.run_simple(cmd, cwd=cwd, timeout=timeout, heartbeat_s=HEARTBEAT_S)
-        return
-
-    model = os.environ.get("OPENCLAW_MODEL", "")
-    root = _sandbox(model, os.environ.get("OPENAI_BASE_URL", ""),
-                    os.environ.get("OPENPANDA_MODEL_API_TYPE", ""))
-    if not root:
-        # A half-configured injection must not take the agent down with it:
-        # run the agent's own model exactly as the non-injected path does.
-        harness.progress("injection carried no usable endpoint; using the agent's own model")
-        cmd = _command(session_id, prompt,
-                       harness.selected_model(os.environ.get("OPENCLAW_MODEL", "")))
-        harness.run_simple(cmd, cwd=cwd, timeout=timeout, heartbeat_s=HEARTBEAT_S)
-        return
-
-    qualified = PROVIDER_ID + "/" + model
-    cmd = _command(session_id, prompt, qualified)
-    harness.progress("using injected model %s via a pinned openclaw config" % qualified)
+def _run_and_reduce(cmd, cwd, timeout):
     label = "openclaw"
     harness.emit_event("tool_use", id=label, name=label,
                        input={"argc": max(0, len(cmd) - 1)}, phase="spawn")
@@ -297,6 +272,35 @@ def main():
     harness.emit(ok, text, rc if rc != 0 else (0 if ok else 1),
                  tokens=doc["tokens"], usage=doc["usage"] or None,
                  session_id=doc["session_id"] or None)
+
+
+def main():
+    req = harness.read_request()
+    prompt, timeout, cwd = req
+    session_id = req.resume or str(uuid.uuid4())
+
+    if os.environ.get("OPENPANDA_INJECTED_MODEL") != "1":
+        cmd = _command(session_id, prompt,
+                       harness.selected_model(os.environ.get("OPENCLAW_MODEL", "")))
+        _run_and_reduce(cmd, cwd, timeout)
+        return
+
+    model = os.environ.get("OPENCLAW_MODEL", "")
+    root = _sandbox(model, os.environ.get("OPENAI_BASE_URL", ""),
+                    os.environ.get("OPENPANDA_MODEL_API_TYPE", ""))
+    if not root:
+        # A half-configured injection must not take the agent down with it:
+        # run the agent's own model exactly as the non-injected path does.
+        harness.progress("injection carried no usable endpoint; using the agent's own model")
+        cmd = _command(session_id, prompt,
+                       harness.selected_model(os.environ.get("OPENCLAW_MODEL", "")))
+        _run_and_reduce(cmd, cwd, timeout)
+        return
+
+    qualified = PROVIDER_ID + "/" + model
+    cmd = _command(session_id, prompt, qualified)
+    harness.progress("using injected model %s via a pinned openclaw config" % qualified)
+    _run_and_reduce(cmd, cwd, timeout)
 
 
 if __name__ == "__main__":
