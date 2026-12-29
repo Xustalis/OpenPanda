@@ -264,12 +264,24 @@ jobs:
   # The daemon is expected to run on Windows and macOS nodes, so the test suite
   # has to pass there too — a Windows-only path breaking is exactly the class of
   # bug a Linux-only gate cannot see.
+  #
+  # The macOS leg runs on the Intel pool (macos-15-intel) while its check name
+  # stays `cross-platform (macos-latest)` so the ruleset's required context is
+  # unchanged: macOS arm64 hosted runners are capacity-constrained and jobs are
+  # cancelled after ~15 minutes without a runner ("The job was not acquired by
+  # Runner of type hosted even after multiple attempts"), repeatedly blocking
+  # otherwise-green pull requests.
   cross-platform:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: macos-latest
+            runner: macos-15-intel
+          - os: windows-latest
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    name: cross-platform (${{ matrix.os }})
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
