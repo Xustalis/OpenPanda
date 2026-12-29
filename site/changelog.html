@@ -153,6 +153,10 @@
         <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.1 之后的改动记录在仓库 CHANGELOG.md 的 [Unreleased] 段。</p>
         <ul>
           <li data-i18n="cl.unreleased.ics">日历：ICS 的 TZID／浮时／全天时间不再被当作 UTC 解析，文本反转义按 RFC 5545 的单遍从左到右处理；全天事件由解析器显式标记（不再用「午夜且无 DTEND」猜测），参数切分改在原始键上进行，`time/tzdata` 仅在非 lite 构建内嵌。</li>
+          <li data-i18n="cl.unreleased.host">浏览器主机退出不再拖五秒尾巴：`ServeHost` 的优雅关闭以两秒为限，仍停在 `StateNew` 的连接由 `srv.Close` 收割（net/http 对新鲜的 `StateNew` 连接有五秒慢客户端宽限），健康检查响应体也会先排空再关闭，让随后的 `/op` 复用同一条 keep-alive 连接。</li>
+          <li data-i18n="cl.unreleased.license">停用 CLA、改为 AGPL-3.0-or-later 单一许可：贡献按同一协议接收、无需签署；删除 CLA 与商业双许可文档及安装包、站点中的引用，条款同步修订（版本 4）。</li>
+          <li data-i18n="cl.unreleased.confirm">会修改文件、执行命令或驱动执行器的任务以及多阶段计划，在派发前都会显示确认卡（目标、范围、约束、验收标准与预计执行者，多阶段计划列出步骤与依赖）；只读调查仍直接执行，一次提问派发的多个任务共用一次确认。</li>
+          <li data-i18n="cl.unreleased.side">/btw &lt;问题&gt; 与 /side &lt;问题&gt; 现在在行式 CLI REPL 和控制台输入框也能用：问题以当前线程为参考，回答不写回主线程。</li>
           <li data-i18n="cl.unreleased.stream">模型回答在流中途被截断时不再被当作完整回复落库：四种方言都要求服务商给出完成标记（[DONE]/finish_reason、message_stop/stop_reason、response.completed、Gemini finishReason），缺少标记即按「截断」报错；已经在流式输出之后才断开的失败不再触发熔断冷却，也不会用备用模型把第二份完整回答流进同一个气泡。</li>
         </ul>
       </section>
@@ -379,7 +383,7 @@
     <a class="status-link" href="download.html" data-i18n="foot.latest">v0.2.1 稳定版 <span aria-hidden="true">→</span></a>
   </div>
   <div class="wrap footer-bottom">
-    <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布；闭源嵌入与托管修改可另行授权。</p>
+    <p class="footer-credit" data-i18n="foot.credit">影像：<a href="https://www.eso.org/public/images/eso0932a/" target="_blank" rel="noopener">ESO/S. Brunier 银河全景</a>（<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>；已裁剪、调色并与程序星点合成）；NASA Blue Marble、Black Marble DNB 与地球云层影像（公有领域）。代码以 AGPL-3.0-or-later 发布。</p>
     <div class="footer-meta"><span>© 2026 OpenPanda</span><span data-i18n="foot.built">Built for machines you own.</span><a href="index.html#top" aria-label="Back to top" data-i18n-aria="foot.top">↑</a></div>
   </div>
 </footer>

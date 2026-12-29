@@ -34,8 +34,24 @@ flags, the JSONL event shapes and the reduction to the final message.
 """
 import json
 import os
+import re
+import subprocess
+import sys
+import time
 
 import _harness as harness
+
+_STREAM_PROGRESS_INTERVAL_S = 15.0
+_WIN_CMDLINE_SAFE = 6000
+_POSIX_PROMPT_ARG_SAFE = 100 * 1024
+_FAST_FAIL_ERR_RE = re.compile(
+    r"\b(?:401|402|403|429|500|502|503|504)\b|"
+    r"quota|payment required|rate limit|unauthorized|invalid api key|"
+    r"insufficient_quota|insufficient funds|insufficient balance|overloaded|"
+    r"bad gateway|service unavailable|gateway timeout|internal server error|"
+    r"server error|connection refused",
+    re.IGNORECASE,
+)
 
 
 class ProviderFailure(Exception):
@@ -105,13 +121,30 @@ def main():
         model = harness.selected_model(os.environ.get("CODEX_MODEL") or os.environ.get("OPENAI_MODEL", ""))
         if model:
             cmd += ["--model", model]
-    cmd += harness.prompt_argv(prompt)
+    prompt_input = None
+    if not req.resume and (
+        len((prompt or "").encode("utf-8")) > _POSIX_PROMPT_ARG_SAFE
+        or (sys.platform == "win32" and len(subprocess.list2cmdline(cmd + [prompt])) > _WIN_CMDLINE_SAFE)
+    ):
+        cmd.append("-")
+        prompt_input = prompt
+    else:
+        cmd += harness.prompt_argv(prompt)
 
     # Stream the JSONL output live: tool/command items become progress
     # notes on stderr (see the Go harness progressWriter), so the task
     # timeline fills in while codex works.
     lines = []
-    state = {"session_id": "", "started": set()}
+    state = {"session_id": "", "started": set(), "last_note_at": 0.0, "last_label": ""}
+
+    def maybe_progress(label):
+        now = time.monotonic()
+        if (state["last_note_at"] == 0.0
+                or (now - state["last_note_at"]) >= _STREAM_PROGRESS_INTERVAL_S
+                or (label != state["last_label"] and (now - state["last_note_at"]) >= 3.0)):
+            state["last_note_at"] = now
+            state["last_label"] = label
+            harness.progress(label)
 
     def on_line(line):
         lines.append(line)
@@ -134,23 +167,32 @@ def main():
         # though this attempt failed.
         obj = harness.parse_json_line(line)
         if obj:
-            if obj.get("type") == "turn.failed":
+            et = obj.get("type")
+            if et == "turn.started":
+                maybe_progress("codex: working…")
+            elif et == "item.updated":
+                item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+                it = item.get("type")
+                if it == "reasoning":
+                    maybe_progress("codex: thinking…")
+                elif it == "agent_message":
+                    maybe_progress("codex: writing response…")
+            if et == "turn.failed":
                 err_dict = obj.get("error") if isinstance(obj.get("error"), dict) else {}
                 err_msg = err_dict.get("message", "")
                 exc = ProviderFailure(err_msg or "turn failed")
                 exc.session_id = state["session_id"]
                 raise exc
-            if obj.get("type") == "error":
+            if et == "error":
                 msg = str(obj.get("message") or "")
-                low = msg.lower()
-                if "402" in low or "quota" in low or "payment required" in low or "rate limit" in low:
+                if _FAST_FAIL_ERR_RE.search(msg):
                     exc = ProviderFailure(msg)
                     exc.session_id = state["session_id"]
                     raise exc
 
     try:
         returncode, err, timed_out = harness.run_stream(
-            cmd, cwd=cwd, timeout=timeout, on_line=on_line)
+            cmd, cwd=cwd, timeout=timeout, on_line=on_line, input=prompt_input)
     except ProviderFailure as e:
         harness.emit(False, f"provider failure: {e}", 1,
                      session_id=getattr(e, "session_id", "") or None)
@@ -356,8 +398,8 @@ def _reduce(stdout):
         if obj.get("type") == "turn.completed" and isinstance(obj.get("usage"), dict):
             u = obj["usage"]
             try:
-                usage["input_tokens"] = int(u.get("input_tokens", 0))
-                usage["output_tokens"] = int(u.get("output_tokens", 0))
+                usage["input_tokens"] += int(u.get("input_tokens", 0))
+                usage["output_tokens"] += int(u.get("output_tokens", 0))
             except (TypeError, ValueError):
                 pass
         # Legacy format: {"msg":{"type":"agent_message","message":…}}

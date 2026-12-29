@@ -147,7 +147,7 @@ else
     bad "extensions/voice/ empty or missing"
 fi
 
-for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md COMMERCIAL.md LICENSING.md; do
+for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSING.md; do
     if [ -f "$PREFIX/$f" ]; then
         ok "$f extracted"
     else

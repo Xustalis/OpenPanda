@@ -11,9 +11,9 @@ Grep a keyword, then open the linked section and the code entry point:
 - **build, test, `make gate`, CI, package** →
   [Build, test, ship](CLAUDE.md#build-test-ship) · `Makefile` ·
   `.github/workflows/gate.yml`
-- **PR, merge, tag, release, commit author, CLA** →
+- **PR, merge, tag, release, commit author** →
   [Repository gates, PRs and releases](CLAUDE.md#repository-gates-prs-and-releases)
-  · `.github/workflows/` · `CLA.md`
+  · `.github/workflows/`
 - **Windows task, PATH marker, launchd, systemd, `TermsVersionCurrent`,
   `ProgressKind`, `EvUserMsg`, `go` directive** →
   [Cross-artifact contracts](CLAUDE.md#cross-artifact-contracts) ·

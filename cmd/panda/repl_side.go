@@ -2,19 +2,25 @@
 
 package main
 
-// The side channel's classic-REPL entry. The channel itself lives in the
-// full-screen front end (cmd/panda/tui_side.go): it is a second composer beside
-// the first, and a line-oriented loop has nothing to put it beside. Rather than
-// fake a half version here — a one-shot ask that keeps no thread and cannot be
-// returned to — the classic loop says where the channel is.
+// The side channel's classic-REPL entry. The full multi-turn channel lives in
+// the full-screen front end (cmd/panda/tui_side.go), which has a second
+// composer to put it beside. The line-oriented loop still honours `/btw
+// <question>` (and `/side <question>`) as a one-shot ask whose transcript is
+// isolated from the main thread: it reads the thread as reference, never
+// appends the question or answer to it, and prints the answer here.
 
 import (
-	"fmt"
+	"strings"
 
 	"github.com/Xustalis/OpenPanda/internal/i18n"
 )
 
-// cmdSide answers /side in the line-oriented REPL.
+// cmdSide answers /side and /btw in the line-oriented REPL.
 func (r *repl) cmdSide(arg string) {
-	fmt.Fprintln(r.commandOutput(), i18n.T(r.loc, "repl.side.tuiOnly"))
+	question := strings.TrimSpace(arg)
+	if question == "" {
+		r.outln(i18n.T(r.loc, "repl.side.usage"))
+		return
+	}
+	r.askTurn(question, "", true)
 }

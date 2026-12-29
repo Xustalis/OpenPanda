@@ -4,6 +4,7 @@ package commander
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -669,6 +670,101 @@ func TestSessionWatchdogRespectsTurnState(t *testing.T) {
 	}
 	if e := time.Since(mstart); e > 2*time.Second {
 		t.Fatalf("mid-turn kill took %v — silence limit 100ms not enforced", e)
+	}
+}
+
+func TestSessionWatchdogStallReturnsExit124AndSessionID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		turnSeen bool
+		limit    time.Duration
+		grace    time.Duration
+		wantMsg  string
+	}{
+		{"mid_turn_silence", true, 80 * time.Millisecond, 250 * time.Millisecond, "silence timeout"},
+		{"startup_grace", false, 60 * time.Millisecond, 120 * time.Millisecond, "startup grace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("pipe: %v", err)
+			}
+			defer w.Close()
+			sctx, scancel := context.WithCancel(context.Background())
+			defer scancel()
+			s := &agentSession{
+				stdout: r,
+				dec:    json.NewDecoder(r),
+				stderr: &progressWriter{tools: &toolCounter{}},
+				cancel: scancel,
+			}
+			if _, err := s.stderr.Write([]byte(`{"type":"event","ev":"session","id":"sess-123"}` + "\n")); err != nil {
+				t.Fatalf("write session event: %v", err)
+			}
+			s.inTurn.Store(true)
+			s.turnSeen.Store(tc.turnSeen)
+			s.lastAct.Store(time.Now().UnixNano())
+
+			go s.watchSilence(sctx, tc.limit, 50*time.Millisecond, tc.grace)
+			res := s.await(context.Background(), func() {})
+			if res.OK {
+				t.Fatalf("res.OK = true, want false")
+			}
+			if res.ExitCode != 124 {
+				t.Fatalf("ExitCode = %d, want 124 (result=%q)", res.ExitCode, res.Result)
+			}
+			if res.SessionID != "sess-123" {
+				t.Fatalf("SessionID = %q, want sess-123", res.SessionID)
+			}
+			if !strings.Contains(res.Result, tc.wantMsg) {
+				t.Fatalf("Result = %q, want substring %q", res.Result, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestSessionWatchdogResetsHeartbeatAfterActivity(t *testing.T) {
+	var count atomic.Int32
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	s := &agentSession{
+		stderr: &progressWriter{
+			tools: &toolCounter{},
+			sink: func(note, _ string) {
+				if strings.Contains(note, "agent still running") {
+					count.Add(1)
+				}
+			},
+		},
+		cancel: scancel,
+	}
+	s.inTurn.Store(true)
+	s.turnSeen.Store(true)
+	s.lastAct.Store(time.Now().UnixNano())
+
+	// Use 200ms so the watchdog's 50ms minimum tick runs 4 times per interval
+	// (matching production's heartbeat/4 cadence).
+	go s.watchSilence(sctx, 0, 200*time.Millisecond, 0)
+
+	deadline := time.After(time.Second)
+	for count.Load() < 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("heartbeat count = %d, want >= 1", count.Load())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// Reset activity: nextNote must drop back to 200ms instead of staying at
+	// 400ms (2*heartbeat). Wait up to 340ms (strictly under 400ms).
+	resetAt := time.Now()
+	s.lastAct.Store(resetAt.UnixNano())
+	deadline = time.After(340 * time.Millisecond)
+	for count.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("heartbeat count after activity reset = %d after %v, want >= 2 (nextNote did not reset)", count.Load(), time.Since(resetAt))
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

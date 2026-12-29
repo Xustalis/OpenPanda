@@ -5,7 +5,6 @@ package commander
 import (
 	"context"
 	"strings"
-	"sync"
 
 	"github.com/Xustalis/OpenPanda/internal/agents"
 )
@@ -95,7 +94,7 @@ type promptHandoffKey struct{}
 // WithPromptHandoff runs a final check before sending a prompt to a process.
 // The check may refuse a prompt whose pending user notes changed after it was built.
 func WithPromptHandoff(ctx context.Context, check func() error) context.Context {
-	return context.WithValue(ctx, promptHandoffKey{}, sync.OnceValue(check))
+	return context.WithValue(ctx, promptHandoffKey{}, check)
 }
 
 func beginPromptHandoff(ctx context.Context) error {

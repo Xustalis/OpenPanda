@@ -237,7 +237,7 @@ done
 # had already drifted into four different spellings.
 coc_files="CODE_OF_CONDUCT.md CODE_OF_CONDUCT.zh-CN.md CODE_OF_CONDUCT.ja.md CODE_OF_CONDUCT.es.md CODE_OF_CONDUCT.de.md"
 
-for family in README CHANGELOG CONTRIBUTING CLA COMMERCIAL TERMS SECURITY; do
+for family in README CHANGELOG CONTRIBUTING TERMS SECURITY; do
 	ref=$(grep -c '^## ' "$family.md")
 	for translation in "$family".*.md; do
 		count=$(grep -c '^## ' "$translation")

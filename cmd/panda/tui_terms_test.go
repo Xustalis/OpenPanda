@@ -243,7 +243,7 @@ func TestWrapTermsTextHonoursLineBreakRules(t *testing.T) {
 			}
 		}
 		// A Latin token that fits on a line must survive whole.
-		for _, token := range []string{"AGPL-3.0-or-later", "COMMERCIAL.md", "TERMS.zh-CN.md", "OpenPanda"} {
+		for _, token := range []string{"AGPL-3.0-or-later", "TERMS.zh-CN.md", "OpenPanda"} {
 			if !strings.Contains(in, token) {
 				continue
 			}

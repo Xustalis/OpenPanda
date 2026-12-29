@@ -445,6 +445,7 @@ type AgentEvent struct {
 	// context gauge; 0/"" when the run never reported them.
 	ContextTokens int    `json:"context_tokens,omitempty"`
 	Model         string `json:"model,omitempty"`
+	Phase         string `json:"phase,omitempty"`
 	// Adapter names the adapter file that produced the event — stamped by
 	// the process wrapper, never parsed off the wire, so control-plane
 	// consumers (session-checkpoint persistence) can attribute a minted
@@ -528,6 +529,12 @@ func (c *toolCounter) finished() {
 
 func (c *toolCounter) active() bool {
 	return c != nil && c.inFlight.Load() > 0
+}
+
+func (c *toolCounter) reset() {
+	if c != nil {
+		c.inFlight.Store(0)
+	}
 }
 
 // progressWriter splits an adapter's stderr stream: {"type":"progress",…}
@@ -763,6 +770,7 @@ func (w *progressWriter) event(b []byte) {
 		IsError:       ev.IsError,
 		ContextTokens: ev.ContextTokens,
 		Model:         security.Redact(clamp(ev.Model)),
+		Phase:         ev.Phase,
 		Adapter:       w.adapterName,
 	}
 	if len(ev.Input) > 0 {
@@ -814,6 +822,25 @@ func (w *progressWriter) diag() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.capture.String()
+}
+
+func (w *progressWriter) setSink(fn ProgressFunc) {
+	w.mu.Lock()
+	w.sink = fn
+	w.mu.Unlock()
+}
+
+func (w *progressWriter) getSink() ProgressFunc {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sink
+}
+
+func (w *progressWriter) resetDiag() {
+	w.mu.Lock()
+	w.capture.Reset()
+	w.partial = nil
+	w.mu.Unlock()
 }
 
 // adapterDir is where adapter scripts live; a var so tests can point it at a
@@ -1210,9 +1237,12 @@ func adapterCredentialEnv(name, adapter string) []string {
 	}
 	var out []string
 	keys := append([]string(nil), k.CredentialEnvVars...)
-	if k.Adapter == "codex.py" && os.Getenv("CODEX_HOME") != "" {
-		if dir := codexConfigDir(""); dir != "" {
-			out = append(out, "CODEX_HOME="+dir)
+	if k.Adapter == "codex.py" {
+		keys = append(keys, "CODEX_MODEL", "OPENAI_BASE_URL", "OPENAI_MODEL")
+		if os.Getenv("CODEX_HOME") != "" {
+			if dir := codexConfigDir(""); dir != "" {
+				out = append(out, "CODEX_HOME="+dir)
+			}
 		}
 	}
 	if adapter == "claude_code.py" {
@@ -1220,11 +1250,36 @@ func adapterCredentialEnv(name, adapter string) []string {
 		// credentials when the sandbox builds a minimal environment. These
 		// are not evidence of credentials and must not enter the manifest.
 		keys = append(keys, "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+			"CLAUDE_MODEL", "CLAUDE_MAX_TURNS",
 			"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
 			"ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
 		if dir := claudeConfigDir(""); dir != "" {
 			out = append(out, "CLAUDE_CONFIG_DIR="+dir)
 		}
+	}
+	if adapter == "openclaw.py" {
+		keys = append(keys, "OPENCLAW_MODEL", "OPENAI_BASE_URL")
+	}
+	if adapter == "antigravity.py" {
+		keys = append(keys, "GEMINI_MODEL", "GOOGLE_GEMINI_BASE_URL")
+	}
+	if adapter == "grok_build.py" {
+		keys = append(keys, "GROK_MODEL")
+	}
+	if adapter == "hermes.py" {
+		keys = append(keys, "OPENAI_MODEL", "OPENAI_BASE_URL")
+		if dir := os.Getenv("HERMES_HOME"); filepath.IsAbs(dir) {
+			out = append(out, "HERMES_HOME="+dir)
+		}
+	}
+	if adapter == "pi.py" {
+		keys = append(keys, "PI_MODEL", "PI_PROVIDER", "PI_BASE_URL")
+		if dir := os.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(dir) {
+			out = append(out, "PI_CODING_AGENT_DIR="+dir)
+		}
+	}
+	if adapter == "zcode.py" {
+		keys = append(keys, "ZCODE_MODEL", "ZCODE_BASE_URL")
 	}
 	if adapter == "deepseek_harness.py" {
 		if dir := nativeConfigDir("", "DSH_HOME", ".dsh"); dir != "" {
@@ -1496,7 +1551,7 @@ func wrapToolCallFuse(base AgentEventFunc, callBudget int, onTrip func()) AgentE
 	var calls atomic.Int64
 	var tripped atomic.Bool
 	return func(ev AgentEvent) {
-		if ev.Ev == "tool_use" && callBudget > 0 && calls.Add(1) > int64(callBudget) {
+		if ev.Ev == "tool_use" && ev.Phase != "spawn" && callBudget > 0 && calls.Add(1) > int64(callBudget) {
 			if tripped.CompareAndSwap(false, true) && onTrip != nil {
 				onTrip()
 			}
@@ -1605,6 +1660,7 @@ func runAdapterProcess(ctx context.Context, name string, prompt string, cwd stri
 		sawOutput    bool
 		stalled      bool
 		startupStall bool
+		stalledLimit time.Duration
 		cappedCalls  bool
 	)
 	// touch records real output: the startup grace window is over and the
@@ -1668,18 +1724,22 @@ func runAdapterProcess(ctx context.Context, name string, prompt string, cwd stri
 					silentFor := time.Since(lastActivity)
 					started := sawOutput
 					actMu.Unlock()
+					if silentFor < heartbeat {
+						nextNote = heartbeat
+					}
 					// Before the first byte the CLI is inside its first model
 					// call — a slow think, not a wedge — so the wider startup
 					// grace applies. Anything after the first byte is held to
 					// the ordinary silence limit.
 					limit := silenceLimit
-					if !started && startupGrace > limit {
+					if limit > 0 && !started && startupGrace > limit {
 						limit = startupGrace
 					}
 					if limit > 0 && silentFor >= limit && !tools.active() {
 						actMu.Lock()
 						stalled = true
 						startupStall = !started
+						stalledLimit = limit
 						actMu.Unlock()
 						if progressSink != nil {
 							progressSink(fmt.Sprintf("no output for %s — killing the run (limit %s)",
@@ -1776,6 +1836,7 @@ func runAdapterProcess(ctx context.Context, name string, prompt string, cwd stri
 		actMu.Lock()
 		wasStalled := stalled
 		wasStartup := startupStall
+		wasLimit := stalledLimit
 		wasCapped := cappedCalls
 		actMu.Unlock()
 		// The process died before its result envelope — any session it
@@ -1785,9 +1846,9 @@ func runAdapterProcess(ctx context.Context, name string, prompt string, cwd stri
 		checkpoint := stderr.session()
 		if wasStalled {
 			if wasStartup {
-				return AgentResult{OK: false, Result: fmt.Sprintf("adapter stalled: no output ever received for %v (startup grace)", adapterStartupGrace), ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
+				return AgentResult{OK: false, Result: fmt.Sprintf("adapter stalled: no output ever received for %v (startup grace)", wasLimit), ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
 			}
-			return AgentResult{OK: false, Result: fmt.Sprintf("adapter stalled: no progress or output received for %v (silence timeout)", silenceLimit), ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
+			return AgentResult{OK: false, Result: fmt.Sprintf("adapter stalled: no progress or output received for %v (silence timeout)", wasLimit), ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
 		}
 		if wasCapped {
 			return AgentResult{OK: false, Result: toolCallBudgetExhaustedMsg, ExitCode: 124, SessionID: checkpoint, WorkObserved: workObserved}
@@ -1846,7 +1907,7 @@ var transientStatusRE = regexp.MustCompile(`\b(?:500|502|503|504)\b`)
 // output is not a provider envelope. A CLI that reports neither still falls back
 // on the text patterns below, unchanged — there is nothing better to key on.
 func replayableFailure(ar AgentResult) bool {
-	if ar.OK || ar.promptAccepted || ar.hasWorkEvidence() || ar.SessionID != "" || ar.ExitCode == 124 {
+	if ar.OK || ar.outcomeUnconfirmed || ar.hasWorkEvidence() || ar.SessionID != "" || ar.ExitCode == 124 {
 		return false
 	}
 	return len(ar.Result) <= 4000
@@ -2055,12 +2116,22 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 	// The silence watchdog only guards an in-flight turn: between rounds a
 	// session is meant to sit idle, and each turn's pre-first-byte window is
 	// its first model call — the slow-think case the startup grace exists
-	// for. lastAct resets at the turn boundary: silence measures this turn's
-	// quiet, not however long the pool held the session idle.
-	s.inTurn.Store(true)
+	// for. Reset state, tool counter, diagnostics, and progress sink BEFORE
+	// opening the turn window so the watchdog never sees stale data.
+	turnSink, _ := ctx.Value(progressKey{}).(ProgressFunc)
+	s.stderr.tools.reset()
+	s.stderr.resetDiag()
+	s.stderr.setSink(turnSink)
 	s.turnSeen.Store(false)
+	s.stalled.Store(false)
+	s.startupStall.Store(false)
+	s.stalledLimit.Store(0)
 	s.lastAct.Store(time.Now().UnixNano())
-	defer s.inTurn.Store(false)
+	s.inTurn.Store(true)
+	defer func() {
+		s.inTurn.Store(false)
+		s.stderr.setSink(nil)
+	}()
 	toolCallsBeforeTurn := s.stderr.toolCalls.Load()
 	if err := beginPromptHandoff(ctx); err != nil {
 		if fresh {
@@ -2171,18 +2242,21 @@ func (p *AgentSessions) turn(ctx context.Context, key, adapter string, req Adapt
 			stderrText = security.Redact(s.stderr.diag())
 		}
 		return AgentResult{
-			OK:           false,
-			ExitCode:     124,
-			Result:       toolCallBudgetExhaustedMsg,
-			Stderr:       stderrText,
-			Tokens:       res.Tokens,
-			Cost:         res.Cost,
-			Usage:        res.Usage,
-			SessionID:    res.SessionID,
-			WorkObserved: true,
+			OK:                 false,
+			ExitCode:           124,
+			Result:             toolCallBudgetExhaustedMsg,
+			Stderr:             stderrText,
+			Tokens:             res.Tokens,
+			Cost:               res.Cost,
+			Usage:              res.Usage,
+			SessionID:          res.SessionID,
+			Injected:           res.Injected,
+			WorkObserved:       true,
+			promptAccepted:     res.promptAccepted,
+			outcomeUnconfirmed: res.outcomeUnconfirmed,
 		}, true
 	}
-	if ctx.Err() != nil && !s.isDead() {
+	if ctx.Err() != nil {
 		// The caller aborted this turn while the CLI was mid-generation (a
 		// user inject's round cancel, a task cancel). The session cannot be
 		// reused: the aborted turn's result envelope would arrive ahead of
@@ -2257,8 +2331,11 @@ type agentSession struct {
 	// stalled. turnSeen records whether this turn has emitted any stderr
 	// byte yet; a turn still inside its first model call gets the wider
 	// startup grace instead of the tight silence limit.
-	inTurn   atomic.Bool
-	turnSeen atomic.Bool
+	inTurn       atomic.Bool
+	turnSeen     atomic.Bool
+	stalled      atomic.Bool
+	startupStall atomic.Bool
+	stalledLimit atomic.Int64 // duration ns of the limit that triggered the silence kill
 	// turnMu serializes send+await: a session serves one turn at a time and
 	// the stdout decoder must never be driven by two readers at once.
 	turnMu sync.Mutex
@@ -2384,29 +2461,37 @@ func (s *agentSession) watchSilence(ctx context.Context, limit, heartbeat, start
 				return
 			}
 			if !s.inTurn.Load() {
+				nextNote = heartbeat
 				continue
 			}
 			last := time.Unix(0, s.lastAct.Load())
 			silentFor := time.Since(last)
+			if silentFor < heartbeat {
+				nextNote = heartbeat
+			}
+			started := s.turnSeen.Load()
 			lim := limit
-			if !s.turnSeen.Load() && startupGrace > lim {
+			if lim > 0 && !started && startupGrace > lim {
 				lim = startupGrace
 			}
 			if lim > 0 && silentFor >= lim && !s.stderr.tools.active() {
-				if s.stderr.sink != nil {
+				s.stalled.Store(true)
+				s.startupStall.Store(!started)
+				s.stalledLimit.Store(int64(lim))
+				if sink := s.stderr.getSink(); sink != nil {
 					// Say the kill out loud: the envelope that follows only
 					// says "adapter session ended", which reads as a crash.
 					// This line is the difference between "the CLI broke" and
 					// "we gave up on a slow first token after 4 minutes".
-					s.stderr.sink(fmt.Sprintf("no output for %s — killing the session (limit %s)",
+					sink(fmt.Sprintf("no output for %s — killing the session (limit %s)",
 						silentFor.Truncate(time.Second), lim), "")
 				}
 				s.kill()
 				return
 			}
-			if s.stderr.sink != nil && silentFor >= nextNote {
+			if sink := s.stderr.getSink(); sink != nil && silentFor >= nextNote {
 				nextNote += heartbeat
-				s.stderr.sink(fmt.Sprintf("no output for %s — agent still running", silentFor.Truncate(time.Second)), "")
+				sink(fmt.Sprintf("no output for %s — agent still running", silentFor.Truncate(time.Second)), "")
 			}
 		}
 	}
@@ -2446,6 +2531,27 @@ func (s *agentSession) await(ctx context.Context, deliver func()) AgentResult {
 	}
 	if err != nil {
 		s.dead.Store(true)
+		if s.stalled.Load() {
+			lim := time.Duration(s.stalledLimit.Load())
+			msg := fmt.Sprintf("adapter stalled: no progress or output received for %v (silence timeout)", lim)
+			if s.startupStall.Load() {
+				msg = fmt.Sprintf("adapter stalled: no output ever received for %v (startup grace)", lim)
+			}
+			diag := security.Redact(s.stderr.diag())
+			stderrText := ""
+			if diag != "" {
+				stderrText = security.Redact(msg) + "\n" + diag
+			}
+			return AgentResult{
+				OK:                 false,
+				ExitCode:           124,
+				Result:             security.Redact(msg),
+				Stderr:             stderrText,
+				SessionID:          s.stderr.session(),
+				promptAccepted:     promptAccepted,
+				outcomeUnconfirmed: promptAccepted,
+			}
+		}
 		code := 1
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			code = 124

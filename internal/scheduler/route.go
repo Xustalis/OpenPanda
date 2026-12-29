@@ -246,7 +246,7 @@ func RouteAtP(self string, chain []string, employees []ledger.Node, localMatch f
 	// "nobody can do this" would send such a stage to a sub-scheduler or decline
 	// it, when in fact every node can run it and only the hardware filter has an
 	// opinion.
-	canLocal := (len(required) == 0 || localMatch(required)) && (!haveSelf || (selfNode.Fits(req) && !DiskStarved(selfNode)))
+	canLocal := localMatch(required) && (!haveSelf || (selfNode.Fits(req) && !DiskStarved(selfNode)))
 
 	// A named node is authoritative when it can take the task; otherwise fall
 	// through to scored ranking so the task still runs somewhere capable. Match

@@ -40,10 +40,22 @@ OpenPanda（**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **
 
 ## [Unreleased]
 
+### 新增
+- **执行前确认方案。** 凡是会修改文件、执行命令或驱动执行器的任务，派发前都会弹出确认卡，列出目标、范围、约束、验收标准和预计执行者；多阶段计划会列出每一步及其依赖。只读的调查与代码问答任务仍直接执行，同一次提问派发的多个任务共用一次确认。REPL、TUI 与控制台均生效。
+- **侧边对话随处可用。** `/btw <问题>` 与 `/side <问题>` 现在在行式 CLI REPL 和控制台输入框同样可用（此前仅 TUI）：问题以当前线程为参考，回答不写回主线程。
+
+### 变更
+- **长时间 Agent 回合的实时进度。** Claude Code、Codex、OpenCode、Grok Build 与 pi 适配器在长回合中按节流频率输出进度提示（思考、写作、准备工具调用）；Claude Code 在已安装 CLI 支持时启用 partial-message 流式输出，不支持时自动回退。
+- **更多适配器的探测与环境变量。** 端点探测支持 antigravity 的 Gemini 协议（`:generateContent` + `x-goog-api-key`），且只对显式允许的注入端点放行明文 HTTP；凭据环境变量补齐各适配器自己的模型与 Base URL 变量（Codex、OpenClaw、Antigravity、Grok、Hermes、pi、zcode）。
+- **停用 CLA，改为 AGPL-3.0-or-later 单一许可。** 贡献者许可协议与商业双许可轨道一并下线：贡献按 AGPL-3.0-or-later 接收（inbound = outbound），无需签署；删除 CLA 与商业许可文档及其在安装包、脚本和站点中的引用，条款同步修订（版本 4）；既有 CLA 授权作为历史记录保留。
+
 ### 问题修复
+- **只读模式拒绝修改类任务。** 处于只读（`plan`）权限模式的会话不再创建修改/执行类任务，而是直接说明原因；在确认卡里选择「只读分析」时，修改类任务会降级为调查任务。
+- **路由按全部 agent 固定项匹配。** 节点匹配现在要求 `agent:` 固定项全部存在，并至少满足一项能力要求，而不再让任意一项固定就通过整个列表；本机没有可派发 agent 时，空要求的任务也不再留在本地。
 - **模型回答在流中途被截断时，不再被当成完整回复落库。** 四种方言现在都要求服务商给出完成标记（`[DONE]`/`finish_reason`、`message_stop`/`stop_reason`、`response.completed`、Gemini 的 `finishReason`）；缺少标记就按「截断」报错，而不是把写了一半的文本当作整条回答返回。已经在流式输出之后才断开的情况，会直接提示回答被截断，而不再当作服务商不可用——不再触发熔断冷却，也不再通过备用模型把第二份完整回答流进同一个气泡。
 - **日历：ICS 的 TZID/浮时/全天时间被当作 UTC 解析。** `parseICSTime` 把所有值交给 `time.Parse`（默认 UTC），且 `ParseICS` 丢弃 `TZID` 参数——`TZID=America/New_York` 的 09:00 事件变成 UTC 09:00；全天 `DTSTART;VALUE=DATE` 落在 UTC 零点，在负偏移主机上会把 `FindFreeSlots` 的忙碌块错放到前一天。现在 TZID、浮时与全天值都在日历所属时区解析（`ParseICSInLocation`，默认主机时区）；无法解析的 TZID 回退到该时区而不是丢弃事件；嵌入 `time/tzdata`（`-tags lite` 构建除外）使静态二进制也能解析时区；全天事件在 `FindFreeSlots` 中遮挡整天（RFC 5545 §3.6.1）而不只是第一个小时。
 - **日历：ICS 文本反转义损坏字面反斜杠。** `unescapeICSText` 先替换 `\n` 再折叠 `\\`，转义过的 Windows 路径 `C:\\new` 会变成 `C:<LF>ew`，且转义/反转义不再互逆。现在按 RFC 5545 §3.3.11 的单遍从左到右处理。
+- **浏览器主机退出在约十分之一的关闭中卡满五秒。** `ServeHost` 给 `srv.Shutdown` 五秒的 context，但一个已拨号却还没发请求的 keep-alive 客户端会把连接停在 `StateNew`，而 net/http 的静默轮询刻意放过新鲜的 `StateNew` 连接五秒（Go issue 22682 的慢客户端宽限）。于是 Shutdown 在这种情况下总是跑满整个窗口。现在优雅关闭部分以两秒为限，仍停着的连接由 `srv.Close` 收割，主机退出不再拖五秒尾巴。
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
 
