@@ -29,7 +29,7 @@ OpenPanda project docs that are intentionally part of the public source tree.
 - [`design/v0.2.0/memory-and-autonomy-redesign.md`](design/v0.2.0/memory-and-autonomy-redesign.md) — the approved v0.2.0 design for memory tiers, hybrid retrieval and autonomous work, with its four implementation plans under `design/v0.2.0/plans/`. (中文)
 
 The repository root also carries the public policy and legal texts (SECURITY,
-CLA, TERMS, COMMERCIAL, CONTRIBUTING, CODE_OF_CONDUCT), the licensing note
+TERMS, CONTRIBUTING, CODE_OF_CONDUCT), the licensing note
 [`LICENSING.md`](../LICENSING.md), the AI-agent working notes
 ([`CLAUDE.md`](../CLAUDE.md) / [`AGENTS.md`](../AGENTS.md)). The maintainer's historical
 design drafts, test runbooks and point-in-time reports live outside the

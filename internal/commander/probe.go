@@ -103,6 +103,7 @@ var endpointClient = &http.Client{
 		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 			req.Header.Del("Authorization")
 			req.Header.Del("x-api-key")
+			req.Header.Del("x-goog-api-key")
 		}
 		return nil
 	},
@@ -136,6 +137,9 @@ type ProbeSpec struct {
 	// the endpoint refusing AND the harness recording a credential failure
 	// is conclusive where either alone is not.
 	RejectionHint string
+	// AllowPlaintext allows plaintext http only when explicitly configured on
+	// the injected model endpoint (redirects remain strict HTTPS).
+	AllowPlaintext bool
 }
 
 // ProbeVerdict is the outcome of one model-endpoint probe.
@@ -169,6 +173,7 @@ type probeIdentity struct {
 	endpoint, apiType, model, rejectionHint string
 	credential                              [sha256.Size]byte
 	definitive                              bool
+	allowPlaintext                          bool
 }
 
 // Agents at the same model endpoint may use different accounts, or a token
@@ -176,7 +181,7 @@ type probeIdentity struct {
 // and in-flight request identity without retaining the credential itself.
 func (s ProbeSpec) probeKey() probeIdentity {
 	return probeIdentity{endpoint: s.Endpoint, apiType: s.APIType, model: s.Model, rejectionHint: s.RejectionHint,
-		credential: sha256.Sum256([]byte(s.APIKey)), definitive: s.KeyDefinitive}
+		credential: sha256.Sum256([]byte(s.APIKey)), definitive: s.KeyDefinitive, allowPlaintext: s.AllowPlaintext}
 }
 
 type endpointVerdict struct {
@@ -331,14 +336,14 @@ func probeEnvKeyAllowedFor(adapter, name string) bool {
 // derive. POST — not a bare GET on the host — so the answer proves the API
 // service is alive, not merely that something listens on 443.
 func probeModelOnce(spec ProbeSpec) ProbeVerdict {
-	u := modelAPIURL(spec.Endpoint, spec.APIType)
+	u := modelAPIURLFor(spec.Endpoint, spec.APIType, spec.Model)
 	if u == "" {
 		return ProbeVerdict{Detail: "bad endpoint url"}
 	}
 	// The endpoint comes from an agent-writable config file. Enforce the same
 	// transport rule the model paths do: https (loopback excepted) — a
 	// plaintext endpoint is an API key on the wire.
-	if err := security.CheckModelEndpoint(spec.Endpoint, false); err != nil {
+	if err := security.CheckModelEndpoint(spec.Endpoint, spec.AllowPlaintext); err != nil {
 		return ProbeVerdict{Detail: err.Error()}
 	}
 	pu, perr := url.Parse(strings.TrimSpace(spec.Endpoint))
@@ -471,6 +476,17 @@ func minimalModelRequest(spec ProbeSpec) ([]byte, map[string]string) {
 		model = "panda-probe"
 	}
 	messages := []map[string]string{{"role": "user", "content": "ping"}}
+	if spec.APIType == config.APITypeGoogle {
+		body, _ := json.Marshal(map[string]any{
+			"contents":         []map[string]any{{"parts": []map[string]string{{"text": "ping"}}}},
+			"generationConfig": map[string]any{"maxOutputTokens": 1},
+		})
+		h := map[string]string{}
+		if spec.APIKey != "" {
+			h["x-goog-api-key"] = spec.APIKey
+		}
+		return body, h
+	}
 	if spec.APIType == apiTypeResponses {
 		// Responses API: input is a plain string; max_output_tokens floors at 16.
 		body, _ := json.Marshal(map[string]any{
@@ -512,9 +528,30 @@ func minimalModelRequest(spec ProbeSpec) ([]byte, map[string]string) {
 // (deepseek's /anthropic) gets /v1 appended. Then the protocol leaf —
 // /chat/completions or /messages — is attached. "" on an unparseable base.
 func modelAPIURL(base, apiType string) string {
+	return modelAPIURLFor(base, apiType, "")
+}
+
+func modelAPIURLFor(base, apiType, model string) string {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil || u.Host == "" {
 		return ""
+	}
+	if apiType == config.APITypeGoogle {
+		if model == "" {
+			model = "panda-probe"
+		}
+		p := strings.TrimRight(u.Path, "/")
+		switch {
+		case strings.Contains(p, ":generateContent"):
+			// already full
+		case strings.HasSuffix(p, "/v1beta") || strings.HasSuffix(p, "/v1"):
+			p += "/models/" + url.PathEscape(model) + ":generateContent"
+		default:
+			p += "/v1beta/models/" + url.PathEscape(model) + ":generateContent"
+		}
+		u.Path = p
+		u.RawQuery, u.Fragment = "", ""
+		return u.String()
 	}
 	leaf := "/chat/completions"
 	switch apiType {
@@ -1125,6 +1162,28 @@ func tomlValue(v string) string {
 	return strings.Trim(v, `"'`)
 }
 
+func stripScalar(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if v[0] == '"' || v[0] == '\'' {
+		q := v[0]
+		if end := strings.IndexByte(v[1:], q); end >= 0 {
+			return v[1 : 1+end]
+		}
+		return strings.Trim(v, `"'`)
+	}
+	if i := strings.Index(v, " #"); i >= 0 {
+		v = strings.TrimSpace(v[:i])
+	} else if i := strings.Index(v, "\t#"); i >= 0 {
+		v = strings.TrimSpace(v[:i])
+	} else if strings.HasPrefix(v, "#") {
+		return ""
+	}
+	return v
+}
+
 // dotenvValue reads KEY=value lines from a dotenv file.
 func dotenvValue(home, rel string, keys ...string) string {
 	blob, err := os.ReadFile(filepath.Join(home, filepath.FromSlash(rel)))
@@ -1136,13 +1195,16 @@ func dotenvValue(home, rel string, keys ...string) string {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if rest, ok := strings.CutPrefix(line, "export "); ok {
+			line = strings.TrimSpace(rest)
+		}
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		for _, k := range keys {
 			if strings.TrimSpace(key) == k {
-				return strings.Trim(strings.TrimSpace(val), `"'`)
+				return stripScalar(val)
 			}
 		}
 	}
@@ -1163,7 +1225,7 @@ func yamlLineValue(home, rel string, keys ...string) string {
 		}
 		for _, k := range keys {
 			if strings.TrimSpace(key) == k {
-				return strings.Trim(strings.TrimSpace(val), `"'`)
+				return stripScalar(val)
 			}
 		}
 	}

@@ -2257,6 +2257,8 @@ const en: Messages = {
   'sessions.cmdDoctor': 'self-check diagnostics (System)',
   'sessions.cmdModel': 'switch & manage models (Settings)',
   'sessions.cmdTasks': 'task queue',
+  'sessions.cmdSide': 'open the side conversation (optionally ask a question)',
+  'sessions.cmdBtw': 'ask beside this thread without touching it',
   'sessions.cmdPlans': 'plan board',
   'sessions.cmdSessions': 'toggle the thread rail',
   'sessions.cmdRead': 'attach a file: /read path or @path',

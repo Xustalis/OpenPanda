@@ -35,9 +35,13 @@ the command line and the session naming.
 import json
 import os
 import subprocess
+import time
 import uuid
 
 import _harness as harness
+
+BINARIES = ["grok", "grok-build"]
+_STREAM_PROGRESS_INTERVAL_S = 15.0
 
 
 def _new_session():
@@ -128,6 +132,16 @@ def _stream_turn(cmd, cwd, timeout, stop_on_tool=None):
     errors = []
     saw_event = [False]
     called = []
+    progress_state = {"last_at": 0.0, "last_label": ""}
+
+    def maybe_progress(label):
+        now = time.monotonic()
+        if (progress_state["last_at"] == 0.0
+                or (now - progress_state["last_at"]) >= _STREAM_PROGRESS_INTERVAL_S
+                or (label != progress_state["last_label"] and (now - progress_state["last_at"]) >= 3.0)):
+            progress_state["last_at"] = now
+            progress_state["last_label"] = label
+            harness.progress(label)
 
     def on_line(line):
         line = line.strip()
@@ -141,6 +155,9 @@ def _stream_turn(cmd, cwd, timeout, stop_on_tool=None):
             data = ev.get("data")
             if isinstance(data, str):
                 parts.append(data)
+                maybe_progress("grok: writing response…")
+        elif ev.get("type") == "thought":
+            maybe_progress("grok: thinking…")
         elif ev.get("type") == "tool_call" and not stop_on_tool:
             name = ev.get("toolName") or ev.get("title") or "tool"
             harness.emit_event("tool_use", id=str(ev.get("toolCallId") or ev.get("id") or ""),
@@ -206,9 +223,10 @@ def main():
     # session already exists.
     session = _new_session()
     model = harness.selected_model(os.environ.get("GROK_MODEL", ""))
+    binary = harness.resolve_binary(BINARIES, default="grok")
 
     def argv(output, session_id):
-        cmd = ["grok"]
+        cmd = [binary]
         if session_id:
             cmd += ["-s", session_id]
         cmd += ["--single", prompt, "--output-format", output,
@@ -223,10 +241,6 @@ def main():
     harness.emit_event("tool_use", id="grok", name="grok",
                        input={"argc": len(argv("streaming-json", session)) - 1},
                        phase="spawn")
-    # Announce the session before the run: grok creates it lazily, and a run
-    # killed before its result envelope (stall, hard limit) still leaves a
-    # checkpoint the Go side latched.
-    harness.emit_event("session", id=session)
 
     try:
         text, returncode, err, timed_out, rejected, tool, stream_error = _stream_turn(
@@ -266,7 +280,7 @@ def main():
         result = (text + "\n\n" + note) if text else note
         harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
                            content=result)
-        harness.emit(False, result, 1, session_id=session)
+        harness.emit(False, result, 1)
         return
 
     if rejected:
@@ -275,7 +289,7 @@ def main():
         # missing too, hence the nameless argv.
         try:
             returncode, out, err = harness.run_plain(
-                argv("plain", ""), cwd=cwd, timeout=timeout)
+                argv("plain", ""), cwd=cwd, timeout=timeout, heartbeat_s=30)
         except subprocess.TimeoutExpired:
             harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
                                content="grok timed out")
@@ -308,9 +322,7 @@ def main():
     if timed_out:
         harness.emit_event("tool_result", tool_use_id="grok", is_error=True,
                            content="grok timed out")
-        # The named session exists grok-side even though this run died —
-        # reporting it lets the retry resume rather than cold-start.
-        harness.emit(False, "grok timed out", 124, session_id=session)
+        harness.emit(False, "grok timed out", 124)
         return
 
     # An `error` event ends the turn as a failure even when a preamble arrived:
@@ -327,7 +339,7 @@ def main():
     ok = bool(text) and not stream_error
     harness.emit_event("tool_result", tool_use_id="grok",
                        is_error=not ok, content=result)
-    harness.emit(ok, result, 0 if ok else (returncode or 1), session_id=session)
+    harness.emit(ok, result, 0 if ok else (returncode or 1))
 
 
 if __name__ == "__main__":

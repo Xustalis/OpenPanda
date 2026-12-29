@@ -1217,8 +1217,12 @@ func (r *Router) execAgent(ctx context.Context, plan Plan, prompt string, cwd st
 		// mirroring it into Stderr keeps store.Fail and the task-result
 		// payload from recording an empty reason.
 		stderr := ar.Stderr
-		if !ar.OK && stderr == "" {
-			stderr = ar.Result
+		if !ar.OK {
+			if stderr == "" {
+				stderr = ar.Result
+			} else if commanderKill(ar) && ar.Result != "" && !strings.Contains(stderr, ar.Result) {
+				stderr = ar.Result + "\n" + stderr
+			}
 		}
 
 		res := Result{
@@ -1395,7 +1399,7 @@ func agentFallbackEligible(ar AgentResult) bool {
 	if ar.OK {
 		return false
 	}
-	if ar.ExitCode == 124 || ar.outcomeUnconfirmed || ar.promptAccepted || ar.hasWorkEvidence() || ar.SessionDead {
+	if ar.ExitCode == 124 || ar.outcomeUnconfirmed || ar.hasWorkEvidence() || ar.SessionDead {
 		return false // interrupted work belongs to core recovery, never fresh fallback
 	}
 	if ar.SessionID != "" {
@@ -1410,8 +1414,8 @@ func agentFallbackEligible(ar AgentResult) bool {
 	}
 	msg := strings.ToLower(strings.TrimSpace(ar.Result + "\n" + ar.Stderr))
 	if msg == "" {
-		// The adapter said nothing at all: nothing ran, nothing reported.
-		return true
+		// The adapter said nothing at all: only safe if the prompt was never accepted.
+		return !ar.promptAccepted
 	}
 	if dshStartupRefusal.MatchString(msg) {
 		return true
@@ -1720,7 +1724,7 @@ func injectedRescueResult(res AgentResult, cause, model, checkpoint string) Agen
 	return res
 }
 
-var dshStartupRefusal = regexp.MustCompile("(?im)^dsh: NO_ADAPTER: no adapter registered for provider [^\n]+$")
+var dshStartupRefusal = regexp.MustCompile("(?im)^dsh: (?:NO_ADAPTER: no adapter registered for provider [^\n]+|MISSING_CREDENTIAL\\b[^\n]*)$")
 
 func providerRescueEligible(ctx context.Context, adapter string, res AgentResult) bool {
 	// Claude emits a session id before its first provider response. Its
@@ -1734,6 +1738,10 @@ func providerRescueEligible(ctx context.Context, adapter string, res AgentResult
 		return !res.OK && !res.hasWorkEvidence() && !res.SessionDead && !commanderKill(res)
 	}
 	if adapter == "opencode.py" && res.ProviderStartupFailure && strings.HasPrefix(res.Result, "provider failure: ") {
+		res.SessionID = ""
+		res.promptAccepted = false
+	} else if adapter == "codex.py" && strings.HasPrefix(res.Result, "provider failure: ") &&
+		res.Tokens == 0 && !res.WorkObserved && (res.Usage == nil || *res.Usage == (UsageDetail{})) {
 		res.SessionID = ""
 		res.promptAccepted = false
 	} else if adapter == "claude_code.py" && (claudeProviderFailure(res) ||
@@ -2170,22 +2178,28 @@ func (r *Router) agentTarget(name string, ag ledger.Agent) ProbeSpec {
 	if k.ModelEnv != nil {
 		apiType = k.ModelEnv.APIType
 		if apiType == "" {
-			// Polyglot agent (pi): the probe speaks the dialect the run
-			// actually uses — the resolved surface, which for an aggregator
-			// is the route serving this model, not the row's default. A
-			// dialect only panda's client speaks (Responses/Google) is not an
-			// agent protocol, so the probe falls back to Chat Completions.
-			switch mt := injectedDialect(name, ag.Adapter, injModel); mt {
-			case config.APITypeAnthropic, config.APITypeOpenAI:
-				apiType = mt
-			default:
-				apiType = config.APITypeOpenAI
+			if ag.Adapter == "antigravity.py" {
+				apiType = config.APITypeGoogle
+			} else {
+				// Polyglot agent (pi): the probe speaks the dialect the run
+				// actually uses — the resolved surface, which for an aggregator
+				// is the route serving this model, not the row's default. A
+				// dialect only panda's client speaks (Responses/Google) is not an
+				// agent protocol, so the probe falls back to Chat Completions.
+				switch mt := injectedDialect(name, ag.Adapter, injModel); mt {
+				case config.APITypeAnthropic, config.APITypeOpenAI:
+					apiType = mt
+				default:
+					apiType = config.APITypeOpenAI
+				}
 			}
 		}
 	}
 	if dec := r.InjectionDecision(name, ag.Adapter); dec.Inject {
 		if ag.Adapter == "codex.py" {
 			apiType = config.APITypeResponses
+		} else if ag.Adapter == "antigravity.py" {
+			apiType = config.APITypeGoogle
 		}
 		ep := dec.BaseURL
 		if ep == "" {
@@ -2194,7 +2208,8 @@ func (r *Router) agentTarget(name string, ag ledger.Agent) ProbeSpec {
 		return ProbeSpec{
 			Endpoint: ep, APIType: apiType,
 			APIKey: injModel.APIKey, Model: dec.Model,
-			KeyDefinitive: true, // the injected key is exactly what the run sends
+			KeyDefinitive:  true, // the injected key is exactly what the run sends
+			AllowPlaintext: injModel.AllowPlaintext,
 		}
 	}
 	// The run would authenticate with whatever the env exposes — matching it
@@ -2270,8 +2285,10 @@ func (r *Router) PlanUsable(p Plan) bool {
 		if name == "" {
 			continue
 		}
-		if ag, ok := r.card.Agents[name]; ok && r.agentDispatchable(name, ag) {
-			return true
+		if ag, ok := r.card.Agents[name]; ok {
+			if ok, why := r.dispatchReadiness(name, ag); ok || (r.probeAgent == nil && r.canRescueEndpoint(name, ag, why)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -2297,7 +2314,7 @@ func (r *Router) PlanUnusableReason(p Plan) string {
 			parts = append(parts, name+": not in the capability card")
 			continue
 		}
-		if r.agentDispatchable(name, ag) {
+		if ok, why := r.dispatchReadiness(name, ag); ok || (r.probeAgent == nil && r.canRescueEndpoint(name, ag, why)) {
 			return ""
 		}
 		_, reason := r.AgentUsableReason(name, ag)

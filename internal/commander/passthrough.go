@@ -108,6 +108,9 @@ func mcpConfigDocument(servers map[string]serverSpec) string {
 func (r *Router) wireMCPPassthrough(ctx context.Context, agent, adapter, cwd string) (context.Context, func()) {
 	noop := func() {}
 	ctx = withCoordinationAccess(ctx, false)
+	if Restricted(ctx) {
+		return ctx, noop
+	}
 	if policy, _ := ctx.Value(toolsPolicyKey{}).(string); policy == "minimal" {
 		return ctx, noop
 	}

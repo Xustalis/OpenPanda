@@ -490,7 +490,7 @@ const COMMANDS = [
   { kind: 'sec', label: { zh: '实证', en: 'Proof' }, hint: { zh: '06 · 三台真机，不是演示', en: '06 · three real machines, not a demo' }, kv: 'proof 测试 数据 真机 内存 tests memory benchmarks', go: '#proof' },
   { kind: 'sec', label: { zh: '三个尺度', en: 'Three Scales' }, hint: { zh: '07 · 桌面 / 集群 / 深空', en: '07 · desk / fleet / deep space' }, kv: 'scales space 深空 卫星 机器人 satellite robot', go: '#scales' },
   { kind: 'sec', label: { zh: '路线图', en: 'Roadmap' }, hint: { zh: '08 · 飞行计划', en: '08 · flight plan' }, kv: 'roadmap 版本 计划 release version', go: '#roadmap' },
-  { kind: 'sec', label: { zh: '许可', en: 'Licensing' }, hint: { zh: '09 · 开源，但不假装免费', en: '09 · open source, not pretend-free' }, kv: 'license 价格 授权 商业 agpl 收费 purchase pricing commercial', go: '#license' },
+  { kind: 'sec', label: { zh: '许可', en: 'Licensing' }, hint: { zh: '09 · 协议写在明处', en: '09 · the licence in plain sight' }, kv: 'license 许可 授权 agpl 开源 open source', go: '#license' },
   { kind: 'sec', label: { zh: '常见问题', en: 'FAQ' }, hint: { zh: '10 · 你可能想问的', en: '10 · things you might ask' }, kv: 'faq 问答 问题 gpu 平台 platform questions', go: '#faq' },
   { kind: 'sec', label: { zh: '安装', en: 'Install' }, hint: { zh: '11 · 四条命令入轨', en: '11 · four commands to orbit' }, kv: 'install 下载 download 开始 上手 setup', go: '#install' },
   { kind: 'act', label: { zh: '复制安装命令', en: 'Copy install command' }, hint: { zh: 'curl … install.sh | sh', en: 'curl … install.sh | sh' }, kv: 'copy 复制 curl shell unix', copy: INSTALL_SH },
@@ -500,7 +500,7 @@ const COMMANDS = [
   { kind: 'link', label: { zh: '更新日志', en: 'Changelog' }, hint: { zh: 'CHANGELOG.md', en: 'CHANGELOG.md' }, kv: 'changelog 版本 更新 改动 changes', url: REPO + '/blob/main/CHANGELOG.md' },
   { kind: 'link', label: { zh: '版本发布', en: 'Releases' }, hint: { zh: 'releases · 安装包与校验值', en: 'releases · archives and checksums' }, kv: 'releases 下载 sha256 安装包 download', url: REPO + '/releases' },
   { kind: 'link', label: { zh: '安全策略', en: 'Security policy' }, hint: { zh: 'SECURITY.md', en: 'SECURITY.md' }, kv: 'security 漏洞 安全 报告 vulnerability report', url: REPO + '/blob/main/SECURITY.md' },
-  { kind: 'link', label: { zh: '商业授权 / 合作', en: 'Commercial licence / partnership' }, hint: { zh: 'fing2024@outlook.com', en: 'fing2024@outlook.com' }, kv: 'contact 邮件 email 合作 投资 授权 partnership investment licence', url: 'mailto:fing2024@outlook.com?subject=OpenPanda' },
+  { kind: 'link', label: { zh: '联系维护者', en: 'Contact the maintainer' }, hint: { zh: 'fing2024@outlook.com', en: 'fing2024@outlook.com' }, kv: 'contact 邮件 email 合作 讨论 mail', url: 'mailto:fing2024@outlook.com?subject=OpenPanda' },
 ]
 
 const palette = $('palette')

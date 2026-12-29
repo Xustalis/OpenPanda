@@ -246,7 +246,8 @@ def main():
                 f"{label}: prompt is {size} bytes — past the OS argv limit; "
                 "a {stdin} element in the card's command template pipes it instead")
     harness.run_simple(argv, cwd=req.cwd, timeout=req.timeout,
-                       label=label, input=req.prompt if use_stdin else None)
+                       label=label, input=req.prompt if use_stdin else None,
+                       heartbeat_s=30)
 
 
 if __name__ == "__main__":

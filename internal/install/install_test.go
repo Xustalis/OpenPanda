@@ -852,7 +852,6 @@ func TestDistributionEntriesIncludesNoticesAndFlatLayout(t *testing.T) {
 	for _, name := range []string{
 		"NOTICE",
 		"THIRD_PARTY_NOTICES.md",
-		"COMMERCIAL.md",
 		"capabilities.example-windows.yaml",
 	} {
 		if err := os.WriteFile(filepath.Join(prefix, name), []byte("x"), 0o644); err != nil {
@@ -870,7 +869,6 @@ func TestDistributionEntriesIncludesNoticesAndFlatLayout(t *testing.T) {
 		"adapters",
 		"NOTICE",
 		"THIRD_PARTY_NOTICES.md",
-		"COMMERCIAL.md",
 		"capabilities.example-windows.yaml",
 	} {
 		if !got[want] {
