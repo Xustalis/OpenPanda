@@ -85,6 +85,19 @@ class BoundedChunks:
         self._bytes = 0
         self._dropped = 0
         self._lock = threading.Lock()
+        self._eof = threading.Event()
+
+    def clear(self):
+        with self._lock:
+            self._chunks.clear()
+            self._bytes = 0
+            self._dropped = 0
+
+    def mark_eof(self):
+        self._eof.set()
+
+    def wait_eof(self, timeout=1.0):
+        return self._eof.wait(timeout)
 
     def append(self, chunk):
         text = chunk if isinstance(chunk, str) else str(chunk)
@@ -742,6 +755,8 @@ def _build_request(req, default_timeout):
         timeout = int(req.get("timeout_s", default_timeout))
     except (TypeError, ValueError):
         timeout = default_timeout
+    if timeout <= 0:
+        timeout = default_timeout if default_timeout > 0 else DEFAULT_TIMEOUT
     cwd = _strip_nul(req.get("cwd") or None)
     resume = _strip_nul(req.get("resume") or "")
     tools_policy = _strip_nul(req.get("tools_policy") or "")
@@ -1052,13 +1067,14 @@ def kill_tree(proc):
         # No killpg on Windows; taskkill /T walks the child tree. Its console
         # window is suppressed so a headless node stays headless.
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 timeout=10,
             )
-            return
+            if res.returncode == 0 or proc.poll() is not None:
+                return
         except (OSError, subprocess.SubprocessError):
             pass  # taskkill missing or the process already gone
     else:
@@ -1155,22 +1171,6 @@ def run_stream(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, on_line=None, on_stderr=N
 
         threading.Thread(target=feed, daemon=True).start()
 
-    def drain():
-        for raw in iter(stderr.readline, b""):
-            chunk = decode_cli(raw)
-            err_chunks.append(chunk)
-            if on_stderr is not None:
-                try:
-                    on_stderr(chunk)
-                except Exception as ex:
-                    drain_exc.append(ex)
-                    kill_tree(proc)
-                    break
-        stderr.close()
-
-    t = threading.Thread(target=drain, daemon=True)
-    t.start()
-
     finished = threading.Event()
     expired = threading.Event()
     proc_lock = threading.Lock()
@@ -1191,6 +1191,22 @@ def run_stream(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, on_line=None, on_stderr=N
         with proc_lock:
             reaped["done"] = True
         return rc
+
+    def drain():
+        for raw in iter(stderr.readline, b""):
+            chunk = decode_cli(raw)
+            err_chunks.append(chunk)
+            if on_stderr is not None:
+                try:
+                    on_stderr(chunk)
+                except Exception as ex:
+                    drain_exc.append(ex)
+                    safe_kill()
+                    break
+        stderr.close()
+
+    t = threading.Thread(target=drain, daemon=True)
+    t.start()
 
     def watchdog():
         if finished.wait(timeout):
@@ -1340,10 +1356,10 @@ def run_plain(cmd, cwd=None, timeout=DEFAULT_TIMEOUT,
                 stream.write(payload)
                 stream.flush()
                 _one_shot_prompt_delivered()
-        except BrokenPipeError:
+        except (BrokenPipeError, ValueError):
             pass  # The CLI finished before consuming the whole request.
         except OSError as exc:
-            if proc.poll() is None:
+            if proc.poll() is None and getattr(exc, "errno", None) not in (errno.EPIPE, errno.EINVAL):
                 failures.append(exc)
 
     if payload is not None:
@@ -1365,6 +1381,7 @@ def run_plain(cmd, cwd=None, timeout=DEFAULT_TIMEOUT,
         raise
     finally:
         stop_beat.set()
+        _LIVE_PROCS.discard(proc)
     return proc.returncode, captured[0], captured[1]
 
 
@@ -1523,9 +1540,12 @@ def spawn(cmd, cwd=None):
     err_chunks = BoundedChunks()
 
     def drain():
-        for chunk in iter(stderr.readline, ""):
-            err_chunks.append(chunk)
-        stderr.close()
+        try:
+            for chunk in iter(stderr.readline, ""):
+                err_chunks.append(chunk)
+        finally:
+            stderr.close()
+            err_chunks.mark_eof()
 
     threading.Thread(target=drain, daemon=True).start()
     return proc, err_chunks
@@ -1560,32 +1580,42 @@ class TurnDeadline:
 
     def __init__(self, proc):
         self._proc = proc
+        self._lock = threading.Lock()
         self._timer = None
         self._gen = 0
         self.expired = False
 
     def start(self, seconds):
-        self.cancel()
-        self.expired = False
-        self._gen += 1
-        gen = self._gen
-        self._timer = threading.Timer(seconds, self._fire, args=(gen,))
-        self._timer.daemon = True
-        self._timer.start()
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self.expired = False
+            self._gen += 1
+            gen = self._gen
+            timer = threading.Timer(seconds, self._fire, args=(gen,))
+            timer.daemon = True
+            self._timer = timer
+        timer.start()
 
     def cancel(self):
         # Invalidate the outstanding callback even when it has already been
         # dispatched — the generation check in _fire is the real cancel.
-        self._gen += 1
-        if self._timer is not None:
-            self._timer.cancel()
+        with self._lock:
+            self._gen += 1
+            timer = self._timer
             self._timer = None
+        if timer is not None:
+            timer.cancel()
 
     def _fire(self, gen):
-        if gen != self._gen:
-            return
-        self.expired = True
-        kill_tree(self._proc)
+        with self._lock:
+            if gen != self._gen:
+                return
+            self.expired = True
+            proc = self._proc
+        if proc.poll() is None:
+            kill_tree(proc)
 
 
 def read_turn_lines():

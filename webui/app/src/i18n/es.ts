@@ -2208,6 +2208,8 @@ const es: Messages = {
   'sessions.cmdDoctor': 'diagnóstico (Sistema)',
   'sessions.cmdModel': 'cambiar y gestionar modelos (Ajustes)',
   'sessions.cmdTasks': 'cola de tareas',
+  'sessions.cmdSide': 'abrir la conversación lateral (con una pregunta opcional)',
+  'sessions.cmdBtw': 'preguntar al lado de este hilo sin tocarlo',
   'sessions.cmdPlans': 'panel de planes',
   'sessions.cmdSessions': 'mostrar/ocultar hilos',
   'sessions.cmdRead': 'adjuntar archivo: /read ruta o @ruta',

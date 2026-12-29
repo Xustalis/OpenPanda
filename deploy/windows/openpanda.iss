@@ -62,7 +62,6 @@ Source: "{#SourceDir}\extensions\*"; DestDir: "{app}\extensions"; Flags: ignorev
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\COMMERCIAL.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSING.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

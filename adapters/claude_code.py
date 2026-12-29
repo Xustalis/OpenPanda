@@ -62,8 +62,77 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 import _harness as harness
+
+STREAM_PROGRESS_INTERVAL_S = 15.0
+
+
+class _StreamActivity:
+    """Throttle stream-event and thinking-token deltas into stderr progress notes."""
+
+    def __init__(self, interval_s=STREAM_PROGRESS_INTERVAL_S):
+        self.interval_s = interval_s
+        self.reset()
+
+    def reset(self):
+        self.last_note_at = 0.0
+        self.last_label = ""
+        self.block_type = ""
+        self.tool_name = ""
+
+    def _maybe_progress(self, label):
+        now = time.monotonic()
+        if (self.last_note_at == 0.0
+                or (now - self.last_note_at) >= self.interval_s
+                or (label != self.last_label and (now - self.last_note_at) >= 3.0)):
+            self.last_note_at = now
+            self.last_label = label
+            harness.progress(label)
+
+    def on_stream_event(self, ev):
+        inner = ev.get("event")
+        if not isinstance(inner, dict):
+            return
+        kind = inner.get("type")
+        if kind == "content_block_start":
+            cb = inner.get("content_block")
+            if not isinstance(cb, dict):
+                cb = {}
+            self.block_type = str(cb.get("type") or "")
+            self.tool_name = str(cb.get("name") or "") if self.block_type == "tool_use" else ""
+            if self.block_type == "tool_use":
+                label = (f"Claude: preparing {self.tool_name}…"
+                         if self.tool_name else "Claude: preparing tool call…")
+                self._maybe_progress(label)
+            elif self.block_type == "thinking":
+                self._maybe_progress("Claude: thinking…")
+        elif kind in ("content_block_stop", "message_stop"):
+            self.block_type = ""
+            self.tool_name = ""
+        elif kind == "content_block_delta":
+            delta = inner.get("delta")
+            if not isinstance(delta, dict):
+                delta = {}
+            dt = delta.get("type") or ""
+            if dt == "thinking_delta" or self.block_type == "thinking":
+                label = "Claude: thinking…"
+            elif dt == "input_json_delta" or self.block_type == "tool_use":
+                label = (f"Claude: preparing {self.tool_name}…"
+                         if self.tool_name else "Claude: preparing tool call…")
+            elif dt == "text_delta" or self.block_type == "text":
+                label = "Claude: writing response…"
+            else:
+                label = "Claude: working…"
+            self._maybe_progress(label)
+        elif kind in ("message_start", "message_delta", "ping"):
+            self._maybe_progress("Claude: working…")
+
+    def on_thinking_tokens(self, ev):
+        delta = ev.get("estimated_tokens_delta", 0)
+        if delta and delta > 0:
+            self._maybe_progress("Claude: thinking…")
 
 ALLOWED_TOOLS = "Read,Write,Edit,Bash,Grep,Glob"
 
@@ -160,6 +229,43 @@ def _fast_fail(attempt, code):
     return None
 
 
+def _partial_flag_rejected(diag):
+    low = (diag or "").lower()
+    return ("include-partial-messages" in low
+            and ("unknown option" in low or "unrecognized" in low
+                 or "invalid value" in low))
+
+
+def _run_one_shot(req, model, max_turns):
+    try:
+        return _run_stream(req, model, req.cwd, req.timeout,
+                           disable_settings=_injected(), v2=True,
+                           max_turns=max_turns, partial_messages=True)
+    except Unsupported as ex:
+        if _partial_flag_rejected(str(ex)):
+            try:
+                return _run_stream(req, model, req.cwd, req.timeout,
+                                   disable_settings=_injected(), v2=True,
+                                   max_turns=max_turns, partial_messages=False)
+            except Unsupported:
+                if req.restricted:
+                    return {"ok": False, "result": "claude CLI does not support required --restricted flags", "exit_code": 1}
+        elif req.restricted:
+            return {"ok": False, "result": "claude CLI does not support required --restricted flags", "exit_code": 1}
+        # Middle tier: the CLI streams fine but lacks the v2 flags
+        # (--forward-subagent-text, --permission-prompts, …). Retry the
+        # stream with the v1 flag set so the event feed survives; only a
+        # CLI too old for stream-json at all degrades to plain JSON.
+        try:
+            return _run_stream(req, model, req.cwd, req.timeout,
+                               disable_settings=_injected(), v2=False,
+                               max_turns=max_turns)
+        except Unsupported:
+            return _run_plain(_base_args(req, max_turns, v2=False),
+                              model, req.cwd, req.timeout,
+                              req=req, max_turns=max_turns)
+
+
 def main():
     # read_request_lined keeps stdin open for session mode's turn lines; in
     # one-shot mode the first (only) line is the whole request.
@@ -177,60 +283,11 @@ def main():
         return
 
     try:
-        out = _run_stream(req, model, req.cwd, req.timeout,
-                          disable_settings=_injected(), v2=True,
-                          max_turns=max_turns)
+        out = _run_one_shot(req, model, max_turns)
     except ProviderFailure as e:
         harness.emit(False, str(e), 1,
                      session_id=getattr(e, "session_id", "") or None)
         return
-    except Unsupported:
-        if req.restricted:
-            harness.emit(False, "claude CLI does not support required --restricted flags", 1)
-            return
-        # Middle tier: the CLI streams fine but lacks the v2 flags
-        # (--forward-subagent-text, --permission-prompts, …). Retry the
-        # stream with the v1 flag set so the event feed survives; only a
-        # CLI too old for stream-json at all degrades to plain JSON.
-        try:
-            out = _run_stream(req, model, req.cwd, req.timeout,
-                              disable_settings=_injected(), v2=False,
-                              max_turns=max_turns)
-        except ProviderFailure as e:
-            harness.emit(False, str(e), 1,
-                         session_id=getattr(e, "session_id", "") or None)
-            return
-        except Unsupported:
-            try:
-                out = _run_plain(_base_args(req, max_turns, v2=False),
-                                 model, req.cwd, req.timeout,
-                                 req=req, max_turns=max_turns)
-            except subprocess.TimeoutExpired:
-                harness.emit(False, "claude timed out", 124)
-                return
-            except harness.UnsafeShimCommand as ex:
-                harness.emit(False, str(ex), 126)
-                return
-            except FileNotFoundError:
-                harness.emit(False, "claude binary not found", 127)
-                return
-            except (PermissionError, ValueError, OSError) as ex:
-                diag, code = harness.spawn_error(ex, "claude")
-                harness.emit(False, diag, code)
-                return
-        except subprocess.TimeoutExpired:
-            harness.emit(False, "claude timed out", 124)
-            return
-        except harness.UnsafeShimCommand as ex:
-            harness.emit(False, str(ex), 126)
-            return
-        except FileNotFoundError:
-            harness.emit(False, "claude binary not found", 127)
-            return
-        except (PermissionError, ValueError, OSError) as ex:
-            diag, code = harness.spawn_error(ex, "claude")
-            harness.emit(False, diag, code)
-            return
     except subprocess.TimeoutExpired:
         harness.emit(False, "claude timed out", 124)
         return
@@ -329,8 +386,8 @@ def _base_args(req, max_turns, v2, prompt=True):
         if v2:
             # --restricted is the native read-only face (command tools
             # removed, file tools confined to the work dir); --tools pins
-            # the whitelist it relaxes.
-            base += ["--restricted", "--tools", RESTRICTED_TOOLS]
+            # the whitelist it relaxes; --strict-mcp-config drops MCP servers.
+            base += ["--restricted", "--tools", RESTRICTED_TOOLS, "--strict-mcp-config"]
         else:
             base += ["--allowedTools", RESTRICTED_TOOLS]
     elif req.tools_policy != "extended":
@@ -342,7 +399,7 @@ def _base_args(req, max_turns, v2, prompt=True):
     return base
 
 
-def _v2_args(req, shed=()):
+def _v2_args(req, shed=(), partial_messages=True):
     """Request-driven flags that only newer CLIs understand.
 
     Everything here degrades through the v2→v1→plain ladder: an old CLI
@@ -353,11 +410,13 @@ def _v2_args(req, shed=()):
     SHED_ORDER) — the Windows budget is spent before they all fit.
     """
     args = ["--forward-subagent-text"]
+    if partial_messages:
+        args.append("--include-partial-messages")
     if req.system_prompt:
         args += ["--append-system-prompt", req.system_prompt]
     if req.result_schema and "schema" not in shed:
         args += ["--json-schema", req.result_schema]
-    if req.mcp_config and "mcp" not in shed:
+    if req.mcp_config and "mcp" not in shed and not req.restricted:
         # The panda passthrough servers ride the flag instead of a .mcp.json
         # written into the task's work dir — no repo pollution, works on
         # read-only trees.
@@ -394,10 +453,10 @@ def _use_model_arg(model):
     return not _deepseek_endpoint()
 
 
-def _stream_argv(base, req, model, disable_settings, v2, shed=()):
+def _stream_argv(base, req, model, disable_settings, v2, shed=(), partial_messages=True):
     cmd = base + ["--output-format", "stream-json", "--verbose"]
     if v2:
-        cmd += _v2_args(req, shed)
+        cmd += _v2_args(req, shed, partial_messages=partial_messages)
     if disable_settings:
         # Injected-model runs strip every settings source so the user's own
         # settings.json cannot override the injected base URL or model. This
@@ -479,7 +538,7 @@ def _note_shed(shed):
                          + ", ".join(SHED_FLAGS[s] for s in shed))
 
 
-def _fit_stream_argv(req, model, disable_settings, v2, max_turns):
+def _fit_stream_argv(req, model, disable_settings, v2, max_turns, partial_messages=True):
     """The one-shot stream argv, shrunk until it is spawnable.
 
     Returns (cmd, prompt_input): prompt_input is the text to hand over on
@@ -487,8 +546,13 @@ def _fit_stream_argv(req, model, disable_settings, v2, max_turns):
     """
     def build(shed, prompt=True):
         return _stream_argv(_base_args(req, max_turns, v2, prompt=prompt),
-                            req, model, disable_settings, v2, shed)
+                            req, model, disable_settings, v2, shed,
+                            partial_messages=partial_messages)
 
+    if (req.prompt or "").startswith("-"):
+        cmd, shed = _shed_to_fit(lambda level: build(level, prompt=False))
+        _note_shed(shed)
+        return cmd, req.prompt
     cmd = build(())
     if sys.platform != "win32":
         if len((req.prompt or "").encode("utf-8")) > POSIX_PROMPT_ARG_SAFE:
@@ -505,13 +569,14 @@ def _fit_stream_argv(req, model, disable_settings, v2, max_turns):
 
 
 def _run_stream(req, model, cwd, timeout, disable_settings=False, v2=True,
-                max_turns="30"):
+                max_turns="30", partial_messages=True):
     """Stream mode: parse event lines, emit progress + typed events, return
     the result event."""
     cmd, prompt_input = _fit_stream_argv(req, model, disable_settings, v2,
-                                         max_turns)
+                                         max_turns, partial_messages=partial_messages)
 
     state = {"final": None, "saw_event": False, "session_id": ""}
+    activity = _StreamActivity()
 
     def on_line(line):
         ev = harness.parse_json_line(line)
@@ -536,12 +601,12 @@ def _run_stream(req, model, cwd, timeout, disable_settings=False, v2=True,
             _emit_user_events(ev)
         elif et == "result":
             state["final"] = ev
+        elif et == "stream_event":
+            activity.on_stream_event(ev)
         elif et == "system":
             subtype = ev.get("subtype")
             if subtype == "thinking_tokens":
-                delta = ev.get("estimated_tokens_delta", 0)
-                if delta and delta > 0:
-                    harness.progress("Claude: thinking…")
+                activity.on_thinking_tokens(ev)
             elif subtype == "api_retry":
                 attempt = ev.get("attempt", 1)
                 status, code = _retry_status(ev)
@@ -578,7 +643,7 @@ def _run_stream(req, model, cwd, timeout, disable_settings=False, v2=True,
     if not state["saw_event"] and returncode != 0 and (
             "unknown option" in low or "unrecognized" in low
             or "invalid value" in low):
-        raise Unsupported()
+        raise Unsupported(err)
     msg = err.strip() or f"claude exited {returncode} without a result event"
     return {"ok": False, "result": msg, "exit_code": returncode or 1}
 
@@ -791,20 +856,20 @@ def _run_plain(base, model, cwd, timeout, req=None, max_turns="30"):
     if model and _use_model_arg(model):
         cmd += ["--model", model]
     # Same overflow rule as the stream tiers: a prompt too big for the command
-    # line is delivered on stdin, which this tier already supports.
+    # line (or starting with '-') is delivered on stdin, which this tier already supports.
     prompt_input = None
-    if req is not None and _prompt_to_stdin(cmd, req.prompt):
+    if req is not None and ((req.prompt or "").startswith("-") or _prompt_to_stdin(cmd, req.prompt)):
         cmd = _base_args(req, max_turns, False, prompt=False) + ["--output-format", "json"]
         if model and _use_model_arg(model):
             cmd += ["--model", model]
         prompt_input = req.prompt
     returncode, out, err = harness.run_plain(cmd, cwd=cwd, timeout=timeout,
-                                             input=prompt_input)
+                                             input=prompt_input, heartbeat_s=30)
     try:
         parsed = json.loads(out or "{}")
     except json.JSONDecodeError:
         return {"ok": False, "result": (err or "").strip() or "claude output not JSON",
-                "exit_code": returncode}
+                "exit_code": returncode or 1}
     # Tokens come from the usage block, never from num_turns (a turn is not
     # a token); CLIs too old to report usage leave the field unset.
     usage = _usage(parsed.get("usage"))
@@ -813,14 +878,19 @@ def _run_plain(base, model, cwd, timeout, req=None, max_turns="30"):
     if isinstance(parsed.get("structured_output"), dict):
         extra["structured"] = parsed["structured_output"]
     text = parsed.get("result") or ""
+    turn_limit = (parsed.get("subtype") == "error_max_turns"
+                  or parsed.get("terminal_reason") == "max_turns")
+    is_err = bool(parsed.get("is_error")) or turn_limit or returncode != 0
+    if turn_limit:
+        text = "Agent turn limit reached; task is incomplete.\n" + text
     # Same rule as the stream path: an error envelope with no prose still owes
     # the caller a reason, or the failover reports an empty diagnosis.
-    if not text.strip() and (parsed.get("is_error") or returncode != 0):
+    if is_err and not text.strip():
         text = _failure_text(parsed, returncode)
     return {
-        "ok": returncode == 0 and not parsed.get("is_error"),
+        "ok": not is_err,
         "result": text,
-        "exit_code": returncode,
+        "exit_code": 0 if not is_err else (returncode or 1),
         "tokens": tokens or None,
         "cost": parsed.get("total_cost_usd"),
         "usage": usage,
@@ -829,7 +899,7 @@ def _run_plain(base, model, cwd, timeout, req=None, max_turns="30"):
     }
 
 
-def _session_argv(req, model, max_turns, shed=()):
+def _session_argv(req, model, max_turns, shed=(), partial_messages=True):
     """The session-mode head: the prompt already arrives as stdin turns.
 
     Kept separate from _base_args because the I/O contract differs
@@ -845,15 +915,17 @@ def _session_argv(req, model, max_turns, shed=()):
             if req.authorized and not req.restricted else "acceptEdits"),
            "--permission-prompts", "none",
            "--forward-subagent-text"]
+    if partial_messages:
+        cmd.append("--include-partial-messages")
     if req.restricted:
-        cmd += ["--restricted", "--tools", RESTRICTED_TOOLS]
+        cmd += ["--restricted", "--tools", RESTRICTED_TOOLS, "--strict-mcp-config"]
     elif req.tools_policy != "extended":
         cmd += ["--allowedTools", ALLOWED_TOOLS]
     if req.system_prompt:
         cmd += ["--append-system-prompt", req.system_prompt]
     if req.result_schema and "schema" not in shed:
         cmd += ["--json-schema", req.result_schema]
-    if req.mcp_config and "mcp" not in shed:
+    if req.mcp_config and "mcp" not in shed and not req.restricted:
         cmd += ["--mcp-config", req.mcp_config]
     if req.max_budget_usd > 0:
         cmd += ["--max-budget-usd", str(req.max_budget_usd)]
@@ -878,44 +950,59 @@ def _main_session(req, model, max_turns):
     # line here, so only the optional documents can be shed — a session that
     # cannot start is what pushed earlier runs onto the one-shot fallback,
     # where the line was refused outright.
-    try:
-        def _build_session_cmd(level):
-            c = _session_argv(req, model, max_turns, level)
-            if req.resume:
-                c += ["--resume", req.resume]
-            if _use_model_arg(model):
-                c += ["--model", model]
-            return c
-        cmd, shed = _shed_to_fit(_build_session_cmd)
-    except ProviderFailure as e:
-        harness.emit(False, str(e), 1, session_dead=True)
-        return
-    _note_shed(shed)
+    def _spawn_session(partial_messages):
+        try:
+            def _build_session_cmd(level):
+                c = _session_argv(req, model, max_turns, level,
+                                  partial_messages=partial_messages)
+                if req.resume:
+                    c += ["--resume", req.resume]
+                if _use_model_arg(model):
+                    c += ["--model", model]
+                return c
+            cmd, shed = _shed_to_fit(_build_session_cmd)
+        except ProviderFailure as e:
+            harness.emit(False, str(e), 1, session_dead=True)
+            return None
+        _note_shed(shed)
 
-    try:
-        proc, err_chunks = harness.spawn(cmd, cwd=req.cwd)
-    except harness.UnsafeShimCommand as ex:
-        harness.emit(False, str(ex), 126, session_dead=True)
+        try:
+            proc, err_chunks = harness.spawn(cmd, cwd=req.cwd)
+        except harness.UnsafeShimCommand as ex:
+            harness.emit(False, str(ex), 126, session_dead=True)
+            return None
+        except FileNotFoundError:
+            harness.emit(False, "claude binary not found", 127, session_dead=True)
+            return None
+        except (PermissionError, ValueError, OSError) as ex:
+            diag, code = harness.spawn_error(ex, "claude", cmd)
+            harness.emit(False, diag, code, session_dead=True)
+            return None
+        return proc, err_chunks, harness.TurnDeadline(proc)
+
+    spawned = _spawn_session(partial_messages=True)
+    if spawned is None:
         return
-    except FileNotFoundError:
-        harness.emit(False, "claude binary not found", 127, session_dead=True)
-        return
-    except (PermissionError, ValueError, OSError) as ex:
-        diag, code = harness.spawn_error(ex, "claude", cmd)
-        harness.emit(False, diag, code, session_dead=True)
-        return
-    deadline = harness.TurnDeadline(proc)
+    proc, err_chunks, deadline = spawned
     session_id = ""
+    activity = _StreamActivity()
+    turn_state = {"saw_event": False}
 
     def serve_turn(text, prompt_receipt):
         """One user message → events until this turn's result event."""
         nonlocal session_id
+        activity.reset()
+        turn_state["saw_event"] = False
+        err_chunks.clear()
         if not harness.write_line(proc.stdin, {
                 "type": "user",
                 "message": {"role": "user",
                             "content": [{"type": "text", "text": text}]}}):
-            return {"ok": False, "result": "claude session closed",
-                    "exit_code": 1, "_dead": True}
+            err_chunks.wait_eof(0.5)
+            diag = "".join(err_chunks).strip()
+            return {"ok": False, "result": diag or "claude session closed",
+                    "exit_code": proc.returncode or 1,
+                    "session_id": session_id or "", "_dead": True}
         harness.session_prompt_delivered(prompt_receipt)
         deadline.start(req.timeout)
         final = None
@@ -924,6 +1011,7 @@ def _main_session(req, model, max_turns):
                 ev = harness.parse_json_line(line)
                 if ev is None:
                     continue
+                turn_state["saw_event"] = True
                 sid = ev.get("session_id")
                 if isinstance(sid, str) and sid and sid != session_id:
                     session_id = sid
@@ -936,9 +1024,13 @@ def _main_session(req, model, max_turns):
                 elif et == "result":
                     final = ev
                     break
+                elif et == "stream_event":
+                    activity.on_stream_event(ev)
                 elif et == "system":
                     sub = ev.get("subtype")
-                    if sub == "api_retry":
+                    if sub == "thinking_tokens":
+                        activity.on_thinking_tokens(ev)
+                    elif sub == "api_retry":
                         attempt = ev.get("attempt", 1)
                         status, code = _retry_status(ev)
                         detail = f" ({status})" if status else ""
@@ -955,15 +1047,18 @@ def _main_session(req, model, max_turns):
                     proc.wait(timeout=2)
                 except Exception:
                     pass
+            err_chunks.wait_eof(1.0)
             harness._LIVE_PROCS.discard(proc)
             diag = "".join(err_chunks).strip()
             if deadline.expired:
                 return {"ok": False,
                         "result": diag or "claude session timed out",
-                        "exit_code": 124, "_dead": True}
+                        "exit_code": 124,
+                        "session_id": session_id or "", "_dead": True}
             return {"ok": False,
                     "result": diag or "claude session ended without a result",
-                    "exit_code": proc.returncode or 1, "_dead": True}
+                    "exit_code": proc.returncode or 1,
+                    "session_id": session_id or "", "_dead": True}
         return _result_out(final, 0)
 
     # Turn 0 is the request's own prompt; further turns arrive as lines.
@@ -972,11 +1067,34 @@ def _main_session(req, model, max_turns):
     # would surface as "adapter session ended" instead of the real cause.
     try:
         out = serve_turn(req.prompt, req.prompt_receipt)
+        if out.get("_dead") and not turn_state["saw_event"]:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                harness.kill_tree(proc)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            err_chunks.wait_eof(1.0)
+            diag = "".join(err_chunks).strip() or out.get("result") or ""
+            if _partial_flag_rejected(diag):
+                harness._LIVE_PROCS.discard(proc)
+                spawned = _spawn_session(partial_messages=False)
+                if spawned is None:
+                    return
+                proc, err_chunks, deadline = spawned
+                out = serve_turn(req.prompt, req.prompt_receipt)
         _emit_turn_result(out)
         if not out.get("_dead"):
             for msg in harness.read_turn_lines():
                 text = msg.get("text") or ""
                 if not text.strip():
+                    _emit_turn_result({"ok": False, "result": "empty turn text", "exit_code": 2})
                     continue
                 out = serve_turn(text, msg.get("prompt_receipt"))
                 _emit_turn_result(out)
@@ -985,6 +1103,11 @@ def _main_session(req, model, max_turns):
     except ProviderFailure as e:
         # The CLI may still be mid-retry — don't let it outlive the session.
         harness.kill_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        harness._LIVE_PROCS.discard(proc)
         harness.emit(False, str(e), 1, session_dead=True, session_id=session_id or None)
     try:
         proc.stdin.close()
@@ -994,6 +1117,11 @@ def _main_session(req, model, max_turns):
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         harness.kill_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    harness._LIVE_PROCS.discard(proc)
 
 
 def _emit_turn_result(out):

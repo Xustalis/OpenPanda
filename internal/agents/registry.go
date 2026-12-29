@@ -473,6 +473,7 @@ var known = []Known{
 			APIType: "",
 			BaseURL: "GOOGLE_GEMINI_BASE_URL",
 			APIKey:  "GEMINI_API_KEY",
+			Model:   "GEMINI_MODEL",
 		},
 		Capabilities: Capabilities{
 			SupportsSkills:    true,

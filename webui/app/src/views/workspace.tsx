@@ -1331,7 +1331,7 @@ function WorkspaceComposer(props: {
       if (permission !== 'auto' && !props.picked) {
         // Persist the pick on the thread this send just created; the ask
         // below also carries it, so a failed patch costs the memory only.
-        api.patchSession(target.id, { permission_mode: permission }).catch(() => {})
+        await api.patchSession(target.id, { permission_mode: permission }).catch(() => {})
       }
       // @file references expand to fenced blocks before the prompt leaves —
       // the same rule the thread composer applies, against the same tree.

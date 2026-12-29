@@ -37,9 +37,9 @@ jobs:
           cache: true
       # @latest is intentional: the scan itself is a thin client for a
       # vulnerability database fetched at run time, and a pinned scanner would
-      # report yesterday's world.
+      # report yesterday's world. `make vuln` carries the same @latest default.
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: make vuln
 
   # The two channels that point outside this repository and can therefore rot
   # without a commit: the Homebrew tap (a separate repo, pinned by version and

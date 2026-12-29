@@ -252,12 +252,14 @@ func runGenericNative(ctx context.Context, agentName, prompt, cwd string, env []
 	if err := beginPromptHandoff(ctx); err != nil {
 		return AgentResult{ExitCode: 1, Result: err.Error()}
 	}
+	promptAccepted := false
 	err := cmd.Start()
 	if err == nil {
+		promptAccepted = true
 		PromptDelivered(ctx)
 		err = waitResult(cmd, cmd.Wait())
 	}
-	res := AgentResult{ExitCode: 0}
+	res := AgentResult{ExitCode: 0, promptAccepted: promptAccepted}
 	res.Result = strings.TrimSpace(stdout.String())
 	if res.Result == "" {
 		res.Result = strings.TrimSpace(stderr.String())
@@ -270,11 +272,13 @@ func runGenericNative(ctx context.Context, agentName, prompt, cwd string, env []
 		}
 	case ctx.Err() == context.DeadlineExceeded:
 		res.ExitCode = 124 // shell convention: timeout
+		res.outcomeUnconfirmed = promptAccepted
 		if res.Result == "" {
 			res.Result = argv[0] + " timed out"
 		}
 	case ctx.Err() == context.Canceled:
 		res.ExitCode = 130 // SIGINT
+		res.outcomeUnconfirmed = promptAccepted
 		if res.Result == "" {
 			res.Result = argv[0] + " canceled"
 		}
@@ -284,8 +288,10 @@ func runGenericNative(ctx context.Context, agentName, prompt, cwd string, env []
 			res.ExitCode = ee.ExitCode()
 		} else if errors.Is(err, fs.ErrPermission) {
 			res.ExitCode = 126 // present but not executable
+			res.outcomeUnconfirmed = promptAccepted
 		} else {
 			res.ExitCode = 127 // spawn failure / binary missing
+			res.outcomeUnconfirmed = promptAccepted
 		}
 		if res.Result == "" {
 			res.Result = err.Error()
