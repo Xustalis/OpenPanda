@@ -152,6 +152,7 @@
         <h2 data-i18n="cl.unreleased.t">开发中（尚未发版）</h2>
         <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.1 之后的改动记录在仓库 CHANGELOG.md 的 [Unreleased] 段。</p>
         <ul>
+          <li data-i18n="cl.unreleased.probe">Web：Agent 设置页的版本探针预算提高到 20 秒，超时报「版本检查超时」而不是 `signal: killed`，且只短暂记住 30 秒；截止前写到 stderr 的横幅同样算作已回答；名册探测累计超过 30 秒后，其余条目只报安装状态、版本留空，不再撑爆控制台 60 秒的请求超时。</li>
           <li data-i18n="cl.unreleased.ics">日历：ICS 的 TZID／浮时／全天时间不再被当作 UTC 解析，文本反转义按 RFC 5545 的单遍从左到右处理；全天事件由解析器显式标记（不再用「午夜且无 DTEND」猜测），参数切分改在原始键上进行，`time/tzdata` 仅在非 lite 构建内嵌。</li>
           <li data-i18n="cl.unreleased.host">浏览器主机退出不再拖五秒尾巴：`ServeHost` 的优雅关闭以两秒为限，仍停在 `StateNew` 的连接由 `srv.Close` 收割（net/http 对新鲜的 `StateNew` 连接有五秒慢客户端宽限），健康检查响应体也会先排空再关闭，让随后的 `/op` 复用同一条 keep-alive 连接。</li>
           <li data-i18n="cl.unreleased.license">停用 CLA、改为 AGPL-3.0-or-later 单一许可：贡献按同一协议接收、无需签署；删除 CLA 与商业双许可文档及安装包、站点中的引用，条款同步修订（版本 4）。</li>
