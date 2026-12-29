@@ -36,18 +36,23 @@ func TestManagerStatusBeforeStart(t *testing.T) {
 
 func waitStatus(t *testing.T, m *Manager, project string, want State) Status {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	// The manager's own default ready budget is DefaultReadyTimeout (60s);
+	// waiting less made a slow-but-valid child startup (a cold python3 on a
+	// loaded macOS runner) look like a hang. Wait past that budget so a real
+	// failure surfaces its recorded error and log instead of just timing out.
+	deadline := time.Now().Add(70 * time.Second)
+	var last Status
 	for time.Now().Before(deadline) {
-		st := m.Status(project, "127.0.0.1:7850")
-		if st.State == want {
-			return st
+		last = m.Status(project, "127.0.0.1:7850")
+		if last.State == want {
+			return last
 		}
-		if st.State == StateFailed {
-			t.Fatalf("failed while waiting for %s: %s\n%s", want, st.Error, st.Log)
+		if last.State == StateFailed {
+			t.Fatalf("failed while waiting for %s: %s\n%s", want, last.Error, last.Log)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("never reached %s", want)
+	t.Fatalf("never reached %s (state %s, err %q)\n%s", want, last.State, last.Error, last.Log)
 	return Status{}
 }
 
