@@ -335,6 +335,22 @@ func TestOutboxFlushAfterPeerRestart(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	// The hello that completed this dial also triggers an outbox flush in
+	// its own goroutine. Under -race on a loaded runner that goroutine can
+	// lag the handshake by hundreds of milliseconds; if its sweep ran after
+	// the rows below were parked it would deliver them to the still-
+	// connected b1 and delete them, failing the key read. Hold the peer's
+	// flush claim across the park: a flush that has not claimed yet stands
+	// down on the taken claim (outboxFlush returns instead of queueing), and
+	// one that already claimed must have released it before this loop can
+	// take it — its sweep therefore ran while the table was still empty.
+	key := stableIDPrefix + pubB
+	for deadline := time.Now().Add(5 * time.Second); !a.outboxFlushClaim(key); {
+		if time.Now().After(deadline) {
+			t.Fatalf("initial outbox flush never finished")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	a.outboxPersist(ctx, "b-inst-1", bus.TaskResultPayload{TaskID: "t-restart", OK: true})
 	a.outboxCancelPersist(ctx, "b-inst-1", "t-restart-cancel", "", "user aborted")
 
@@ -347,6 +363,9 @@ func TestOutboxFlushAfterPeerRestart(t *testing.T) {
 	if storedKey != stableIDPrefix+pubB {
 		t.Fatalf("parked key = %q, want %q", storedKey, stableIDPrefix+pubB)
 	}
+	// Released before b2 dials so its hello's flush can claim custody of
+	// the parked rows normally.
+	a.outboxFlushDone(key)
 
 	// The restart: a new Core over the same store is a new instance carrying
 	// the same node identity — the exact shape of a daemon relaunch.
