@@ -2240,6 +2240,8 @@ const zhCN: Messages = {
   'sessions.cmdDoctor': '自检诊断（系统）',
   'sessions.cmdModel': '切换与管理模型（设置）',
   'sessions.cmdTasks': '队列',
+  'sessions.cmdSide': '打开侧边对话（可附问题直接提问）',
+  'sessions.cmdBtw': '在主线程旁提问，不影响主线程',
   'sessions.cmdPlans': '计划面板',
   'sessions.cmdSessions': '开关会话侧栏',
   'sessions.cmdRead': '附带文件：/read 路径 或 @路径',

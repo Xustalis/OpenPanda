@@ -66,10 +66,15 @@ func TestRoundPipelineBatchedToolsExecuteAndSummarize(t *testing.T) {
 	h := &handler{store: engine.TaskStore(), engine: engine, sessions: sessStore, cfgMu: &sync.RWMutex{}, serviceCtx: context.Background(), activeAsks: map[string]sessionOperation{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/sessions/{id}/ask", h.sessionAsk)
+	stopConfirm, confirms := confirmAsk(t, h, sess.ID)
 	rr := httptest.NewRecorder()
 	mux.ServeHTTP(rr, authedReq(http.MethodPost, "/api/sessions/"+sess.ID+"/ask", strings.NewReader(`{"prompt":"Run two native jobs","authorize":true}`)))
+	stopConfirm()
 	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "event: error") {
 		t.Fatalf("ask failed: %d %s", rr.Code, rr.Body.String())
+	}
+	if got := confirms.Load(); got != 1 {
+		t.Fatalf("confirmation cards = %d, want 1 (one approval covers the batch)", got)
 	}
 	tasks, err := h.store.ListBySession(context.Background(), sess.ID)
 	if err != nil || len(tasks) != 2 {

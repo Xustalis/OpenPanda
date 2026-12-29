@@ -12,6 +12,9 @@ func WithChildRPC(ctx context.Context, url, token, attempt string) context.Conte
 	return context.WithValue(ctx, childRPCKey{}, childRPCConfig{url, token, attempt})
 }
 func childRPCEnv(ctx context.Context, env []string) []string {
+	if Restricted(ctx) {
+		return env
+	}
 	cfg, ok := ctx.Value(childRPCKey{}).(childRPCConfig)
 	if !ok {
 		return env

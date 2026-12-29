@@ -41,7 +41,7 @@ NPM_INSTALL ?= npm ci --no-fund --no-audit
 
 .PHONY: all build web web-test web-gate build-webui build-darwin-amd64 build-darwin-arm64 build-linux-arm64 build-linux-amd64 build-windows-amd64 build-windows-arm64 \
         release-darwin-amd64 release-darwin-arm64 release-linux-arm64 release-linux-amd64 release-windows-amd64 release-windows-arm64 \
-        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check repo-checks site-check race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local package-macos-app notarize-macos package-windows-installer
+        dev test test-go test-python adapter-test eval-assistant vet staticcheck fmt fmt-check repo-checks site-check test-installers race race-focused race-dirsync build-variants gate gate-all run run-local measure clean icons winres release package release-local install-local package-macos-app notarize-macos package-windows-installer
 
 all: build
 
@@ -403,10 +403,15 @@ race-dirsync:
 gate: fmt-check vet staticcheck vuln build build-variants eval-assistant test race-focused
 
 # gate-all is gate + repo-checks + the web pipeline (one install, then
-# typecheck + ui build + web tests) + the TUI pty checks. CI runs these as
-# separate jobs (see .github/workflows/gate.yml); gate-all is the local
-# equivalent for a pre-merge pass.
-gate-all: gate repo-checks web-gate tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
+# typecheck + ui build + web tests) + the site check + installer end-to-end +
+# the TUI pty checks. CI runs these as separate jobs (see
+# .github/workflows/gate.yml); gate-all is the local equivalent for a
+# pre-merge pass.
+gate-all: gate repo-checks web-gate site-check test-installers tui-pty-test tui-pty-exit-test tui-pty-side-test tui-pty-sidebar-test
+
+# Same script as the required `installers (ubuntu-latest)` leg in gate.yml.
+test-installers:
+	sh scripts/test-installers.sh
 
 # Regenerate the PWA icon set (webui/app/public/icons/) from the stdlib-only generator.
 icons:

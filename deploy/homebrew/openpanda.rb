@@ -50,7 +50,7 @@ class Openpanda < Formula
     (prefix/"drivers").install Dir[root/"drivers/*"]
     prefix.install root/"config.example.yaml"
     prefix.install Dir[root/"capabilities.example-*.yaml"]
-    pkgshare.install root/"LICENSE", root/"LICENSING.md", root/"NOTICE", root/"COMMERCIAL.md", root/"THIRD_PARTY_NOTICES.md"
+    pkgshare.install root/"LICENSE", root/"LICENSING.md", root/"NOTICE", root/"THIRD_PARTY_NOTICES.md"
   end
 
   test do

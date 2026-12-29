@@ -3,6 +3,7 @@
 package queue
 
 import (
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 )
@@ -123,10 +124,12 @@ func WorkspaceScopeKey(dir, path string) string {
 // ScopeLeafKey returns the scope key for one declared project-relative path.
 // An empty path names the root itself.
 func ScopeLeafKey(project, path string) string {
-	if path == "" {
+	norm := strings.TrimPrefix(pathpkg.Clean(strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")), "./")
+	norm = strings.Trim(norm, "/")
+	if norm == "" || norm == "." {
 		return ScopeRootKey(project)
 	}
-	return scopeKeyPrefix + lockFold(project) + "/" + lockFold(path)
+	return scopeKeyPrefix + lockFold(project) + "/" + lockFold(norm)
 }
 
 // ScopeKeysConflict reports whether two scope keys contend for the same

@@ -27,7 +27,7 @@ jobs:
     permissions:
       actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Require a green Gate for this commit
         env:
@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$GITHUB_SHA"
-          deadline=$(( SECONDS + 900 ))
+          deadline=$(( SECONDS + 1500 ))
           while :; do
             read -r status conclusion <<<"$(
               gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/gate.yml/runs?head_sha=${sha}&event=push&per_page=1" \

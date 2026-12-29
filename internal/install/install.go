@@ -433,7 +433,6 @@ func distributionEntries(prefix string) []string {
 		"LICENSING.md",
 		"NOTICE",
 		"THIRD_PARTY_NOTICES.md",
-		"COMMERCIAL.md",
 		"README.md",
 	} {
 		if _, err := os.Stat(filepath.Join(prefix, name)); err == nil {

@@ -13,6 +13,8 @@ import (
 
 	"github.com/Xustalis/OpenPanda/internal/core"
 	"github.com/Xustalis/OpenPanda/internal/entry"
+	"github.com/Xustalis/OpenPanda/internal/i18n"
+	"github.com/Xustalis/OpenPanda/internal/ledger"
 )
 
 const clarifyJSON = `{"kind":"clarify","clarify":{"plan":"先确认范围与验证方式。","questions":[{"id":"scope","header":"范围","question":"改哪个目录？","options":[{"label":"internal","description":"核心逻辑"},{"label":"cmd","description":"命令行"}],"recommended":"internal"},{"id":"verify","header":"验证","question":"用哪个命令验证？","options":[{"label":"make test"},{"label":"make gate"}],"recommended":"make test"}]}}`
@@ -176,6 +178,165 @@ func TestPlanConfirmExecCreatesTask(t *testing.T) {
 	_, res, _, _ := runPlanConfirm(t, 0, "")
 	if res.Kind != "task" || res.TaskID == "" {
 		t.Fatalf("res = %+v, want the task created after approval", res)
+	}
+}
+
+func TestPlanConfirmNeededForSideEffects(t *testing.T) {
+	cases := []struct {
+		name string
+		spec entry.TaskSpec
+		want bool
+	}{
+		{"edit", entry.TaskSpec{Spec: entry.TaskSpecDetail{Kind: entry.TaskEdit}}, true},
+		{"operations", entry.TaskSpec{Spec: entry.TaskSpecDetail{Kind: entry.TaskOperations}}, true},
+		{"hardware action", entry.TaskSpec{Spec: entry.TaskSpecDetail{ActionSpec: &ledger.ActionSpec{TargetActuator: "hardware:servo", Action: "move"}}}, true},
+		{"read-only investigation", entry.TaskSpec{Spec: entry.TaskSpecDetail{Kind: entry.TaskInvestigation}, Complexity: 0.2}, false},
+		{"high complexity", entry.TaskSpec{Spec: entry.TaskSpecDetail{Kind: entry.TaskCodeQuestion}, Complexity: 0.7}, true},
+	}
+	for _, tc := range cases {
+		if got := planConfirmNeeded(&tc.spec); got != tc.want {
+			t.Errorf("%s: planConfirmNeeded = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPlanConfirmSpecShowsPlanAndAssignment(t *testing.T) {
+	task := &entry.TaskSpec{
+		Title:    "重构核心",
+		Requires: entry.Requires{Abilities: []string{"coding"}},
+		Spec: entry.TaskSpecDetail{
+			Kind:              entry.TaskEdit,
+			Target:            "重构 internal/core 的错误处理",
+			Scope:             "internal/core",
+			Constraints:       []string{"不改公开 API"},
+			SuccessDefinition: "make test 通过",
+			PreferredAgent:    "codex",
+		},
+		Complexity: 0.9,
+	}
+	spec, _, _, _ := planConfirmSpec(task, i18n.English)
+	for _, want := range []string{
+		"重构核心", "重构 internal/core 的错误处理", "Scope: internal/core",
+		"不改公开 API", "make test 通过", "coding", "codex", "routed automatically",
+	} {
+		if !strings.Contains(spec.Plan, want) {
+			t.Errorf("task confirm plan missing %q:\n%s", want, spec.Plan)
+		}
+	}
+	if spec.Questions[0].Question != i18n.T(i18n.English, "confirm.question") {
+		t.Errorf("question = %q", spec.Questions[0].Question)
+	}
+
+	plan := &entry.PlanSpec{
+		Goal: "交付报告",
+		Stages: []entry.PlanStageSpec{
+			{ID: "inspect", Title: "检查代码", Intent: "读取实现", Requires: []string{"coding"}, PreferredAgent: "codex"},
+			{ID: "report", Title: "写报告", Intent: "汇总结果", Needs: []string{"inspect"}, Requires: []string{"coding"}, Node: "mac"},
+		},
+	}
+	pspec, _, _ := planStartConfirmSpec(plan, i18n.English)
+	for _, want := range []string{
+		"交付报告", "1. 检查代码", "读取实现", "2. 写报告", "after inspect", "node mac", "codex",
+	} {
+		if !strings.Contains(pspec.Plan, want) {
+			t.Errorf("plan confirm missing %q:\n%s", want, pspec.Plan)
+		}
+	}
+	if pspec.Questions[0].Question != i18n.T(i18n.English, "confirm.planQuestion") {
+		t.Errorf("plan question = %q", pspec.Questions[0].Question)
+	}
+}
+
+const confirmPlanJSON = `{"kind":"plan","plan":{"goal":"交付报告","objectives":{"version":1,"revision":1,"dimensions":[{"dimension":"result","weight":1,"priority":"NORMAL","requirement":"交付报告","reason":"fixture","criteria":["报告生成"]}]},"stages":[{"id":"inspect","title":"检查代码","intent":"读取实现","requires":["coding"],"preferred_agent":"codex"},{"id":"report","title":"写报告","intent":"汇总结果","needs":["inspect"],"requires":["coding"]}]}}`
+
+func TestPlanStartConfirmCancelSkipsDispatch(t *testing.T) {
+	e, _ := newBoundaryTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		b, _ := json.Marshal(anthropicText(confirmPlanJSON))
+		_, _ = w.Write(b)
+	})
+	var asked int
+	var seen entry.ClarifySpec
+	res, err := e.AskTurnsScoped(context.Background(), nil, "做一份报告", AskScope{WorkDir: t.TempDir()}, false, StreamCallbacks{
+		OnQuestion: func(spec entry.ClarifySpec) ([]entry.ClarifyAnswer, bool) {
+			asked++
+			seen = spec
+			return []entry.ClarifyAnswer{{ID: "go", Selected: []string{spec.Questions[0].Options[1].Label}}}, true
+		},
+	})
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("plan confirm shown %d times, want 1", asked)
+	}
+	if res.Kind != "answer" || res.PlanID != "" {
+		t.Fatalf("res = %+v, want cancellation without a plan", res)
+	}
+	if !strings.Contains(seen.Plan, "检查代码") || !strings.Contains(seen.Plan, "inspect") {
+		t.Fatalf("plan card missing stage details:\n%s", seen.Plan)
+	}
+}
+
+func TestPlanStartConfirmExecStartsPlan(t *testing.T) {
+	e, _ := newBoundaryTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		b, _ := json.Marshal(anthropicText(confirmPlanJSON))
+		_, _ = w.Write(b)
+	})
+	var asked int
+	res, err := e.AskTurnsScoped(context.Background(), nil, "做一份报告", AskScope{}, false, StreamCallbacks{
+		OnQuestion: func(spec entry.ClarifySpec) ([]entry.ClarifyAnswer, bool) {
+			asked++
+			return []entry.ClarifyAnswer{{ID: "go", Selected: []string{spec.Questions[0].Options[0].Label}}}, true
+		},
+	})
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("plan confirm shown %d times, want 1", asked)
+	}
+	if res.Kind != "plan" || res.PlanID == "" {
+		t.Fatalf("res = %+v, want the plan started after approval", res)
+	}
+}
+
+func TestTaskSubmitToolConfirmsBeforeDispatch(t *testing.T) {
+	e, _ := newBoundaryTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		b, _ := json.Marshal(anthropicText("ok"))
+		_, _ = w.Write(b)
+	})
+	var asked int
+	tool := e.dispatchTaskTool("改配置", AskScope{}, false, StreamCallbacks{
+		OnQuestion: func(spec entry.ClarifySpec) ([]entry.ClarifyAnswer, bool) {
+			asked++
+			if !strings.Contains(spec.Plan, "改配置") || !strings.Contains(spec.Plan, "coding") {
+				t.Errorf("tool plan card missing plan details:\n%s", spec.Plan)
+			}
+			return []entry.ClarifyAnswer{{ID: "go", Selected: []string{spec.Questions[0].Options[2].Label}}}, true
+		},
+	}, &taskDispatchCapture{})
+	out, err := tool.Run(context.Background(), map[string]any{
+		"title": "改配置", "target": "把端口改成 8080", "abilities": []any{"coding"},
+		"task_kind": "edit", "scope": "config.yaml", "success_definition": "端口已修改",
+	})
+	if err != nil {
+		t.Fatalf("task_submit: %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("task_submit confirm shown %d times, want 1", asked)
+	}
+	if !strings.Contains(out, i18n.T(i18n.ChineseSimp, "confirm.cancelled")) {
+		t.Fatalf("task_submit returned %q, want the cancellation note", out)
+	}
+	var count int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE title = '改配置'`).Scan(&count); err != nil {
+		t.Fatalf("count tasks: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("tasks created after cancel = %d, want 0", count)
 	}
 }
 

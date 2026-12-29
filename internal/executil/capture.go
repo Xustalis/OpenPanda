@@ -44,3 +44,10 @@ func (c *Capture) String() string { return normalizeConsoleText(c.buf.Bytes()) }
 
 // Bytes returns the captured output.
 func (c *Capture) Bytes() []byte { return c.buf.Bytes() }
+
+// Reset discards everything captured so far and re-arms truncation for a fresh
+// stream (a pooled agent session reuses one Capture across turns).
+func (c *Capture) Reset() {
+	c.buf.Reset()
+	c.truncated = false
+}

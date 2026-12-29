@@ -4,13 +4,12 @@ Idiomas: [English](TERMS.md) (versión vinculante) · [简体中文](TERMS.zh-CN
 
 **Esta traducción al español se ofrece solo como referencia; en caso de discrepancia rige la [versión en inglés](TERMS.md).**
 
-*Vigente para todas las versiones de OpenPanda distribuidas a partir del 2026-10-11 inclusive.*
+*Vigente para todas las versiones de OpenPanda distribuidas a partir del 2026-12-29 inclusive.*
 
 Estas Condiciones de Uso y Descargo de Responsabilidad (las «Condiciones»)
 se aplican al software OpenPanda (el «Software») publicado por Xustalis
-(el «Licenciante», «nosotros»), bajo cualquiera de las dos vías de
-distribución — la GNU Affero General Public License v3.0 o posterior
-(`LICENSE`) o una licencia comercial negociada (`COMMERCIAL.md`).
+(el «Licenciante», «nosotros»), bajo la GNU Affero General Public License
+v3.0 o posterior (`LICENSE`).
 
 **Contenido:** 1. Aceptación · 2. Qué hace el Software · 3. Sin garantía
 · 4. Asunción del riesgo · 5. Servicios de terceros · 6. Limitación de
@@ -44,9 +43,6 @@ Condiciones Adicionales del tipo que la sección 7 de dicha licencia
 permite expresamente; en la medida en que alguna disposición de estas
 Condiciones pudiera leerse como una restricción adicional a los permisos
 que la AGPL concede, dicha disposición se separa y la AGPL prevalece.
-Si dispone de un acuerdo de licencia comercial firmado, se aplican sus
-propias cláusulas de garantía, indemnidad y responsabilidad; donde dicho
-acuerdo guarda silencio, estas Condiciones rigen como referencia.
 
 ## 2. Qué hace el Software — léalo, por favor
 
@@ -252,8 +248,7 @@ personalmente responsable de nada de lo cubierto por las Secciones 3 a 7.
 El Licenciante no tiene obligación de proporcionar actualizaciones,
 correcciones, mantenimiento o soporte, ni de continuar desarrollando o
 distribuyendo el Software. Las versiones pueden añadirse, cambiarse o
-retirarse en cualquier momento. El soporte, la indemnización a su favor
-o los compromisos de SLA existen solo bajo un acuerdo comercial firmado.
+retirarse en cualquier momento.
 
 ## 15. Cambios a estas Condiciones
 

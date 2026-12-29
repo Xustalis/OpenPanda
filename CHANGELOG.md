@@ -46,7 +46,18 @@ OpenPanda (**Open** **P**ersonal **A**daptive **N**ode-based **D**istributed **A
 
 ## [Unreleased]
 
+### Added
+- **Plan approval before work starts.** Every task that edits files, runs commands or drives an actuator now shows a confirmation card before dispatch — goal, scope, constraints, success definition and expected executor — and a multi-stage plan lists every step with its dependencies. Read-only investigation and code-question tasks still run directly, and one approval covers all tasks a single ask dispatches. Works in the REPL, TUI and web console.
+- **Side conversations everywhere.** `/btw <question>` and `/side <question>` now work in the line-oriented CLI REPL and the web console composer as well as the TUI: the question reads the current thread as reference and never appends the answer to it.
+
+### Changed
+- **Live progress for long agent turns.** The Claude Code, Codex, OpenCode, Grok Build and pi adapters emit throttled progress notes (thinking, writing, preparing a tool call) during long turns; Claude Code turns on partial-message streaming when the installed CLI supports it and falls back automatically when it does not.
+- **Endpoint probe and environment for more adapters.** The endpoint probe speaks the Gemini API for antigravity (`:generateContent` with `x-goog-api-key`) and allows plaintext HTTP only for explicitly permitted injected endpoints; the credential environment now passes each adapter's own model and base-URL variables (Codex, OpenClaw, Antigravity, Grok, Hermes, pi, zcode).
+- **Single-licence AGPL with no CLA.** The Contributor License Agreement and the commercial dual-licensing track are retired: contributions are accepted under AGPL-3.0-or-later (inbound = outbound) with no signature, the CLA and COMMERCIAL documents and their references across packages and the site are gone, and the Terms are updated accordingly (version 4); past CLA grants remain as historical records.
+
 ### Fixed
+- **Read-only mode refuses mutating tasks.** A conversation in read-only (`plan`) permission mode now declines edit/operations task dispatch with an explanation instead of creating a task, and choosing read-only analysis on the confirmation card downgrades an edit task to an investigation.
+- **Routing requires every pinned agent.** Node matching now requires every `agent:` pin together with at least one matching capability requirement instead of letting any single pin satisfy the whole list; a local node with no dispatchable agent no longer accepts a requirement-free task.
 - **A model answer cut off mid-stream is no longer filed as a complete reply.** Every dialect now requires the provider's completion marker (`[DONE]`/`finish_reason`, `message_stop`/`stop_reason`, `response.completed`, a Gemini `finishReason`); a body that ends without one is reported as truncated instead of returning the half-written text as the assistant's whole answer. A drop that arrives after text was already streamed surfaces as a cut-off turn instead of being treated as a dead provider — no circuit-breaker cooldown, and no second full answer streamed into the same bubble through a fallback.
 
 ## [0.2.1] - 2026-12-26 — "Cynosure"
