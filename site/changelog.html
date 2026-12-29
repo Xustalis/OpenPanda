@@ -152,6 +152,7 @@
         <h2 data-i18n="cl.unreleased.t">开发中（尚未发版）</h2>
         <p class="pg-lead" data-i18n="cl.unreleased.d">v0.2.1 之后的改动记录在仓库 CHANGELOG.md 的 [Unreleased] 段。</p>
         <ul>
+          <li data-i18n="cl.unreleased.ics">日历：ICS 的 TZID／浮时／全天时间不再被当作 UTC 解析，文本反转义按 RFC 5545 的单遍从左到右处理；全天事件由解析器显式标记（不再用「午夜且无 DTEND」猜测），参数切分改在原始键上进行，`time/tzdata` 仅在非 lite 构建内嵌。</li>
           <li data-i18n="cl.unreleased.host">浏览器主机退出不再拖五秒尾巴：`ServeHost` 的优雅关闭以两秒为限，仍停在 `StateNew` 的连接由 `srv.Close` 收割（net/http 对新鲜的 `StateNew` 连接有五秒慢客户端宽限），健康检查响应体也会先排空再关闭，让随后的 `/op` 复用同一条 keep-alive 连接。</li>
           <li data-i18n="cl.unreleased.license">停用 CLA、改为 AGPL-3.0-or-later 单一许可：贡献按同一协议接收、无需签署；删除 CLA 与商业双许可文档及安装包、站点中的引用，条款同步修订（版本 4）。</li>
           <li data-i18n="cl.unreleased.confirm">会修改文件、执行命令或驱动执行器的任务以及多阶段计划，在派发前都会显示确认卡（目标、范围、约束、验收标准与预计执行者，多阶段计划列出步骤与依赖）；只读调查仍直接执行，一次提问派发的多个任务共用一次确认。</li>
