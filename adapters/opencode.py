@@ -77,9 +77,12 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 import _harness as harness
+
+_STREAM_PROGRESS_INTERVAL_S = 15.0
 
 # opencode resolves --model as provider/model; a bare model name is not a valid
 # provider and fails resolution. The built-in free model needs no key or config,
@@ -1130,13 +1133,18 @@ def main():
 
     tried = set()
     resumed = req.resume
+    deadline = time.monotonic() + timeout
     # Cap the free-model fallback: an account with an exhausted free tier
     # would otherwise walk every free entry, each dying on the same quota
     # error, before the orchestrator's injection rescue gets the task.
     funds_tries = 0
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            harness.emit(False, "opencode timed out", 124)
+            return
         try:
-            out = _run_events(run_cmd(model), cwd, timeout)
+            out = _run_events(run_cmd(model), cwd, remaining)
         except ProviderFailure as e:
             # A rejected --model means the roster rotated between this
             # run's probe and the run itself: re-identify and retry once
@@ -1185,9 +1193,9 @@ def main():
             # (never token-filtered out of the run argv — the prompt itself
             # could match a filtered token) and carries the build's own
             # permission flag and a resolvable model.
-            return _run_plain(prompt, cwd, timeout, resumed, model, auto,
+            return _run_plain(prompt, cwd, max(0.1, deadline - time.monotonic()), resumed, model, auto,
                               prefer_free, tried, agent_face=agent_face,
-                              effort=req.effort)
+                              effort=req.effort, deadline=deadline)
         except subprocess.TimeoutExpired:
             harness.emit(False, "opencode timed out", 124)
             return
@@ -1227,8 +1235,14 @@ def main():
 
 def _run_plain(prompt, cwd, timeout, resume, model, auto,
                prefer_free=False, tried=None, agent_face="", effort="",
-               funds_tries=0):
+               funds_tries=0, deadline=None):
     """One-shot plain text mode for builds without --format json."""
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        harness.emit(False, "opencode timed out", 124)
+        return
     # An injected run's model lives on panda's provider, not on this build's
     # roster: the rotate-and-retry below would swap in a free model and drop
     # the injection, so it is skipped entirely. A pinned model that this build
@@ -1281,7 +1295,8 @@ def _run_plain(prompt, cwd, timeout, resume, model, auto,
         plain += ["--session", resume]
     plain += harness.prompt_argv(prompt)
     try:
-        returncode, text, err = harness.run_plain(plain, cwd=cwd, timeout=timeout)
+        returncode, text, err = harness.run_plain(plain, cwd=cwd, timeout=remaining,
+                                                  heartbeat_s=30)
     except subprocess.TimeoutExpired:
         harness.emit(False, "opencode timed out", 124)
         return
@@ -1303,9 +1318,10 @@ def _run_plain(prompt, cwd, timeout, resume, model, auto,
             if pick:
                 harness.progress("model %s rejected for billing/quota; "
                                  "retrying on free model %s" % (model, pick))
-                return _run_plain(prompt, cwd, timeout, resume, pick, auto,
+                return _run_plain(prompt, cwd, deadline - time.monotonic(), resume, pick, auto,
                                   prefer_free, tried, agent_face=agent_face,
-                                  effort=effort, funds_tries=funds_tries + 1)
+                                  effort=effort, funds_tries=funds_tries + 1,
+                                  deadline=deadline)
         if _looks_like_model_failure(detail):
             # Same ordered retry as the stream path: the preference list walks
             # on to its next entry, and only an exhausted list falls back to
@@ -1315,9 +1331,9 @@ def _run_plain(prompt, cwd, timeout, resume, model, auto,
             if len(tried) < 4:
                 pick = _retry_pick(model, tried, prefer_free, effort, detail)
                 if pick:
-                    return _run_plain(prompt, cwd, timeout, resume, pick, auto,
+                    return _run_plain(prompt, cwd, deadline - time.monotonic(), resume, pick, auto,
                                       prefer_free, tried, agent_face=agent_face,
-                                      effort=effort)
+                                      effort=effort, deadline=deadline)
     harness.emit(returncode == 0, text.strip() or err.strip(), returncode)
 
 
@@ -1571,6 +1587,15 @@ def _fold(ev, state):
         ptype = part.get("type")
         if ptype in ("reasoning", "tool", "step-finish", "patch"):
             state["model_part"] = True
+        if ptype in ("reasoning", "text"):
+            label = "opencode: thinking…" if ptype == "reasoning" else "opencode: writing response…"
+            now = time.monotonic()
+            last_at = state.get("last_note_at", 0.0)
+            if (last_at == 0.0 or (now - last_at) >= _STREAM_PROGRESS_INTERVAL_S
+                    or (label != state.get("last_label", "") and (now - last_at) >= 3.0)):
+                state["last_note_at"] = now
+                state["last_label"] = label
+                harness.progress(label)
         if ptype == "text" and isinstance(part.get("text"), str) and part["text"]:
             if pid not in state["texts"]:
                 state["order"].append(pid)

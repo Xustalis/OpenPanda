@@ -47,8 +47,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 import _harness as harness
+
+_STREAM_PROGRESS_INTERVAL_S = 15.0
 
 # pi's built-in tool names (read/bash/edit/write are pi's own defaults;
 # powershell is the Windows shell tool; grep/find/ls are the read helpers).
@@ -451,7 +454,8 @@ def main():
                 plain += ["--"]
             plain.append(prompt)
             try:
-                rc, text, err = harness.run_plain(plain, cwd=cwd, timeout=timeout)
+                rc, text, err = harness.run_plain(plain, cwd=cwd, timeout=timeout,
+                                                  heartbeat_s=30)
             except subprocess.TimeoutExpired:
                 harness.emit(False, "pi timed out", 124)
                 return
@@ -621,7 +625,17 @@ def _fold(ev, state):
             at = a.get("type")
             if at == "error":
                 err = a.get("error") or a.get("message") or "assistant error"
-                raise ProviderFailure(str(err))
+                exc = ProviderFailure(str(err))
+                exc.state = state
+                raise exc
+            label = "pi: thinking…" if "thinking" in str(at or "").lower() else "pi: working…"
+            now = time.monotonic()
+            last_at = state.get("last_note_at", 0.0)
+            if (last_at == 0.0 or (now - last_at) >= _STREAM_PROGRESS_INTERVAL_S
+                    or (label != state.get("last_label", "") and (now - last_at) >= 3.0)):
+                state["last_note_at"] = now
+                state["last_label"] = label
+                harness.progress(label)
         return
 
     if et == "message_end":
@@ -673,8 +687,10 @@ def _fold(ev, state):
 
     if et == "auto_retry_end":
         if ev.get("success") is False:
-            raise ProviderFailure(
+            exc = ProviderFailure(
                 str(ev.get("finalError") or "retries exhausted"))
+            exc.state = state
+            raise exc
         return
 
     # turn_start/end, message_start, agent_start/end, agent_settled,

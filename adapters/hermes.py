@@ -106,6 +106,7 @@ def _injected_home(model):
 # silence limit. The heartbeat does not shorten a wedged run: the hard
 # agent budget still bounds it.
 HEARTBEAT_S = 20
+BINARIES = ["hermes", "hermes-agent"]
 
 
 def main():
@@ -118,11 +119,12 @@ def main():
 
     # --cli: text output mode; --yolo: auto-approve tool calls; -z: one-shot
     # prompt so the agent runs to completion without an interactive session.
-    cmd = ["hermes", "--cli", "--yolo", "-z", prompt]
+    binary = harness.resolve_binary(BINARIES, default="hermes")
+    cmd = [binary, "--cli", "--yolo", "-z", prompt]
     # Opt-in hook auto-approval, kept ahead of the prompt so the flag can
     # never be parsed as part of it.
     if os.environ.get("OPENPANDA_ACCEPT_HOOKS", "").strip().lower() in ("1", "true", "yes", "on"):
-        cmd = ["hermes", "--cli", "--yolo", "--accept-hooks", "-z", prompt]
+        cmd = [binary, "--cli", "--yolo", "--accept-hooks", "-z", prompt]
     if model := harness.selected_model():
         cmd += ["--model", model]
     harness.run_simple(cmd, cwd=cwd, timeout=timeout, heartbeat_s=HEARTBEAT_S)

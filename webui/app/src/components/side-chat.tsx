@@ -85,6 +85,9 @@ export interface SideChatProps {
   /** Bumped by a second click on the 对话 tab: toggle the history popover.
    *  The pane keeps no permanent history bar, so this is its only door. */
   historySignal?: number
+  /** A question sent from the main composer with /side or /btw. The pane asks
+   *  it in the side transcript once it is ready and idle. */
+  seed?: { text: string; id: number } | null
   /** Put a reply into the composer — the one crossing back into the thread. */
   onInsert(text: string): void
   /** Open a task the side answer dispatched. */
@@ -622,6 +625,25 @@ export function SideChat(props: SideChatProps) {
       }
     }
   }
+
+  // A /side or /btw question from the main composer waits here until the pane
+  // has loaded its conversation and is idle, then asks it once.
+  const seedSeen = useRef(0)
+  const pendingSeed = useRef('')
+  const runPendingSeed = () => {
+    const text = pendingSeed.current
+    if (!text || !props.sessionId || !loaded || busy || selecting.current || abort.current) return
+    pendingSeed.current = ''
+    void ask(text)
+  }
+  useEffect(() => {
+    const seed = props.seed
+    if (seed && seed.id !== seedSeen.current) {
+      seedSeen.current = seed.id
+      pendingSeed.current = seed.text
+    }
+    runPendingSeed()
+  }, [props.seed, loaded, busy, props.sessionId])
 
   // pick swaps the transcript without disturbing the thread. A live answer in
   // the chat being left keeps running server-side — its row says so, and

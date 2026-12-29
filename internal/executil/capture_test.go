@@ -35,3 +35,19 @@ func TestCaptureTruncatesLongOutput(t *testing.T) {
 		t.Fatalf("post-truncation write grew the buffer")
 	}
 }
+
+func TestCaptureResetRearmsTruncation(t *testing.T) {
+	var c Capture
+	c.Write([]byte(strings.Repeat("x", captureCap+1024)))
+	if !c.truncated {
+		t.Fatal("capture did not truncate")
+	}
+	c.Reset()
+	if c.String() != "" || c.truncated {
+		t.Fatalf("reset left state behind: len=%d truncated=%v", len(c.String()), c.truncated)
+	}
+	c.Write([]byte("fresh"))
+	if c.String() != "fresh" {
+		t.Fatalf("capture after reset = %q, want %q", c.String(), "fresh")
+	}
+}
