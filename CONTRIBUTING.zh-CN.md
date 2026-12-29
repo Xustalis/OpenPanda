@@ -34,7 +34,7 @@ panda repl          # 斜杠命令：/tasks /approve /projects /nodes /web …
 
 ```bash
 make gate           # fmt-check + vet + build + adapter-test + test + race-focused
-make gate-all       # gate + web-gate + 两个 TUI pty 契约检查
+make gate-all       # gate + web-gate + site-check + 安装器端到端 + TUI pty 契约检查
 cd webui/app && npm run typecheck                # 改动 Web 控制台时
 ```
 

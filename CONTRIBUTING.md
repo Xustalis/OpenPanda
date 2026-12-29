@@ -39,7 +39,7 @@ before pushing:
 
 ```bash
 make gate           # fmt-check + vet + build + adapter-test + test + race-focused
-make gate-all       # gate + web-gate + the two TUI pty contract checks
+make gate-all       # gate + web-gate + site-check + installer end-to-end + the TUI pty contract checks
 cd webui/app && npm run typecheck                # quick check for console edits
 ```
 

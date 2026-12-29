@@ -39,7 +39,7 @@ lokal vor dem Push aus:
 
 ```bash
 make gate           # fmt-check + vet + build + adapter-test + test + race-focused
-make gate-all       # gate + web-gate + die beiden TUI-pty-Vertragschecks
+make gate-all       # gate + web-gate + site-check + Installer-End-to-End + die TUI-pty-Vertragschecks
 cd webui/app && npm run typecheck                # bei Web-Konsolen-Änderungen
 ```
 

@@ -39,7 +39,7 @@ Ejecútalas localmente antes de hacer push:
 
 ```bash
 make gate           # fmt-check + vet + build + adapter-test + test + race-focused
-make gate-all       # gate + web-gate + las dos comprobaciones pty de la TUI
+make gate-all       # gate + web-gate + site-check + instalador de extremo a extremo + comprobaciones pty de la TUI
 cd webui/app && npm run typecheck                # si tocaste la consola web
 ```
 

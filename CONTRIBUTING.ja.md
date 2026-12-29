@@ -34,7 +34,7 @@ panda repl          # スラッシュコマンド：/tasks /approve /projects /n
 
 ```bash
 make gate           # fmt-check + vet + build + adapter-test + test + race-focused
-make gate-all       # gate + web-gate + 二つの TUI pty 契約チェック
+make gate-all       # gate + web-gate + site-check + インストーラのエンドツーエンド + TUI pty 契約チェック
 cd webui/app && npm run typecheck                # Web コンソール変更時
 ```
 
