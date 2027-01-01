@@ -929,6 +929,7 @@ func runDaemon(args []string) {
 	// blank — the very value an operator compares a discovered peer against.
 	coreNode.EnsureNodeKey()
 	guard.Go(logger, "daemon: heartbeat", cancel, func() { coreNode.RunHeartbeat(ctx) })
+	guard.Go(logger, "daemon: mesh metrics snapshot", cancel, func() { coreNode.RunMeshMetricsSnapshot(ctx) })
 	guard.Go(logger, "daemon: monitor", cancel, func() { coreNode.RunMonitor(ctx) })
 
 	// Farsky datagram plane (UDP + NAT punching). "" follows listen_addr's
