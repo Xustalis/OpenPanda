@@ -1226,6 +1226,7 @@ const es: Messages = {
   'system.meshDialFail': 'Comprobación de marcado fallida',
   'system.meshObserved': 'Observado hace {n} s',
   'system.meshStale': 'Desactualizado: el propietario dejó de publicar estos contadores.',
+  'system.meshPollFailed': 'La última actualización falló; se muestran los contadores más recientes recibidos.',
   'system.meshRestarted': 'El propietario de la malla se reinició a las {t}; los contadores son desde entonces.',
   'system.meshPrevious': 'La ejecución anterior terminó a las {t}: {tx} enviados, {rx} recibidos',
   'system.noMetrics': 'Aún no hay métricas de delegación.',

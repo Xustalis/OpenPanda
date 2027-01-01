@@ -2,8 +2,8 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { formatBytes, meshAgeSec, meshRestarted, punchRate } from './system-mesh.ts'
-import type { MeshCounters } from '../api/client.ts'
+import { formatBytes, meshAgeSec, meshDisplay, meshRestarted, punchRate } from './system-mesh.ts'
+import type { MeshCounters, MeshInfo } from '../api/client.ts'
 
 const counters: MeshCounters = {
   transit_bytes_tx: 0,
@@ -40,4 +40,26 @@ test('meshRestarted needs a previous epoch to compare against', () => {
   assert.equal(meshRestarted('e2', 'e1'), true)
   assert.equal(meshRestarted('e1', 'e1'), false)
   assert.equal(meshRestarted('e1', ''), false)
+})
+
+const mesh: MeshInfo = {
+  epoch: 'e1',
+  pid: 42,
+  started_at: 90,
+  observed_at: 100,
+  stale: false,
+  counters,
+}
+
+test('meshDisplay counts the age from the poll clock', () => {
+  assert.deepEqual(meshDisplay(mesh, 100, 130, false), { ageSec: 30, stale: false, pollFailed: false })
+})
+
+test('meshDisplay turns stale once the last successful poll is old, even when the server said fresh', () => {
+  assert.deepEqual(meshDisplay(mesh, 100, 160, true), { ageSec: 60, stale: true, pollFailed: true })
+  assert.deepEqual(meshDisplay(mesh, 100, 120, true), { ageSec: 20, stale: false, pollFailed: true })
+})
+
+test('meshDisplay keeps the stale flag the server sent', () => {
+  assert.equal(meshDisplay({ ...mesh, stale: true }, 100, 105, false).stale, true)
 })

@@ -1215,6 +1215,7 @@ const zhCN: Messages = {
   'system.meshDialFail': '拨号检查失败',
   'system.meshObserved': '{n} 秒前观测',
   'system.meshStale': '已过期：持有进程停止发布这些计数器。',
+  'system.meshPollFailed': '最近一次刷新失败，显示的是最后一次收到的计数。',
   'system.meshRestarted': 'mesh 持有进程于 {t} 重启，下方计数为重启之后。',
   'system.meshPrevious': '上一轮结束于 {t}：发送 {tx}，接收 {rx}',
   'system.noMetrics': '还没有委派指标记录。',

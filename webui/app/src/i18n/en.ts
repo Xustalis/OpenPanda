@@ -1230,6 +1230,7 @@ const en: Messages = {
   'system.meshDialFail': 'Dial check failed',
   'system.meshObserved': 'Observed {n}s ago',
   'system.meshStale': 'Stale: the owner stopped publishing these counters.',
+  'system.meshPollFailed': 'The last refresh failed; showing the most recent counters received.',
   'system.meshRestarted': 'The mesh owner restarted at {t}; the counters below are since then.',
   'system.meshPrevious': 'Previous run ended {t}: {tx} sent, {rx} received',
   'system.noMetrics': 'No delegation metrics recorded yet.',

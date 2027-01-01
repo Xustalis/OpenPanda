@@ -1219,6 +1219,7 @@ const ja: Messages = {
   'system.meshDialFail': 'ダイヤル確認失敗',
   'system.meshObserved': '{n} 秒前に観測',
   'system.meshStale': '古い情報：所有者がこれらのカウンタの公開を停止しました。',
+  'system.meshPollFailed': '直近の更新に失敗したため、最後に受信したカウンタを表示しています。',
   'system.meshRestarted': 'メッシュ所有者は {t} に再起動しました。以下のカウンタはそれ以降です。',
   'system.meshPrevious': '前回の実行は {t} に終了：送信 {tx}、受信 {rx}',
   'system.noMetrics': '委譲メトリクスはまだありません。',

@@ -3,7 +3,7 @@
 // Pure helpers behind the System view's mesh card. They live in a .ts module
 // (no JSX) so the node test runner can import them without a transform.
 
-import type { MeshCounters } from '../api/client.ts'
+import type { MeshCounters, MeshInfo } from '../api/client.ts'
 
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
 
@@ -38,4 +38,28 @@ export function meshAgeSec(observedAt: number, now: number): number {
  *  first poll has nothing to compare against and is not a restart. */
 export function meshRestarted(current: string, lastSeen: string): boolean {
   return lastSeen !== '' && current !== lastSeen
+}
+
+/** How long the card keeps trusting a snapshot after its last successful
+ *  poll. The server marks a snapshot stale on the same threshold; this is the
+ *  client half, for the failure the server cannot see — the console's own
+ *  polls failing or hanging, which would otherwise leave the age line frozen
+ *  at "5s ago" for as long as the failure lasts. */
+export const meshPollStaleSec = 30
+
+/** What the card shows for a snapshot, given the poll clock: how old the
+ *  counters are, whether to call them stale, and whether the last refresh
+ *  failed. `lastOkSec` is when a poll last succeeded, `nowSec` the current
+ *  poll clock — both in unix seconds. */
+export function meshDisplay(
+  mesh: MeshInfo,
+  lastOkSec: number,
+  nowSec: number,
+  pollFailed: boolean,
+): { ageSec: number; stale: boolean; pollFailed: boolean } {
+  return {
+    ageSec: meshAgeSec(mesh.observed_at, nowSec),
+    stale: mesh.stale || nowSec - lastOkSec > meshPollStaleSec,
+    pollFailed,
+  }
 }

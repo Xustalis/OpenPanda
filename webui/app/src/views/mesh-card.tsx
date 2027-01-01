@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, type MeshInfo } from '../api/client.ts'
 import { useLocaleRerender, useVisibleInterval } from '../hooks.ts'
 import { t } from '../i18n/index.ts'
-import { formatBytes, meshAgeSec, meshRestarted, punchRate } from './system-mesh.ts'
+import { formatBytes, meshDisplay, meshRestarted, punchRate } from './system-mesh.ts'
 
 /** Mesh counters as the node-row owner published them (GET /api/self → mesh).
  *
@@ -14,11 +14,19 @@ import { formatBytes, meshAgeSec, meshRestarted, punchRate } from './system-mesh
  *  (stale, with the age of the last observation), and the owner restarted
  *  (counters since the restart, with the previous run's totals beside them).
  *  Collapsing any two of those into "0" is the failure this card exists to
- *  avoid. */
+ *  avoid.
+ *
+ *  The console's own poll is a fourth failure the server cannot see: while
+ *  `/api/self` fails or hangs, the card has to keep counting the age and go
+ *  stale on its own clock, or the last totals it holds would read as current
+ *  for as long as the failure lasts. */
 export function MeshCard() {
   useLocaleRerender()
   const [mesh, setMesh] = useState<MeshInfo | null | undefined>(undefined)
   const [restartedAt, setRestartedAt] = useState('')
+  const [lastOkSec, setLastOkSec] = useState(0)
+  const [pollFailed, setPollFailed] = useState(false)
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const lastEpoch = useRef('')
 
   async function load() {
@@ -32,9 +40,13 @@ export function MeshCard() {
         lastEpoch.current = next.epoch
       }
       setMesh(next)
+      setLastOkSec(Math.floor(Date.now() / 1000))
+      setPollFailed(false)
     } catch {
-      // A failed poll leaves the last snapshot on screen; the age line below
-      // already says how old it is.
+      // Keep the last snapshot on screen, but say the refresh failed. The
+      // poll clock below keeps running, so the age line and the stale rule
+      // stay honest while the console is cut off.
+      setPollFailed(true)
     }
   }
 
@@ -42,13 +54,25 @@ export function MeshCard() {
     void load()
   }, [])
   useVisibleInterval(load, 5000)
+  // The poll clock ticks on its own interval: a fetch that fails, or never
+  // settles, must not freeze the age line at its last value.
+  useVisibleInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000)
 
-  if (mesh === undefined) return null
+  if (mesh === undefined) {
+    if (!pollFailed) return null
+    return (
+      <div class="detail-block">
+        <h2 class="block-title">{t('system.meshTitle')}</h2>
+        <p class="gate-error">{t('system.meshPollFailed')}</p>
+      </div>
+    )
+  }
   if (mesh === null) {
     return (
       <div class="detail-block">
         <h2 class="block-title">{t('system.meshTitle')}</h2>
         <p class="dim">{t('system.meshNone')}</p>
+        {pollFailed && <p class="gate-error">{t('system.meshPollFailed')}</p>}
       </div>
     )
   }
@@ -68,7 +92,7 @@ export function MeshCard() {
     [t('system.meshDialOk'), String(c.dial_check_ok)],
     [t('system.meshDialFail'), String(c.dial_check_fail)],
   ]
-  const age = meshAgeSec(mesh.observed_at, Math.floor(Date.now() / 1000))
+  const { ageSec, stale, pollFailed: failed } = meshDisplay(mesh, lastOkSec, nowSec, pollFailed)
   return (
     <div class="detail-block">
       <h2 class="block-title">{t('system.meshTitle')}</h2>
@@ -90,8 +114,9 @@ export function MeshCard() {
           </div>
         ))}
       </dl>
-      <p class={mesh.stale ? 'gate-error' : 'dim'}>{t('system.meshObserved', { n: age })}</p>
-      {mesh.stale && <p class="gate-error">{t('system.meshStale')}</p>}
+      <p class={stale ? 'gate-error' : 'dim'}>{t('system.meshObserved', { n: ageSec })}</p>
+      {stale && <p class="gate-error">{t('system.meshStale')}</p>}
+      {failed && <p class="gate-error">{t('system.meshPollFailed')}</p>}
     </div>
   )
 }

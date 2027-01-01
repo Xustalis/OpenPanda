@@ -1228,6 +1228,7 @@ const de: Messages = {
   'system.meshDialFail': 'Dial-Check fehlgeschlagen',
   'system.meshObserved': 'Vor {n} s beobachtet',
   'system.meshStale': 'Veraltet: Der Eigentümer veröffentlicht diese Zähler nicht mehr.',
+  'system.meshPollFailed': 'Die letzte Aktualisierung ist fehlgeschlagen; angezeigt werden die zuletzt empfangenen Zähler.',
   'system.meshRestarted': 'Der Mesh-Eigentümer wurde um {t} neu gestartet; die Zähler gelten seitdem.',
   'system.meshPrevious': 'Vorheriger Lauf endete um {t}: {tx} gesendet, {rx} empfangen',
   'system.noMetrics': 'Noch keine Delegations-Metriken aufgezeichnet.',
