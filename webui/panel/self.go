@@ -86,6 +86,39 @@ type selfJSON struct {
 	ReleaseDate string       `json:"release_date,omitempty"`
 	Update      *updateSlice `json:"update,omitempty"`
 	Runtime     *runtimeJSON `json:"runtime,omitempty"`
+	Mesh        *meshJSON    `json:"mesh,omitempty"`
+}
+
+// meshStaleAfter is how old a counters snapshot may be before the console
+// calls it stale. The owner refreshes an unchanged snapshot every 15 s
+// (internal/core/meshmetrics_snapshot.go), so two missed refreshes mean the
+// owner is gone — a stopped daemon must read as stale, not as a mesh whose
+// traffic fell to zero.
+const meshStaleAfter = 30 * time.Second
+
+// meshJSON is the panel's projection of the node-row owner's mesh counters
+// snapshot. The counters live in the daemon's memory; the panel is a separate
+// process that shares the store, so it reads what the owner published.
+// Absent when no owner has published a row — the console says so rather than
+// painting zeros.
+type meshJSON struct {
+	Epoch      string            `json:"epoch"`
+	PID        int               `json:"pid"`
+	StartedAt  int64             `json:"started_at"`
+	ObservedAt int64             `json:"observed_at"`
+	Stale      bool              `json:"stale"`
+	Counters   core.MeshMetrics  `json:"counters"`
+	Previous   *meshPreviousJSON `json:"previous,omitempty"`
+}
+
+// meshPreviousJSON is the final counters of the run before the current one.
+// A restart resets the counters, so without it a restarted daemon would look
+// like a mesh that had just gone quiet.
+type meshPreviousJSON struct {
+	Epoch      string           `json:"epoch"`
+	StartedAt  int64            `json:"started_at"`
+	ObservedAt int64            `json:"observed_at"`
+	Counters   core.MeshMetrics `json:"counters"`
 }
 
 // runtimeJSON reports this (panel/web) process's Go runtime — the surface a
@@ -222,6 +255,30 @@ func (h *handler) getSelf(w http.ResponseWriter, r *http.Request) {
 	if hasCfg {
 		held, err := nodeidentity.Held(nodeKind, nodeIdent)
 		out.NodeRunning = err == nil && held
+	}
+	if h.db != nil && out.NodeID != "" {
+		// A read error degrades to "no mesh": this is a status field on an
+		// endpoint the console polls, not a request that should fail because
+		// the snapshot row could not be read.
+		if snap, ok, err := core.ReadMeshSnapshot(h.db, out.NodeID); err == nil && ok {
+			m := &meshJSON{
+				Epoch:      snap.Epoch,
+				PID:        snap.PID,
+				StartedAt:  snap.StartedAt,
+				ObservedAt: snap.ObservedAt,
+				Stale:      time.Since(time.Unix(snap.ObservedAt, 0)) > meshStaleAfter,
+				Counters:   snap.Counters,
+			}
+			if prev, pok, perr := core.ReadPrevMeshSnapshot(h.db, out.NodeID); perr == nil && pok {
+				m.Previous = &meshPreviousJSON{
+					Epoch:      prev.Epoch,
+					StartedAt:  prev.StartedAt,
+					ObservedAt: prev.ObservedAt,
+					Counters:   prev.Counters,
+				}
+			}
+			out.Mesh = m
+		}
 	}
 	if h.db != nil && out.NodeName != "" {
 		if nodes, err := ledger.Query(h.db, "", ""); err == nil {
