@@ -3,9 +3,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,5 +174,35 @@ func TestReadMeshSnapshotMalformedRowIsAbsent(t *testing.T) {
 
 	if _, ok, err := ReadMeshSnapshot(db, "node-a"); ok || err != nil {
 		t.Fatalf("malformed row: ok=%v err=%v, want absent without error", ok, err)
+	}
+}
+
+// A snapshot that cannot be written leaves the console saying "no mesh owner
+// on this node" with nothing in the daemon log at the default level, so the
+// operator sees the symptom and never the cause. One warning per outage is
+// enough: a locked store or a full disk fails on every tick.
+func TestMeshSnapshotWriteFailureIsWarnedOnce(t *testing.T) {
+	old := meshSnapshotInterval
+	meshSnapshotInterval = 10 * time.Millisecond
+	defer func() { meshSnapshotInterval = old }()
+
+	db := testdb.Open(t)
+	c := newSnapCore(t, db, "node-a")
+	var buf bytes.Buffer
+	c.logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	c.RunMeshMetricsSnapshot(ctx)
+
+	out := buf.String()
+	if !strings.Contains(out, "level=WARN") {
+		t.Fatalf("no WARN record for a failing snapshot write:\n%s", out)
+	}
+	if n := strings.Count(out, "level=WARN"); n != 1 {
+		t.Fatalf("%d WARN records, want exactly one per outage:\n%s", n, out)
 	}
 }

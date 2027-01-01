@@ -152,8 +152,20 @@ func (c *Core) RunMeshMetricsSnapshot(ctx context.Context) {
 	if !c.OwnsNodeRow() {
 		return
 	}
+	failing := false
 	write := func() {
-		if err := c.writeMeshSnapshot(time.Now()); err != nil {
+		err := c.writeMeshSnapshot(time.Now())
+		switch {
+		case err == nil:
+			failing = false
+		case !failing:
+			// While this keeps failing the console answers "no mesh owner on
+			// this node", and at the default log level nothing else would say
+			// why. One warning per outage: a locked store or a full disk fails
+			// on every tick and would drown the log.
+			failing = true
+			c.logger.Warn("mesh metrics snapshot unavailable; the console will show no mesh counters", "err", err)
+		default:
 			c.logger.Debug("mesh metrics snapshot", "err", err)
 		}
 	}
