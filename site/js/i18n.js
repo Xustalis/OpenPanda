@@ -578,7 +578,6 @@ export const EN = {
   'st.s1.t': 'Verified',
   'st.s2.a': 'UPnP / NAT-PMP automatic port mapping.',
   'st.s2.b': 'Converging the source signatures of punch and directory frames.',
-  'st.s2.c': 'A daemon → panel IPC surface for mesh metrics; the panel is a separate sidecar process and cannot read the daemon\'s in-memory counters.',
   'st.s2.t': 'Not built yet',
   'st.s3.a': 'The trust model and sandbox still have open P2 items in the "known limitations" section of docs/status.md.',
   "st.s3.b": "/rewind snapshots still run synchronously on the caller goroutine. Compaction now preserves original messages and turn positions; history already deleted by older versions cannot be reconstructed.",

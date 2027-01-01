@@ -402,6 +402,7 @@ The 2026-08-31 review fix round has landed (merged into v0.0.7):
 | **Per-task work directory** (v0.1.1) | ✅ | a task that names a work directory runs there and holds that directory's lock instead of the project's, so two business domains in separate trees proceed side by side rather than queueing behind each other; a pinned task stays on this node; inside the project's own tree the pin degrades to a scope leaf. The task's pin answers to the same breadth rule as the project: a volume root, the home directory and the OS trees are refused |
 | **Queue shutdown ordered against dispatch** (v0.1.1) | ✅ | `internal/scheduler/queue`: a runner slot is taken under a mutex the wait also holds, and refused once the shutdown has begun — a slot taken before the wait starts is awaited by it, one taken after is refused and the task stays queued; the dispatch loop no longer races the engine's close inside `wg.Wait()` (Go models a WaitGroup's first increment and its first waiter as a read/write pair, and the race detector reports the unordered pair) |
 | Shortest-path multi-hop relay | ✅ graph routing landed | neighbor advertisements build the link-state graph, edge weights take `LinkMetrics` RTT samples (`unknownLinkCost` when unmeasured), `graphFirstHop` runs Dijkstra for the first hop of the globally cheapest path (`internal/scheduler/route.go`) |
+| **Mesh counters in the console** | ✅ | the process that owns the node row writes `Core.MeshMetrics()`'s eleven counters into a `settings` snapshot at `mesh_metrics:<node-id>` (only when a counter moved, at a 5 s cadence; an idle node refreshes every 15 s), `GET /api/self` reads it back with `stale` and the previous run's totals from `:prev`, and the System view's Mesh card renders relay bytes, directory sync, punch success and dial_check. A restarted owner reads as a restart and a stopped one as stale — neither as "traffic fell to zero"; a borrowed engine publishes nothing |
 
 ## Both entry points reach it
 
@@ -643,7 +644,10 @@ the observed IP for free. DTN bundle payloads are encrypted (v2, with
 v1-cleartext verification kept for compatibility). Still missing: when
 symmetric NAT (the rare enterprise-grade kind) cannot be punched, a
 TURN-style relay fallback; contact-plan scheduled-window delivery is
-unbuilt.
+unbuilt. Relay bytes, directory rows and punch outcomes are not a live
+stream: they reach the console as a `settings` snapshot
+(`mesh_metrics:<node-id>`, 5 s cadence), marked stale once it has not
+been refreshed for 30 s.
 
 ## Next steps
 

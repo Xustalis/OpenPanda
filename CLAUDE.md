@@ -394,6 +394,14 @@ a unit test may not cover.
   and `internal/install/path_unix.go`.
 - Auto-start unit names: `com.openpanda.node` (macOS launchd label) and
   `openpanda.service` (systemd user unit).
+- `mesh_metrics:<node-id>` and `mesh_metrics:<node-id>:prev` — the `settings`
+  keys that carry the mesh counters between processes: the node-row owner
+  writes them (`internal/core/meshmetrics_snapshot.go`, only when it
+  `OwnsNodeRow()`), and `GET /api/self` reads them
+  (`webui/panel/self.go`) for the console's Mesh card. The epoch inside the
+  row is what separates a restarted owner from a stopped one; a borrowed
+  engine must never write a row, or the console shows a healthy zero-traffic
+  mesh.
 - `memory_entries.subject` — the closed set is `user`, `self`, `world` and
   `project:<id>` (`memory.ValidSubject`). The memory tools map their targets
   onto it (`user` → `user`, `memory` → `world`, `project` → `project:<name>`),

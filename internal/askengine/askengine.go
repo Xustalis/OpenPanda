@@ -1704,6 +1704,15 @@ func (e *Engine) initSchedulerLocked(cardPath string) error {
 		e.goBG("askengine: heartbeat", func() { sched.RunHeartbeat(ownCtx) })
 	}
 
+	// The mesh counters live in this process while the panel may be another
+	// one, so the owner publishes them as a snapshot the panel reads
+	// (internal/core/meshmetrics_snapshot.go). Only a mesh-owning engine has
+	// traffic to report — a queue-only owner would publish a healthy mesh
+	// with no traffic in it.
+	if ownsRow && e.meshNode {
+		e.goBG("askengine: mesh metrics snapshot", func() { sched.RunMeshMetricsSnapshot(ownCtx) })
+	}
+
 	// A mesh-owning engine is the node's peer-connection owner, so the
 	// directory liveness sweep is its duty too — the task monitor below only
 	// settles task rows. Without it a console-only node keeps every dead

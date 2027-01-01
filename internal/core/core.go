@@ -247,6 +247,16 @@ type Core struct {
 	// bytes, directory rows exchanged, punch and dial_check outcomes.
 	mesh meshCounters
 
+	// meshSnap* back the persisted counters snapshot the panel reads
+	// (meshmetrics_snapshot.go): the epoch of this owner, when it started,
+	// and what it last wrote, so an unchanged snapshot is not rewritten.
+	meshSnapMu        sync.Mutex
+	meshEpoch         string
+	meshStartedAt     int64
+	meshLastWritten   MeshMetrics
+	meshLastWrittenAt time.Time
+	meshSnapWrote     bool
+
 	// memSync guards v0.2.0 cross-subnet personal memory and Open Vault
 	// replication state over the P2P mesh (memsync.go).
 	memSync memSyncState
@@ -717,6 +727,7 @@ func NewCore(db *sql.DB, nodeID string, card ledger.Card, tier int, logger *slog
 		workDir:          ".",
 		model:            model,
 		ownsNodeRow:      true,
+		meshStartedAt:    time.Now().Unix(),
 
 		superviseRounds: defaultSuperviseRounds,
 		leaseTimeout:    defaultDelegateTimeout,
