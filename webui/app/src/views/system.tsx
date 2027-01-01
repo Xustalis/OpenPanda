@@ -19,6 +19,7 @@ import { Icon } from '../components/icons'
 import { EgressLedgerTab } from './memory'
 import { DevicePairCard } from './device-pair'
 import { PrivacyEgressCard } from './privacy-egress'
+import { MeshCard } from './mesh-card'
 
 /** The system view: version, delegation metrics (`panda metrics`), and the
  *  tamper-evident audit log with chain verification (`panda audit verify`) —
@@ -94,6 +95,8 @@ export function SystemView() {
           <OrphanSegmentsCard refreshKey={change} />
         </details>
       </div>
+
+      <MeshCard />
 
       <div class="detail-block">
         <h2 class="block-title">{t('system.metrics')}</h2>

@@ -1085,6 +1085,49 @@ export interface SelfInfo {
   update?: UpdateStatus
   /** Release line's ship date ("2026-10-15"), empty on ad-hoc builds. */
   release_date?: string
+  /** Mesh counters published by the process that owns this node's row.
+   *  Absent when no owner has published a snapshot — the console says so
+   *  instead of painting zeros. */
+  mesh?: MeshInfo
+}
+
+/** The eleven monotonic mesh counters (internal/core/meshmetrics.go). Rates
+ *  are the caller's subtraction between two polls. */
+export interface MeshCounters {
+  transit_bytes_tx: number
+  transit_bytes_rx: number
+  transit_relayed: number
+  transit_refused: number
+  dir_rows_in: number
+  dir_rows_out: number
+  dir_pulls: number
+  punch_attempts: number
+  punch_success: number
+  dial_check_ok: number
+  dial_check_fail: number
+}
+
+/** One run of the mesh owner. `epoch` changes when the owner restarts, which
+ *  is what separates "counters restarted from zero" from "traffic stopped";
+ *  `stale` is true once the snapshot has not been refreshed for a while, so a
+ *  stopped owner does not read as a healthy idle mesh. */
+export interface MeshInfo {
+  epoch: string
+  pid: number
+  started_at: number
+  observed_at: number
+  stale: boolean
+  counters: MeshCounters
+  previous?: MeshPrevious
+}
+
+/** Final counters of the run before the current one, kept by the owner so a
+ *  restart does not erase what came before it. */
+export interface MeshPrevious {
+  epoch: string
+  started_at: number
+  observed_at: number
+  counters: MeshCounters
 }
 
 /** One day of activity from GET /api/stats. Days with no activity are not
